@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+
 #include <QCursor>
 #include <QKeyEvent>
 #include <QScreen>
@@ -349,7 +351,9 @@ QtSoftwareKeyboardDialog::QtSoftwareKeyboardDialog(
     ui->button_right_optional_num->setText(QChar{initialize_parameters.right_optional_symbol_key});
 
     current_text = initialize_parameters.initial_text;
-    cursor_position = initialize_parameters.initial_cursor_position;
+    // Never let a caller's cursor land outside the text; insert/erase index by it.
+    cursor_position = std::clamp<s32>(initialize_parameters.initial_cursor_position, 0,
+                                      static_cast<s32>(current_text.size()));
 
     SetTextDrawType();
 
@@ -464,7 +468,8 @@ void QtSoftwareKeyboardDialog::HideInlineKeyboard() {
 void QtSoftwareKeyboardDialog::InlineTextChanged(
     Core::Frontend::InlineTextParameters text_parameters) {
     current_text = text_parameters.input_text;
-    cursor_position = text_parameters.cursor_position;
+    cursor_position = std::clamp<s32>(text_parameters.cursor_position, 0,
+                                      static_cast<s32>(current_text.size()));
 
     SetBackspaceOkEnabled();
 }
@@ -1194,7 +1199,7 @@ void QtSoftwareKeyboardDialog::InlineKeyboardButtonClicked(QPushButton* button) 
 
         --cursor_position;
 
-        current_text.erase(cursor_position, 1);
+        current_text.erase(std::min<size_t>(cursor_position, current_text.size()), 1);
 
         SetBackspaceOkEnabled();
 
@@ -1224,7 +1229,7 @@ void QtSoftwareKeyboardDialog::InlineTextInsertString(std::u16string_view string
         return;
     }
 
-    current_text.insert(cursor_position, string);
+    current_text.insert(std::min<size_t>(cursor_position, current_text.size()), string);
 
     cursor_position += static_cast<s32>(string.size());
 

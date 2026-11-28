@@ -723,7 +723,7 @@ private:
     bool ImageCanRescale(ImageBase& image);
     /// Refuses `image` and every image reachable from it through aliases (scale_refused, and the
     /// yes ImageCanRescale cached cleared), so that the whole alias group stays at its own size.
-    void RefuseScaleGroup(ImageBase& image);
+    void RefuseScaleGroup(ImageBase& image) noexcept;
     /// Scales up the images of a set that is to be scaled together (CORRUPT_ID entries are
     /// skipped), in order, stopping at the first one refused: the caller then takes the set back
     /// down, and the images after it are never given a scaled copy. False if one was refused.

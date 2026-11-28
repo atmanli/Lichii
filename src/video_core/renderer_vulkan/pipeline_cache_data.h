@@ -133,6 +133,29 @@ inline constexpr std::chrono::seconds PipelineCacheFlushRetryFloor{30};
            now - state.last_attempt >= PipelineCacheFlushRetryFloor;
 }
 
+/// Whether a timed flush is still due when it starts, given `queued`, the state its check read
+/// (with the pipelines it counted: the count, or fewer on the retry path), and `current`, the
+/// state now. The save after the shader precache runs on the same serialization thread and can end
+/// ahead of it. If that save got nothing, it stamped the attempt: the flush is then checked again
+/// on the current state (with the interval from when it was queued), so it does not read the cache
+/// right after an attempt that got nothing. A save that was written stamps nothing (the flush
+/// timing is left as nx2 left it there), so the flush still runs behind it, as before this check.
+/// Otherwise the check made when it was queued holds. One that is no longer due is not run and
+/// changes nothing: the failed flag the save stored stays set, so the next pipeline built past the
+/// retry floor queues it again.
+[[nodiscard]] inline bool PipelineCacheFlushStillDue(const PipelineCacheFlushState& queued,
+                                                     PipelineCacheFlushState current,
+                                                     std::chrono::steady_clock::time_point now,
+                                                     std::chrono::seconds interval,
+                                                     size_t pipelines_needed) {
+    if (current.last_attempt == queued.last_attempt && current.last_saved == queued.last_saved) {
+        return true;
+    }
+    // The queueing path zeroed its count (and LoadFlushState has none): the ones it counted.
+    current.pipelines = queued.pipelines;
+    return PipelineCacheFlushDue(current, now, interval, pipelines_needed);
+}
+
 /// The timed flush's interval: a second per MiB of the cache last read, and no less than the
 /// retry floor, as nx2 had it.
 [[nodiscard]] inline std::chrono::seconds PipelineCacheFlushInterval(size_t cache_bytes) {

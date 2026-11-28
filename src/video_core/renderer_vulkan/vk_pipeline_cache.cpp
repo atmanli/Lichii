@@ -2386,8 +2386,20 @@ void PipelineCache::QueueVulkanPipelineCacheFlush() {
         return;
     }
     pipelines_since_flush = 0;
-    last_flush_failed.store(false, std::memory_order_relaxed);
-    serialization_thread.QueueWork([this, now] {
+    // last_flush_failed is left as it is: the flush's own end overwrites it, flush_in_flight keeps
+    // a second one from being queued meanwhile, and a save that gets nothing while this one waits
+    // must find it set (PipelineCacheFlushStillDue then leaves the retry armed).
+    serialization_thread.QueueWork([this, now, queued = state, interval] {
+        // Work queued before it on this thread (the save after the shader precache) may have
+        // ended an attempt meanwhile: checked again, so the cache is not read right after an
+        // attempt that got nothing.
+        if (!PipelineCacheFlushStillDue(queued, LoadFlushState(), std::chrono::steady_clock::now(),
+                                        interval, VULKAN_CACHE_FLUSH_PIPELINES)) {
+            LOG_DEBUG(Render_Vulkan, "Timed pipeline cache flush skipped: the flush state changed "
+                                     "while it waited and it is no longer due");
+            flush_in_flight.store(false, std::memory_order_release);
+            return;
+        }
         const auto saved = SerializeVulkanPipelineCache(vulkan_pipeline_cache_filename,
                                                         vulkan_pipeline_cache, CACHE_VERSION);
         if (saved.read) {

@@ -255,6 +255,99 @@ TEST_CASE("A failed driver pipeline cache flush is tried again after the retry f
                                 Needed));
 }
 
+TEST_CASE("A timed flush that waited behind a failed save is checked again before it reads",
+          "[video_core][vulkan_pipeline_cache]") {
+    using namespace std::chrono_literals;
+    using Clock = std::chrono::steady_clock;
+    using Vulkan::PipelineCacheFlushDue;
+    using Vulkan::PipelineCacheFlushRetryFloor;
+    using Vulkan::PipelineCacheFlushStillDue;
+    using Vulkan::PipelineCacheSaveOutcome;
+    const Clock::time_point start = Clock::now();
+    const std::chrono::seconds interval{300};
+    constexpr size_t Needed = 128;
+    // The last attempt got nothing at t=100; at t=131 a pipeline build finds a flush due.
+    const auto failed_at = start + 100s;
+    const Vulkan::PipelineCacheFlushState queued{
+        .last_attempt = failed_at, .last_failed = true, .pipelines = 1};
+    REQUIRE(PipelineCacheFlushDue(queued, start + 131s, interval, Needed));
+    // Nothing ended while it waited: the check made when it was queued holds.
+    CHECK(PipelineCacheFlushStillDue(queued, {.last_attempt = failed_at}, start + 135s, interval,
+                                     Needed));
+    // The save after the shader precache, queued before it on the same thread, got nothing too,
+    // ending at t=140: the flush that starts right after it is not due until the floor from there.
+    const auto after_save = Vulkan::AfterPipelineCacheSave({.last_attempt = failed_at},
+                                                           PipelineCacheSaveOutcome::NothingUsable,
+                                                           start + 140s, start + 140s);
+    CHECK_FALSE(PipelineCacheFlushStillDue(queued, after_save, start + 140s, interval, Needed));
+    CHECK_FALSE(PipelineCacheFlushStillDue(
+        queued, after_save, start + 140s + PipelineCacheFlushRetryFloor - 1s, interval, Needed));
+    CHECK(PipelineCacheFlushStillDue(
+        queued, after_save, start + 140s + PipelineCacheFlushRetryFloor, interval, Needed));
+    // A precache save that was written stamps nothing, so the flush sees the state as queued: the
+    // same branch as "nothing ended" above, kept to say that this case runs as before.
+    CHECK(PipelineCacheFlushStillDue(queued, {.last_attempt = failed_at}, start + 140s, interval,
+                                     Needed));
+}
+
+TEST_CASE("A timed flush queued on its count is checked again when an attempt ended meanwhile",
+          "[video_core][vulkan_pipeline_cache]") {
+    using namespace std::chrono_literals;
+    using Clock = std::chrono::steady_clock;
+    using Vulkan::PipelineCacheFlushStillDue;
+    using Vulkan::PipelineCacheSaveOutcome;
+    const Clock::time_point start = Clock::now();
+    const std::chrono::seconds interval{300};
+    constexpr size_t Needed = 128;
+    // Saved at t=0, due at t=300 with its count; queued then, not failed.
+    const Vulkan::PipelineCacheFlushState queued{
+        .last_saved = start, .last_attempt = start, .pipelines = Needed};
+    REQUIRE(Vulkan::PipelineCacheFlushDue(queued, start + 300s, interval, Needed));
+    // A precache save got nothing at t=305: the stamps changed, and the count the check counted
+    // still counts (the queueing path zeroed it), so only the floor holds it.
+    const auto after_save = Vulkan::AfterPipelineCacheSave(
+        {.last_saved = start, .last_attempt = start}, PipelineCacheSaveOutcome::NothingUsable,
+        start + 305s, start + 305s);
+    CHECK_FALSE(PipelineCacheFlushStillDue(queued, after_save, start + 306s, interval, Needed));
+    CHECK(PipelineCacheFlushStillDue(queued, after_save, start + 335s, interval, Needed));
+    // Only last_saved differs: a synthetic state (AfterPipelineCacheSave moves last_attempt too),
+    // for the comparison's other stamp. Checked again, and its interval runs from the new save.
+    const Vulkan::PipelineCacheFlushState saved_again{
+        .last_saved = start + 302s, .last_attempt = start, .pipelines = 0};
+    CHECK_FALSE(PipelineCacheFlushStillDue(queued, saved_again, start + 306s, interval, Needed));
+    // Past that interval it is due on the pipelines the check counted, not on none.
+    CHECK(PipelineCacheFlushStillDue(queued, saved_again, start + 602s, interval, Needed));
+}
+
+TEST_CASE("A retry skipped behind a failed save is due again past the floor only with the flag set",
+          "[video_core][vulkan_pipeline_cache]") {
+    using namespace std::chrono_literals;
+    using Clock = std::chrono::steady_clock;
+    using Vulkan::PipelineCacheFlushDue;
+    using Vulkan::PipelineCacheFlushStillDue;
+    using Vulkan::PipelineCacheSaveOutcome;
+    const Clock::time_point start = Clock::now();
+    const std::chrono::seconds interval{300};
+    constexpr size_t Needed = 128;
+    // A retry queued with one pipeline after a failure at t=100; the precache save stores another
+    // failure at t=140 before it runs, and the flush is skipped. What follows depends on the failed
+    // flag the skip leaves: set (the queueing no longer clears it), the next pipeline past the
+    // floor finds a flush due; cleared (as the queueing did before), it would not, with one
+    // pipeline.
+    const Vulkan::PipelineCacheFlushState queued{
+        .last_attempt = start + 100s, .last_failed = true, .pipelines = 1};
+    const auto current = Vulkan::AfterPipelineCacheSave(
+        {.last_attempt = start + 100s, .last_failed = true},
+        PipelineCacheSaveOutcome::NothingUsable, start + 140s, start + 140s);
+    REQUIRE(current.last_failed);
+    CHECK_FALSE(PipelineCacheFlushStillDue(queued, current, start + 141s, interval, Needed));
+    CHECK(PipelineCacheFlushDue(
+        {.last_attempt = current.last_attempt, .last_failed = current.last_failed, .pipelines = 1},
+        start + 170s, interval, Needed));
+    CHECK_FALSE(PipelineCacheFlushDue({.last_attempt = current.last_attempt, .pipelines = 1},
+                                      start + 170s, interval, Needed));
+}
+
 TEST_CASE("A driver pipeline cache flush that failed to write waits out the interval, as on nx2",
           "[video_core][vulkan_pipeline_cache]") {
     using namespace std::chrono_literals;

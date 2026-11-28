@@ -2227,17 +2227,13 @@ bool TextureCache<P>::RescaleRenderTargets() {
 
         if (can_rescale) {
             rescaled = any_rescaled || scale_rating >= 2;
-            const auto scale_up = [this](ImageId image_id) {
-                if (image_id != CORRUPT_ID) {
-                    Image& image = slot_images[image_id];
-                    ScaleUp(image);
-                }
-            };
             if (rescaled) {
-                for (size_t index = 0; index < NUM_RT; ++index) {
-                    scale_up(tmp_color_images[index]);
-                }
-                scale_up(tmp_depth_image);
+                std::array<ImageId, NUM_RT + 1> targets{};
+                std::ranges::copy(tmp_color_images, targets.begin());
+                targets[NUM_RT] = tmp_depth_image;
+                // Stops at the first refusal: the set goes back down below, so scaling the rest
+                // would only allocate copies to keep and not use.
+                ScaleUpTogether(targets);
                 scale_rating = 2;
                 // All or none: a target whose scaled copy could not be allocated stays unscaled
                 // (refused from then on), so the others go back down rather than sharing a
@@ -4683,7 +4679,28 @@ void TextureCache<P>::TickAsyncUnswizzle() {
 }
 
 template <class P>
+bool TextureCache<P>::ScaleUpTogether(std::span<const ImageId> image_ids) {
+    for (const ImageId image_id : image_ids) {
+        if (image_id == CORRUPT_ID) {
+            continue;
+        }
+        Image& image = slot_images[image_id];
+        ScaleUp(image);
+        if (ScaleRefused(image)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+template <class P>
 bool TextureCache<P>::ScaleUp(Image& image) {
+    if (ScaleRefused(image)) {
+        // Refused (its own scaled copy could not be made, or its alias group's): no path makes a
+        // copy for it again. One refused while still scaled is let through, and it is scaled
+        // already.
+        return false;
+    }
     const bool has_copy = image.HasScaled();
     const bool was_refused = image.scale_refused;
     const bool rescaled = image.ScaleUp();

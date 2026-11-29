@@ -7017,9 +7017,19 @@ void MainWindow::UpdateUITheme() {
         lichii_palette = false;
     }
 
+    // Platform palette captured on the first UpdateUITheme() call, before any
+    // stylesheet or palette mutation below (QSS selection colors flow into
+    // the palette during polish); a later OS palette change is intentionally
+    // not re-adopted while the app runs. Applied at the end of this function,
+    // after the effective theme is resolved (icon-branch remap and resource
+    // fallback).
+    static const QPalette base_palette = qApp->palette();
+    bool link_color_adjusted = false;
+
 #ifdef _WIN32
     QIcon::setThemeName(current_theme);
     AdjustLinkColor();
+    link_color_adjusted = true;
 #else
     if (current_theme == QStringLiteral("default") || current_theme == QStringLiteral("colorful")) {
         QIcon::setThemeName(current_theme == QStringLiteral("colorful") ? current_theme : startup_icon_theme);
@@ -7031,6 +7041,7 @@ void MainWindow::UpdateUITheme() {
         QIcon::setThemeName(current_theme);
         QIcon::setThemeSearchPaths(QStringList(QStringLiteral(":/icons")));
         AdjustLinkColor();
+        link_color_adjusted = true;
     }
 #endif
 
@@ -7058,6 +7069,39 @@ void MainWindow::UpdateUITheme() {
     }
 
     UpdateMenuIcons();
+
+    // Align the application palette with the EFFECTIVE theme so palette-driven
+    // painting (e.g. the game grid's GameCard delegate) matches the QSS.
+    // Order matters: reset to the platform palette, re-apply the non-site
+    // link treatment where the icon branch ran it, then let lichii_web
+    // override last so its roles (and pink Link) survive. The lichii theme
+    // keeps its LichiiPalette from above, so the reset skips it.
+    if (current_theme != QStringLiteral("lichii")) {
+        qApp->setPalette(base_palette);
+        if (link_color_adjusted) {
+            AdjustLinkColor();
+        }
+    }
+    if (current_theme == QStringLiteral("lichii_web")) {
+        QPalette theme_palette = qApp->palette();
+        theme_palette.setColor(QPalette::Window, QColor(0x0a, 0x0a, 0x0c));
+        theme_palette.setColor(QPalette::WindowText, QColor(0xf2, 0xf2, 0xf4));
+        theme_palette.setColor(QPalette::Base, QColor(0x0c, 0x0c, 0x0e));
+        theme_palette.setColor(QPalette::AlternateBase, QColor(0x10, 0x10, 0x13));
+        theme_palette.setColor(QPalette::Text, QColor(0xf2, 0xf2, 0xf4));
+        theme_palette.setColor(QPalette::Button, QColor(0x14, 0x14, 0x17));
+        theme_palette.setColor(QPalette::ButtonText, QColor(0xd6, 0xd6, 0xdc));
+        theme_palette.setColor(QPalette::Dark, QColor(0x30, 0x30, 0x37));
+        // Selected-row tint from the site's .log-row.is-selected rule.
+        theme_palette.setColor(QPalette::Highlight, QColor(0x2a, 0x1a, 0x24));
+        theme_palette.setColor(QPalette::HighlightedText, QColor(0xf2, 0xf2, 0xf4));
+        theme_palette.setColor(QPalette::Link, QColor(0xff, 0x7b, 0xa1));
+        theme_palette.setColor(QPalette::Disabled, QPalette::WindowText, QColor(0x55, 0x55, 0x5e));
+        theme_palette.setColor(QPalette::Disabled, QPalette::Text, QColor(0x55, 0x55, 0x5e));
+        theme_palette.setColor(QPalette::Disabled, QPalette::ButtonText, QColor(0x55, 0x55, 0x5e));
+        qApp->setPalette(theme_palette);
+    }
+
 
 #ifdef _WIN32
     RemoveTitlebarFilter();

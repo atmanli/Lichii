@@ -8,6 +8,7 @@
 #include "common/logging.h"
 #include "common/uuid.h"
 #include "core/core.h"
+#include "core/file_sys/save_slots.h"
 #include "core/file_sys/savedata_factory.h"
 #include "core/file_sys/vfs/vfs.h"
 
@@ -109,8 +110,34 @@ std::string SaveDataFactory::GetFullPath(ProgramId program_id, VirtualDir dir,
         if (title_id == 0) {
             title_id = program_id;
         }
+        auto path = GetTitleSavePath(dir, space, type, title_id, user_id);
+        // Slots cover the legacy layout only, whose directories are per title id like their state.
+        const bool legacy =
+            path.starts_with(fmt::format("{}save/{:016X}/", GetSaveDataSpaceIdPath(space), 0));
+        if (const auto slot = SaveSlots::GetActiveSlot(dir, title_id); slot && legacy) {
+            path = fmt::format("{}/{}", path, *slot);
+        }
+        return path;
     }
 
+    std::string out = GetSaveDataSpaceIdPath(space);
+
+    switch (type) {
+    case SaveDataType::System:
+        return fmt::format("{}save/{:016X}/{:016X}{:016X}", out, save_id, user_id[1], user_id[0]);
+    case SaveDataType::Temporary:
+        return fmt::format("{}{:016X}/{:016X}{:016X}/{:016X}", out, 0, user_id[1], user_id[0],
+                           title_id);
+    case SaveDataType::Cache:
+        return fmt::format("{}save/cache/{:016X}", out, title_id);
+    default:
+        ASSERT_MSG(false, "Unrecognized SaveDataType: {:02X}", static_cast<u8>(type));
+        return fmt::format("{}save/unknown_{:X}/{:016X}", out, static_cast<u8>(type), title_id);
+    }
+}
+
+std::string SaveDataFactory::GetTitleSavePath(VirtualDir dir, SaveDataSpaceId space,
+                                              SaveDataType type, u64 title_id, u128 user_id) {
     // For compat with a future impl.
     if (std::string future_path =
             GetFutureSaveDataPath(space, type, title_id & ~(0xFFULL), user_id);
@@ -122,24 +149,8 @@ std::string SaveDataFactory::GetFullPath(ProgramId program_id, VirtualDir dir,
         }
     }
 
-    std::string out = GetSaveDataSpaceIdPath(space);
-
-    switch (type) {
-    case SaveDataType::System:
-        return fmt::format("{}save/{:016X}/{:016X}{:016X}", out, save_id, user_id[1], user_id[0]);
-    case SaveDataType::Account:
-    case SaveDataType::Device:
-        return fmt::format("{}save/{:016X}/{:016X}{:016X}/{:016X}", out, 0, user_id[1], user_id[0],
-                           title_id);
-    case SaveDataType::Temporary:
-        return fmt::format("{}{:016X}/{:016X}{:016X}/{:016X}", out, 0, user_id[1], user_id[0],
-                           title_id);
-    case SaveDataType::Cache:
-        return fmt::format("{}save/cache/{:016X}", out, title_id);
-    default:
-        ASSERT_MSG(false, "Unrecognized SaveDataType: {:02X}", static_cast<u8>(type));
-        return fmt::format("{}save/unknown_{:X}/{:016X}", out, static_cast<u8>(type), title_id);
-    }
+    return fmt::format("{}save/{:016X}/{:016X}{:016X}/{:016X}", GetSaveDataSpaceIdPath(space), 0,
+                       user_id[1], user_id[0], title_id);
 }
 
 std::string SaveDataFactory::GetUserGameSaveDataRoot(u128 user_id, bool future) {

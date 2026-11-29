@@ -117,7 +117,14 @@ void DataWidget::upload() {
     if (!user_id)
         return;
     if (m_dir == FrontendCommon::DataManager::DataDir::Saves) {
-        MarkSaveSlots(*user_id);
+        std::string error;
+        if (!MarkSaveSlots(*user_id, &error)) {
+            QMessageBox::warning(this, tr("Export"),
+                                 tr("The saves were not exported: their save slots could not be "
+                                    "marked, and an import would misplace them.\n\n%1")
+                                     .arg(QString::fromStdString(error)));
+            return;
+        }
     }
     QtCommon::Content::ExportDataDir(m_dir, user_id.value(), m_exportName);
 }
@@ -162,13 +169,15 @@ void DataWidget::RecoverSaveSlots(const std::string& user_id) {
 
 // A profile's first save under slots has no marker yet. The export must carry one, or the
 // import cannot tell its slot from game data.
-void DataWidget::MarkSaveSlots(const std::string& user_id) {
+bool DataWidget::MarkSaveSlots(const std::string& user_id, std::string* error) {
     const auto save_root = Common::FS::GetEdenPath(Common::FS::EdenPath::SaveDir);
+    bool ok = true;
     ForEachTitle(user_id, [&](u64 title_id) {
-        if (FileSys::SaveSlots::GetState(save_root, title_id).enabled) {
-            FileSys::SaveSlots::Enable(save_root, title_id);
+        if (ok && FileSys::SaveSlots::GetState(save_root, title_id).enabled) {
+            ok = FileSys::SaveSlots::Enable(save_root, title_id, error);
         }
     });
+    return ok;
 }
 
 void DataWidget::scan() {

@@ -546,3 +546,24 @@ TEST_CASE("Save slots keep a new profile's first save through export and import"
     CHECK(ReadText(b / "Slot 2/game.sav") == "b");
     CHECK_FALSE(fs::exists(b / "Slot 2/Slot 2"));
 }
+
+TEST_CASE("Save slots report a save directory that cannot be marked", "[core][save_slots]") {
+    TempRoot root;
+    const auto a = Profile(root.path, "00000000000022220000000000001111");
+    WriteText(a / "a.sav", "a");
+    REQUIRE(SaveSlots::Enable(root.path, TitleId));
+    // A new profile's first save in a directory that is readable but not writable.
+    const auto b = Profile(root.path, "00000000000044440000000000003333");
+    WriteText(b / "Slot 1/b.sav", "b");
+    fs::permissions(b, fs::perms::owner_read | fs::perms::owner_exec);
+    std::error_code ec;
+    const bool writable = std::ofstream{b / "probe"}.good();
+    fs::remove(b / "probe", ec);
+    if (!writable) { // Root writes anywhere.
+        std::string error;
+        CHECK_FALSE(SaveSlots::Enable(root.path, TitleId, &error));
+        CHECK_FALSE(error.empty());
+    }
+    fs::permissions(b, fs::perms::owner_all);
+    CHECK(ReadText(b / "Slot 1/b.sav") == "b");
+}

@@ -53,5 +53,5 @@ private:
     std::optional<std::string> selectProfile();
     void ForEachTitle(const std::string& user_id, const std::function<void(u64)>& visit) const;
     void RecoverSaveSlots(const std::string& user_id);
-    void MarkSaveSlots(const std::string& user_id);
+    bool MarkSaveSlots(const std::string& user_id, std::string* error);
 };

@@ -141,7 +141,7 @@ void DataWidget::download() {
             !RecoverSaveSlots(user_id, &error)) {
             QMessageBox::warning(this, tr("Import"),
                                  tr("The saves were imported, but their save slots could not be "
-                                    "checked. Open the Data Manager again to retry.\n\n%1")
+                                    "checked. Import them again to retry.\n\n%1")
                                      .arg(QString::fromStdString(error)));
         }
         scan();

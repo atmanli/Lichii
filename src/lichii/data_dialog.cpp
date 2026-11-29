@@ -178,12 +178,22 @@ bool DataWidget::ForEachTitle(const std::string& user_id, const std::function<vo
 // Imported saves need slot state on this install, or moving into the active slot.
 bool DataWidget::RecoverSaveSlots(const std::string& user_id, std::string* error) {
     const auto save_root = Common::FS::GetEdenPath(Common::FS::EdenPath::SaveDir);
-    return ForEachTitle(
+    // Keep going after a failed title and report the first failure.
+    std::string recover_error;
+    const bool listed = ForEachTitle(
         user_id,
         [&](u64 title_id) {
-            FileSys::SaveSlots::RecoverImportedSave(save_root, title_id, user_id);
+            std::string title_error;
+            FileSys::SaveSlots::RecoverImportedSave(save_root, title_id, user_id, &title_error);
+            if (!title_error.empty() && recover_error.empty()) {
+                recover_error = std::move(title_error);
+            }
         },
         error);
+    if (listed && !recover_error.empty() && error) {
+        *error = recover_error;
+    }
+    return listed && recover_error.empty();
 }
 
 // A profile's first save under slots has no marker yet. The export must carry one, or the

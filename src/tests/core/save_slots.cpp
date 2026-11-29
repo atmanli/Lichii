@@ -567,3 +567,22 @@ TEST_CASE("Save slots report a save directory that cannot be marked", "[core][sa
     fs::permissions(b, fs::perms::owner_all);
     CHECK(ReadText(b / "Slot 1/b.sav") == "b");
 }
+
+TEST_CASE("Save slots report failed import recovery apart from nothing to do",
+          "[core][save_slots]") {
+    TempRoot root;
+    constexpr std::string_view UserB = "00000000000044440000000000003333";
+    WriteText(Profile(root.path, "00000000000022220000000000001111") / "a.sav", "a");
+    REQUIRE(SaveSlots::Enable(root.path, TitleId));
+    std::string error;
+    CHECK_FALSE(SaveSlots::RecoverImportedSave(root.path, TitleId, std::string{UserB}, &error));
+    CHECK(error.empty());
+
+    // A slotted import whose new slot cannot be registered.
+    const auto b = Profile(root.path, UserB);
+    WriteText(b / "Slot 2/b.sav", "b");
+    WriteText(b / SaveSlots::ActiveSlotMarker, "Slot 2\n");
+    fs::create_directories(root.path / "user/save_slots/0100ABCD12340000.tmp");
+    CHECK_FALSE(SaveSlots::RecoverImportedSave(root.path, TitleId, std::string{UserB}, &error));
+    CHECK_FALSE(error.empty());
+}

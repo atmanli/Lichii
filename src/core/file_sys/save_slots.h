@@ -69,12 +69,14 @@ std::vector<std::string> LeftoverSlots(const std::filesystem::path& save_root, u
 /// slot. The slots of a marked one join the title's slots. Then runs RecoverState. `profile` is the
 /// profile's directory name (32 hex digits).
 bool RecoverImportedSave(const std::filesystem::path& save_root, u64 title_id,
-                         const std::string& profile);
+                         const std::string& profile, std::string* error = nullptr);
 
 /// Runs Enable when the save directories need it: an interrupted move, directories with slot
 /// markers but no state file (an import or a copy from another install), or saves outside the
-/// slots of a title using them. Returns true if it changed anything.
-bool RecoverState(const std::filesystem::path& save_root, u64 title_id);
+/// slots of a title using them. Returns true if it changed anything. A failure sets `error`, which
+/// tells it from "nothing to do".
+bool RecoverState(const std::filesystem::path& save_root, u64 title_id,
+                  std::string* error = nullptr);
 
 struct SaveDirectory {
     /// The account or device save directory of the title.

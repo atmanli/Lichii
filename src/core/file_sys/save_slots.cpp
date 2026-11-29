@@ -790,15 +790,15 @@ std::vector<std::string> LeftoverSlots(const fs::path& save_root, u64 title_id) 
     return out;
 }
 
-bool RecoverState(const fs::path& save_root, u64 title_id) {
+bool RecoverState(const fs::path& save_root, u64 title_id, std::string* error) {
     if (title_id == 0) {
         return false;
     }
     const auto state = GetState(save_root, title_id);
-    std::string error;
-    const auto listed = ListSaveDirectories(save_root, title_id, &error);
+    std::string list_error;
+    const auto listed = ListSaveDirectories(save_root, title_id, &list_error);
     if (!listed) {
-        LOG_ERROR(Service_FS, "Save slots: {}", error);
+        SetError(error, list_error);
         return false;
     }
     const auto& bases = *listed;
@@ -814,14 +814,15 @@ bool RecoverState(const fs::path& save_root, u64 title_id) {
     if (!needed) {
         return false;
     }
-    if (!Enable(save_root, title_id, &error)) {
+    if (!Enable(save_root, title_id, error)) {
         return false;
     }
     LOG_INFO(Service_FS, "Recovered the save slots of {:016X}", title_id);
     return true;
 }
 
-bool RecoverImportedSave(const fs::path& save_root, u64 title_id, const std::string& profile) {
+bool RecoverImportedSave(const fs::path& save_root, u64 title_id, const std::string& profile,
+                         std::string* error) {
     const auto base = save_root / "user" / "save" / "0000000000000000" / profile /
                       fmt::format("{:016X}", title_id);
     const auto state = GetState(save_root, title_id);
@@ -829,17 +830,16 @@ bool RecoverImportedSave(const fs::path& save_root, u64 title_id, const std::str
     std::error_code ec;
     const auto marked = IsMarked(base, ec);
     if (!marked) {
-        LOG_ERROR(Service_FS, "Save slots: could not inspect {}: {}",
-                  Common::FS::PathToUTF8String(base), ec.message());
+        SetError(error, fmt::format("Could not inspect {}: {}", Common::FS::PathToUTF8String(base),
+                                    ec.message()));
         return false;
     }
     if (title_id == 0 || !state.enabled || profile.size() != 0x20 || !Exists(base) ||
         IsInterrupted(base)) {
-        return RecoverState(save_root, title_id);
+        return RecoverState(save_root, title_id, error);
     }
-    std::string error;
     if (!*marked) {
-        if (!MigrateBase(base, state.active, &error)) {
+        if (!MigrateBase(base, state.active, error)) {
             return false;
         }
         changed = true;
@@ -855,13 +855,13 @@ bool RecoverImportedSave(const fs::path& save_root, u64 title_id, const std::str
         }
         if (registered.slot_names.size() != state.slot_names.size()) {
             std::sort(registered.slot_names.begin(), registered.slot_names.end(), SlotOrder);
-            if (!WriteState(save_root, title_id, registered, &error)) {
+            if (!WriteState(save_root, title_id, registered, error)) {
                 return false;
             }
             changed = true;
         }
     }
-    return RecoverState(save_root, title_id) || changed;
+    return RecoverState(save_root, title_id, error) || changed;
 }
 
 std::vector<SaveDirectory> GetSaveDirectories(const fs::path& save_root, u64 title_id,

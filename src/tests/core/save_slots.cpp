@@ -586,3 +586,21 @@ TEST_CASE("Save slots report failed import recovery apart from nothing to do",
     CHECK_FALSE(SaveSlots::RecoverImportedSave(root.path, TitleId, std::string{UserB}, &error));
     CHECK_FALSE(error.empty());
 }
+
+TEST_CASE("Save slots report a marker that cannot be written after moving loose saves",
+          "[core][save_slots]") {
+    TempRoot root;
+    constexpr std::string_view UserB = "00000000000044440000000000003333";
+    WriteText(Profile(root.path, "00000000000022220000000000001111") / "a.sav", "a");
+    REQUIRE(SaveSlots::Enable(root.path, TitleId));
+    const auto b = Profile(root.path, UserB);
+    WriteText(b / "Slot 1/b.sav", "b");
+    WriteText(b / SaveSlots::ActiveSlotMarker, "Slot 1\n");
+    WriteText(b / "loose.sav", "loose");
+    // The marker's temporary file is taken, so rewriting the marker fails.
+    fs::create_directories(b / (std::string(SaveSlots::ActiveSlotMarker) + ".tmp"));
+    std::string error;
+    CHECK_FALSE(SaveSlots::RecoverImportedSave(root.path, TitleId, std::string{UserB}, &error));
+    CHECK_FALSE(error.empty());
+    CHECK(ReadText(b / "Slot 1/loose.sav") == "loose");
+}

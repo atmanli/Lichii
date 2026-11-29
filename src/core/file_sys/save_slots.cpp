@@ -439,7 +439,12 @@ bool MoveLooseEntries(const fs::path& base, const std::string& slot, const State
     }
     LOG_INFO(Service_FS, "Moved {} loose entries of {} into {}", loose.size(),
              Common::FS::PathToUTF8String(base), slot);
-    return WriteMarker(base, slot);
+    if (!WriteMarker(base, slot)) {
+        SetError(error, fmt::format("Could not write the slot marker of {}",
+                                    Common::FS::PathToUTF8String(base)));
+        return false;
+    }
+    return true;
 }
 
 /// Moves a base's save into `slot`, resuming an interrupted move.
@@ -460,6 +465,9 @@ bool MigrateBase(const fs::path& base, const std::string& slot, std::string* err
             return false;
         }
         fs::remove(base, ec);
+        if (ec) {
+            return fail("clear", ec);
+        }
     }
     if (!IsInterrupted(base)) {
         fs::rename(base, migrating, ec);

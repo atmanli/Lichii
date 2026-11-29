@@ -1,0 +1,78 @@
+// SPDX-FileCopyrightText: Copyright 2026 Lichii Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#pragma once
+
+#include <filesystem>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "common/common_types.h"
+#include "core/file_sys/vfs/vfs_types.h"
+
+// Multiple save slots per title. A title uses slots once its state file
+// `<save root>/user/save_slots/<TITLE ID>` exists. Its first line names the active slot and the
+// other lines list every slot. Each account or device save directory of that title then holds
+// one subdirectory per slot (`Slot 1`, `Slot 2`, ...), and the active one is what the game sees.
+// Titles without a state file keep the single save layout.
+namespace FileSys::SaveSlots {
+
+constexpr const char* FirstSlotName = "Slot 1";
+/// Kept in each save directory that holds slots, so a copy of it still knows its active slot.
+constexpr const char* ActiveSlotMarker = ".lichii_active_slot";
+
+/// Path of the state file, relative to the save root.
+std::string StatePath(u64 title_id);
+
+/// The active slot of a title that uses slots, read through the VFS save root.
+std::optional<std::string> GetActiveSlot(const VirtualDir& save_root, u64 title_id);
+
+struct State {
+    bool enabled{};
+    std::string active;
+    std::vector<std::string> slot_names;
+};
+
+// The functions below work on the real save root and must only run while the title is stopped.
+
+State GetState(const std::filesystem::path& save_root, u64 title_id);
+
+/// Moves the title's existing saves into `Slot 1` and starts using slots. Does nothing if the
+/// title already uses slots.
+bool Enable(const std::filesystem::path& save_root, u64 title_id, std::string* error = nullptr);
+
+/// Adds a slot and returns its name. With copy_from, that slot's saves are copied into it;
+/// otherwise the slot starts empty and the game creates a new save in it.
+std::optional<std::string> CreateSlot(const std::filesystem::path& save_root, u64 title_id,
+                                      const std::optional<std::string>& copy_from,
+                                      std::string* error = nullptr);
+
+bool SetActiveSlot(const std::filesystem::path& save_root, u64 title_id, const std::string& slot,
+                   std::string* error = nullptr);
+
+/// Removes a slot and its saves. The active slot and the last slot cannot be removed.
+bool DeleteSlot(const std::filesystem::path& save_root, u64 title_id, const std::string& slot,
+                std::string* error = nullptr);
+
+/// Restores a missing state file from save directories that only hold slots, e.g. after an
+/// import or a copy from another install. Returns true if it wrote the state.
+bool RecoverState(const std::filesystem::path& save_root, u64 title_id);
+
+struct SaveDirectory {
+    /// The account or device save directory of the title.
+    std::filesystem::path base;
+    /// base, relative to the save root.
+    std::filesystem::path relative;
+    /// The slot's saves: the slot inside base, or base itself without slots.
+    std::filesystem::path path;
+};
+
+/// The title's existing account and device save directories, for the given slot or the active one.
+std::vector<SaveDirectory> GetSaveDirectories(const std::filesystem::path& save_root, u64 title_id,
+                                              const std::optional<std::string>& slot = {});
+
+/// Titles with saves or slots, read from directory names.
+std::vector<u64> ListTitles(const std::filesystem::path& save_root);
+
+} // namespace FileSys::SaveSlots

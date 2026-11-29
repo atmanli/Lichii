@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "common/fs/path_util.h"
+#include "common/logging.h"
+#include "core/file_sys/save_slots.h"
 #include "data_dialog.h"
 #include "frontend_common/data_manager.h"
 #include "qt_common/qt_string_lookup.h"
@@ -10,15 +13,22 @@
 
 #include <QDesktopServices>
 #include <QFileDialog>
+#include <QFrame>
 #include <QFutureWatcher>
+#include <QMessageBox>
 #include <QProgressDialog>
+#include <QVBoxLayout>
 #include <QtConcurrentRun>
+
+#include <algorithm>
+#include <charconv>
 
 #include <core/frontend/applets/profile_select.h>
 
 #include <applets/qt_profile_select.h>
 
-DataDialog::DataDialog(QWidget* parent) : QDialog(parent), ui(std::make_unique<Ui::DataDialog>()) {
+DataDialog::DataDialog(SaveSlotsWidget::Context save_slots, QWidget* parent)
+    : QDialog(parent), ui(std::make_unique<Ui::DataDialog>()) {
     ui->setupUi(this);
 
     // TODO: Should we make this a single widget that pulls data from a model?
@@ -32,9 +42,27 @@ DataDialog::DataDialog(QWidget* parent) : QDialog(parent), ui(std::make_unique<U
     WIDGET(tr("User NAND"), UserNand)
     WIDGET(tr("System NAND"), SysNand)
     WIDGET(tr("Mods"), Mods)
-    WIDGET(tr("Saves"), Saves)
 
 #undef WIDGET
+
+    // The whole profile on top, each game's slots below.
+    auto* saves = new QWidget(this);
+    auto* layout = new QVBoxLayout(saves);
+    auto* profile = new DataWidget(FrontendCommon::DataManager::DataDir::Saves,
+                                   QtCommon::StringLookup::DataManagerSavesTooltip,
+                                   QStringLiteral("Saves"), saves);
+    auto* slots_widget = new SaveSlotsWidget(std::move(save_slots), saves);
+    layout->addWidget(profile);
+    auto* line = new QFrame(saves);
+    line->setFrameShape(QFrame::HLine);
+    line->setFrameShadow(QFrame::Sunken);
+    layout->addWidget(line);
+    layout->addWidget(slots_widget, 1);
+    connect(profile, &DataWidget::DataChanged, slots_widget, &SaveSlotsWidget::Refresh);
+    connect(slots_widget, &SaveSlotsWidget::DataChanged, profile, &DataWidget::scan);
+    ui->pages->addTab(saves, tr("Saves"));
+
+    resize(std::max(width(), 560), std::max(height(), 560));
 }
 
 DataDialog::~DataDialog() = default;
@@ -67,14 +95,20 @@ void DataWidget::clear() {
         return;
     QtCommon::Content::ClearDataDir(m_dir, user_id.value());
     scan();
+    emit DataChanged();
 }
 
 void DataWidget::open() {
     std::optional<std::string> user_id = selectProfile();
     if (!user_id)
         return;
-    QDesktopServices::openUrl(QUrl::fromLocalFile(QString::fromStdString(
-        FrontendCommon::DataManager::GetDataDirString(m_dir, user_id.value()))));
+    const auto path =
+        QString::fromStdString(FrontendCommon::DataManager::GetDataDirString(m_dir, *user_id));
+    LOG_INFO(Frontend, "Opening data folder {}", path.toStdString());
+    if (!QDesktopServices::openUrl(QUrl::fromLocalFile(path))) {
+        QMessageBox::warning(this, tr("Open Folder"),
+                             tr("No file manager could open the folder:\n%1").arg(path));
+    }
 }
 
 void DataWidget::upload() {
@@ -88,7 +122,34 @@ void DataWidget::download() {
     std::optional<std::string> user_id = selectProfile();
     if (!user_id)
         return;
-    QtCommon::Content::ImportDataDir(m_dir, user_id.value(), std::bind(&DataWidget::scan, this));
+    QtCommon::Content::ImportDataDir(m_dir, *user_id, [this, user_id = *user_id] {
+        if (m_dir == FrontendCommon::DataManager::DataDir::Saves) {
+            RecoverSaveSlots(user_id);
+        }
+        scan();
+        emit DataChanged();
+    });
+}
+
+// An imported save that used slots has no slot state on this install yet.
+void DataWidget::RecoverSaveSlots(const std::string& user_id) {
+    namespace fs = std::filesystem;
+    const auto save_root = Common::FS::GetEdenPath(Common::FS::EdenPath::SaveDir);
+    std::error_code ec;
+    for (fs::directory_iterator it{FrontendCommon::DataManager::GetDataDir(m_dir, user_id), ec},
+         end;
+         !ec && it != end; it.increment(ec)) {
+        const auto name = Common::FS::PathToUTF8String(it->path().filename());
+        if (name.size() != 16) {
+            continue;
+        }
+        u64 title_id{};
+        const auto [ptr, error] =
+            std::from_chars(name.data(), name.data() + name.size(), title_id, 16);
+        if (error == std::errc{} && ptr == name.data() + name.size()) {
+            FileSys::SaveSlots::RecoverState(save_root, title_id);
+        }
+    }
 }
 
 void DataWidget::scan() {

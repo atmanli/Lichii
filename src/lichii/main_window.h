@@ -35,6 +35,7 @@
 #include "qt_common/util/game.h"
 #include "lichii/compatibility_report.h"
 #include "lichii/hotkeys.h"
+#include "lichii/quick_menu.h"
 #include "lichii/user_data_migration.h"
 
 #ifdef __unix__
@@ -441,6 +442,9 @@ private slots:
 #endif
     void OnGameListRefresh();
     void InitializeHotkeys();
+    void ToggleQuickMenu();
+    void OnQuickMenuAction(QuickMenu::Action action, const QString& argument);
+    void OpenQuickMenuFolder(bool save_folder);
     void ToggleFullscreen();
     bool UsingExclusiveFullscreen();
     void ShowFullscreen();
@@ -598,6 +602,12 @@ private:
     // A forced pull that has to wait for the game to stop or for the running pull.
     bool nextendo_profile_force{};
     OverlayDialog* shutdown_dialog{};
+    QuickMenu* quick_menu{};
+    // A second trigger for handheld mode, which reads the handheld controller.
+    ControllerShortcut* quick_menu_handheld_shortcut{};
+    QElapsedTimer quick_menu_toggle_timer;
+    // Whether the game was running when the quick menu paused it.
+    bool quick_menu_resume{};
     BugReportDialog* bug_report_dialog{};
     PerformanceOverlay* perf_overlay = nullptr;
 #ifdef HAS_RESHADE
@@ -654,6 +664,7 @@ private:
     bool close_pending = false;
     // The path to the game currently running
     QString current_game_path;
+    QString current_game_title;
     // Whether a user was set on the command line (skips UserSelector if it's forced to show up)
     bool user_flag_cmd_line = false;
 

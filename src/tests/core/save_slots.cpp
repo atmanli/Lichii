@@ -1,0 +1,203 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include <filesystem>
+#include <fstream>
+#include <random>
+
+#include <catch2/catch_test_macros.hpp>
+#include <fmt/format.h>
+
+#include "common/fs/path_util.h"
+#include "core/file_sys/save_slots.h"
+#include "core/file_sys/savedata_factory.h"
+#include "core/file_sys/vfs/vfs_real.h"
+
+namespace {
+
+namespace fs = std::filesystem;
+using namespace FileSys;
+
+constexpr u64 TitleId = 0x0100ABCD12340000;
+
+struct TempRoot {
+    TempRoot() {
+        path = fs::temp_directory_path() /
+               fmt::format("lichii_save_slots_{:016x}", std::random_device{}());
+        fs::create_directories(path);
+    }
+    ~TempRoot() {
+        std::error_code ec;
+        fs::remove_all(path, ec);
+    }
+    fs::path path;
+};
+
+void WriteText(const fs::path& path, const std::string& text) {
+    fs::create_directories(path.parent_path());
+    std::ofstream{path, std::ios::binary} << text;
+}
+
+std::string ReadText(const fs::path& path) {
+    std::ifstream in{path, std::ios::binary};
+    return {std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}};
+}
+
+std::string FullPath(const fs::path& root, SaveDataType type, u128 user) {
+    RealVfsFilesystem vfs;
+    const auto dir = vfs.OpenDirectory(Common::FS::PathToUTF8String(root), OpenMode::Read);
+    return SaveDataFactory::GetFullPath(0, dir, SaveDataSpaceId::User, type, TitleId, user, 0);
+}
+
+} // Anonymous namespace
+
+TEST_CASE("Save slots migrate, create and switch", "[core][save_slots]") {
+    TempRoot root;
+    const u128 user{0x1111, 0x2222};
+    const auto account =
+        root.path / "user/save/0000000000000000/00000000000022220000000000001111/0100ABCD12340000";
+    const auto device =
+        root.path / "user/save/0000000000000000/00000000000000000000000000000000/0100ABCD12340000";
+    WriteText(account / "game.sav", "account save");
+    WriteText(device / "shared.sav", "device save");
+
+    // Without a state file the single save layout is kept.
+    CHECK_FALSE(SaveSlots::GetState(root.path, TitleId).enabled);
+    CHECK(FullPath(root.path, SaveDataType::Account, user) ==
+          "/user/save/0000000000000000/00000000000022220000000000001111/0100ABCD12340000");
+
+    REQUIRE(SaveSlots::Enable(root.path, TitleId));
+    CHECK(ReadText(account / "Slot 1/game.sav") == "account save");
+    CHECK(ReadText(device / "Slot 1/shared.sav") == "device save");
+    CHECK_FALSE(fs::exists(account / "game.sav"));
+    CHECK(FullPath(root.path, SaveDataType::Account, user) ==
+          "/user/save/0000000000000000/00000000000022220000000000001111/0100ABCD12340000/Slot 1");
+    // Enabling again does not nest the slots.
+    REQUIRE(SaveSlots::Enable(root.path, TitleId));
+    CHECK_FALSE(fs::exists(account / "Slot 1/Slot 1"));
+
+    const auto empty = SaveSlots::CreateSlot(root.path, TitleId, std::nullopt);
+    REQUIRE(empty == "Slot 2");
+    CHECK_FALSE(fs::exists(account / "Slot 2"));
+
+    const auto copy = SaveSlots::CreateSlot(root.path, TitleId, SaveSlots::FirstSlotName);
+    REQUIRE(copy == "Slot 3");
+    CHECK(ReadText(account / "Slot 3/game.sav") == "account save");
+
+    REQUIRE(SaveSlots::SetActiveSlot(root.path, TitleId, "Slot 2"));
+    const auto state = SaveSlots::GetState(root.path, TitleId);
+    CHECK(state.enabled);
+    CHECK(state.active == "Slot 2");
+    CHECK(state.slot_names == std::vector<std::string>{"Slot 1", "Slot 2", "Slot 3"});
+    CHECK(FullPath(root.path, SaveDataType::Device, {}) ==
+          "/user/save/0000000000000000/00000000000000000000000000000000/0100ABCD12340000/Slot 2");
+
+    CHECK_FALSE(SaveSlots::SetActiveSlot(root.path, TitleId, "Slot 9"));
+    CHECK_FALSE(SaveSlots::SetActiveSlot(root.path, TitleId, "../escape"));
+}
+
+TEST_CASE("Save slots recover an interrupted migration", "[core][save_slots]") {
+    TempRoot root;
+    const auto account =
+        root.path / "user/save/0000000000000000/00000000000022220000000000001111/0100ABCD12340000";
+    auto migrating = account;
+    migrating += ".lichii_migrating";
+    WriteText(migrating / "game.sav", "old save");
+
+    REQUIRE(SaveSlots::Enable(root.path, TitleId));
+    CHECK(ReadText(account / "Slot 1/game.sav") == "old save");
+    CHECK_FALSE(fs::exists(migrating));
+}
+
+TEST_CASE("Save slots work for a title without saves", "[core][save_slots]") {
+    TempRoot root;
+    REQUIRE(SaveSlots::CreateSlot(root.path, TitleId, SaveSlots::FirstSlotName) == "Slot 2");
+    REQUIRE(SaveSlots::SetActiveSlot(root.path, TitleId, "Slot 2"));
+    CHECK(FullPath(root.path, SaveDataType::Account, u128{1, 2}).ends_with("/Slot 2"));
+}
+
+TEST_CASE("Save slots recover their state from copied directories", "[core][save_slots]") {
+    TempRoot root;
+    const auto account =
+        root.path / "user/save/0000000000000000/00000000000022220000000000001111/0100ABCD12340000";
+    WriteText(account / "game.sav", "one");
+    REQUIRE(SaveSlots::Enable(root.path, TitleId));
+    REQUIRE(SaveSlots::CreateSlot(root.path, TitleId, SaveSlots::FirstSlotName) == "Slot 2");
+    REQUIRE(SaveSlots::SetActiveSlot(root.path, TitleId, "Slot 2"));
+    CHECK(ReadText(account / SaveSlots::ActiveSlotMarker) == "Slot 2\n");
+
+    // An export of the profile's saves carries the directories but not the state file.
+    fs::remove(root.path / "user/save_slots/0100ABCD12340000");
+    CHECK_FALSE(SaveSlots::GetState(root.path, TitleId).enabled);
+    REQUIRE(SaveSlots::RecoverState(root.path, TitleId));
+    const auto state = SaveSlots::GetState(root.path, TitleId);
+    CHECK(state.active == "Slot 2");
+    CHECK(state.slot_names == std::vector<std::string>{"Slot 1", "Slot 2"});
+
+    // Enabling never nests slots, even without a state file.
+    fs::remove(root.path / "user/save_slots/0100ABCD12340000");
+    REQUIRE(SaveSlots::Enable(root.path, TitleId));
+    CHECK_FALSE(fs::exists(account / "Slot 1/Slot 1"));
+    CHECK(SaveSlots::GetState(root.path, TitleId).active == "Slot 2");
+}
+
+TEST_CASE("Save slots leave single saves alone when recovering", "[core][save_slots]") {
+    TempRoot root;
+    const auto account =
+        root.path / "user/save/0000000000000000/00000000000022220000000000001111/0100ABCD12340000";
+    WriteText(account / "Slot 1/inner.sav", "game data");
+    WriteText(account / "game.sav", "root file");
+    CHECK_FALSE(SaveSlots::RecoverState(root.path, TitleId));
+    CHECK_FALSE(SaveSlots::GetState(root.path, TitleId).enabled);
+
+    const auto dirs = SaveSlots::GetSaveDirectories(root.path, TitleId);
+    REQUIRE(dirs.size() == 1);
+    CHECK(dirs.front().path == account);
+    CHECK(dirs.front().relative.generic_string() ==
+          "user/save/0000000000000000/00000000000022220000000000001111/0100ABCD12340000");
+}
+
+TEST_CASE("Save slots copy any slot and list titles", "[core][save_slots]") {
+    TempRoot root;
+    const auto account =
+        root.path / "user/save/0000000000000000/00000000000022220000000000001111/0100ABCD12340000";
+    WriteText(account / "game.sav", "one");
+    WriteText(root.path / "user/save/0000000000000000/00000000000022220000000000001111/" /
+                  "0100000000001000/other.sav",
+              "other game");
+    REQUIRE(SaveSlots::CreateSlot(root.path, TitleId, std::nullopt) == "Slot 2");
+    WriteText(account / "Slot 2/game.sav", "two");
+
+    // Copies come from the named slot, not the active one.
+    REQUIRE(SaveSlots::CreateSlot(root.path, TitleId, "Slot 2") == "Slot 3");
+    CHECK(ReadText(account / "Slot 3/game.sav") == "two");
+    CHECK(SaveSlots::GetState(root.path, TitleId).active == "Slot 1");
+    CHECK_FALSE(SaveSlots::CreateSlot(root.path, TitleId, "Slot 9").has_value());
+
+    const auto dirs = SaveSlots::GetSaveDirectories(root.path, TitleId, "Slot 3");
+    REQUIRE(dirs.size() == 1);
+    CHECK(dirs.front().path == account / "Slot 3");
+
+    CHECK(SaveSlots::ListTitles(root.path) == std::vector<u64>{0x0100000000001000, TitleId});
+}
+
+TEST_CASE("Save slots delete inactive slots only", "[core][save_slots]") {
+    TempRoot root;
+    const auto account =
+        root.path / "user/save/0000000000000000/00000000000022220000000000001111/0100ABCD12340000";
+    WriteText(account / "game.sav", "one");
+    CHECK_FALSE(SaveSlots::DeleteSlot(root.path, TitleId, "Slot 1"));
+    REQUIRE(SaveSlots::CreateSlot(root.path, TitleId, SaveSlots::FirstSlotName) == "Slot 2");
+    REQUIRE(SaveSlots::CreateSlot(root.path, TitleId, std::nullopt) == "Slot 3");
+
+    CHECK_FALSE(SaveSlots::DeleteSlot(root.path, TitleId, "Slot 1"));
+    CHECK_FALSE(SaveSlots::DeleteSlot(root.path, TitleId, "Slot 9"));
+    REQUIRE(SaveSlots::DeleteSlot(root.path, TitleId, "Slot 2"));
+    CHECK_FALSE(fs::exists(account / "Slot 2"));
+    CHECK(ReadText(account / "Slot 1/game.sav") == "one");
+    CHECK(SaveSlots::GetState(root.path, TitleId).slot_names ==
+          std::vector<std::string>{"Slot 1", "Slot 3"});
+    // An empty slot has no directory but can still be deleted.
+    REQUIRE(SaveSlots::DeleteSlot(root.path, TitleId, "Slot 3"));
+    CHECK(SaveSlots::GetState(root.path, TitleId).slot_names ==
+          std::vector<std::string>{"Slot 1"});
+}

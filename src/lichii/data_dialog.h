@@ -5,6 +5,7 @@
 
 #include <QDialog>
 #include "frontend_common/data_manager.h"
+#include "lichii/save_slots_widget.h"
 #include "qt_common/qt_string_lookup.h"
 
 #include "ui_data_widget.h"
@@ -17,7 +18,7 @@ class DataDialog : public QDialog {
     Q_OBJECT
 
 public:
-    explicit DataDialog(QWidget* parent = nullptr);
+    explicit DataDialog(SaveSlotsWidget::Context save_slots, QWidget* parent = nullptr);
     ~DataDialog();
 
 private:
@@ -39,10 +40,14 @@ public slots:
 
     void scan();
 
+signals:
+    void DataChanged();
+
 private:
     std::unique_ptr<Ui::DataWidget> ui;
     FrontendCommon::DataManager::DataDir m_dir;
     const QString m_exportName;
 
     std::optional<std::string> selectProfile();
+    void RecoverSaveSlots(const std::string& user_id);
 };

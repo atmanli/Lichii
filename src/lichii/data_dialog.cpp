@@ -131,7 +131,7 @@ void DataWidget::download() {
     });
 }
 
-// An imported save that used slots has no slot state on this install yet.
+// Imported saves need slot state on this install, or moving into the active slot.
 void DataWidget::RecoverSaveSlots(const std::string& user_id) {
     namespace fs = std::filesystem;
     const auto save_root = Common::FS::GetEdenPath(Common::FS::EdenPath::SaveDir);
@@ -147,7 +147,7 @@ void DataWidget::RecoverSaveSlots(const std::string& user_id) {
         const auto [ptr, error] =
             std::from_chars(name.data(), name.data() + name.size(), title_id, 16);
         if (error == std::errc{} && ptr == name.data() + name.size()) {
-            FileSys::SaveSlots::RecoverState(save_root, title_id);
+            FileSys::SaveSlots::RecoverImportedSave(save_root, title_id, user_id);
         }
     }
 }

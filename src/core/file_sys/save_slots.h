@@ -60,6 +60,12 @@ bool DeleteSlot(const std::filesystem::path& save_root, u64 title_id, const std:
 /// Slot directories a failed deletion left on disk after the state forgot them.
 std::vector<std::string> LeftoverSlots(const std::filesystem::path& save_root, u64 title_id);
 
+/// After a profile's saves were imported: an unmarked save directory of that profile is an ordinary
+/// save, even if its only directory is named like the active slot, and moves whole into the active
+/// slot. Then runs RecoverState. `profile` is the profile's directory name (32 hex digits).
+bool RecoverImportedSave(const std::filesystem::path& save_root, u64 title_id,
+                         const std::string& profile);
+
 /// Runs Enable when the save directories need it: an interrupted move, directories with slot
 /// markers but no state file (an import or a copy from another install), or saves outside the
 /// slots of a title using them. Returns true if it changed anything.

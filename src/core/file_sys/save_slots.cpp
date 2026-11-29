@@ -730,6 +730,22 @@ bool RecoverState(const fs::path& save_root, u64 title_id) {
     return true;
 }
 
+bool RecoverImportedSave(const fs::path& save_root, u64 title_id, const std::string& profile) {
+    const auto base = save_root / "user" / "save" / "0000000000000000" / profile /
+                      fmt::format("{:016X}", title_id);
+    const auto state = GetState(save_root, title_id);
+    bool changed = false;
+    if (title_id != 0 && state.enabled && profile.size() == 0x20 && Exists(base) &&
+        !IsInterrupted(base) && !ReadMarker(base)) {
+        std::string error;
+        if (!MigrateBase(base, state.active, &error)) {
+            return false;
+        }
+        changed = true;
+    }
+    return RecoverState(save_root, title_id) || changed;
+}
+
 std::vector<SaveDirectory> GetSaveDirectories(const fs::path& save_root, u64 title_id,
                                               const std::optional<std::string>& slot,
                                               std::string* error) {

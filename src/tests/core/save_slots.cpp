@@ -388,3 +388,21 @@ TEST_CASE("Save slots stop on unreadable directories", "[core][save_slots]") {
     fs::permissions(user, fs::perms::owner_all);
     CHECK(ReadText(a / "loose.sav") == "loose");
 }
+
+TEST_CASE("Save slots take in an import named like the active slot", "[core][save_slots]") {
+    TempRoot root;
+    constexpr std::string_view User = "00000000000022220000000000001111";
+    const auto a = Profile(root.path, User);
+    WriteText(a / "a.sav", "a");
+    REQUIRE(SaveSlots::CreateSlot(root.path, TitleId, std::nullopt) == "Slot 2");
+    REQUIRE(SaveSlots::SetActiveSlot(root.path, TitleId, "Slot 2"));
+    fs::remove_all(a);
+    WriteText(a / "Slot 2/game.sav", "imported");
+    // Looks like a new profile's save on disk; only the import knows better.
+    CHECK_FALSE(SaveSlots::RecoverState(root.path, TitleId));
+    REQUIRE(SaveSlots::RecoverImportedSave(root.path, TitleId, std::string{User}));
+    CHECK(ReadText(a / "Slot 2/Slot 2/game.sav") == "imported");
+    // A slotted export carries its markers and stays as it is.
+    CHECK_FALSE(SaveSlots::RecoverImportedSave(root.path, TitleId, std::string{User}));
+    CHECK(ReadText(a / "Slot 2/Slot 2/game.sav") == "imported");
+}

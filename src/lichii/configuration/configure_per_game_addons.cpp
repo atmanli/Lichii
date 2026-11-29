@@ -18,6 +18,7 @@
 #include <QStandardItemModel>
 #include <QStandardPaths>
 #include <QString>
+#include <QStringList>
 #include <QTimer>
 #include <QTreeView>
 
@@ -266,12 +267,24 @@ void ConfigurePerGameAddons::AddonDeleteRequested(QList<QModelIndex> selected) {
     if (choice == QtCommon::Frontend::StandardButton::No)
         return;
 
+    QStringList failed;
     for (const QModelIndex& index : filtered) {
-        std::filesystem::remove_all(index.data(PATCH_LOCATION).toString().toStdString());
+        std::error_code ec;
+        std::filesystem::remove_all(index.data(PATCH_LOCATION).toString().toStdString(), ec);
+        if (ec)
+            failed << index.data().toString();
     }
 
-    QtCommon::Frontend::Information(tr("Successfully deleted"),
-                                    tr("Successfully deleted all selected mods."));
+    if (failed.empty()) {
+        QtCommon::Frontend::Information(tr("Successfully deleted"),
+                                        tr("Successfully deleted all selected mods."));
+    } else {
+        QtCommon::Frontend::Warning(
+            tr("Some add-ons could not be deleted"),
+            tr("Failed to delete the following add-ons:\n%1\n\nCheck that no other program is "
+               "using them and try again.")
+                .arg(failed.join(QStringLiteral("\n"))));
+    }
 
     item_model->removeRows(0, item_model->rowCount());
     list_items.clear();

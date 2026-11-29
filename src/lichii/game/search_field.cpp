@@ -87,21 +87,28 @@ void GameListSearchField::setFocus() {
 
 GameListSearchField::GameListSearchField(GameList* parent) : QWidget{parent} {
     auto* const key_release_eater = new KeyReleaseEater(parent, this);
+    setObjectName(QStringLiteral("gameListSearchField"));
     layout_filter = new QHBoxLayout;
     layout_filter->setContentsMargins(8, 8, 8, 8);
     label_filter = new QLabel;
     edit_filter = new QLineEdit;
+    label_filter->setObjectName(QStringLiteral("gameListSearchLabel"));
+    edit_filter->setObjectName(QStringLiteral("gameListSearchEdit"));
     edit_filter->clear();
     edit_filter->installEventFilter(key_release_eater);
     edit_filter->setClearButtonEnabled(true);
     connect(edit_filter, &QLineEdit::textChanged, parent, &GameList::OnTextChanged);
     label_filter_result = new QLabel;
+    label_filter_result->setObjectName(QStringLiteral("gameListSearchResult"));
     button_filter_close = new QToolButton(this);
     button_filter_close->setText(QStringLiteral("X"));
     button_filter_close->setCursor(Qt::ArrowCursor);
+    // Palette-relative so the button follows the active theme; the red close
+    // hover affordance is unchanged. (Previously hardcoded #F0F0F0/#000000,
+    // which rendered as a light-gray chip under every dark theme.)
     button_filter_close->setStyleSheet(
         QStringLiteral("QToolButton{ border: none; padding: 0px; color: "
-                       "#000000; font-weight: bold; background: #F0F0F0; }"
+                       "palette(button-text); font-weight: bold; background: palette(button); }"
                        "QToolButton:hover{ border: none; padding: 0px; color: "
                        "#EEEEEE; font-weight: bold; background: #E81123}"));
     connect(button_filter_close, &QToolButton::clicked, parent, &GameList::OnFilterCloseClicked);

@@ -53,9 +53,30 @@ QString PathToQString(const fs::path& path) {
     return QString::fromStdString(Common::FS::PathToUTF8String(path));
 }
 
-bool IsEmptyDirectory(const fs::path& path) {
+/// Whether a save directory holds data. A missing directory is an empty slot; other errors fail.
+std::optional<bool> HasData(const fs::path& path, std::string* error) {
     std::error_code ec;
-    return fs::is_empty(path, ec) || ec;
+    if (!fs::exists(path, ec) && !ec) {
+        return false;
+    }
+    const bool empty = !ec && fs::is_empty(path, ec);
+    if (ec) {
+        Fail(error, fmt::format("Could not read {}: {}", Common::FS::PathToUTF8String(path),
+                                ec.message()));
+        return std::nullopt;
+    }
+    return !empty;
+}
+
+/// Saves never hold links, and the extractor would follow one out of the staging directory.
+bool HasSymbolicLinks(const fs::path& zip_path) {
+    QuaZip zip(PathToQString(zip_path));
+    if (!zip.open(QuaZip::mdUnzip)) {
+        return false;
+    }
+    const auto entries = zip.getFileInfoList64();
+    return std::any_of(entries.begin(), entries.end(),
+                       [](const QuaZipFileInfo64& entry) { return entry.isSymbolicLink(); });
 }
 
 std::optional<BackupInfo> ReadInfo(const fs::path& info_file) {
@@ -88,6 +109,10 @@ std::optional<BackupInfo> ReadInfo(const fs::path& info_file) {
 /// Extracts a backup and reads its info file.
 std::optional<BackupInfo> Extract(const fs::path& zip, const fs::path& destination,
                                   std::string* error) {
+    if (HasSymbolicLinks(zip)) {
+        Fail(error, "This file is not a Lichii save backup.");
+        return std::nullopt;
+    }
     if (Compress::extractDir(PathToQString(zip), PathToQString(destination),
                              [](std::size_t, std::size_t) { return true; })
             .isEmpty()) {
@@ -131,7 +156,11 @@ bool Export(u64 title_id, const std::string& slot, const fs::path& zip, std::str
     TempDirectory staging;
     bool has_data = false;
     for (const auto& dir : SaveSlots::GetSaveDirectories(save_root, title_id, slot)) {
-        if (IsEmptyDirectory(dir.path)) {
+        const auto data = HasData(dir.path, error);
+        if (!data) {
+            return false;
+        }
+        if (!*data) {
             continue;
         }
         std::error_code ec;
@@ -147,8 +176,14 @@ bool Export(u64 title_id, const std::string& slot, const fs::path& zip, std::str
     if (!has_data) {
         return Fail(error, fmt::format("{} has no save data yet.", slot));
     }
-    std::ofstream{staging.path / InfoFileName, std::ios::binary}
-        << fmt::format("title={:016X}\nslot={}\n", title_id, slot);
+    {
+        std::ofstream info{staging.path / InfoFileName, std::ios::binary};
+        info << fmt::format("title={:016X}\nslot={}\n", title_id, slot);
+        info.flush();
+        if (!info) {
+            return Fail(error, "Could not write the backup's description.");
+        }
+    }
 
     if (!Compress::compressDir(PathToQString(zip), PathToQString(staging.path), Compress::Options(),
                                [](std::size_t, std::size_t) { return true; })) {
@@ -184,7 +219,8 @@ std::optional<BackupInfo> Inspect(const fs::path& zip, std::string* error) {
     auto info = Extract(zip, staging.path, error);
     if (info) {
         for (const auto& save : SaveSlots::GetSaveDirectories(staging.path, info->title_id)) {
-            if (const auto profile = ProfileOf(save.relative); profile && !IsDeviceProfile(*profile)) {
+            if (const auto profile = ProfileOf(save.relative);
+                profile && !IsDeviceProfile(*profile)) {
                 info->profiles.push_back(*profile);
             }
         }
@@ -261,7 +297,36 @@ bool Restore(u64 title_id, const fs::path& backup, std::string* error,
     }
 
     // Keep what is being replaced. A slot without saves yet has nothing to keep.
-    Create(title_id, nullptr, QStringLiteral(" (before restore)"), slot);
+    const auto existing = SaveSlots::GetSaveDirectories(save_root, title_id, slot);
+    bool populated = false;
+    for (const auto& dir : existing) {
+        const auto data = HasData(dir.path, error);
+        if (!data) {
+            return false;
+        }
+        populated |= *data;
+    }
+    std::string backup_error;
+    if (populated && !Create(title_id, &backup_error, QStringLiteral(" (before restore)"), slot)) {
+        return Fail(error, fmt::format("Nothing was restored because the current saves could not "
+                                       "be backed up first: {}",
+                                       backup_error));
+    }
+
+    // The device save is shared by every profile: a backup without one leaves none.
+    for (const auto& dir : existing) {
+        const auto profile = ProfileOf(dir.relative);
+        const bool device = profile && IsDeviceProfile(*profile);
+        const bool restored = std::any_of(copies.begin(), copies.end(), [&](const auto& copy) {
+            return copy.second == dir.relative;
+        });
+        std::error_code ec;
+        if (device && !restored &&
+            fs::remove_all(dir.path, ec) == static_cast<std::uintmax_t>(-1)) {
+            return Fail(error, fmt::format("Could not remove {}: {}",
+                                           Common::FS::PathToUTF8String(dir.path), ec.message()));
+        }
+    }
 
     for (const auto& [source, relative] : copies) {
         const auto base = save_root / relative;

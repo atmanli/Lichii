@@ -35,7 +35,8 @@ struct RestoreOptions {
     /// The slot to replace; the active one if unset.
     std::optional<std::string> slot;
     /// This install's profile directories (32 hex digits). A backup made on another install holds
-    /// saves of profiles it does not have: those go to `profile`. Unset keeps the backup's profiles.
+    /// saves of profiles it does not have: those go to `profile`. Unset keeps the backup's
+    /// profiles.
     std::vector<std::string> profiles;
     std::string profile;
 };

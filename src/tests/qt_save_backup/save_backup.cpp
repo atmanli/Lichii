@@ -9,6 +9,9 @@
 
 #include <QTemporaryDir>
 #include <QTest>
+#include <quazip.h>
+#include <quazipfile.h>
+#include <quazipnewinfo.h>
 
 #include "common/fs/path_util.h"
 #include "core/file_sys/save_slots.h"
@@ -142,11 +145,55 @@ private slots:
         QVERIFY2(SaveBackup::Restore(TitleId, zip, &error,
                                      {.slot = {}, .profiles = {profile}, .profile = profile}),
                  error.c_str());
-        const auto mapped =
-            root / "nand/user/save/0000000000000000" / profile / "0100ABCD12340000";
+        const auto mapped = root / "nand/user/save/0000000000000000" / profile / "0100ABCD12340000";
         QCOMPARE(ReadText(mapped / "game.sav"), std::string{"from another device"});
         QCOMPARE(ReadText(device / "shared.sav"), std::string{"device"});
         QVERIFY(!fs::exists(account));
+    }
+
+    void restoreStopsWithoutSafetyBackup() {
+        WriteText(account / "game.sav", "old");
+        const auto zip = root / "old.zip";
+        QVERIFY(SaveBackup::Export(TitleId, "Slot 1", zip));
+        WriteText(account / "game.sav", "current");
+        // The backups folder cannot be created.
+        WriteText(root / "save_backups", "not a directory");
+        std::string error;
+        QVERIFY(!SaveBackup::Restore(TitleId, zip, &error));
+        QVERIFY(!error.empty());
+        QCOMPARE(ReadText(account / "game.sav"), std::string{"current"});
+    }
+
+    void restoreReplacesDeviceSave() {
+        const auto device = root / "nand/user/save/0000000000000000" /
+                            "00000000000000000000000000000000/0100ABCD12340000";
+        WriteText(account / "game.sav", "old");
+        const auto zip = root / "old.zip";
+        QVERIFY(SaveBackup::Export(TitleId, "Slot 1", zip));
+        WriteText(device / "shared.sav", "newer device save");
+        std::string error;
+        QVERIFY2(SaveBackup::Restore(TitleId, zip, &error), error.c_str());
+        QVERIFY(!fs::exists(device));
+        QCOMPARE(ReadText(account / "game.sav"), std::string{"old"});
+    }
+
+    void rejectsSymbolicLinks() {
+        const auto zip_path = root / "link.zip";
+        QuaZip zip(QString::fromStdU16String(zip_path.u16string()));
+        QVERIFY(zip.open(QuaZip::mdCreate));
+        const auto add = [&zip](const QString& name, const QByteArray& data, quint32 mode) {
+            QuaZipNewInfo info(name);
+            info.externalAttr = mode << 16;
+            QuaZipFile file(&zip);
+            return file.open(QIODevice::WriteOnly, info) && file.write(data) == data.size();
+        };
+        QVERIFY(add(QStringLiteral("lichii_save_backup.txt"),
+                    QByteArrayLiteral("title=0100ABCD12340000\nslot=Slot 1\n"), 0100644));
+        QVERIFY(add(QStringLiteral("escape"), QByteArrayLiteral("/tmp"), 0120777));
+        zip.close();
+        std::string error;
+        QVERIFY(!SaveBackup::Inspect(zip_path, &error).has_value());
+        QVERIFY(!fs::exists(root / "escape"));
     }
 
     void noSaveData() {

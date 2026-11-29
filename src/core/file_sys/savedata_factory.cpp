@@ -111,7 +111,10 @@ std::string SaveDataFactory::GetFullPath(ProgramId program_id, VirtualDir dir,
             title_id = program_id;
         }
         auto path = GetTitleSavePath(dir, space, type, title_id, user_id);
-        if (const auto slot = SaveSlots::GetActiveSlot(dir, title_id)) {
+        // Slots cover the legacy layout only, whose directories are per title id like their state.
+        const bool legacy =
+            path.starts_with(fmt::format("{}save/{:016X}/", GetSaveDataSpaceIdPath(space), 0));
+        if (const auto slot = SaveSlots::GetActiveSlot(dir, title_id); slot && legacy) {
             path = fmt::format("{}/{}", path, *slot);
         }
         return path;

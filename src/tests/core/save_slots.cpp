@@ -198,6 +198,114 @@ TEST_CASE("Save slots delete inactive slots only", "[core][save_slots]") {
           std::vector<std::string>{"Slot 1", "Slot 3"});
     // An empty slot has no directory but can still be deleted.
     REQUIRE(SaveSlots::DeleteSlot(root.path, TitleId, "Slot 3"));
-    CHECK(SaveSlots::GetState(root.path, TitleId).slot_names ==
-          std::vector<std::string>{"Slot 1"});
+    CHECK(SaveSlots::GetState(root.path, TitleId).slot_names == std::vector<std::string>{"Slot 1"});
+}
+
+namespace {
+fs::path Profile(const fs::path& root, std::string_view user) {
+    return root / "user/save/0000000000000000" / user / "0100ABCD12340000";
+}
+} // Anonymous namespace
+
+TEST_CASE("Save slots resume a migration interrupted at every step", "[core][save_slots]") {
+    constexpr std::string_view UserA = "00000000000022220000000000001111";
+    constexpr std::string_view UserB = "00000000000044440000000000003333";
+    // Profile A finished each step below; profile B has not started.
+    for (int step = 0; step < 4; ++step) {
+        TempRoot root;
+        const auto a = Profile(root.path, UserA);
+        const auto b = Profile(root.path, UserB);
+        WriteText(b / "b.sav", "b");
+        auto migrating = a;
+        migrating += ".lichii_migrating";
+        auto staged = a;
+        staged += ".lichii_new";
+        switch (step) {
+        case 0: // Renamed away.
+            WriteText(migrating / "a.sav", "a");
+            break;
+        case 1: // Staging directory created.
+            WriteText(migrating / "a.sav", "a");
+            fs::create_directories(staged);
+            break;
+        case 2: // Moved into the slot, marker not written.
+            WriteText(staged / "Slot 1/a.sav", "a");
+            break;
+        case 3: // Done.
+            WriteText(a / "Slot 1/a.sav", "a");
+            WriteText(a / SaveSlots::ActiveSlotMarker, "Slot 1\n");
+            break;
+        }
+        CAPTURE(step);
+        REQUIRE(SaveSlots::RecoverState(root.path, TitleId));
+        CHECK(ReadText(a / "Slot 1/a.sav") == "a");
+        CHECK(ReadText(b / "Slot 1/b.sav") == "b");
+        CHECK_FALSE(fs::exists(a / "Slot 1/Slot 1"));
+        CHECK_FALSE(fs::exists(migrating));
+        CHECK_FALSE(fs::exists(staged));
+        CHECK(SaveSlots::GetState(root.path, TitleId).enabled);
+    }
+}
+
+TEST_CASE("Save slots need a marker to recognize a slot layout", "[core][save_slots]") {
+    TempRoot root;
+    const auto account = Profile(root.path, "00000000000022220000000000001111");
+    // A game's own save that happens to hold only a "Slot 1" directory.
+    WriteText(account / "Slot 1/game.sav", "game data");
+    CHECK_FALSE(SaveSlots::RecoverState(root.path, TitleId));
+    REQUIRE(SaveSlots::Enable(root.path, TitleId));
+    CHECK(ReadText(account / "Slot 1/Slot 1/game.sav") == "game data");
+    CHECK(FullPath(root.path, SaveDataType::Account, u128{0x1111, 0x2222})
+              .ends_with("0100ABCD12340000/Slot 1"));
+}
+
+TEST_CASE("Save slots take in imported saves", "[core][save_slots]") {
+    TempRoot root;
+    const auto a = Profile(root.path, "00000000000022220000000000001111");
+    const auto b = Profile(root.path, "00000000000044440000000000003333");
+
+    SECTION("A slotted import next to an ordinary save") {
+        WriteText(a / "Slot 2/a.sav", "a");
+        WriteText(a / SaveSlots::ActiveSlotMarker, "Slot 2\n");
+        WriteText(b / "b.sav", "b");
+        REQUIRE(SaveSlots::RecoverState(root.path, TitleId));
+        CHECK(SaveSlots::GetState(root.path, TitleId).active == "Slot 2");
+        CHECK(ReadText(b / "Slot 2/b.sav") == "b");
+    }
+    SECTION("An ordinary import into a title using slots") {
+        WriteText(a / "a.sav", "a");
+        REQUIRE(SaveSlots::CreateSlot(root.path, TitleId, std::nullopt) == "Slot 2");
+        REQUIRE(SaveSlots::SetActiveSlot(root.path, TitleId, "Slot 2"));
+        fs::remove_all(a);
+        WriteText(a / "imported.sav", "imported");
+        REQUIRE(SaveSlots::RecoverState(root.path, TitleId));
+        CHECK(ReadText(a / "Slot 2/imported.sav") == "imported");
+    }
+    SECTION("A new profile's first save under slots is left alone") {
+        WriteText(a / "a.sav", "a");
+        REQUIRE(SaveSlots::Enable(root.path, TitleId));
+        WriteText(b / "Slot 1/b.sav", "b");
+        CHECK_FALSE(SaveSlots::RecoverState(root.path, TitleId));
+        CHECK(ReadText(b / "Slot 1/b.sav") == "b");
+    }
+}
+
+TEST_CASE("Save slots retry failed deletions and skip their leftovers", "[core][save_slots]") {
+    TempRoot root;
+    const auto account = Profile(root.path, "00000000000022220000000000001111");
+    WriteText(account / "game.sav", "one");
+    REQUIRE(SaveSlots::CreateSlot(root.path, TitleId, SaveSlots::FirstSlotName) == "Slot 2");
+    // As if a deletion forgot Slot 2 but could not remove its files.
+    REQUIRE(SaveSlots::DeleteSlot(root.path, TitleId, "Slot 2"));
+    WriteText(account / "Slot 2/stray.sav", "stray");
+    CHECK(SaveSlots::CreateSlot(root.path, TitleId, std::nullopt) == "Slot 3");
+    REQUIRE(SaveSlots::DeleteSlot(root.path, TitleId, "Slot 2"));
+    CHECK_FALSE(fs::exists(account / "Slot 2"));
+}
+
+TEST_CASE("Save slots stay off for the masked layout", "[core][save_slots]") {
+    TempRoot root;
+    WriteText(root.path / "user/save/device/0100ABCD12340000/0/shared.sav", "device");
+    CHECK_FALSE(SaveSlots::Enable(root.path, TitleId));
+    CHECK_FALSE(SaveSlots::GetState(root.path, TitleId).enabled);
 }

@@ -10,6 +10,7 @@
 #include <QDesktopServices>
 #include <QDir>
 #include <QFileDialog>
+#include <QFileInfo>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QIcon>
@@ -63,8 +64,7 @@ u64 DirectorySize(const fs::path& path) {
 }
 
 bool IsDeviceSave(const fs::path& relative) {
-    return Common::FS::PathToUTF8String(relative.parent_path().filename()) ==
-           std::string(32, '0');
+    return Common::FS::PathToUTF8String(relative.parent_path().filename()) == std::string(32, '0');
 }
 
 std::string ProfileDirectory(const Common::UUID& uuid) {
@@ -122,8 +122,8 @@ SaveSlotsWidget::SaveSlotsWidget(Context context_, QWidget* parent)
     export_slot = IconButton(QStringLiteral("upload"), tr("Export this slot to a file"), this);
     import_slot = IconButton(QStringLiteral("download"),
                              tr("Import a save backup into an existing slot or a new one"), this);
-    set_active = IconButton(QStringLiteral("emblem-default"),
-                            tr("Make this the slot the game uses"), this);
+    set_active =
+        IconButton(QStringLiteral("emblem-default"), tr("Make this the slot the game uses"), this);
     delete_slot = IconButton(QStringLiteral("edit-delete"),
                              tr("Delete this slot. A backup of it is kept first."), this);
     for (auto* button : {open, create, export_slot, import_slot, set_active, delete_slot}) {
@@ -232,9 +232,9 @@ bool SaveSlotsWidget::CheckStopped(u64 title_id) {
     if (title_id != context.running_title) {
         return true;
     }
-    QMessageBox::information(this, tr("Save Slots"),
-                             tr("%1 is running. Stop it before changing its save slots.")
-                                 .arg(GameName(title_id)));
+    QMessageBox::information(
+        this, tr("Save Slots"),
+        tr("%1 is running. Stop it before changing its save slots.").arg(GameName(title_id)));
     return false;
 }
 
@@ -262,8 +262,8 @@ void SaveSlotsWidget::OpenFolder() {
     if (!selection) {
         return;
     }
-    const auto dirs = SaveSlots::GetSaveDirectories(SaveRoot(), selection->title_id,
-                                                    selection->slot);
+    const auto dirs =
+        SaveSlots::GetSaveDirectories(SaveRoot(), selection->title_id, selection->slot);
     // Prefer a profile's save over the device save, and an existing slot over its parent.
     std::optional<fs::path> folder;
     for (const bool device : {false, true}) {
@@ -308,9 +308,9 @@ void SaveSlotsWidget::NewSlot() {
         SaveRoot(), selection->title_id,
         chosen == copy ? std::optional{selection->slot} : std::nullopt, &error);
     if (!created) {
-        QMessageBox::warning(this, tr("Save Slots"),
-                             tr("The slot could not be created.\n\n%1")
-                                 .arg(QString::fromStdString(error)));
+        QMessageBox::warning(
+            this, tr("Save Slots"),
+            tr("The slot could not be created.\n\n%1").arg(QString::fromStdString(error)));
         return;
     }
     Refresh();
@@ -335,6 +335,13 @@ void SaveSlotsWidget::ExportSlot() {
     }
     if (!file.endsWith(QStringLiteral(".zip"), Qt::CaseInsensitive)) {
         file += QStringLiteral(".zip");
+        // The dialog only checked the name without the suffix.
+        if (QFileInfo::exists(file) &&
+            QMessageBox::question(this, tr("Export %1").arg(slot),
+                                  tr("%1 already exists. Replace it?").arg(file)) !=
+                QMessageBox::Yes) {
+            return;
+        }
     }
 
     std::string error;
@@ -345,9 +352,9 @@ void SaveSlotsWidget::ExportSlot() {
     if (ok) {
         QMessageBox::information(this, tr("Export %1").arg(slot), tr("Exported to:\n%1").arg(file));
     } else {
-        QMessageBox::warning(this, tr("Export %1").arg(slot),
-                             tr("The slot could not be exported.\n\n%1")
-                                 .arg(QString::fromStdString(error)));
+        QMessageBox::warning(
+            this, tr("Export %1").arg(slot),
+            tr("The slot could not be exported.\n\n%1").arg(QString::fromStdString(error)));
     }
 }
 
@@ -365,9 +372,9 @@ void SaveSlotsWidget::ImportSlot() {
     const auto info = SaveBackup::Inspect(file.toStdU16String(), &error);
     QApplication::restoreOverrideCursor();
     if (!info) {
-        QMessageBox::warning(this, tr("Import Save Backup"),
-                             tr("The file could not be imported.\n\n%1")
-                                 .arg(QString::fromStdString(error)));
+        QMessageBox::warning(
+            this, tr("Import Save Backup"),
+            tr("The file could not be imported.\n\n%1").arg(QString::fromStdString(error)));
         return;
     }
     const u64 title_id = info->title_id;
@@ -403,12 +410,11 @@ void SaveSlotsWidget::ImportSlot() {
     for (const auto& uuid : QtCommon::system->GetProfileManager().FindExistingProfileUUIDs()) {
         options.profiles.push_back(ProfileDirectory(uuid));
     }
-    const bool foreign = std::any_of(info->profiles.begin(), info->profiles.end(),
-                                     [&](const std::string& profile) {
-                                         return std::find(options.profiles.begin(),
-                                                          options.profiles.end(),
-                                                          profile) == options.profiles.end();
-                                     });
+    const bool foreign =
+        std::any_of(info->profiles.begin(), info->profiles.end(), [&](const std::string& profile) {
+            return std::find(options.profiles.begin(), options.profiles.end(), profile) ==
+                   options.profiles.end();
+        });
     if (foreign) {
         if (options.profiles.size() > 1) {
             QMessageBox::information(this, tr("Import Save Backup"),
@@ -425,9 +431,9 @@ void SaveSlotsWidget::ImportSlot() {
     if (question.clickedButton() == new_slot) {
         const auto created = SaveSlots::CreateSlot(save_root, title_id, std::nullopt, &error);
         if (!created) {
-            QMessageBox::warning(this, tr("Import Save Backup"),
-                                 tr("The slot could not be created.\n\n%1")
-                                     .arg(QString::fromStdString(error)));
+            QMessageBox::warning(
+                this, tr("Import Save Backup"),
+                tr("The slot could not be created.\n\n%1").arg(QString::fromStdString(error)));
             return;
         }
         slot = *created;
@@ -436,18 +442,22 @@ void SaveSlotsWidget::ImportSlot() {
 
     QApplication::setOverrideCursor(Qt::WaitCursor);
     const bool ok = SaveBackup::Restore(title_id, file.toStdU16String(), &error, options);
+    if (!ok && question.clickedButton() == new_slot) {
+        SaveSlots::DeleteSlot(save_root, title_id, slot);
+        slot = existing;
+    }
     QApplication::restoreOverrideCursor();
     Refresh();
     Select(title_id, slot);
     emit DataChanged();
     if (ok) {
-        QMessageBox::information(this, tr("Import Save Backup"),
-                                 tr("Imported into %1 of %2.")
-                                     .arg(QString::fromStdString(slot), game));
+        QMessageBox::information(
+            this, tr("Import Save Backup"),
+            tr("Imported into %1 of %2.").arg(QString::fromStdString(slot), game));
     } else {
-        QMessageBox::warning(this, tr("Import Save Backup"),
-                             tr("The backup could not be imported.\n\n%1")
-                                 .arg(QString::fromStdString(error)));
+        QMessageBox::warning(
+            this, tr("Import Save Backup"),
+            tr("The backup could not be imported.\n\n%1").arg(QString::fromStdString(error)));
     }
 }
 
@@ -458,9 +468,9 @@ void SaveSlotsWidget::SetActive() {
     }
     std::string error;
     if (!SaveSlots::SetActiveSlot(SaveRoot(), selection->title_id, selection->slot, &error)) {
-        QMessageBox::warning(this, tr("Save Slots"),
-                             tr("The active slot could not be changed.\n\n%1")
-                                 .arg(QString::fromStdString(error)));
+        QMessageBox::warning(
+            this, tr("Save Slots"),
+            tr("The active slot could not be changed.\n\n%1").arg(QString::fromStdString(error)));
         return;
     }
     Refresh();
@@ -486,18 +496,17 @@ void SaveSlotsWidget::DeleteSlot() {
     QApplication::setOverrideCursor(Qt::WaitCursor);
     // An empty slot has nothing to back up, which is fine.
     std::string backup_error;
-    const bool has_data =
-        std::ranges::any_of(SaveSlots::GetSaveDirectories(SaveRoot(), selection->title_id,
-                                                          selection->slot),
-                            [](const SaveSlots::SaveDirectory& dir) {
-                                std::error_code ec;
-                                return fs::exists(dir.path, ec) && !fs::is_empty(dir.path, ec);
-                            });
-    const bool backed_up = !has_data || SaveBackup::Create(selection->title_id, &backup_error,
-                                                           QStringLiteral(" (before delete)"),
-                                                           selection->slot);
-    const bool ok =
-        backed_up && SaveSlots::DeleteSlot(SaveRoot(), selection->title_id, selection->slot, &error);
+    const bool has_data = std::ranges::any_of(
+        SaveSlots::GetSaveDirectories(SaveRoot(), selection->title_id, selection->slot),
+        [](const SaveSlots::SaveDirectory& dir) {
+            std::error_code ec;
+            return fs::exists(dir.path, ec) && !fs::is_empty(dir.path, ec);
+        });
+    const bool backed_up =
+        !has_data || SaveBackup::Create(selection->title_id, &backup_error,
+                                        QStringLiteral(" (before delete)"), selection->slot);
+    const bool ok = backed_up &&
+                    SaveSlots::DeleteSlot(SaveRoot(), selection->title_id, selection->slot, &error);
     QApplication::restoreOverrideCursor();
     if (!backed_up) {
         QMessageBox::warning(this, tr("Delete %1").arg(slot),
@@ -510,8 +519,8 @@ void SaveSlotsWidget::DeleteSlot() {
     Select(selection->title_id, SaveSlots::GetState(SaveRoot(), selection->title_id).active);
     emit DataChanged();
     if (!ok) {
-        QMessageBox::warning(this, tr("Delete %1").arg(slot),
-                             tr("The slot could not be deleted.\n\n%1")
-                                 .arg(QString::fromStdString(error)));
+        QMessageBox::warning(
+            this, tr("Delete %1").arg(slot),
+            tr("The slot could not be deleted.\n\n%1").arg(QString::fromStdString(error)));
     }
 }

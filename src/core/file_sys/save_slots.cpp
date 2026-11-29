@@ -21,7 +21,6 @@ namespace fs = std::filesystem;
 
 constexpr std::size_t MaxSlotNameLength = 64;
 constexpr const char* SlotPrefix = "Slot ";
-constexpr const char* MigratingSuffix = ".lichii_migrating";
 
 bool IsValidSlotName(std::string_view name) {
     if (name.empty() || name.size() > MaxSlotNameLength || name.front() == '.' ||
@@ -105,10 +104,21 @@ bool WriteState(const fs::path& save_root, u64 title_id, const State& state, std
     return true;
 }
 
-fs::path MigratingPath(const fs::path& base) {
+fs::path WithSuffix(const fs::path& base, const char* suffix) {
     auto path = base;
-    path += MigratingSuffix;
+    path += suffix;
     return path;
+}
+
+// A directory moves into slots in steps that each leave a recognizable layout:
+// base -> base.lichii_migrating -> base.lichii_new/<slot> plus its marker -> base.
+// The marker is written before the last rename, so a base with a marker is fully migrated.
+fs::path MigratingPath(const fs::path& base) {
+    return WithSuffix(base, ".lichii_migrating");
+}
+
+fs::path StagedPath(const fs::path& base) {
+    return WithSuffix(base, ".lichii_new");
 }
 
 bool Exists(const fs::path& path) {
@@ -116,31 +126,42 @@ bool Exists(const fs::path& path) {
     return fs::exists(fs::symlink_status(path, ec));
 }
 
-/// Every account and device save directory of the title, in both layouts GetFullPath can pick.
+bool IsInterrupted(const fs::path& base) {
+    return Exists(MigratingPath(base)) || Exists(StagedPath(base));
+}
+
+/// Every account and device save directory of the title in the legacy layout, which keys them by
+/// the full title id like the slot state.
 std::vector<fs::path> SaveDirectories(const fs::path& save_root, u64 title_id) {
     std::vector<fs::path> out;
-    const auto add = [&out](const fs::path& base) {
-        if (Exists(base) || Exists(MigratingPath(base))) {
+    const auto title = fmt::format("{:016X}", title_id);
+    std::error_code ec;
+    for (fs::directory_iterator it{save_root / "user" / "save" / "0000000000000000", ec}, end;
+         !ec && it != end; it.increment(ec)) {
+        const auto base = it->path() / title;
+        if (it->path().filename().native().size() == 0x20 &&
+            (Exists(base) || IsInterrupted(base))) {
             out.push_back(base);
         }
-    };
-    const auto save = save_root / "user" / "save";
-    const auto title = fmt::format("{:016X}", title_id);
-    const auto future_title = fmt::format("{:016X}", title_id & ~0xFFULL);
+    }
+    return out;
+}
 
+/// The newer layout masks the low byte of the title id, so sibling titles could share a directory
+/// while keeping separate slot state. Lichii never creates it; slots stay off for such titles.
+bool HasMaskedLayout(const fs::path& save_root, u64 title_id) {
+    const auto save = save_root / "user" / "save";
+    const auto title = fmt::format("{:016X}", title_id & ~0xFFULL);
+    if (Exists(save / "device" / title / "0")) {
+        return true;
+    }
     std::error_code ec;
-    for (fs::directory_iterator it{save / "0000000000000000", ec}, end; !ec && it != end;
-         it.increment(ec)) {
-        if (it->path().filename().native().size() == 0x20) {
-            add(it->path() / title);
+    for (fs::directory_iterator it{save / "account", ec}, end; !ec && it != end; it.increment(ec)) {
+        if (Exists(it->path() / title / "0")) {
+            return true;
         }
     }
-    ec.clear();
-    for (fs::directory_iterator it{save / "account", ec}, end; !ec && it != end; it.increment(ec)) {
-        add(it->path() / future_title / "0");
-    }
-    add(save / "device" / future_title / "0");
-    return out;
+    return false;
 }
 
 bool IsSlotDirectoryName(std::string_view name) {
@@ -159,12 +180,33 @@ int SlotNumber(std::string_view name) {
     return value;
 }
 
+std::optional<std::string> ReadMarker(const fs::path& base) {
+    std::ifstream in{base / ActiveSlotMarker, std::ios::binary};
+    std::string line;
+    if (!in || !std::getline(in, line)) {
+        return std::nullopt;
+    }
+    if (!line.empty() && line.back() == '\r') {
+        line.pop_back();
+    }
+    if (!IsValidSlotName(line)) {
+        return std::nullopt;
+    }
+    return line;
+}
+
+bool WriteMarker(const fs::path& base, const std::string& active) {
+    std::ofstream out{base / ActiveSlotMarker, std::ios::binary | std::ios::trunc};
+    out << active << '\n';
+    out.flush();
+    return static_cast<bool>(out);
+}
+
 /// Best effort: the state file stays the source of truth.
 void WriteMarkers(const fs::path& save_root, u64 title_id, const std::string& active) {
     for (const auto& base : SaveDirectories(save_root, title_id)) {
         if (Exists(base)) {
-            std::ofstream{base / ActiveSlotMarker, std::ios::binary | std::ios::trunc} << active
-                                                                                       << '\n';
+            WriteMarker(base, active);
         }
     }
 }
@@ -174,6 +216,92 @@ void SetError(std::string* error, std::string message) {
     if (error) {
         *error = std::move(message);
     }
+}
+
+/// The slot directories in a migrated base.
+std::vector<std::string> SlotDirectories(const fs::path& base) {
+    std::vector<std::string> out;
+    std::error_code ec;
+    for (fs::directory_iterator it{base, ec}, end; !ec && it != end; it.increment(ec)) {
+        const auto name = Common::FS::PathToUTF8String(it->path().filename());
+        if (it->is_directory(ec) && IsSlotDirectoryName(name)) {
+            out.push_back(name);
+        }
+    }
+    return out;
+}
+
+/// Whether a base holds a save the game wrote outside the slots, e.g. after an import.
+bool NeedsMigration(const fs::path& base, const State& state) {
+    if (IsInterrupted(base)) {
+        return true;
+    }
+    if (!Exists(base) || ReadMarker(base)) {
+        return false;
+    }
+    if (!state.enabled) {
+        return true;
+    }
+    // A profile's first save under slots only holds slot directories the game created.
+    std::error_code ec;
+    for (fs::directory_iterator it{base, ec}, end; !ec && it != end; it.increment(ec)) {
+        const auto name = Common::FS::PathToUTF8String(it->path().filename());
+        if (name != ActiveSlotMarker && std::find(state.slot_names.begin(), state.slot_names.end(),
+                                                  name) == state.slot_names.end()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Moves a base's save into `slot`, resuming an interrupted move.
+bool MigrateBase(const fs::path& base, const std::string& slot, std::string* error) {
+    const auto migrating = MigratingPath(base);
+    const auto staged = StagedPath(base);
+    const auto fail = [&](const std::string& what, const std::error_code& ec) {
+        SetError(error, fmt::format("Could not {} {}: {}", what, Common::FS::PathToUTF8String(base),
+                                    ec.message()));
+        return false;
+    };
+    std::error_code ec;
+    if (IsInterrupted(base) && Exists(base)) {
+        // Only an empty directory may stand in the way of a resumed move.
+        if (!fs::is_empty(base, ec) || ec) {
+            SetError(error, fmt::format("{} holds saves next to an interrupted move into slots",
+                                        Common::FS::PathToUTF8String(base)));
+            return false;
+        }
+        fs::remove(base, ec);
+    }
+    if (!IsInterrupted(base)) {
+        fs::rename(base, migrating, ec);
+        if (ec) {
+            return fail("move", ec);
+        }
+    }
+    if (Exists(migrating)) {
+        fs::create_directories(staged, ec);
+        if (Exists(staged / slot)) {
+            SetError(error,
+                     fmt::format("{} already exists", Common::FS::PathToUTF8String(staged / slot)));
+            return false;
+        }
+        fs::rename(migrating, staged / slot, ec);
+        if (ec) {
+            return fail("move", ec);
+        }
+    }
+    if (!WriteMarker(staged, slot)) {
+        SetError(error, fmt::format("Could not write the slot marker of {}",
+                                    Common::FS::PathToUTF8String(base)));
+        return false;
+    }
+    fs::rename(staged, base, ec);
+    if (ec) {
+        return fail("finish moving", ec);
+    }
+    LOG_INFO(Service_FS, "Moved save {} into {}", Common::FS::PathToUTF8String(base), slot);
+    return true;
 }
 
 } // Anonymous namespace
@@ -217,45 +345,55 @@ bool Enable(const fs::path& save_root, u64 title_id, std::string* error) {
         SetError(error, "No title id");
         return false;
     }
-    if (RecoverState(save_root, title_id) || GetState(save_root, title_id).enabled) {
-        return true;
-    }
-
-    for (const auto& base : SaveDirectories(save_root, title_id)) {
-        const auto migrating = MigratingPath(base);
-        const auto slot = base / FirstSlotName;
-        std::error_code ec;
-        // A leftover from an interrupted migration holds the whole old save.
-        if (!Exists(migrating)) {
-            fs::rename(base, migrating, ec);
-            if (ec) {
-                SetError(error, fmt::format("Could not move {}: {}",
-                                            Common::FS::PathToUTF8String(base), ec.message()));
-                return false;
-            }
-        }
-        fs::create_directories(base, ec);
-        if (Exists(slot)) {
-            SetError(error, fmt::format("{} already exists", Common::FS::PathToUTF8String(slot)));
-            return false;
-        }
-        fs::rename(migrating, slot, ec);
-        if (ec) {
-            SetError(error, fmt::format("Could not move {} into {}: {}",
-                                        Common::FS::PathToUTF8String(migrating),
-                                        Common::FS::PathToUTF8String(slot), ec.message()));
-            return false;
-        }
-        LOG_INFO(Service_FS, "Moved save {} into {}", Common::FS::PathToUTF8String(base),
-                 FirstSlotName);
-    }
-
-    if (!WriteState(save_root, title_id,
-                    State{.enabled = true, .active = FirstSlotName, .slot_names = {FirstSlotName}},
-                    error)) {
+    if (HasMaskedLayout(save_root, title_id)) {
+        SetError(error, "This game's saves use a layout that save slots do not support.");
         return false;
     }
-    WriteMarkers(save_root, title_id, FirstSlotName);
+    auto state = GetState(save_root, title_id);
+    const auto bases = SaveDirectories(save_root, title_id);
+    if (!state.enabled) {
+        // Migrated directories, e.g. from an import, know the active slot.
+        state.slot_names.clear();
+        for (const auto& base : bases) {
+            if (Exists(base) && !IsInterrupted(base)) {
+                if (const auto marker = ReadMarker(base)) {
+                    state.active = *marker;
+                    break;
+                }
+            }
+        }
+    }
+
+    for (const auto& base : bases) {
+        if (NeedsMigration(base, state) && !MigrateBase(base, state.active, error)) {
+            return false;
+        }
+    }
+
+    if (!state.enabled) {
+        for (const auto& base : bases) {
+            for (auto& name : SlotDirectories(base)) {
+                if (std::find(state.slot_names.begin(), state.slot_names.end(), name) ==
+                    state.slot_names.end()) {
+                    state.slot_names.push_back(std::move(name));
+                }
+            }
+        }
+        if (std::find(state.slot_names.begin(), state.slot_names.end(), state.active) ==
+            state.slot_names.end()) {
+            state.slot_names.push_back(state.active);
+        }
+        std::sort(state.slot_names.begin(), state.slot_names.end(),
+                  [](const std::string& a, const std::string& b) {
+                      return SlotNumber(a) < SlotNumber(b);
+                  });
+        state.enabled = true;
+        if (!WriteState(save_root, title_id, state, error)) {
+            return false;
+        }
+        LOG_INFO(Service_FS, "Save slots on for {:016X}, active slot {}", title_id, state.active);
+    }
+    WriteMarkers(save_root, title_id, state.active);
     return true;
 }
 
@@ -272,38 +410,49 @@ std::optional<std::string> CreateSlot(const fs::path& save_root, u64 title_id,
         return std::nullopt;
     }
 
-    int highest = 0;
+    const auto bases = SaveDirectories(save_root, title_id);
+    int number = 0;
     for (const auto& slot : state.slot_names) {
         if (IsSlotDirectoryName(slot)) {
-            highest = std::max(highest, SlotNumber(slot));
+            number = std::max(number, SlotNumber(slot));
         }
     }
-    const auto name = fmt::format("{}{}", SlotPrefix, highest + 1);
+    // Skip names a failed deletion left on disk.
+    std::string name;
+    do {
+        name = fmt::format("{}{}", SlotPrefix, ++number);
+    } while (std::any_of(bases.begin(), bases.end(),
+                         [&](const fs::path& base) { return Exists(base / name); }));
 
-    for (const auto& base : SaveDirectories(save_root, title_id)) {
-        const auto target = base / name;
-        std::error_code ec;
-        if (Exists(target)) {
-            SetError(error, fmt::format("{} already exists", Common::FS::PathToUTF8String(target)));
-            return std::nullopt;
+    std::vector<fs::path> created;
+    const auto undo = [&created] {
+        for (const auto& target : created) {
+            std::error_code ec;
+            fs::remove_all(target, ec);
         }
+    };
+    for (const auto& base : bases) {
         // An empty slot has no directory, so the game goes through its normal new save path.
         if (!copy_from || !Exists(base / *copy_from)) {
             continue;
         }
         const auto source = base / *copy_from;
+        const auto target = base / name;
+        std::error_code ec;
+        created.push_back(target);
         fs::copy(source, target, fs::copy_options::recursive, ec);
         if (ec) {
             SetError(error, fmt::format("Could not copy {} to {}: {}",
                                         Common::FS::PathToUTF8String(source),
                                         Common::FS::PathToUTF8String(target), ec.message()));
-            fs::remove_all(target, ec);
+            undo();
             return std::nullopt;
         }
     }
 
     state.slot_names.push_back(name);
     if (!WriteState(save_root, title_id, state, error)) {
+        undo();
         return std::nullopt;
     }
     LOG_INFO(Service_FS, "Created save slot {} for {:016X}", name, title_id);
@@ -333,8 +482,13 @@ bool SetActiveSlot(const fs::path& save_root, u64 title_id, const std::string& s
 bool DeleteSlot(const fs::path& save_root, u64 title_id, const std::string& slot,
                 std::string* error) {
     auto state = GetState(save_root, title_id);
+    const auto bases = SaveDirectories(save_root, title_id);
     const auto it = std::find(state.slot_names.begin(), state.slot_names.end(), slot);
-    if (!state.enabled || it == state.slot_names.end()) {
+    // A slot the state already forgot can still be deleted, to finish a failed deletion.
+    const bool leftover = it == state.slot_names.end() && IsValidSlotName(slot) &&
+                          std::any_of(bases.begin(), bases.end(),
+                                      [&](const fs::path& base) { return Exists(base / slot); });
+    if (!state.enabled || (it == state.slot_names.end() && !leftover)) {
         SetError(error, fmt::format("Unknown save slot {}", slot));
         return false;
     }
@@ -342,16 +496,18 @@ bool DeleteSlot(const fs::path& save_root, u64 title_id, const std::string& slot
         SetError(error, "The active slot cannot be deleted. Make another slot active first.");
         return false;
     }
-    if (state.slot_names.size() == 1) {
-        SetError(error, "The last slot cannot be deleted.");
-        return false;
+    if (!leftover) {
+        if (state.slot_names.size() == 1) {
+            SetError(error, "The last slot cannot be deleted.");
+            return false;
+        }
+        // Forget the slot first: a failed removal then leaves stray files, not a broken slot.
+        state.slot_names.erase(it);
+        if (!WriteState(save_root, title_id, state, error)) {
+            return false;
+        }
     }
-    // Forget the slot first: a failed removal then leaves stray files, not a broken slot.
-    state.slot_names.erase(it);
-    if (!WriteState(save_root, title_id, state, error)) {
-        return false;
-    }
-    for (const auto& base : SaveDirectories(save_root, title_id)) {
+    for (const auto& base : bases) {
         std::error_code ec;
         fs::remove_all(base / slot, ec);
         if (ec) {
@@ -365,68 +521,26 @@ bool DeleteSlot(const fs::path& save_root, u64 title_id, const std::string& slot
 }
 
 bool RecoverState(const fs::path& save_root, u64 title_id) {
-    if (title_id == 0 || GetState(save_root, title_id).enabled) {
+    if (title_id == 0) {
         return false;
     }
+    const auto state = GetState(save_root, title_id);
     const auto bases = SaveDirectories(save_root, title_id);
-    if (bases.empty()) {
-        return false;
-    }
-
-    std::vector<std::string> names;
-    std::string marked;
-    for (const auto& base : bases) {
-        if (Exists(MigratingPath(base))) {
-            return false;
+    // Only markers prove a layout is ours: a game's own save may hold a "Slot 1" directory.
+    const bool needed = std::any_of(bases.begin(), bases.end(), [&](const fs::path& base) {
+        if (state.enabled || IsInterrupted(base)) {
+            return NeedsMigration(base, state);
         }
-        bool has_slot = false;
-        std::error_code ec;
-        for (fs::directory_iterator it{base, ec}, end; !ec && it != end; it.increment(ec)) {
-            const auto name = Common::FS::PathToUTF8String(it->path().filename());
-            if (name == ActiveSlotMarker) {
-                std::ifstream in{it->path(), std::ios::binary};
-                std::string line;
-                std::getline(in, line);
-                if (!line.empty() && line.back() == '\r') {
-                    line.pop_back();
-                }
-                if (IsValidSlotName(line)) {
-                    marked = line;
-                }
-                continue;
-            }
-            // Anything else is a single save layout that must not be touched.
-            if (!it->is_directory(ec) || !IsSlotDirectoryName(name)) {
-                return false;
-            }
-            has_slot = true;
-            if (std::find(names.begin(), names.end(), name) == names.end()) {
-                names.push_back(name);
-            }
-        }
-        if (ec || !has_slot) {
-            return false;
-        }
-    }
-
-    std::sort(names.begin(), names.end(), [](const std::string& a, const std::string& b) {
-        return SlotNumber(a) < SlotNumber(b);
+        return Exists(base) && ReadMarker(base).has_value();
     });
-    std::string active = names.front();
-    if (!marked.empty()) {
-        active = marked;
-    } else if (std::find(names.begin(), names.end(), FirstSlotName) != names.end()) {
-        active = FirstSlotName;
-    }
-    if (std::find(names.begin(), names.end(), active) == names.end()) {
-        names.push_back(active);
-    }
-    if (!WriteState(save_root, title_id,
-                    State{.enabled = true, .active = active, .slot_names = std::move(names)},
-                    nullptr)) {
+    if (!needed) {
         return false;
     }
-    LOG_INFO(Service_FS, "Recovered save slot state for {:016X}, active slot {}", title_id, active);
+    std::string error;
+    if (!Enable(save_root, title_id, &error)) {
+        return false;
+    }
+    LOG_INFO(Service_FS, "Recovered the save slots of {:016X}", title_id);
     return true;
 }
 
@@ -453,7 +567,8 @@ std::vector<u64> ListTitles(const fs::path& save_root) {
     const auto add = [&out](const fs::path& path) {
         const auto name = Common::FS::PathToUTF8String(path.filename());
         u64 title_id{};
-        const auto [ptr, ec] = std::from_chars(name.data(), name.data() + name.size(), title_id, 16);
+        const auto [ptr, ec] =
+            std::from_chars(name.data(), name.data() + name.size(), title_id, 16);
         if (name.size() == 16 && ec == std::errc{} && ptr == name.data() + name.size() &&
             title_id != 0 && std::find(out.begin(), out.end(), title_id) == out.end()) {
             out.push_back(title_id);
@@ -467,8 +582,6 @@ std::vector<u64> ListTitles(const fs::path& save_root) {
     };
     const auto save = save_root / "user" / "save";
     each(save / "0000000000000000", [&](const fs::path& user) { each(user, add); });
-    each(save / "account", [&](const fs::path& user) { each(user, add); });
-    each(save / "device", add);
     each(save_root / "user" / "save_slots", add);
     std::sort(out.begin(), out.end());
     return out;

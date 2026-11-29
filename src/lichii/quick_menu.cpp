@@ -71,6 +71,17 @@ QuickMenu::QuickMenu(QWidget* parent, Core::HID::HIDCore& hid_core) : QDialog(pa
     });
     finish_timeout.setSingleShot(true);
     connect(&finish_timeout, &QTimer::timeout, this, &QuickMenu::RunPending);
+
+    // The dialog is a separate window: follow the render window while open.
+    parent->installEventFilter(this);
+    parent->window()->installEventFilter(this);
+}
+
+bool QuickMenu::eventFilter(QObject* watched, QEvent* event) {
+    if (isVisible() && (event->type() == QEvent::Resize || event->type() == QEvent::Move)) {
+        UpdateLayout();
+    }
+    return QDialog::eventFilter(watched, event);
 }
 
 QuickMenu::~QuickMenu() {

@@ -38,8 +38,9 @@ struct State {
 
 State GetState(const std::filesystem::path& save_root, u64 title_id);
 
-/// Moves the title's existing saves into `Slot 1` and starts using slots. Does nothing if the
-/// title already uses slots.
+/// Moves the title's existing saves into `Slot 1` and starts using slots. Also finishes an
+/// interrupted move and moves saves that appeared outside the slots, e.g. from an import, into the
+/// active slot. Fails for titles whose saves use the masked newer layout.
 bool Enable(const std::filesystem::path& save_root, u64 title_id, std::string* error = nullptr);
 
 /// Adds a slot and returns its name. With copy_from, that slot's saves are copied into it;
@@ -51,12 +52,14 @@ std::optional<std::string> CreateSlot(const std::filesystem::path& save_root, u6
 bool SetActiveSlot(const std::filesystem::path& save_root, u64 title_id, const std::string& slot,
                    std::string* error = nullptr);
 
-/// Removes a slot and its saves. The active slot and the last slot cannot be removed.
+/// Removes a slot and its saves. The active slot and the last slot cannot be removed. Also cleans
+/// up after a deletion that failed once the state had forgotten the slot.
 bool DeleteSlot(const std::filesystem::path& save_root, u64 title_id, const std::string& slot,
                 std::string* error = nullptr);
 
-/// Restores a missing state file from save directories that only hold slots, e.g. after an
-/// import or a copy from another install. Returns true if it wrote the state.
+/// Runs Enable when the save directories need it: an interrupted move, directories with slot
+/// markers but no state file (an import or a copy from another install), or saves outside the
+/// slots of a title using them. Returns true if it changed anything.
 bool RecoverState(const std::filesystem::path& save_root, u64 title_id);
 
 struct SaveDirectory {
@@ -68,7 +71,8 @@ struct SaveDirectory {
     std::filesystem::path path;
 };
 
-/// The title's existing account and device save directories, for the given slot or the active one.
+/// The title's existing account and device save directories in the legacy layout, for the given
+/// slot or the active one.
 std::vector<SaveDirectory> GetSaveDirectories(const std::filesystem::path& save_root, u64 title_id,
                                               const std::optional<std::string>& slot = {});
 

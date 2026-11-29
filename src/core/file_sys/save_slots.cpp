@@ -303,7 +303,8 @@ std::vector<std::string> SlotDirectories(const fs::path& base) {
     std::error_code ec;
     for (fs::directory_iterator it{base, ec}, end; !ec && it != end; it.increment(ec)) {
         const auto name = Common::FS::PathToUTF8String(it->path().filename());
-        if (it->is_directory(ec) && IsSlotDirectoryName(name)) {
+        std::error_code type_ec;
+        if (it->is_directory(type_ec) && !type_ec && IsSlotDirectoryName(name)) {
             out.push_back(name);
         }
     }
@@ -354,7 +355,13 @@ Migration GetMigration(const fs::path& base, const State& state) {
         if (IsMarkerName(name)) {
             continue;
         }
-        if (it->is_directory(ec) && IsSlotEntry(name, marked, state)) {
+        // Checked before increment() clears it.
+        std::error_code type_ec;
+        const bool directory = it->is_directory(type_ec);
+        if (type_ec) {
+            return Migration::Unreadable;
+        }
+        if (directory && IsSlotEntry(name, marked, state)) {
             has_slot = true;
         } else {
             has_loose = true;
@@ -377,7 +384,15 @@ bool MoveLooseEntries(const fs::path& base, const std::string& slot, const State
     std::vector<fs::path> loose;
     for (fs::directory_iterator it{base, ec}, end; !ec && it != end; it.increment(ec)) {
         const auto name = Common::FS::PathToUTF8String(it->path().filename());
-        if (!IsMarkerName(name) && !(it->is_directory(ec) && IsSlotEntry(name, marked, state))) {
+        std::error_code type_ec;
+        const bool directory = it->is_directory(type_ec);
+        if (type_ec) {
+            SetError(error,
+                     fmt::format("Could not read {}: {}", Common::FS::PathToUTF8String(it->path()),
+                                 type_ec.message()));
+            return false;
+        }
+        if (!IsMarkerName(name) && !(directory && IsSlotEntry(name, marked, state))) {
             loose.push_back(it->path());
         }
     }

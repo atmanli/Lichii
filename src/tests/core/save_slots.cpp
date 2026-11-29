@@ -504,3 +504,16 @@ TEST_CASE("Save slots accept slot names of any form in a state file", "[core][sa
     CHECK(state.active == "A");
     CHECK(state.slot_names == std::vector<std::string>{"Slot 2", "A"});
 }
+
+TEST_CASE("Save slots sort huge slot numbers before other names", "[core][save_slots]") {
+    TempRoot root;
+    const auto a = Profile(root.path, "00000000000022220000000000001111");
+    WriteText(a / "Slot 99999999999999999999/x.sav", "x");
+    WriteText(a / "Slot 2147483647/y.sav", "y");
+    WriteText(a / "Slot 10/z.sav", "z");
+    WriteText(a / "A/w.sav", "w");
+    WriteText(a / SaveSlots::ActiveSlotMarker, "A\n");
+    REQUIRE(SaveSlots::RecoverState(root.path, TitleId));
+    CHECK(SaveSlots::GetState(root.path, TitleId).slot_names ==
+          std::vector<std::string>{"Slot 10", "Slot 2147483647", "Slot 99999999999999999999", "A"});
+}

@@ -3,10 +3,10 @@
 
 #include <algorithm>
 #include <charconv>
-#include <climits>
 #include <fstream>
 #include <iterator>
 #include <system_error>
+#include <tuple>
 #include <utility>
 
 #include <fmt/format.h>
@@ -230,10 +230,17 @@ int SlotNumber(std::string_view name) {
     return value;
 }
 
-/// Orders "Slot N" names by number, then any other valid name by text.
+/// Orders "Slot N" names by number, then any other valid name by text. Numbers compare as digit
+/// strings, so no length overflows.
 bool SlotOrder(const std::string& a, const std::string& b) {
     const auto key = [](const std::string& name) {
-        return std::pair{IsSlotDirectoryName(name) ? SlotNumber(name) : INT_MAX, name};
+        const bool slot = IsSlotDirectoryName(name);
+        std::string_view digits;
+        if (slot) {
+            digits = std::string_view{name}.substr(std::char_traits<char>::length(SlotPrefix));
+            digits.remove_prefix(std::min(digits.find_first_not_of('0'), digits.size()));
+        }
+        return std::tuple{!slot, digits.size(), digits, std::string_view{name}};
     };
     return key(a) < key(b);
 }
@@ -619,17 +626,20 @@ std::optional<std::string> CreateSlot(const fs::path& save_root, u64 title_id,
         return std::nullopt;
     }
     const auto& bases = *listed;
-    int number = 0;
+    // Hand-edited numbers may not fit an int: count up from the highest one that does.
+    long long number = 0;
     for (const auto& slot : state.slot_names) {
         if (IsSlotDirectoryName(slot)) {
-            number = std::max(number, SlotNumber(slot));
+            number = std::max<long long>(number, SlotNumber(slot));
         }
     }
-    // Skip names a failed deletion left on disk.
+    // Skip names already listed or left on disk by a failed deletion.
     std::string name;
     do {
         name = fmt::format("{}{}", SlotPrefix, ++number);
-    } while (std::any_of(bases.begin(), bases.end(),
+    } while (std::find(state.slot_names.begin(), state.slot_names.end(), name) !=
+                 state.slot_names.end() ||
+             std::any_of(bases.begin(), bases.end(),
                          [&](const fs::path& base) { return Exists(base / name); }));
 
     std::vector<fs::path> created;

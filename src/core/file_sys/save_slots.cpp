@@ -25,15 +25,14 @@ namespace fs = std::filesystem;
 constexpr std::size_t MaxSlotNameLength = 64;
 constexpr const char* SlotPrefix = "Slot ";
 
+/// Lichii only creates "Slot N" names. Rejecting others in state files and markers keeps every
+/// slot recognizable from its directory name alone, even when the state file is lost.
 bool IsValidSlotName(std::string_view name) {
-    if (name.empty() || name.size() > MaxSlotNameLength || name.front() == '.' ||
-        name.front() == ' ' || name.back() == ' ' || name.back() == '.') {
-        return false;
-    }
-    return std::none_of(name.begin(), name.end(), [](char c) {
-        return static_cast<unsigned char>(c) < 0x20 || c == '/' || c == '\\' || c == ':' ||
-               c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|';
-    });
+    const std::string_view prefix{"Slot "};
+    return name.size() <= MaxSlotNameLength && name.size() > prefix.size() &&
+           name.starts_with(prefix) &&
+           std::all_of(name.begin() + prefix.size(), name.end(),
+                       [](char c) { return c >= '0' && c <= '9'; });
 }
 
 std::vector<std::string> SplitLines(std::string_view text) {

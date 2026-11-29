@@ -237,6 +237,26 @@ private slots:
         QCOMPARE(ReadText(other / *slot / "b.sav"), std::string{"b"});
     }
 
+    void restoreSettlesUnmarkedSaveDirectories() {
+        const auto save_root = root / "nand";
+        const auto other = root / "nand/user/save/0000000000000000" /
+                           "00000000000044440000000000003333/0100ABCD12340000";
+        WriteText(other / "b.sav", "b");
+        const auto zip = root / "b.zip";
+        QVERIFY(SaveBackup::Export(TitleId, "Slot 1", zip));
+        fs::remove_all(other);
+
+        WriteText(account / "a.sav", "a");
+        const auto slot = SaveSlots::CreateSlot(save_root, TitleId, std::nullopt);
+        QVERIFY(slot.has_value());
+        // Game data of a profile that appeared since, in a directory named like a slot.
+        WriteText(other / "Slot 3/data.bin", "game data");
+        std::string error;
+        QVERIFY2(SaveBackup::Restore(TitleId, zip, &error, {.slot = *slot}), error.c_str());
+        QCOMPARE(ReadText(other / "Slot 1/Slot 3/data.bin"), std::string{"game data"});
+        QCOMPARE(ReadText(other / *slot / "b.sav"), std::string{"b"});
+    }
+
     void noSaveData() {
         std::string error;
         QVERIFY(!SaveBackup::Create(TitleId, &error).has_value());

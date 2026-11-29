@@ -295,6 +295,14 @@ bool Restore(u64 title_id, const fs::path& backup, std::string* error,
     }
 
     const auto save_root = Common::FS::GetEdenPath(Common::FS::EdenPath::SaveDir);
+    // Settle the existing directories first: game data in an unmarked one moves into the active
+    // slot, and every one gets a marker, so marking a new one below cannot adopt stray data.
+    if (SaveSlots::GetState(save_root, title_id).enabled) {
+        std::string enable_error;
+        if (!SaveSlots::Enable(save_root, title_id, &enable_error)) {
+            return Fail(error, enable_error);
+        }
+    }
     const auto state = SaveSlots::GetState(save_root, title_id);
     const auto slot = options.slot.value_or(state.active);
     if (std::find(state.slot_names.begin(), state.slot_names.end(), slot) ==
@@ -401,7 +409,7 @@ bool Restore(u64 title_id, const fs::path& backup, std::string* error,
         }
     }
     for (const auto& replacement : replacements) {
-        // A base the restore creates must be marked before a slot change classifies it.
+        // Only a base the restore creates can still lack a marker here.
         const auto base = replacement.target.parent_path();
         if (state.enabled && !fs::exists(base / SaveSlots::ActiveSlotMarker, ec) && !ec &&
             !SaveSlots::MarkSaveDirectory(base, state.active)) {

@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <functional>
 
 #include <core/frontend/applets/profile_select.h>
 
@@ -115,6 +116,9 @@ void DataWidget::upload() {
     std::optional<std::string> user_id = selectProfile();
     if (!user_id)
         return;
+    if (m_dir == FrontendCommon::DataManager::DataDir::Saves) {
+        MarkSaveSlots(*user_id);
+    }
     QtCommon::Content::ExportDataDir(m_dir, user_id.value(), m_exportName);
 }
 
@@ -131,25 +135,40 @@ void DataWidget::download() {
     });
 }
 
-// Imported saves need slot state on this install, or moving into the active slot.
-void DataWidget::RecoverSaveSlots(const std::string& user_id) {
+void DataWidget::ForEachTitle(const std::string& user_id,
+                              const std::function<void(u64)>& visit) const {
     namespace fs = std::filesystem;
-    const auto save_root = Common::FS::GetEdenPath(Common::FS::EdenPath::SaveDir);
     std::error_code ec;
     for (fs::directory_iterator it{FrontendCommon::DataManager::GetDataDir(m_dir, user_id), ec},
          end;
          !ec && it != end; it.increment(ec)) {
         const auto name = Common::FS::PathToUTF8String(it->path().filename());
-        if (name.size() != 16) {
-            continue;
-        }
         u64 title_id{};
         const auto [ptr, error] =
             std::from_chars(name.data(), name.data() + name.size(), title_id, 16);
-        if (error == std::errc{} && ptr == name.data() + name.size()) {
-            FileSys::SaveSlots::RecoverImportedSave(save_root, title_id, user_id);
+        if (name.size() == 16 && error == std::errc{} && ptr == name.data() + name.size()) {
+            visit(title_id);
         }
     }
+}
+
+// Imported saves need slot state on this install, or moving into the active slot.
+void DataWidget::RecoverSaveSlots(const std::string& user_id) {
+    const auto save_root = Common::FS::GetEdenPath(Common::FS::EdenPath::SaveDir);
+    ForEachTitle(user_id, [&](u64 title_id) {
+        FileSys::SaveSlots::RecoverImportedSave(save_root, title_id, user_id);
+    });
+}
+
+// A profile's first save under slots has no marker yet. The export must carry one, or the
+// import cannot tell its slot from game data.
+void DataWidget::MarkSaveSlots(const std::string& user_id) {
+    const auto save_root = Common::FS::GetEdenPath(Common::FS::EdenPath::SaveDir);
+    ForEachTitle(user_id, [&](u64 title_id) {
+        if (FileSys::SaveSlots::GetState(save_root, title_id).enabled) {
+            FileSys::SaveSlots::Enable(save_root, title_id);
+        }
+    });
 }
 
 void DataWidget::scan() {

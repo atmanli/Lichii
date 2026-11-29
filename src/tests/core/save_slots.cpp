@@ -520,3 +520,29 @@ TEST_CASE("Save slots sort huge slot numbers", "[core][save_slots]") {
           std::vector<std::string>{"Slot 10", "Slot 2147483647", "Slot 99999999999999999999"});
     REQUIRE(SaveSlots::CreateSlot(root.path, TitleId, std::nullopt) == "Slot 2147483648");
 }
+
+TEST_CASE("Save slots keep a new profile's first save through export and import",
+          "[core][save_slots]") {
+    TempRoot root;
+    constexpr std::string_view UserA = "00000000000022220000000000001111";
+    constexpr std::string_view UserB = "00000000000044440000000000003333";
+    WriteText(Profile(root.path, UserA) / "a.sav", "a");
+    REQUIRE(SaveSlots::CreateSlot(root.path, TitleId, std::nullopt) == "Slot 2");
+    REQUIRE(SaveSlots::SetActiveSlot(root.path, TitleId, "Slot 2"));
+    // Profile B's first save, written by the game: unmarked.
+    const auto b = Profile(root.path, UserB);
+    WriteText(b / "Slot 2/game.sav", "b");
+
+    // The profile export marks the slotted saves first.
+    REQUIRE(SaveSlots::Enable(root.path, TitleId));
+    CHECK(fs::exists(b / SaveSlots::ActiveSlotMarker));
+    TempRoot exported;
+    fs::copy(b, exported.path / "save", fs::copy_options::recursive);
+
+    // The import replaces the profile's saves with the archive's.
+    fs::remove_all(b);
+    fs::copy(exported.path / "save", b, fs::copy_options::recursive);
+    SaveSlots::RecoverImportedSave(root.path, TitleId, std::string{UserB});
+    CHECK(ReadText(b / "Slot 2/game.sav") == "b");
+    CHECK_FALSE(fs::exists(b / "Slot 2/Slot 2"));
+}

@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <functional>
+
 #include <QDialog>
 #include "frontend_common/data_manager.h"
 #include "lichii/save_slots_widget.h"
@@ -49,5 +51,7 @@ private:
     const QString m_exportName;
 
     std::optional<std::string> selectProfile();
+    void ForEachTitle(const std::string& user_id, const std::function<void(u64)>& visit) const;
     void RecoverSaveSlots(const std::string& user_id);
+    void MarkSaveSlots(const std::string& user_id);
 };

@@ -353,3 +353,38 @@ TEST_CASE("Save slots move loose entries without nesting slots", "[core][save_sl
         CHECK(ReadText(a / "Slot 1/a.sav") == "a");
     }
 }
+
+TEST_CASE("Save slots only treat marked directories as slots when deleting", "[core][save_slots]") {
+    TempRoot root;
+    const auto a = Profile(root.path, "00000000000022220000000000001111");
+    WriteText(a / "a.sav", "a");
+    REQUIRE(SaveSlots::CreateSlot(root.path, TitleId, std::nullopt) == "Slot 2");
+    // A new profile's base: unmarked, so its "Slot 7" is game data.
+    const auto b = Profile(root.path, "00000000000044440000000000003333");
+    WriteText(b / "Slot 1/b.sav", "b");
+    WriteText(b / "Slot 7/data.bin", "game data");
+    CHECK(SaveSlots::LeftoverSlots(root.path, TitleId).empty());
+    CHECK_FALSE(SaveSlots::DeleteSlot(root.path, TitleId, "Slot 7"));
+    CHECK(ReadText(b / "Slot 7/data.bin") == "game data");
+}
+
+TEST_CASE("Save slots stop on unreadable directories", "[core][save_slots]") {
+    TempRoot root;
+    const auto a = Profile(root.path, "00000000000022220000000000001111");
+    WriteText(a / "a.sav", "a");
+    REQUIRE(SaveSlots::Enable(root.path, TitleId));
+    WriteText(a / "loose.sav", "loose");
+    const auto user = a.parent_path();
+    fs::permissions(user, fs::perms::none);
+    std::error_code ec;
+    const bool readable = fs::exists(a / "Slot 1", ec) && !ec;
+    if (!readable) { // Root reads everything.
+        std::string error;
+        CHECK_FALSE(SaveSlots::Enable(root.path, TitleId, &error));
+        CHECK_FALSE(error.empty());
+        CHECK(SaveSlots::GetSaveDirectories(root.path, TitleId, std::nullopt, &error).empty());
+        CHECK_FALSE(SaveSlots::DeleteSlot(root.path, TitleId, "Slot 1", &error));
+    }
+    fs::permissions(user, fs::perms::owner_all);
+    CHECK(ReadText(a / "loose.sav") == "loose");
+}

@@ -423,3 +423,30 @@ TEST_CASE("Save slots keep the old slot when a marker cannot be written", "[core
     CHECK(ReadText(b / "Slot 1/b.sav") == "b");
     CHECK_FALSE(fs::exists(b / "Slot 2"));
 }
+
+TEST_CASE("Save slots handle markers that cannot be read or are half written",
+          "[core][save_slots]") {
+    TempRoot root;
+    const auto a = Profile(root.path, "00000000000022220000000000001111");
+    WriteText(a / "a.sav", "a");
+    REQUIRE(SaveSlots::CreateSlot(root.path, TitleId, SaveSlots::FirstSlotName) == "Slot 2");
+
+    SECTION("An interrupted marker write is not a loose save") {
+        WriteText(a / (std::string(SaveSlots::ActiveSlotMarker) + ".tmp"), "Slot");
+        CHECK_FALSE(SaveSlots::RecoverState(root.path, TitleId));
+        CHECK_FALSE(fs::exists(a / "Slot 1" / (std::string(SaveSlots::ActiveSlotMarker) + ".tmp")));
+    }
+    SECTION("An unreadable marker still marks the base") {
+        fs::permissions(a / SaveSlots::ActiveSlotMarker, fs::perms::none);
+        REQUIRE(SaveSlots::DeleteSlot(root.path, TitleId, "Slot 2"));
+        CHECK_FALSE(fs::exists(a / "Slot 2"));
+        CHECK(ReadText(a / "Slot 1/a.sav") == "a");
+        fs::permissions(a / SaveSlots::ActiveSlotMarker, fs::perms::owner_all);
+    }
+    SECTION("A failed state write puts the markers back") {
+        fs::create_directories(root.path / "user/save_slots/0100ABCD12340000.tmp");
+        CHECK_FALSE(SaveSlots::SetActiveSlot(root.path, TitleId, "Slot 2"));
+        CHECK(SaveSlots::GetState(root.path, TitleId).active == "Slot 1");
+        CHECK(ReadText(a / SaveSlots::ActiveSlotMarker) == "Slot 1\n");
+    }
+}

@@ -242,11 +242,33 @@ std::optional<std::string> ReadMarker(const fs::path& base) {
     return line;
 }
 
+fs::path MarkerTempPath(const fs::path& base) {
+    return WithSuffix(base / ActiveSlotMarker, ".tmp");
+}
+
+bool IsMarkerName(const std::string& name) {
+    return name == ActiveSlotMarker || name == std::string(ActiveSlotMarker) + ".tmp";
+}
+
+/// Whether the base has a marker. Its content may still be unreadable.
+std::optional<bool> IsMarked(const fs::path& base, std::error_code& ec) {
+    return CheckedExists(base / ActiveSlotMarker, ec);
+}
+
+/// Replaces the marker atomically, so an interrupted write keeps the previous one.
 bool WriteMarker(const fs::path& base, const std::string& active) {
-    std::ofstream out{base / ActiveSlotMarker, std::ios::binary | std::ios::trunc};
-    out << active << '\n';
-    out.flush();
-    return static_cast<bool>(out);
+    const auto temp = MarkerTempPath(base);
+    {
+        std::ofstream out{temp, std::ios::binary | std::ios::trunc};
+        out << active << '\n';
+        out.flush();
+        if (!out) {
+            return false;
+        }
+    }
+    std::error_code ec;
+    fs::rename(temp, base / ActiveSlotMarker, ec);
+    return !ec;
 }
 
 /// Markers tell slots from game data in each base, so every base must get one.
@@ -315,17 +337,21 @@ Migration GetMigration(const fs::path& base, const State& state) {
     if (!Exists(base)) {
         return Migration::None;
     }
-    const bool marked = ReadMarker(base).has_value();
+    std::error_code ec;
+    const auto is_marked = IsMarked(base, ec);
+    if (!is_marked) {
+        return Migration::Unreadable;
+    }
+    const bool marked = *is_marked;
     // Only a marker or the state file prove that slot directories are ours.
     if (!marked && !state.enabled) {
         return Migration::Whole;
     }
     bool has_slot = false;
     bool has_loose = false;
-    std::error_code ec;
     for (fs::directory_iterator it{base, ec}, end; !ec && it != end; it.increment(ec)) {
         const auto name = Common::FS::PathToUTF8String(it->path().filename());
-        if (name == ActiveSlotMarker) {
+        if (IsMarkerName(name)) {
             continue;
         }
         if (it->is_directory(ec) && IsSlotEntry(name, marked, state)) {
@@ -346,13 +372,12 @@ Migration GetMigration(const fs::path& base, const State& state) {
 /// Moves the entries next to a base's slots into `slot`, leaving the slots in place.
 bool MoveLooseEntries(const fs::path& base, const std::string& slot, const State& state,
                       std::string* error) {
-    const bool marked = ReadMarker(base).has_value();
-    std::vector<fs::path> loose;
     std::error_code ec;
+    const bool marked = IsMarked(base, ec).value_or(false);
+    std::vector<fs::path> loose;
     for (fs::directory_iterator it{base, ec}, end; !ec && it != end; it.increment(ec)) {
         const auto name = Common::FS::PathToUTF8String(it->path().filename());
-        if (name != ActiveSlotMarker &&
-            !(it->is_directory(ec) && IsSlotEntry(name, marked, state))) {
+        if (!IsMarkerName(name) && !(it->is_directory(ec) && IsSlotEntry(name, marked, state))) {
             loose.push_back(it->path());
         }
     }
@@ -620,9 +645,18 @@ bool SetActiveSlot(const fs::path& save_root, u64 title_id, const std::string& s
         SetError(error, fmt::format("Unknown save slot {}", slot));
         return false;
     }
+    const auto previous = state.active;
     state.active = slot;
-    if (!WriteMarkers(save_root, title_id, slot, error) ||
-        !WriteState(save_root, title_id, state, error)) {
+    if (!WriteMarkers(save_root, title_id, slot, error)) {
+        return false;
+    }
+    if (!WriteState(save_root, title_id, state, error)) {
+        // Markers and state must agree, or a copy without the state recovers the wrong slot.
+        std::string rollback;
+        if (!WriteMarkers(save_root, title_id, previous, &rollback)) {
+            SetError(error, fmt::format("{}; restoring the slot markers failed too: {}",
+                                        error ? *error : std::string{}, rollback));
+        }
         return false;
     }
     LOG_INFO(Service_FS, "Active save slot for {:016X} is now {}", title_id, slot);
@@ -694,7 +728,8 @@ std::vector<std::string> LeftoverSlots(const fs::path& save_root, u64 title_id) 
         return out;
     }
     for (const auto& base : SaveDirectories(save_root, title_id)) {
-        if (!ReadMarker(base)) {
+        std::error_code ec;
+        if (!IsMarked(base, ec).value_or(false)) {
             continue;
         }
         for (auto& name : SlotDirectories(base)) {
@@ -728,7 +763,9 @@ bool RecoverState(const fs::path& save_root, u64 title_id) {
         if (state.enabled || IsInterrupted(base)) {
             return GetMigration(base, state) != Migration::None;
         }
-        return Exists(base) && ReadMarker(base).has_value();
+        // A marker that cannot be inspected goes to Enable, which reports it.
+        std::error_code ec;
+        return Exists(base) && IsMarked(base, ec).value_or(true);
     });
     if (!needed) {
         return false;
@@ -745,8 +782,15 @@ bool RecoverImportedSave(const fs::path& save_root, u64 title_id, const std::str
                       fmt::format("{:016X}", title_id);
     const auto state = GetState(save_root, title_id);
     bool changed = false;
+    std::error_code ec;
+    const auto marked = IsMarked(base, ec);
+    if (!marked) {
+        LOG_ERROR(Service_FS, "Save slots: could not inspect {}: {}",
+                  Common::FS::PathToUTF8String(base), ec.message());
+        return false;
+    }
     if (title_id != 0 && state.enabled && profile.size() == 0x20 && Exists(base) &&
-        !IsInterrupted(base) && !ReadMarker(base)) {
+        !IsInterrupted(base) && !*marked) {
         std::string error;
         if (!MigrateBase(base, state.active, &error)) {
             return false;

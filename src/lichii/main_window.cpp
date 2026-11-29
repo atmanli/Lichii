@@ -190,6 +190,8 @@ static FileSys::VirtualFile VfsDirectoryCreateFileWrapper(const FileSys::Virtual
 #include "core/file_sys/nup_writer.h"
 #include "core/file_sys/registered_cache.h"
 #include "core/file_sys/romfs.h"
+#include "core/file_sys/save_slots.h"
+#include "qt_common/util/save_backup.h"
 #include "core/file_sys/savedata_factory.h"
 #include "core/loader/nx.h"
 
@@ -1671,6 +1673,21 @@ void MainWindow::InitializeHotkeys() {
         }
     });
     connect_shortcut(QStringLiteral("Change GPU Mode"), &MainWindow::OnToggleGpuAccuracy);
+    connect_shortcut(QStringLiteral("Open Quick Menu"), &MainWindow::ToggleQuickMenu);
+    {
+        auto& hid_core = QtCommon::system->HIDCore();
+        const auto* player1_hotkey = hotkey_registry.GetControllerHotkey(
+            main_window.toStdString(), "Open Quick Menu",
+            hid_core.GetEmulatedController(Core::HID::NpadIdType::Player1));
+        if (!quick_menu_handheld_shortcut) {
+            quick_menu_handheld_shortcut = new ControllerShortcut(
+                hid_core.GetEmulatedController(Core::HID::NpadIdType::Handheld));
+        }
+        quick_menu_handheld_shortcut->disconnect();
+        quick_menu_handheld_shortcut->SetKey(player1_hotkey->ButtonSequence());
+        connect(quick_menu_handheld_shortcut, &ControllerShortcut::Activated, this,
+                &MainWindow::ToggleQuickMenu, Qt::QueuedConnection);
+    }
     connect_shortcut(QStringLiteral("Audio Mute/Unmute"), &MainWindow::OnMute);
     connect_shortcut(QStringLiteral("Audio Volume Down"), &MainWindow::OnDecreaseVolume);
     connect_shortcut(QStringLiteral("Audio Volume Up"), &MainWindow::OnIncreaseVolume);
@@ -1714,6 +1731,204 @@ void MainWindow::InitializeHotkeys() {
             render_window->setAttribute(Qt::WA_Hover, true);
         }
     });
+}
+
+void MainWindow::ToggleQuickMenu() {
+    // In handheld mode both the Player 1 and handheld triggers can fire for one press.
+    if (quick_menu_toggle_timer.isValid() && quick_menu_toggle_timer.elapsed() < 300) {
+        return;
+    }
+    quick_menu_toggle_timer.start();
+
+    if (quick_menu && quick_menu->IsActive()) {
+        quick_menu->Cancel();
+        return;
+    }
+    if (!emulation_running || !QtCommon::emu_thread || shutdown_game_in_progress ||
+        boot_in_progress || shutdown_dialog || close_pending ||
+        QtCommon::system->IsShuttingDown()) {
+        return;
+    }
+
+    if (!quick_menu) {
+        quick_menu = new QuickMenu(render_window, QtCommon::system->HIDCore());
+        connect(quick_menu, &QuickMenu::ActionChosen, this, &MainWindow::OnQuickMenuAction,
+                Qt::QueuedConnection);
+        connect(
+            quick_menu, &QuickMenu::Dismissed, this,
+            [this] {
+                if (quick_menu_resume && emulation_running && QtCommon::emu_thread &&
+                    !QtCommon::emu_thread->IsRunning()) {
+                    OnStartGame();
+                }
+            },
+            Qt::QueuedConnection);
+    }
+
+    quick_menu_resume = QtCommon::emu_thread->IsRunning();
+    if (quick_menu_resume) {
+        OnPauseGame();
+    }
+
+    const u64 program_id = QtCommon::system->GetApplicationProcessProgramID();
+    const auto save_slots = FileSys::SaveSlots::GetState(
+        Common::FS::GetEdenPath(Common::FS::EdenPath::SaveDir), program_id);
+    QuickMenu::Info info{
+        .game_title = current_game_title,
+        .exit_locked = QtCommon::system->GetExitLocked(),
+        .active_slot = QString::fromStdString(save_slots.active),
+        .slot_names = {},
+        .back_up =
+            [program_id] {
+                std::string error;
+                if (const auto zip = QtCommon::SaveBackup::Create(program_id, &error)) {
+                    return tr("Backed up to %1")
+                        .arg(QString::fromStdU16String(zip->filename().u16string()));
+                }
+                return tr("Backup failed: %1").arg(QString::fromStdString(error));
+            },
+        .list_backups =
+            [program_id] {
+                std::vector<QuickMenu::BackupEntry> entries;
+                for (const auto& backup : QtCommon::SaveBackup::List(program_id)) {
+                    entries.push_back({
+                        .label = QStringLiteral("%1  ·  %2").arg(
+                            QLocale().toString(backup.time, QLocale::ShortFormat), backup.slot),
+                        .path = QString::fromStdU16String(backup.path.u16string()),
+                    });
+                }
+                return entries;
+            },
+    };
+    for (const auto& name : save_slots.slot_names) {
+        info.slot_names.push_back(QString::fromStdString(name));
+    }
+    quick_menu->Open(info);
+}
+
+void MainWindow::OnQuickMenuAction(QuickMenu::Action action, const QString& argument) {
+    using Action = QuickMenu::Action;
+    if (!emulation_running || shutdown_game_in_progress || shutdown_dialog) {
+        return;
+    }
+
+    switch (action) {
+    case Action::ReturnToGame:
+        if (QtCommon::emu_thread && !QtCommon::emu_thread->IsRunning()) {
+            OnStartGame();
+        }
+        return;
+    case Action::PauseGame:
+        return;
+    case Action::ExitGame:
+        play_time_manager->Stop();
+        if (OnShutdownBegin()) {
+            OnShutdownBeginDialog();
+        } else {
+            OnEmulationStopped();
+        }
+        return;
+    case Action::CloseApp:
+        // The menu already asked; skip the close confirmation.
+        close_pending = true;
+        close();
+        return;
+    case Action::OpenSaveFolder:
+    case Action::OpenBackupFolder:
+        OpenQuickMenuFolder(action == Action::OpenSaveFolder);
+        return;
+    case Action::Restart:
+    case Action::SwitchSlot:
+    case Action::NewEmptySlot:
+    case Action::CopySlot:
+    case Action::RestoreBackup:
+        break;
+    }
+
+    const auto game = QString(current_game_path);
+    const u64 program_id = QtCommon::system->GetApplicationProcessProgramID();
+    ShutdownGame();
+
+    if (action != Action::Restart) {
+        const auto save_root = Common::FS::GetEdenPath(Common::FS::EdenPath::SaveDir);
+        std::string error;
+        bool ok = false;
+        if (action == Action::RestoreBackup) {
+            ok = QtCommon::SaveBackup::Restore(program_id, argument.toStdU16String(), &error);
+        } else if (action == Action::SwitchSlot) {
+            ok = FileSys::SaveSlots::SetActiveSlot(save_root, program_id, argument.toStdString(),
+                                                   &error);
+        } else if (const auto created = FileSys::SaveSlots::CreateSlot(
+                       save_root, program_id,
+                       action == Action::CopySlot
+                           ? std::optional{FileSys::SaveSlots::GetState(save_root, program_id).active}
+                           : std::nullopt,
+                       &error)) {
+            ok = FileSys::SaveSlots::SetActiveSlot(save_root, program_id, *created, &error);
+        }
+        if (!ok) {
+            const QString message =
+                action == Action::RestoreBackup
+                    ? tr("The backup could not be restored.\n\n%1")
+                    : tr("The save slot could not be changed, so the game starts with the slot "
+                         "it used before.\n\n%1");
+            QMessageBox::warning(this, tr("Save Data"),
+                                 message.arg(QString::fromStdString(error)));
+        }
+    }
+
+    BootGame(game, ApplicationAppletParameters());
+}
+
+void MainWindow::OpenQuickMenuFolder(bool save_folder) {
+    const u64 program_id = QtCommon::system->GetApplicationProcessProgramID();
+    std::filesystem::path folder;
+    if (save_folder) {
+        const auto save_root = Common::FS::GetEdenPath(Common::FS::EdenPath::SaveDir);
+        const auto exists = [](const std::filesystem::path& path) {
+            std::error_code ec;
+            return !path.empty() && std::filesystem::is_directory(path, ec);
+        };
+        // The running profile's save first, then any save of the game.
+        if (const auto user = QtCommon::system->GetProfileManager().GetUser(
+                static_cast<std::size_t>(Settings::values.current_user.GetValue()))) {
+            const auto vfs_root = QtCommon::vfs->OpenDirectory(
+                Common::FS::PathToUTF8String(save_root), FileSys::OpenMode::Read);
+            folder = Common::FS::ConcatPathSafe(
+                save_root, FileSys::SaveDataFactory::GetFullPath(
+                               program_id, vfs_root, FileSys::SaveDataSpaceId::User,
+                               FileSys::SaveDataType::Account, program_id, user->AsU128(), 0));
+        }
+        const auto dirs = FileSys::SaveSlots::GetSaveDirectories(save_root, program_id);
+        for (const auto& dir : dirs) {
+            if (!exists(folder)) {
+                folder = dir.path;
+            }
+        }
+        if (!exists(folder) && !dirs.empty()) {
+            folder = dirs.front().base;
+        }
+        if (!exists(folder)) {
+            QMessageBox::information(this, tr("Save Data"), tr("This game has no save data yet."));
+            return;
+        }
+    } else {
+        folder = QtCommon::SaveBackup::BackupDirectory(program_id);
+        std::error_code ec;
+        std::filesystem::create_directories(folder, ec);
+    }
+
+    // A file manager would open behind the fullscreen game.
+    if (ui->action_Fullscreen->isChecked()) {
+        ui->action_Fullscreen->setChecked(false);
+        ToggleFullscreen();
+    }
+    const auto path = QString::fromStdString(Common::FS::PathToUTF8String(folder));
+    LOG_INFO(Frontend, "Opening folder {}", path.toStdString());
+    if (!QDesktopServices::openUrl(QUrl::fromLocalFile(path))) {
+        QMessageBox::warning(this, tr("Open Folder"),
+                             tr("No file manager could open the folder:\n%1").arg(path));
+    }
 }
 
 void MainWindow::SetDefaultUIGeometry() {
@@ -2511,6 +2726,10 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
         QtCommon::system->ApplySettings();
     }
 
+    if (title_id != 0) {
+        FileSys::SaveSlots::RecoverState(Common::FS::GetEdenPath(Common::FS::EdenPath::SaveDir),
+                                         title_id);
+    }
     PrepareShaderPrecache(title_id, std::filesystem::path{filename.toStdU16String()});
     speed_limit_before_hotkeys.reset();
     Settings::LogSettings();
@@ -2792,6 +3011,7 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
     if (auto custom_title = QtCommon::Game::ReadCustomTitle(title_id); !custom_title.empty()) {
         title_name = std::move(custom_title);
     }
+    current_game_title = QString::fromStdString(title_name);
     const bool is_64bit = QtCommon::system->Kernel().ApplicationProcess()->Is64Bit();
     const auto instruction_set_suffix = is_64bit ? tr("(64-bit)") : tr("(32-bit)");
     title_name = tr("%1 %2", "%1 is the title name. %2 indicates if the title is 64-bit or 32-bit")
@@ -3017,6 +3237,9 @@ void MainWindow::OnEmulationStopped() {
     }
     if (QtCommon::emu_thread && QtCommon::emu_thread->isRunning()) {
         return;
+    }
+    if (quick_menu) {
+        quick_menu->ForceClose();
     }
     if (bug_report_dialog) {
         bug_report_dialog->StopCapture();
@@ -5208,7 +5431,13 @@ void MainWindow::OnRestorePreviousSettings() {
 }
 
 void MainWindow::OnDataDialog() {
-    DataDialog dataDialog(this);
+    DataDialog dataDialog(
+        SaveSlotsWidget::Context{
+            .game_title = [this](u64 title_id) { return game_list->GameTitle(title_id); },
+            .running_title =
+                emulation_running ? QtCommon::system->GetApplicationProcessProgramID() : 0,
+        },
+        this);
     dataDialog.exec();
 
     // refresh stuff in case it was cleared

@@ -62,7 +62,8 @@ std::vector<std::string> LeftoverSlots(const std::filesystem::path& save_root, u
 
 /// After a profile's saves were imported: an unmarked save directory of that profile is an ordinary
 /// save, even if its only directory is named like the active slot, and moves whole into the active
-/// slot. Then runs RecoverState. `profile` is the profile's directory name (32 hex digits).
+/// slot. The slots of a marked one join the title's slots. Then runs RecoverState. `profile` is the
+/// profile's directory name (32 hex digits).
 bool RecoverImportedSave(const std::filesystem::path& save_root, u64 title_id,
                          const std::string& profile);
 

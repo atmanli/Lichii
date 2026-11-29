@@ -528,13 +528,22 @@ bool Enable(const fs::path& save_root, u64 title_id, std::string* error) {
     if (!state.enabled) {
         // Migrated directories, e.g. from an import, know the active slot.
         state.slot_names.clear();
+        bool found = false;
         for (const auto& base : bases) {
-            if (Exists(base) && !IsInterrupted(base)) {
-                if (const auto marker = ReadMarker(base)) {
-                    state.active = *marker;
-                    break;
-                }
+            std::error_code ec;
+            if (found || !Exists(base) || IsInterrupted(base) ||
+                !IsMarked(base, ec).value_or(true)) {
+                continue;
             }
+            // Falling back to Slot 1 would overwrite the active slot this marker records.
+            const auto marker = ReadMarker(base);
+            if (!marker) {
+                SetError(error, fmt::format("The slot marker of {} cannot be read",
+                                            Common::FS::PathToUTF8String(base)));
+                return false;
+            }
+            state.active = *marker;
+            found = true;
         }
     }
 
@@ -662,10 +671,8 @@ bool SetActiveSlot(const fs::path& save_root, u64 title_id, const std::string& s
     }
     const auto previous = state.active;
     state.active = slot;
-    if (!WriteMarkers(save_root, title_id, slot, error)) {
-        return false;
-    }
-    if (!WriteState(save_root, title_id, state, error)) {
+    if (!WriteMarkers(save_root, title_id, slot, error) ||
+        !WriteState(save_root, title_id, state, error)) {
         // Markers and state must agree, or a copy without the state recovers the wrong slot.
         std::string rollback;
         if (!WriteMarkers(save_root, title_id, previous, &rollback)) {
@@ -804,13 +811,36 @@ bool RecoverImportedSave(const fs::path& save_root, u64 title_id, const std::str
                   Common::FS::PathToUTF8String(base), ec.message());
         return false;
     }
-    if (title_id != 0 && state.enabled && profile.size() == 0x20 && Exists(base) &&
-        !IsInterrupted(base) && !*marked) {
-        std::string error;
+    if (title_id == 0 || !state.enabled || profile.size() != 0x20 || !Exists(base) ||
+        IsInterrupted(base)) {
+        return RecoverState(save_root, title_id);
+    }
+    std::string error;
+    if (!*marked) {
         if (!MigrateBase(base, state.active, &error)) {
             return false;
         }
         changed = true;
+    } else {
+        // A slotted export brings its own slots: make them selectable. Only the import can tell
+        // them from the leftovers of a failed deletion.
+        auto registered = state;
+        for (auto& name : SlotDirectories(base)) {
+            if (std::find(registered.slot_names.begin(), registered.slot_names.end(), name) ==
+                registered.slot_names.end()) {
+                registered.slot_names.push_back(std::move(name));
+            }
+        }
+        if (registered.slot_names.size() != state.slot_names.size()) {
+            std::sort(registered.slot_names.begin(), registered.slot_names.end(),
+                      [](const std::string& a, const std::string& b) {
+                          return SlotNumber(a) < SlotNumber(b);
+                      });
+            if (!WriteState(save_root, title_id, registered, &error)) {
+                return false;
+            }
+            changed = true;
+        }
     }
     return RecoverState(save_root, title_id) || changed;
 }

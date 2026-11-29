@@ -450,3 +450,45 @@ TEST_CASE("Save slots handle markers that cannot be read or are half written",
         CHECK(ReadText(a / SaveSlots::ActiveSlotMarker) == "Slot 1\n");
     }
 }
+
+TEST_CASE("Save slots keep imported slots and recorded active slots", "[core][save_slots]") {
+    TempRoot root;
+    constexpr std::string_view UserA = "00000000000022220000000000001111";
+    constexpr std::string_view UserB = "00000000000044440000000000003333";
+    const auto a = Profile(root.path, UserA);
+    const auto b = Profile(root.path, UserB);
+
+    SECTION("A slotted import registers its slots") {
+        WriteText(a / "a.sav", "a");
+        REQUIRE(SaveSlots::Enable(root.path, TitleId));
+        WriteText(b / "Slot 2/b.sav", "b");
+        WriteText(b / SaveSlots::ActiveSlotMarker, "Slot 2\n");
+        CHECK(SaveSlots::LeftoverSlots(root.path, TitleId) == std::vector<std::string>{"Slot 2"});
+        REQUIRE(SaveSlots::RecoverImportedSave(root.path, TitleId, std::string{UserB}));
+        CHECK(SaveSlots::GetState(root.path, TitleId).slot_names ==
+              std::vector<std::string>{"Slot 1", "Slot 2"});
+        CHECK(SaveSlots::LeftoverSlots(root.path, TitleId).empty());
+        REQUIRE(SaveSlots::SetActiveSlot(root.path, TitleId, "Slot 2"));
+        CHECK(ReadText(b / "Slot 2/b.sav") == "b");
+    }
+    SECTION("A marker without a slot name stops recovery") {
+        WriteText(a / "Slot 2/a.sav", "a");
+        WriteText(a / SaveSlots::ActiveSlotMarker, "");
+        std::string error;
+        CHECK_FALSE(SaveSlots::Enable(root.path, TitleId, &error));
+        CHECK_FALSE(error.empty());
+        CHECK_FALSE(SaveSlots::GetState(root.path, TitleId).enabled);
+        CHECK(ReadText(a / SaveSlots::ActiveSlotMarker).empty());
+    }
+    SECTION("A marker that cannot be written leaves the switch undone") {
+        WriteText(a / "a.sav", "a");
+        WriteText(b / "b.sav", "b");
+        REQUIRE(SaveSlots::CreateSlot(root.path, TitleId, std::nullopt) == "Slot 2");
+        // One base's marker turns into a directory, so writing it fails.
+        fs::remove(b / SaveSlots::ActiveSlotMarker);
+        fs::create_directories(b / SaveSlots::ActiveSlotMarker);
+        CHECK_FALSE(SaveSlots::SetActiveSlot(root.path, TitleId, "Slot 2"));
+        CHECK(ReadText(a / SaveSlots::ActiveSlotMarker) == "Slot 1\n");
+        CHECK(SaveSlots::GetState(root.path, TitleId).active == "Slot 1");
+    }
+}

@@ -24,6 +24,8 @@
 #include <charconv>
 #include <functional>
 
+#include <fmt/format.h>
+
 #include <core/frontend/applets/profile_select.h>
 
 #include <applets/qt_profile_select.h>
@@ -134,21 +136,30 @@ void DataWidget::download() {
     if (!user_id)
         return;
     QtCommon::Content::ImportDataDir(m_dir, *user_id, [this, user_id = *user_id] {
-        if (m_dir == FrontendCommon::DataManager::DataDir::Saves) {
-            RecoverSaveSlots(user_id);
+        std::string error;
+        if (m_dir == FrontendCommon::DataManager::DataDir::Saves &&
+            !RecoverSaveSlots(user_id, &error)) {
+            QMessageBox::warning(this, tr("Import"),
+                                 tr("The saves were imported, but their save slots could not be "
+                                    "checked. Open the Data Manager again to retry.\n\n%1")
+                                     .arg(QString::fromStdString(error)));
         }
         scan();
         emit DataChanged();
     });
 }
 
-void DataWidget::ForEachTitle(const std::string& user_id,
-                              const std::function<void(u64)>& visit) const {
+bool DataWidget::ForEachTitle(const std::string& user_id, const std::function<void(u64)>& visit,
+                              std::string* error) const {
     namespace fs = std::filesystem;
+    const auto dir = FrontendCommon::DataManager::GetDataDir(m_dir, user_id);
     std::error_code ec;
-    for (fs::directory_iterator it{FrontendCommon::DataManager::GetDataDir(m_dir, user_id), ec},
-         end;
-         !ec && it != end; it.increment(ec)) {
+    fs::directory_iterator it{dir, ec};
+    // A profile without saves has no directory.
+    if (ec == std::errc::no_such_file_or_directory) {
+        return true;
+    }
+    for (const fs::directory_iterator end; !ec && it != end; it.increment(ec)) {
         const auto name = Common::FS::PathToUTF8String(it->path().filename());
         u64 title_id{};
         const auto [ptr, error] =
@@ -157,14 +168,22 @@ void DataWidget::ForEachTitle(const std::string& user_id,
             visit(title_id);
         }
     }
+    if (ec && error) {
+        *error =
+            fmt::format("Could not list {}: {}", Common::FS::PathToUTF8String(dir), ec.message());
+    }
+    return !ec;
 }
 
 // Imported saves need slot state on this install, or moving into the active slot.
-void DataWidget::RecoverSaveSlots(const std::string& user_id) {
+bool DataWidget::RecoverSaveSlots(const std::string& user_id, std::string* error) {
     const auto save_root = Common::FS::GetEdenPath(Common::FS::EdenPath::SaveDir);
-    ForEachTitle(user_id, [&](u64 title_id) {
-        FileSys::SaveSlots::RecoverImportedSave(save_root, title_id, user_id);
-    });
+    return ForEachTitle(
+        user_id,
+        [&](u64 title_id) {
+            FileSys::SaveSlots::RecoverImportedSave(save_root, title_id, user_id);
+        },
+        error);
 }
 
 // A profile's first save under slots has no marker yet. The export must carry one, or the
@@ -172,12 +191,15 @@ void DataWidget::RecoverSaveSlots(const std::string& user_id) {
 bool DataWidget::MarkSaveSlots(const std::string& user_id, std::string* error) {
     const auto save_root = Common::FS::GetEdenPath(Common::FS::EdenPath::SaveDir);
     bool ok = true;
-    ForEachTitle(user_id, [&](u64 title_id) {
-        if (ok && FileSys::SaveSlots::GetState(save_root, title_id).enabled) {
-            ok = FileSys::SaveSlots::Enable(save_root, title_id, error);
-        }
-    });
-    return ok;
+    const bool listed = ForEachTitle(
+        user_id,
+        [&](u64 title_id) {
+            if (ok && FileSys::SaveSlots::GetState(save_root, title_id).enabled) {
+                ok = FileSys::SaveSlots::Enable(save_root, title_id, error);
+            }
+        },
+        error);
+    return listed && ok;
 }
 
 void DataWidget::scan() {

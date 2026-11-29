@@ -51,7 +51,9 @@ private:
     const QString m_exportName;
 
     std::optional<std::string> selectProfile();
-    void ForEachTitle(const std::string& user_id, const std::function<void(u64)>& visit) const;
-    void RecoverSaveSlots(const std::string& user_id);
+    /// False, with `error` set, if the profile's saves could not all be listed.
+    bool ForEachTitle(const std::string& user_id, const std::function<void(u64)>& visit,
+                      std::string* error) const;
+    bool RecoverSaveSlots(const std::string& user_id, std::string* error);
     bool MarkSaveSlots(const std::string& user_id, std::string* error);
 };

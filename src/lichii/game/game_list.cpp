@@ -142,6 +142,10 @@ void GameList::SetupViews() {
     grid_view = new GameGrid(this);
     carousel_view = new GameCarousel(this);
 
+    tree_view->setObjectName(QStringLiteral("gameListTreeView"));
+    grid_view->setObjectName(QStringLiteral("gameListGridView"));
+    carousel_view->setObjectName(QStringLiteral("gameListCarouselView"));
+
     tree_view->SetModel(item_model);
     grid_view->SetModel(item_model);
     carousel_view->SetModel(item_model);
@@ -1224,6 +1228,9 @@ GameListPlaceholder::GameListPlaceholder(MainWindow* parent) : QWidget{parent} {
     layout = new QVBoxLayout;
     image = new QLabel;
     text = new QLabel;
+    setObjectName(QStringLiteral("gameListPlaceholder"));
+    image->setObjectName(QStringLiteral("gameListPlaceholderImage"));
+    text->setObjectName(QStringLiteral("gameListPlaceholderText"));
     layout->setAlignment(Qt::AlignCenter);
     image->setPixmap(QIcon::fromTheme(QStringLiteral("plus_folder")).pixmap(200));
 

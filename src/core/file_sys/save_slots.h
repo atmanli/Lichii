@@ -57,6 +57,10 @@ bool SetActiveSlot(const std::filesystem::path& save_root, u64 title_id, const s
 bool DeleteSlot(const std::filesystem::path& save_root, u64 title_id, const std::string& slot,
                 std::string* error = nullptr);
 
+/// Marks a save directory of a title using slots, e.g. one a restore creates, so its slots are not
+/// taken for game data. The title's slot changes keep the value current.
+bool MarkSaveDirectory(const std::filesystem::path& base, const std::string& active);
+
 /// Slot directories a failed deletion left on disk after the state forgot them.
 std::vector<std::string> LeftoverSlots(const std::filesystem::path& save_root, u64 title_id);
 

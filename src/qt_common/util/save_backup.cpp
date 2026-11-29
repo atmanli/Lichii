@@ -401,6 +401,15 @@ bool Restore(u64 title_id, const fs::path& backup, std::string* error,
         }
     }
     for (const auto& replacement : replacements) {
+        // A base the restore creates must be marked before a slot change classifies it.
+        const auto base = replacement.target.parent_path();
+        if (state.enabled && !fs::exists(base / SaveSlots::ActiveSlotMarker, ec) && !ec &&
+            !SaveSlots::MarkSaveDirectory(base, state.active)) {
+            return replace_failed(base, std::make_error_code(std::errc::io_error));
+        }
+        if (ec) {
+            return replace_failed(base, ec);
+        }
         fs::remove_all(replacement.target, ec);
         if (!ec) {
             fs::create_directories(replacement.target.parent_path(), ec);

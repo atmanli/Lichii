@@ -761,6 +761,12 @@ bool DeleteSlot(const fs::path& save_root, u64 title_id, const std::string& slot
     return true;
 }
 
+bool MarkSaveDirectory(const fs::path& base, const std::string& active) {
+    std::error_code ec;
+    fs::create_directories(base, ec);
+    return !ec && WriteMarker(base, active);
+}
+
 std::vector<std::string> LeftoverSlots(const fs::path& save_root, u64 title_id) {
     const auto state = GetState(save_root, title_id);
     std::vector<std::string> out;

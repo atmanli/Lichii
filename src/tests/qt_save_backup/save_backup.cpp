@@ -218,6 +218,25 @@ private slots:
         }
     }
 
+    void restoreMarksNewSaveDirectories() {
+        const auto save_root = root / "nand";
+        const auto other = root / "nand/user/save/0000000000000000" /
+                           "00000000000044440000000000003333/0100ABCD12340000";
+        WriteText(other / "b.sav", "b");
+        const auto zip = root / "b.zip";
+        QVERIFY(SaveBackup::Export(TitleId, "Slot 1", zip));
+        fs::remove_all(other);
+
+        WriteText(account / "a.sav", "a");
+        const auto slot = SaveSlots::CreateSlot(save_root, TitleId, std::nullopt);
+        QVERIFY(slot.has_value());
+        std::string error;
+        QVERIFY2(SaveBackup::Restore(TitleId, zip, &error, {.slot = *slot}), error.c_str());
+        QVERIFY(fs::exists(other / SaveSlots::ActiveSlotMarker));
+        QVERIFY2(SaveSlots::SetActiveSlot(save_root, TitleId, *slot, &error), error.c_str());
+        QCOMPARE(ReadText(other / *slot / "b.sav"), std::string{"b"});
+    }
+
     void noSaveData() {
         std::string error;
         QVERIFY(!SaveBackup::Create(TitleId, &error).has_value());

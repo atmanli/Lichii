@@ -406,3 +406,20 @@ TEST_CASE("Save slots take in an import named like the active slot", "[core][sav
     CHECK_FALSE(SaveSlots::RecoverImportedSave(root.path, TitleId, std::string{User}));
     CHECK(ReadText(a / "Slot 2/Slot 2/game.sav") == "imported");
 }
+
+TEST_CASE("Save slots keep the old slot when a marker cannot be written", "[core][save_slots]") {
+    TempRoot root;
+    const auto a = Profile(root.path, "00000000000022220000000000001111");
+    const auto b = Profile(root.path, "00000000000044440000000000003333");
+    WriteText(a / "a.sav", "a");
+    REQUIRE(SaveSlots::CreateSlot(root.path, TitleId, std::nullopt) == "Slot 2");
+    // A new profile's save whose marker cannot be written.
+    WriteText(b / "Slot 1/b.sav", "b");
+    fs::create_directories(b / SaveSlots::ActiveSlotMarker);
+
+    CHECK_FALSE(SaveSlots::SetActiveSlot(root.path, TitleId, "Slot 2"));
+    CHECK(SaveSlots::GetState(root.path, TitleId).active == "Slot 1");
+    SaveSlots::RecoverState(root.path, TitleId);
+    CHECK(ReadText(b / "Slot 1/b.sav") == "b");
+    CHECK_FALSE(fs::exists(b / "Slot 2"));
+}

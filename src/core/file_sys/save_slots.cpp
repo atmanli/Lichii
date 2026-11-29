@@ -638,8 +638,18 @@ bool DeleteSlot(const fs::path& save_root, u64 title_id, const std::string& slot
     }
     // Slot directories in an unmarked base are game data.
     std::vector<fs::path> bases;
-    std::copy_if(listed->begin(), listed->end(), std::back_inserter(bases),
-                 [](const fs::path& base) { return ReadMarker(base).has_value(); });
+    for (const auto& base : *listed) {
+        std::error_code ec;
+        const auto marked = CheckedExists(base / ActiveSlotMarker, ec);
+        if (!marked) {
+            SetError(error, fmt::format("Could not read the slot marker of {}: {}",
+                                        Common::FS::PathToUTF8String(base), ec.message()));
+            return false;
+        }
+        if (*marked) {
+            bases.push_back(base);
+        }
+    }
     const auto it = std::find(state.slot_names.begin(), state.slot_names.end(), slot);
     // A slot the state already forgot can still be deleted, to finish a failed deletion.
     const bool leftover = it == state.slot_names.end() && IsValidSlotName(slot) &&

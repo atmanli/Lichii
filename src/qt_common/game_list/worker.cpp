@@ -38,6 +38,7 @@
 #include "qt_common/qt_common.h"
 
 #include "qt_common/game_list/game_list_p.h"
+#include "qt_common/game_list/loose_dump_rows.h"
 
 #include "qt_common/game_list/model.h"
 #include "qt_common/game_list/discovery.h"
@@ -567,18 +568,37 @@ void GameListWorker::ScanFileSystem(ScanTarget target, const std::vector<std::fi
                     entry[GameListModel::COLUMN_SIZE]->setText(tr("Calculating..."));
                     entry[GameListModel::COLUMN_SIZE]->setToolTip(
                         tr("The folder size is calculated after the game list is shown."));
-                    if (std::find(loose_dumps.begin(), loose_dumps.end(), physical_name) ==
-                        loose_dumps.end()) {
-                        loose_dumps.push_back(physical_name);
-                    }
                 }
                 auto pending = std::make_shared<PendingRow>(std::move(entry));
-                RecordEvent([=](GameListModel* model) {
-                    model->AddEntry(pending->Release(), parent_dir);
-                });
-                if (can_forward && id != 0) {
-                    application_paths.try_emplace(id, physical_name);
+                const auto commit_row = [this, pending, parent_dir, physical_name, can_forward, id,
+                                         loose_dump]() {
+                    RecordEvent([=](GameListModel* model) {
+                        model->AddEntry(pending->Release(), parent_dir);
+                    });
+                    if (loose_dump &&
+                        std::find(loose_dumps.begin(), loose_dumps.end(), physical_name) ==
+                            loose_dumps.end()) {
+                        loose_dumps.push_back(physical_name);
+                    }
+                    if (can_forward && id != 0) {
+                        application_paths.try_emplace(id, physical_name);
+                    }
+                };
+                // A loose dump from an updates/ folder waits until the scan is done: it gets a
+                // row only when no base row shows up for the same game folder.
+                if (loose_dump) {
+                    const auto placement = QtCommon::GameList::PlaceLooseDump(
+                        std::filesystem::path(Common::FS::ToU8String(physical_name)));
+                    if (placement.is_update) {
+                        deferred_update_rows.push_back(
+                            {QtCommon::GameList::LooseDumpGameDirKey(placement.game_dir),
+                             std::move(commit_row)});
+                        return;
+                    }
+                    base_loose_game_dirs.insert(
+                        QtCommon::GameList::LooseDumpGameDirKey(placement.game_dir));
                 }
+                commit_row();
             };
 
             if (title_container && !program_ids.empty() &&
@@ -617,6 +637,8 @@ void GameListWorker::run() {
     const auto started = std::chrono::steady_clock::now();
     watch_list.clear();
     loose_dumps.clear();
+    deferred_update_rows.clear();
+    base_loose_game_dirs.clear();
     provider->ClearAllEntries();
     patch_cache.Clear();
 
@@ -673,6 +695,18 @@ void GameListWorker::run() {
             AddTitlesToGameList(game_list_dir, parent_type);
         }
     }
+
+    // Deferred update dumps keep their row only when no base row appeared for their game
+    // folder, so a base-deleted game still shows.
+    for (const auto& deferred : deferred_update_rows) {
+        if (stop_requested) {
+            break;
+        }
+        if (!base_loose_game_dirs.contains(deferred.game_dir_key)) {
+            deferred.commit();
+        }
+    }
+    deferred_update_rows.clear();
 
     watch_list.removeDuplicates();
     LOG_INFO(Frontend, "Game discovery finished: elapsed_ms={} watched={} cancelled={}",

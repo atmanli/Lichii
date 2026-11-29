@@ -99,6 +99,8 @@ add_library(video_core STATIC
     host1x/syncpoint_manager.h
     host1x/vic.cpp
     host1x/vic.h
+    host1x/vic_geometry.cpp
+    host1x/vic_geometry.h
     macro.cpp
     macro.h
     macro_memo.h
@@ -217,6 +219,7 @@ add_library(video_core STATIC
     renderer_vulkan/nx2_list_slots.cpp
     renderer_vulkan/nx2_list_slots.h
     renderer_vulkan/pipeline_build.h
+    renderer_vulkan/fast_graphics_pipeline.h
     renderer_vulkan/pipeline_build_failure.cpp
     renderer_vulkan/pipeline_build_failure.h
     renderer_vulkan/pipeline_build_trace.h

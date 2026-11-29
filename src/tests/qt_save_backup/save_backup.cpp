@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include <QScopeGuard>
 #include <QTemporaryDir>
 #include <QTest>
 #include <quazip.h>
@@ -194,6 +195,27 @@ private slots:
         std::string error;
         QVERIFY(!SaveBackup::Inspect(zip_path, &error).has_value());
         QVERIFY(!fs::exists(root / "escape"));
+    }
+
+    void restoreReportsFailedRemoval() {
+        WriteText(account / "new.sav", "new");
+        const auto zip = root / "new.zip";
+        QVERIFY(SaveBackup::Export(TitleId, "Slot 1", zip));
+        fs::remove(account / "new.sav");
+        WriteText(account / "locked/stale.sav", "stale");
+        fs::permissions(account / "locked", fs::perms::owner_read | fs::perms::owner_exec);
+        const auto unlock =
+            qScopeGuard([this] { fs::permissions(account / "locked", fs::perms::owner_all); });
+        std::error_code ec;
+        const bool removable = fs::remove(account / "locked/stale.sav", ec);
+        if (!removable) { // Root removes anything.
+            std::string error;
+            QVERIFY(!SaveBackup::Restore(TitleId, zip, &error));
+            QVERIFY(!error.empty());
+            QVERIFY(!fs::exists(root / "nand/user/save_slots/.restore_0100ABCD12340000"));
+            // The pre-restore backup holds the stale save.
+            QVERIFY(!SaveBackup::List(TitleId).empty());
+        }
     }
 
     void noSaveData() {

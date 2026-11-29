@@ -139,6 +139,27 @@ std::optional<std::string> ProfileOf(const fs::path& relative) {
     return std::nullopt;
 }
 
+/// Copies a save tree. Directories get default permissions: fs::copy keeps a read-only
+/// directory read-only and then cannot copy its files.
+void CopyTree(const fs::path& from, const fs::path& to, std::error_code& ec) {
+    fs::create_directories(to, ec);
+    for (fs::recursive_directory_iterator it{from, ec}, end; !ec && it != end; it.increment(ec)) {
+        const auto destination = to / it->path().lexically_relative(from);
+        std::error_code type_ec;
+        if (it->is_directory(type_ec)) {
+            fs::create_directories(destination, ec);
+        } else if (!type_ec) {
+            fs::copy_file(it->path(), destination, fs::copy_options::overwrite_existing, ec);
+        }
+        if (!ec && type_ec) {
+            ec = type_ec;
+        }
+        if (ec) {
+            return;
+        }
+    }
+}
+
 bool IsDeviceProfile(const std::string& profile) {
     return std::all_of(profile.begin(), profile.end(), [](char c) { return c == '0'; });
 }
@@ -171,7 +192,7 @@ bool Export(u64 title_id, const std::string& slot, const fs::path& zip, std::str
         std::error_code ec;
         const auto target = staging.path / dir.relative;
         fs::create_directories(target.parent_path(), ec);
-        fs::copy(dir.path, target, fs::copy_options::recursive, ec);
+        CopyTree(dir.path, target, ec);
         if (ec) {
             return Fail(error, fmt::format("Could not copy {}: {}",
                                            Common::FS::PathToUTF8String(dir.path), ec.message()));
@@ -322,6 +343,49 @@ bool Restore(u64 title_id, const fs::path& backup, std::string* error,
                                        backup_error));
     }
 
+    // Copy everything next to the saves first, so a failed copy changes nothing. The staging
+    // directory sits outside the save directories, where migration never looks.
+    const auto restoring =
+        save_root / "user" / "save_slots" / fmt::format(".restore_{:016X}", title_id);
+    struct Replacement {
+        fs::path staged;
+        fs::path target;
+    };
+    std::vector<Replacement> replacements;
+    std::error_code ec;
+    fs::remove_all(restoring, ec);
+    if (!ec) {
+        fs::create_directories(restoring, ec);
+    }
+    if (ec) {
+        return Fail(error, fmt::format("Could not prepare {}: {}",
+                                       Common::FS::PathToUTF8String(restoring), ec.message()));
+    }
+    const auto discard_staging = [&restoring] {
+        std::error_code ignored;
+        fs::remove_all(restoring, ignored);
+    };
+    for (const auto& [source, relative] : copies) {
+        const auto base = save_root / relative;
+        Replacement replacement{.staged = restoring / std::to_string(replacements.size()),
+                                .target = state.enabled ? base / slot : base};
+        CopyTree(source, replacement.staged, ec);
+        if (ec) {
+            discard_staging();
+            return Fail(error, fmt::format("Nothing was restored: could not copy {}: {}",
+                                           Common::FS::PathToUTF8String(source), ec.message()));
+        }
+        replacements.push_back(std::move(replacement));
+    }
+
+    // Each step is checked, so a failure is never reported as success. The backup made above
+    // keeps what a partial replacement removed.
+    const auto replace_failed = [&](const fs::path& path, const std::error_code& failure) {
+        discard_staging();
+        return Fail(error, fmt::format("The restore stopped at {}: {}. The previous saves are in "
+                                       "the save backups folder.",
+                                       Common::FS::PathToUTF8String(path), failure.message()));
+    };
     // The device save is shared by every profile: a backup without one leaves none.
     for (const auto& dir : existing) {
         const auto profile = ProfileOf(dir.relative);
@@ -329,26 +393,26 @@ bool Restore(u64 title_id, const fs::path& backup, std::string* error,
         const bool restored = std::any_of(copies.begin(), copies.end(), [&](const auto& copy) {
             return copy.second == dir.relative;
         });
-        std::error_code ec;
-        if (device && !restored &&
-            fs::remove_all(dir.path, ec) == static_cast<std::uintmax_t>(-1)) {
-            return Fail(error, fmt::format("Could not remove {}: {}",
-                                           Common::FS::PathToUTF8String(dir.path), ec.message()));
+        if (device && !restored) {
+            fs::remove_all(dir.path, ec);
+            if (ec) {
+                return replace_failed(dir.path, ec);
+            }
         }
     }
-
-    for (const auto& [source, relative] : copies) {
-        const auto base = save_root / relative;
-        const auto target = state.enabled ? base / slot : base;
-        std::error_code ec;
-        fs::remove_all(target, ec);
-        fs::create_directories(target.parent_path(), ec);
-        fs::copy(source, target, fs::copy_options::recursive, ec);
+    for (const auto& replacement : replacements) {
+        fs::remove_all(replacement.target, ec);
+        if (!ec) {
+            fs::create_directories(replacement.target.parent_path(), ec);
+        }
+        if (!ec) {
+            fs::rename(replacement.staged, replacement.target, ec);
+        }
         if (ec) {
-            return Fail(error, fmt::format("Could not restore {}: {}",
-                                           Common::FS::PathToUTF8String(target), ec.message()));
+            return replace_failed(replacement.target, ec);
         }
     }
+    discard_staging();
     LOG_INFO(Frontend, "Restored {} of {:016X} from {}", slot, title_id,
              Common::FS::PathToUTF8String(backup));
     return true;

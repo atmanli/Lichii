@@ -3,9 +3,11 @@
 
 #include <algorithm>
 #include <charconv>
+#include <climits>
 #include <fstream>
 #include <iterator>
 #include <system_error>
+#include <utility>
 
 #include <fmt/format.h>
 
@@ -220,11 +222,20 @@ bool IsSlotDirectoryName(std::string_view name) {
                        [](char c) { return c >= '0' && c <= '9'; });
 }
 
+/// Only for names IsSlotDirectoryName accepts.
 int SlotNumber(std::string_view name) {
     int value{};
     const auto number = name.substr(std::char_traits<char>::length(SlotPrefix));
     std::from_chars(number.data(), number.data() + number.size(), value);
     return value;
+}
+
+/// Orders "Slot N" names by number, then any other valid name by text.
+bool SlotOrder(const std::string& a, const std::string& b) {
+    const auto key = [](const std::string& name) {
+        return std::pair{IsSlotDirectoryName(name) ? SlotNumber(name) : INT_MAX, name};
+    };
+    return key(a) < key(b);
 }
 
 std::optional<std::string> ReadMarker(const fs::path& base) {
@@ -327,8 +338,9 @@ bool IsSlotEntry(const std::string& name, bool marked, const State& state) {
     if (!marked) {
         return name == state.active;
     }
-    return IsSlotDirectoryName(name) || std::find(state.slot_names.begin(), state.slot_names.end(),
-                                                  name) != state.slot_names.end();
+    return IsSlotDirectoryName(name) || name == state.active ||
+           std::find(state.slot_names.begin(), state.slot_names.end(), name) !=
+               state.slot_names.end();
 }
 
 Migration GetMigration(const fs::path& base, const State& state) {
@@ -573,10 +585,7 @@ bool Enable(const fs::path& save_root, u64 title_id, std::string* error) {
             state.slot_names.end()) {
             state.slot_names.push_back(state.active);
         }
-        std::sort(state.slot_names.begin(), state.slot_names.end(),
-                  [](const std::string& a, const std::string& b) {
-                      return SlotNumber(a) < SlotNumber(b);
-                  });
+        std::sort(state.slot_names.begin(), state.slot_names.end(), SlotOrder);
     }
     // Markers first: with markers but no state, RecoverState finishes the job.
     if (!WriteMarkers(save_root, title_id, state.active, error)) {
@@ -762,9 +771,7 @@ std::vector<std::string> LeftoverSlots(const fs::path& save_root, u64 title_id) 
             }
         }
     }
-    std::sort(out.begin(), out.end(), [](const std::string& a, const std::string& b) {
-        return SlotNumber(a) < SlotNumber(b);
-    });
+    std::sort(out.begin(), out.end(), SlotOrder);
     return out;
 }
 
@@ -832,10 +839,7 @@ bool RecoverImportedSave(const fs::path& save_root, u64 title_id, const std::str
             }
         }
         if (registered.slot_names.size() != state.slot_names.size()) {
-            std::sort(registered.slot_names.begin(), registered.slot_names.end(),
-                      [](const std::string& a, const std::string& b) {
-                          return SlotNumber(a) < SlotNumber(b);
-                      });
+            std::sort(registered.slot_names.begin(), registered.slot_names.end(), SlotOrder);
             if (!WriteState(save_root, title_id, registered, &error)) {
                 return false;
             }

@@ -492,3 +492,15 @@ TEST_CASE("Save slots keep imported slots and recorded active slots", "[core][sa
         CHECK(SaveSlots::GetState(root.path, TitleId).active == "Slot 1");
     }
 }
+
+TEST_CASE("Save slots accept slot names of any form in a state file", "[core][save_slots]") {
+    TempRoot root;
+    const auto a = Profile(root.path, "00000000000022220000000000001111");
+    WriteText(a / "Slot 2/a.sav", "a");
+    WriteText(a / "A/x.sav", "x");
+    WriteText(a / SaveSlots::ActiveSlotMarker, "A\n");
+    REQUIRE(SaveSlots::RecoverState(root.path, TitleId));
+    const auto state = SaveSlots::GetState(root.path, TitleId);
+    CHECK(state.active == "A");
+    CHECK(state.slot_names == std::vector<std::string>{"Slot 2", "A"});
+}

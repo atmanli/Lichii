@@ -155,7 +155,12 @@ bool Export(u64 title_id, const std::string& slot, const fs::path& zip, std::str
 
     TempDirectory staging;
     bool has_data = false;
-    for (const auto& dir : SaveSlots::GetSaveDirectories(save_root, title_id, slot)) {
+    std::string list_error;
+    const auto dirs = SaveSlots::GetSaveDirectories(save_root, title_id, slot, &list_error);
+    if (!list_error.empty()) {
+        return Fail(error, list_error);
+    }
+    for (const auto& dir : dirs) {
         const auto data = HasData(dir.path, error);
         if (!data) {
             return false;
@@ -297,7 +302,11 @@ bool Restore(u64 title_id, const fs::path& backup, std::string* error,
     }
 
     // Keep what is being replaced. A slot without saves yet has nothing to keep.
-    const auto existing = SaveSlots::GetSaveDirectories(save_root, title_id, slot);
+    std::string list_error;
+    const auto existing = SaveSlots::GetSaveDirectories(save_root, title_id, slot, &list_error);
+    if (!list_error.empty()) {
+        return Fail(error, list_error);
+    }
     bool populated = false;
     for (const auto& dir : existing) {
         const auto data = HasData(dir.path, error);

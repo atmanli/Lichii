@@ -211,7 +211,7 @@ TEST_CASE("Save slots resume a migration interrupted at every step", "[core][sav
     constexpr std::string_view UserA = "00000000000022220000000000001111";
     constexpr std::string_view UserB = "00000000000044440000000000003333";
     // Profile A finished each step below; profile B has not started.
-    for (int step = 0; step < 4; ++step) {
+    for (int step = 0; step < 5; ++step) {
         TempRoot root;
         const auto a = Profile(root.path, UserA);
         const auto b = Profile(root.path, UserB);
@@ -231,7 +231,11 @@ TEST_CASE("Save slots resume a migration interrupted at every step", "[core][sav
         case 2: // Moved into the slot, marker not written.
             WriteText(staged / "Slot 1/a.sav", "a");
             break;
-        case 3: // Done.
+        case 3: // Marker written, final rename not done.
+            WriteText(staged / "Slot 1/a.sav", "a");
+            WriteText(staged / SaveSlots::ActiveSlotMarker, "Slot 1\n");
+            break;
+        case 4: // Done.
             WriteText(a / "Slot 1/a.sav", "a");
             WriteText(a / SaveSlots::ActiveSlotMarker, "Slot 1\n");
             break;
@@ -281,6 +285,15 @@ TEST_CASE("Save slots take in imported saves", "[core][save_slots]") {
         REQUIRE(SaveSlots::RecoverState(root.path, TitleId));
         CHECK(ReadText(a / "Slot 2/imported.sav") == "imported");
     }
+    SECTION("An ordinary import whose only directory looks like another slot") {
+        WriteText(a / "a.sav", "a");
+        REQUIRE(SaveSlots::CreateSlot(root.path, TitleId, std::nullopt) == "Slot 2");
+        REQUIRE(SaveSlots::SetActiveSlot(root.path, TitleId, "Slot 2"));
+        fs::remove_all(a);
+        WriteText(a / "Slot 1/game.sav", "imported");
+        REQUIRE(SaveSlots::RecoverState(root.path, TitleId));
+        CHECK(ReadText(a / "Slot 2/Slot 1/game.sav") == "imported");
+    }
     SECTION("A new profile's first save under slots is left alone") {
         WriteText(a / "a.sav", "a");
         REQUIRE(SaveSlots::Enable(root.path, TitleId));
@@ -298,9 +311,11 @@ TEST_CASE("Save slots retry failed deletions and skip their leftovers", "[core][
     // As if a deletion forgot Slot 2 but could not remove its files.
     REQUIRE(SaveSlots::DeleteSlot(root.path, TitleId, "Slot 2"));
     WriteText(account / "Slot 2/stray.sav", "stray");
+    CHECK(SaveSlots::LeftoverSlots(root.path, TitleId) == std::vector<std::string>{"Slot 2"});
     CHECK(SaveSlots::CreateSlot(root.path, TitleId, std::nullopt) == "Slot 3");
     REQUIRE(SaveSlots::DeleteSlot(root.path, TitleId, "Slot 2"));
     CHECK_FALSE(fs::exists(account / "Slot 2"));
+    CHECK(SaveSlots::LeftoverSlots(root.path, TitleId).empty());
 }
 
 TEST_CASE("Save slots stay off for the masked layout", "[core][save_slots]") {
@@ -308,4 +323,33 @@ TEST_CASE("Save slots stay off for the masked layout", "[core][save_slots]") {
     WriteText(root.path / "user/save/device/0100ABCD12340000/0/shared.sav", "device");
     CHECK_FALSE(SaveSlots::Enable(root.path, TitleId));
     CHECK_FALSE(SaveSlots::GetState(root.path, TitleId).enabled);
+}
+
+TEST_CASE("Save slots move loose entries without nesting slots", "[core][save_slots]") {
+    TempRoot root;
+    const auto a = Profile(root.path, "00000000000022220000000000001111");
+    const auto b = Profile(root.path, "00000000000044440000000000003333");
+    WriteText(a / "a.sav", "a");
+    REQUIRE(SaveSlots::Enable(root.path, TitleId));
+
+    SECTION("Next to the slots of a marked base") {
+        WriteText(a / "imported.sav", "imported");
+        REQUIRE(SaveSlots::RecoverState(root.path, TitleId));
+        CHECK(ReadText(a / "Slot 1/imported.sav") == "imported");
+        CHECK(ReadText(a / "Slot 1/a.sav") == "a");
+    }
+    SECTION("Next to the slots of a new profile's base") {
+        WriteText(b / "Slot 1/old.sav", "old");
+        WriteText(b / "imported.sav", "imported");
+        REQUIRE(SaveSlots::RecoverState(root.path, TitleId));
+        CHECK(ReadText(b / "Slot 1/old.sav") == "old");
+        CHECK(ReadText(b / "Slot 1/imported.sav") == "imported");
+        CHECK_FALSE(fs::exists(b / "Slot 1/Slot 1"));
+    }
+    SECTION("A name taken in the slot stops the move") {
+        WriteText(a / "a.sav", "loose copy");
+        CHECK_FALSE(SaveSlots::Enable(root.path, TitleId));
+        CHECK(ReadText(a / "a.sav") == "loose copy");
+        CHECK(ReadText(a / "Slot 1/a.sav") == "a");
+    }
 }

@@ -143,13 +143,16 @@ SaveSlotsWidget::SaveSlotsWidget(Context context_, QWidget* parent)
         for (auto* button : {open, create, export_slot}) {
             button->setEnabled(selection.has_value());
         }
-        // Both need another slot than the active one.
+        // Both need another slot than the active one; a leftover can only be deleted.
         bool inactive = false;
+        bool known = false;
         if (selection) {
             const auto state = SaveSlots::GetState(SaveRoot(), selection->title_id);
             inactive = state.enabled && selection->slot != state.active;
+            known = std::find(state.slot_names.begin(), state.slot_names.end(), selection->slot) !=
+                    state.slot_names.end();
         }
-        set_active->setEnabled(inactive);
+        set_active->setEnabled(inactive && known);
         delete_slot->setEnabled(inactive);
     });
 
@@ -176,7 +179,12 @@ void SaveSlotsWidget::Refresh() {
         game->setToolTip(0, QStringLiteral("%1").arg(title_id, 16, 16, QLatin1Char('0')).toUpper());
         game->setData(0, TitleRole, QVariant::fromValue<qulonglong>(title_id));
 
-        for (const auto& slot : state.slot_names) {
+        auto shown = state.slot_names;
+        const auto leftovers = SaveSlots::LeftoverSlots(save_root, title_id);
+        shown.insert(shown.end(), leftovers.begin(), leftovers.end());
+        for (const auto& slot : shown) {
+            const bool leftover =
+                std::find(leftovers.begin(), leftovers.end(), slot) != leftovers.end();
             u64 size = 0;
             for (const auto& dir : SaveSlots::GetSaveDirectories(save_root, title_id, slot)) {
                 size += DirectorySize(dir.path);
@@ -184,7 +192,9 @@ void SaveSlotsWidget::Refresh() {
             auto* item = new QTreeWidgetItem(game);
             const auto slot_name = QString::fromStdString(slot);
             const bool active = slot == state.active;
-            item->setText(0, active ? tr("%1 (active)").arg(slot_name) : slot_name);
+            item->setText(0, active     ? tr("%1 (active)").arg(slot_name)
+                             : leftover ? tr("%1 (left over from a failed deletion)").arg(slot_name)
+                                        : slot_name);
             item->setText(1, size == 0 ? tr("Empty")
                                        : QString::fromStdString(
                                              FrontendCommon::DataManager::ReadableBytesSize(size)));
@@ -496,15 +506,19 @@ void SaveSlotsWidget::DeleteSlot() {
     QApplication::setOverrideCursor(Qt::WaitCursor);
     // An empty slot has nothing to back up, which is fine.
     std::string backup_error;
-    const bool has_data = std::ranges::any_of(
-        SaveSlots::GetSaveDirectories(SaveRoot(), selection->title_id, selection->slot),
-        [](const SaveSlots::SaveDirectory& dir) {
+    const auto dirs = SaveSlots::GetSaveDirectories(SaveRoot(), selection->title_id,
+                                                    selection->slot, &backup_error);
+    // Anything but a confirmed empty slot needs a backup, and an unreadable one fails it.
+    const bool has_data =
+        !backup_error.empty() || std::ranges::any_of(dirs, [](const SaveSlots::SaveDirectory& dir) {
             std::error_code ec;
-            return fs::exists(dir.path, ec) && !fs::is_empty(dir.path, ec);
+            const bool exists = fs::exists(dir.path, ec);
+            return ec || (exists && (!fs::is_empty(dir.path, ec) || ec));
         });
     const bool backed_up =
-        !has_data || SaveBackup::Create(selection->title_id, &backup_error,
-                                        QStringLiteral(" (before delete)"), selection->slot);
+        !has_data || (backup_error.empty() &&
+                      SaveBackup::Create(selection->title_id, &backup_error,
+                                         QStringLiteral(" (before delete)"), selection->slot));
     const bool ok = backed_up &&
                     SaveSlots::DeleteSlot(SaveRoot(), selection->title_id, selection->slot, &error);
     QApplication::restoreOverrideCursor();

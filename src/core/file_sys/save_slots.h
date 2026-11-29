@@ -57,6 +57,9 @@ bool SetActiveSlot(const std::filesystem::path& save_root, u64 title_id, const s
 bool DeleteSlot(const std::filesystem::path& save_root, u64 title_id, const std::string& slot,
                 std::string* error = nullptr);
 
+/// Slot directories a failed deletion left on disk after the state forgot them.
+std::vector<std::string> LeftoverSlots(const std::filesystem::path& save_root, u64 title_id);
+
 /// Runs Enable when the save directories need it: an interrupted move, directories with slot
 /// markers but no state file (an import or a copy from another install), or saves outside the
 /// slots of a title using them. Returns true if it changed anything.
@@ -72,9 +75,10 @@ struct SaveDirectory {
 };
 
 /// The title's existing account and device save directories in the legacy layout, for the given
-/// slot or the active one.
+/// slot or the active one. Empty, with `error` set, if the save root cannot be listed.
 std::vector<SaveDirectory> GetSaveDirectories(const std::filesystem::path& save_root, u64 title_id,
-                                              const std::optional<std::string>& slot = {});
+                                              const std::optional<std::string>& slot = {},
+                                              std::string* error = nullptr);
 
 /// Titles with saves or slots, read from directory names.
 std::vector<u64> ListTitles(const std::filesystem::path& save_root);

@@ -195,9 +195,10 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
               "of a game's DLSS (AMD FSR 3.1); 0% turns it off.\nAlso sets the sharpening "
               "of the AMD FSR 1 and SGSR window adapting filters."));
     INSERT(Settings, ocarina_fsr, tr("Use AMD FSR 3.1 upscaling in Ocarina of Time"),
-           tr("Replaces Ocarina of Time's native upscaler using scene depth and camera motion. "
-              "Works on any supported Vulkan GPU. NVIDIA DLSS takes precedence when enabled and "
-              "available. RCAS Sharpness controls sharpening. Takes effect when a game starts."));
+                       tr("Replaces Ocarina of Time's native upscaler using scene depth and camera motion. "
+                              "Works on any supported Vulkan GPU. For the Legacy upscaler only, NVIDIA DLSS takes "
+                              "precedence when enabled and available. RCAS Sharpness controls sharpening. Takes "
+                              "effect when a game starts."));
         INSERT(Settings, ocarina_xess, tr("Use Intel XeSS upscaling in Ocarina of Time"),
                   tr("Uses Intel XeSS-SR instead of the game's native network. Download Intel's official "
                       "XeSS SDK 3.0.2 (its libxess.dll reports runtime version 2.0.2) and place "

@@ -1005,10 +1005,23 @@ bool OcarinaUpscaler::CompositeOutput(VkImageView native_composite, VkExtent2D o
         }
         state.composite_extent = {};
         constexpr VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
+        constexpr VkImageUsageFlags usage =
+            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        VkImageFormatProperties image_properties{};
+        const VkResult format_result = state.device.GetPhysical().GetImageFormatProperties(
+            format, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage, 0, image_properties);
+        if (format_result != VK_SUCCESS ||
+            output_extent.width > image_properties.maxExtent.width ||
+            output_extent.height > image_properties.maxExtent.height) {
+            state.composite_failed_extent = output_extent;
+            LOG_WARNING(Render_Vulkan,
+                        "Ocarina temporal composite extent {}x{} is unsupported for its format "
+                        "and usage; using native presentation",
+                        output_extent.width, output_extent.height);
+            return false;
+        }
         try {
-            auto composite = CreateOcarinaImage(
-                state.allocator, output_extent, format,
-                VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+            auto composite = CreateOcarinaImage(state.allocator, output_extent, format, usage);
             auto composite_view = CreateOcarinaView(state.device, *composite, format);
             state.composite = std::move(composite);
             state.composite_view = std::move(composite_view);
@@ -1284,8 +1297,8 @@ bool OcarinaUpscaler::Record(VkImageView color, VkImageView depth, VkImageView t
                 LOG_INFO(Render_Vulkan,
                          "Ocarina FSR 4 evaluated frame={} {}x{} -> {}x{} reset={} effects={} "
                          "jitter=({:.3f},{:.3f})",
-                         frame, extent.width, extent.height, output_extent.width,
-                         output_extent.height, reset || elapsed > 250.0f,
+                         frame, extent.width, extent.height, fsr_output_extent.width,
+                         fsr_output_extent.height, reset || elapsed > 250.0f,
                          bias_image != VK_NULL_HANDLE, jitter[0], jitter[1]);
             }
         }
@@ -1323,7 +1336,8 @@ bool OcarinaUpscaler::Record(VkImageView color, VkImageView depth, VkImageView t
             LOG_INFO(Render_Vulkan,
                      "Ocarina FSR 3.1 evaluated frame={} {}x{} -> {}x{} reset={} effects={} "
                      "jitter=({:.3f},{:.3f})",
-                     frame, extent.width, extent.height, output_extent.width, output_extent.height,
+                     frame, extent.width, extent.height, fsr_output_extent.width,
+                     fsr_output_extent.height,
                      fsr_reset, bias_view != VK_NULL_HANDLE, jitter[0], jitter[1]);
         }
     }

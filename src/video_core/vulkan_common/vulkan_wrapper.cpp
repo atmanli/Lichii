@@ -343,6 +343,7 @@ bool Load(VkInstance instance, InstanceDispatch& dld) noexcept {
     return X(vkCreateDevice) && X(vkDestroyDevice) && X(vkDestroyDevice) &&
            X(vkEnumerateDeviceExtensionProperties) && X(vkEnumeratePhysicalDevices) &&
            X(vkGetDeviceProcAddr) && X(vkGetPhysicalDeviceFormatProperties) &&
+           X(vkGetPhysicalDeviceImageFormatProperties) &&
            X(vkGetPhysicalDeviceMemoryProperties) && X(vkGetPhysicalDeviceMemoryProperties2) &&
            X(vkGetPhysicalDeviceProperties) && X(vkGetPhysicalDeviceQueueFamilyProperties) &&
            X(vkGetPhysicalDeviceSparseImageFormatProperties);
@@ -974,6 +975,13 @@ VkFormatProperties PhysicalDevice::GetFormatProperties(VkFormat format) const no
     VkFormatProperties properties;
     dld->vkGetPhysicalDeviceFormatProperties(physical_device, format, &properties);
     return properties;
+}
+
+VkResult PhysicalDevice::GetImageFormatProperties(
+    VkFormat format, VkImageType type, VkImageTiling tiling, VkImageUsageFlags usage,
+    VkImageCreateFlags flags, VkImageFormatProperties& properties) const noexcept {
+    return dld->vkGetPhysicalDeviceImageFormatProperties(physical_device, format, type, tiling,
+                                                         usage, flags, &properties);
 }
 
 VkFormatProperties3 PhysicalDevice::GetFormatProperties3(VkFormat format) const noexcept {

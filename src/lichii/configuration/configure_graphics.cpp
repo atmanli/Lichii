@@ -535,7 +535,8 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder) {
             case Settings::OcarinaRenderScale::Automatic:
             default:
                 input = {2560, 1440};
-                if (nvidia_dlss_checkbox != nullptr && nvidia_dlss_checkbox->isChecked() &&
+                if (Settings::IsDockedMode() && nvidia_dlss_checkbox != nullptr &&
+                    nvidia_dlss_checkbox->isChecked() &&
                     nvidia_dlss_quality_combobox != nullptr) {
                     switch (static_cast<Settings::NvidiaDlssQuality>(
                         nvidia_dlss_quality_combobox->currentData().toUInt())) {

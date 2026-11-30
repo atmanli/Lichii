@@ -468,6 +468,8 @@ struct XessUpscaler::Impl {
         active_quality = sdk_quality;
         using_fallback_preset = sdk_quality != selected_quality;
         preferred_fallback_quality.reset();
+        rejected_input_size = {};
+        rejected_output_size = {};
         ready.store(true, std::memory_order_release);
         initialization_scheduled.store(false, std::memory_order_release);
         LOG_INFO(Render_Vulkan,

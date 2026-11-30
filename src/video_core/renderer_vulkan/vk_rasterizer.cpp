@@ -1626,6 +1626,9 @@ void RasterizerVulkan::NoteOcarinaDraw(const GraphicsPipeline& pipeline) {
 }
 
 void RasterizerVulkan::MarkOcarinaEffectsIfAlive() {
+    if (!oot_live_dlss) {
+        return;
+    }
     if (const auto* scene =
             texture_cache.GetImageViewIfCurrent(oot_effects_view, oot_effects_generation)) {
         oot_live_dlss->MarkEffects(scene->Handle(Shader::TextureType::Color2D), render_trace_frame);
@@ -5600,15 +5603,6 @@ bool RasterizerVulkan::TryOcarinaUpscale(const ComputePipeline& pipeline, u64 na
         : window_sized_output ? window_extent
         : upscale_4k ? VkExtent2D{3840, 2160}
                      : target_extent;
-    if (oot_allocation_failed) {
-        if (oot_failed_input_extent.width == extent.width &&
-            oot_failed_input_extent.height == extent.height &&
-            oot_failed_output_extent.width == output_extent.width &&
-            oot_failed_output_extent.height == output_extent.height) {
-            return fail("temporal allocation previously failed at this extent");
-        }
-        oot_allocation_failed = false;
-    }
     VkExtent2D fsr_output_extent = output_extent;
     bool fsr_ratio_clamped = false;
     if (fsr_output_extent.width < extent.width || fsr_output_extent.height < extent.height) {
@@ -5621,6 +5615,30 @@ bool RasterizerVulkan::TryOcarinaUpscale(const ComputePipeline& pipeline, u64 na
         fsr_output_extent = {static_cast<u32>(std::llround(extent.width * 4.0)),
                              static_cast<u32>(std::llround(extent.height * 4.0))};
         fsr_ratio_clamped = true;
+    }
+    if (oot_allocation_failed) {
+        const bool same_output =
+            oot_backend == VideoCommon::OcarinaUpscaleBackend::Fsr
+                ? oot_failed_fsr_output_extent.width == fsr_output_extent.width &&
+                      oot_failed_fsr_output_extent.height == fsr_output_extent.height
+                : oot_failed_output_extent.width == output_extent.width &&
+                      oot_failed_output_extent.height == output_extent.height &&
+                      oot_failed_fsr_output_extent.width == fsr_output_extent.width &&
+                      oot_failed_fsr_output_extent.height == fsr_output_extent.height;
+        if (oot_failed_input_extent.width == extent.width &&
+            oot_failed_input_extent.height == extent.height &&
+            same_output) {
+            return fail("temporal allocation previously failed at this extent");
+        }
+        oot_allocation_failed = false;
+    }
+    const u32 max_image_dimension =
+        device.GetPhysical().GetProperties().limits.maxImageDimension2D;
+    if ((oot_backend == VideoCommon::OcarinaUpscaleBackend::Fsr ||
+         oot_backend == VideoCommon::OcarinaUpscaleBackend::Xess) &&
+        (fsr_output_extent.width > max_image_dimension ||
+         fsr_output_extent.height > max_image_dimension)) {
+        return fail("FSR reconstruction extent exceeds the device image limit");
     }
     try {
         const auto target_view =
@@ -5636,7 +5654,8 @@ bool RasterizerVulkan::TryOcarinaUpscale(const ComputePipeline& pipeline, u64 na
                 staging_pool, *oot_backend);
         }
         const bool xess_eligible = oot_backend != VideoCommon::OcarinaUpscaleBackend::Xess ||
-            (extent.width == color.size.width && extent.height == color.size.height);
+            (extent.width == color.size.width && extent.height == color.size.height &&
+             extent.width == depth.size.width && extent.height == depth.size.height);
         const bool recorded = oot_live_dlss->Record(color_view, depth.DepthView(), target_view,
                                                    extent, output_extent, fsr_output_extent,
                                                    xess_eligible, target_extent, oot_motion.current,
@@ -5721,6 +5740,7 @@ bool RasterizerVulkan::TryOcarinaUpscale(const ComputePipeline& pipeline, u64 na
             oot_allocation_failed = true;
             oot_failed_input_extent = extent;
             oot_failed_output_extent = output_extent;
+            oot_failed_fsr_output_extent = fsr_output_extent;
             LOG_WARNING(Render_Vulkan,
                         "Ocarina temporal allocation failed: {}; using the guest dispatch and "
                         "retrying after the next extent change",
@@ -6123,8 +6143,7 @@ void RasterizerVulkan::AccelerateInlineToMemory(GPUVAddr address, size_t copy_si
 std::optional<FramebufferTextureInfo> RasterizerVulkan::AccelerateDisplay(
     const Tegra::FramebufferConfig& config, DAddr framebuffer_addr, u32 pixel_stride) {
     RENDER_LEND_RESULT(AccelerateDisplay(config, framebuffer_addr, pixel_stride))
-    if (oot_dlss_frame.load(std::memory_order_acquire) == render_trace_frame &&
-        oot_live_dlss && (oot_live_dlss->UsedXeSS() || oot_live_dlss->XeSSFailed() ||
+    if (oot_live_dlss && (oot_live_dlss->UsedXeSS() || oot_live_dlss->XeSSFailed() ||
                           oot_live_dlss->XeSSPending())) {
         scheduler.WaitWorker();
         oot_live_dlss->CleanupFailedXeSS();

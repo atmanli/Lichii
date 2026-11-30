@@ -7,16 +7,20 @@ add_executable(tests
     common/addon_config.cpp
     common/thread_worker.cpp
     video_core/vulkan_overlay_filter.cpp
+    video_core/vulkan_pipeline_cache_save_oom.cpp
+    video_core/vk_shader_pool_reuse.cpp
     video_core/buffer_cache_ports.cpp
     video_core/unswizzle_workers.cpp
     video_core/block_linear_swizzle.cpp
     video_core/aftermath_dump.cpp
     video_core/cdma_pusher_teardown.cpp
     video_core/cdma_pusher_wait_stop.cpp
+    video_core/clear_targets.cpp
     video_core/host1x_test_process.h
     video_core/vic_geometry.cpp
     video_core/frame_dump_schedule.cpp
     video_core/frame_dump_decode.cpp
+    video_core/frame_dump_readback.cpp
     video_core/frame_gen_generations.cpp
     video_core/frame_pacer.cpp
     video_core/nx2_stutter_trace.cpp
@@ -216,6 +220,7 @@ add_executable(tests
     video_core/shader_cache_v2_driver.cpp
     video_core/vulkan_pipeline_binaries.cpp
     video_core/vulkan_buffer_oom.cpp
+    video_core/vk_staging_buffer_entries.cpp
     video_core/pipeline_layout_cache.cpp
     video_core/shader_precache.cpp
     video_core/shader_object_pool.cpp
@@ -279,6 +284,7 @@ add_executable(tests
     core/local_redirect.cpp
     core/nextendo_bcat.cpp
     core/nextendo_redirect.cpp
+    core/filesystem_full_disk.cpp
     core/filesystem_rename.cpp
     core/thread_startup_policy.cpp
     core/nup_writer.cpp
@@ -368,6 +374,22 @@ target_sources(ncz_tests PRIVATE
 target_link_libraries(ncz_tests PRIVATE common OpenSSL::Crypto zstd::zstd
     ${PLATFORM_LIBRARIES} Catch2::Catch2WithMain Threads::Threads)
 add_test(NAME ncz_tests COMMAND ncz_tests)
+
+add_executable(syncpoint_publication_tests
+    video_core/syncpoint_publication.cpp
+    ../video_core/host1x/syncpoint_manager.cpp)
+target_link_libraries(syncpoint_publication_tests PRIVATE common Catch2::Catch2WithMain
+    ${PLATFORM_LIBRARIES} Threads::Threads)
+add_test(NAME syncpoint_publication_tests COMMAND syncpoint_publication_tests)
+
+add_executable(texture_conversion_oom_tests
+    video_core/texture_conversion_oom.cpp
+    ../video_core/textures/astc.cpp
+    ../video_core/textures/bcn.cpp
+    ../video_core/textures/workers.cpp)
+target_link_libraries(texture_conversion_oom_tests PRIVATE common stb Catch2::Catch2WithMain
+    ${PLATFORM_LIBRARIES} Threads::Threads)
+add_test(NAME texture_conversion_oom_tests COMMAND texture_conversion_oom_tests)
 
 if (TARGET dynarmic::dynarmic)
     target_sources(tests PRIVATE core/jit_codegen_options.cpp core/jit_ordered_loads.cpp

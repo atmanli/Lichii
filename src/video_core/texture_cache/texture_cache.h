@@ -37,6 +37,7 @@
 #include "video_core/engines/kepler_compute.h"
 #include "video_core/guest_memory.h"
 #include "video_core/texture_cache/writeback_switches.h"
+#include "video_core/texture_cache/clear_targets.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
 #include "video_core/nx2.h"
 #include "video_core/nx2_profile.h"
@@ -2273,7 +2274,7 @@ bool TextureCache<P>::RescaleRenderTargets() {
 }
 
 template <class P>
-void TextureCache<P>::UpdateRenderTargets(bool is_clear) {
+void TextureCache<P>::UpdateRenderTargets(bool is_clear, u32 clear_layers) {
     VideoCommon::GpuSplit::RenderOwned("TextureCache::UpdateRenderTargets");
     using namespace VideoCommon::Dirty;
     struct ClearingScope {
@@ -2286,6 +2287,7 @@ void TextureCache<P>::UpdateRenderTargets(bool is_clear) {
     } clearing_scope{clearing_render_targets, drawing_render_targets};
     clearing_render_targets = is_clear;
     drawing_render_targets = !is_clear;
+    clear_layer_count = clear_layers;
     auto& flags = maxwell3d->dirty.flags;
     // A bound target whose view failed is created again here, whatever else is dirty, so the
     // failure costs at most the draws recorded before this point.
@@ -2293,10 +2295,12 @@ void TextureCache<P>::UpdateRenderTargets(bool is_clear) {
     if (!flags[Dirty::RenderTargets]) {
         for (size_t index = 0; index < NUM_RT; ++index) {
             ImageViewId& color_buffer_id = render_targets.color_buffer_ids[index];
-            PrepareImageView(color_buffer_id, true, is_clear && IsFullClear(color_buffer_id));
+            PrepareImageView(color_buffer_id, true,
+                             is_clear && IsFullClear(color_buffer_id, static_cast<u32>(index)));
         }
         const ImageViewId depth_buffer_id = render_targets.depth_buffer_id;
-        PrepareImageView(depth_buffer_id, true, is_clear && IsFullClear(depth_buffer_id));
+        PrepareImageView(depth_buffer_id, true,
+                         is_clear && IsFullClear(depth_buffer_id, ClearDepthSlot));
         if (is_clear) {
             NoteClearedWhole();
         }
@@ -2313,11 +2317,13 @@ void TextureCache<P>::UpdateRenderTargets(bool is_clear) {
 
     for (size_t index = 0; index < NUM_RT; ++index) {
         ImageViewId& color_buffer_id = render_targets.color_buffer_ids[index];
-        PrepareImageView(color_buffer_id, true, is_clear && IsFullClear(color_buffer_id));
+        PrepareImageView(color_buffer_id, true,
+                         is_clear && IsFullClear(color_buffer_id, static_cast<u32>(index)));
     }
     const ImageViewId depth_buffer_id = render_targets.depth_buffer_id;
 
-    PrepareImageView(depth_buffer_id, true, is_clear && IsFullClear(depth_buffer_id));
+    PrepareImageView(depth_buffer_id, true,
+                     is_clear && IsFullClear(depth_buffer_id, ClearDepthSlot));
     if (is_clear) {
         NoteClearedWhole();
     }
@@ -4468,12 +4474,27 @@ void TextureCache<P>::QueueAsyncDecode(Image& image, ImageId image_id) {
         runtime.InsertUploadMemoryBarrier();
     }
 
-    auto func = [out_size, copies, info = image.info,
-                 input = std::move(local_unswizzle_data_buffer),
-                 async_decode = decode_ptr]() mutable {
-        async_decode->decoded_data.resize_destructive(out_size);
-        std::span copies_span{copies.data(), copies.size()};
-        ConvertImage(input, info, async_decode->decoded_data, copies_span);
+    ScheduleAsyncDecode(decode_ptr, out_size, copies, image.info,
+                        std::move(local_unswizzle_data_buffer));
+}
+
+template <class P>
+void TextureCache<P>::ScheduleAsyncDecode(
+    AsyncDecodeContext* decode, size_t out_size,
+    const boost::container::small_vector<BufferImageCopy, 16>& copies, const ImageInfo& info,
+    std::vector<u8> input) {
+    auto func = [out_size, copies = copies, info = info, input = std::move(input),
+                 async_decode = decode]() mutable {
+        try {
+            async_decode->decoded_data.resize_destructive(out_size);
+            std::span copies_span{copies.data(), copies.size()};
+            ConvertImage(input, info, async_decode->decoded_data, copies_span);
+        } catch (const std::bad_alloc&) {
+            std::scoped_lock lock{async_decode->mutex};
+            async_decode->failed = true;
+            async_decode->complete = true;
+            return;
+        }
 
         // TODO: Do we need this lock?
         std::unique_lock lock{async_decode->mutex};
@@ -4518,6 +4539,25 @@ void TextureCache<P>::TickAsyncDecode() {
             continue;
         }
         Image& image = slot_images[async_decode->image_id];
+        if (async_decode->failed) {
+            // A newer decode of this image finishes it; otherwise upload it again later.
+            const bool superseded = std::any_of(std::next(i), async_decodes.end(),
+                                                [&](const auto& other) {
+                                                    return other->image_id ==
+                                                               async_decode->image_id &&
+                                                           !other->cancelled;
+                                                });
+            if (!superseded) {
+                image.flags &= ~ImageFlagBits::IsDecoding;
+                image.flags |= ImageFlagBits::CpuModified;
+                if (True(image.flags & ImageFlagBits::Tracked)) {
+                    UntrackImage(image, async_decode->image_id);
+                }
+                NoteHostOutOfMemory("decode", image);
+            }
+            i = async_decodes.erase(i);
+            continue;
+        }
         if (async_decode->decoded_data.size() > MapSizeBytes(image)) {
             LOG_ERROR(HW_GPU, "Async decode of {} bytes for a {}-byte image at {:#x}, dropped",
                       async_decode->decoded_data.size(), MapSizeBytes(image), image.gpu_addr);
@@ -4891,7 +4931,7 @@ ImageId TextureCache<P>::JoinImages(const ImageInfo& info, GPUVAddr gpu_addr, DA
     // frame outdoors, and uploading them was ~15% of the GPU back thread.
     const auto overwritten_by_clear = [&] {
         return clearing_render_targets && join_copies_to_do.empty() &&
-               ClearWritesWhole(new_info, gpu_addr);
+               ClearWritesWhole(new_info, gpu_addr, ClearAnySlot);
     };
     std::ranges::sort(join_copies_to_do, [this](const JoinCopy& lhs, const JoinCopy& rhs) {
         const ImageBase& lhs_image = slot_images[lhs.id];
@@ -6371,30 +6411,37 @@ std::pair<FramebufferId, ImageViewId> TextureCache<P>::RenderTargetFromImage(
 }
 
 template <class P>
-bool TextureCache<P>::IsFullClear(ImageViewId id) {
+bool TextureCache<P>::IsFullClear(ImageViewId id, u32 slot) {
     if (!id) {
         return true;
     }
     const ImageViewBase& image_view = slot_image_views[id];
     const ImageBase& image = slot_images[image_view.image_id];
     const Extent3D size = image_view.size;
-    if (image.info.resources.levels > 1 || image.info.resources.layers > 1) {
-        // Images with multiple resources can't be cleared in a single call
+    if (image.info.resources.levels > 1 || image.info.resources.layers > 1 ||
+        image.info.type == ImageType::e3D) {
+        // Images with multiple resources can't be cleared in a single call, and a 3D target's
+        // clear writes only the slices bound.
         return false;
     }
-    // Make sure the clear covers all texels in the subresource
-    return ClearCovers(size.width, size.height);
+    // Make sure the clear writes the target's one layer, covers all texels in it, and writes
+    // every channel or aspect of it: a clear of one colour target, of some channels, or of depth
+    // alone does not replace what the other bound targets hold. The area is the surface clip's
+    // and the scissor's (ClearCovers), not the smallest bound attachment's, which the host clamps
+    // the clear to (ClearWritesWhole checks that one).
+    const auto& regs = maxwell3d->regs;
+    return ClearWritesFirstLayer(regs, clear_layer_count) && ClearCovers(size.width, size.height) &&
+           ClearWritesTarget(regs, image.info.format, image_view.gpu_addr, slot);
 }
 
 template <class P>
-bool TextureCache<P>::ClearWritesWhole(const ImageInfo& info, GPUVAddr gpu_addr) const {
+bool TextureCache<P>::ClearWritesWhole(const ImageInfo& info, GPUVAddr gpu_addr, u32 slot) const {
     if (info.type != ImageType::e2D || info.resources.levels != 1 ||
         info.resources.layers != 1 || info.num_samples != 1) {
         return false;
     }
     const auto& regs = maxwell3d->regs;
-    const auto& surface = regs.clear_surface;
-    if (surface.layer != 0) {
+    if (!ClearWritesFirstLayer(regs, clear_layer_count)) {
         return false;
     }
     const u32 width = info.size.width;
@@ -6414,44 +6461,26 @@ bool TextureCache<P>::ClearWritesWhole(const ImageInfo& info, GPUVAddr gpu_addr)
         (regs.zeta_size.width < width || regs.zeta_size.height < height)) {
         return false;
     }
-    const bool is_depth_target = regs.zeta_enable && regs.zeta.Address() == gpu_addr;
-    const bool full_stencil = surface.S && regs.stencil_front_mask == 0xFF;
-    switch (VideoCore::Surface::GetFormatType(info.format)) {
-    case VideoCore::Surface::SurfaceType::ColorTexture: {
-        // OpenGL clears draw buffer RT, which writes target rt_control.Map(RT).
-        const u32 index = surface.RT;
-        return surface.R && surface.G && surface.B && surface.A && index < NUM_RT &&
-               index < regs.rt_control.count && regs.rt_control.Map(index) == index &&
-               regs.rt[index].Address() == gpu_addr;
-    }
-    case VideoCore::Surface::SurfaceType::Depth:
-        return is_depth_target && surface.Z;
-    case VideoCore::Surface::SurfaceType::Stencil:
-        return is_depth_target && full_stencil;
-    case VideoCore::Surface::SurfaceType::DepthStencil:
-        return is_depth_target && surface.Z && full_stencil;
-    default:
-        return false;
-    }
+    return ClearWritesTarget(regs, info.format, gpu_addr, slot);
 }
 
 template <class P>
 void TextureCache<P>::NoteClearedWhole() {
     // A clear that writes all of a target replaces its contents: write-backs noted before it are
     // no newer than what it holds (OverlapHasNewerData's smaller newer write-backs).
-    const auto note = [&](ImageViewId id) {
+    const auto note = [&](ImageViewId id, u32 slot) {
         if (!PreparesImage(slot_image_views, id)) {
             return;
         }
         ImageBase& image = slot_images[slot_image_views[id].image_id];
-        if (ClearWritesWhole(image.info, image.gpu_addr)) {
+        if (ClearWritesWhole(image.info, image.gpu_addr, slot)) {
             image.load_tick = image.modification_tick;
         }
     };
-    for (const ImageViewId id : render_targets.color_buffer_ids) {
-        note(id);
+    for (u32 slot = 0; slot < NUM_RT; ++slot) {
+        note(render_targets.color_buffer_ids[slot], slot);
     }
-    note(render_targets.depth_buffer_id);
+    note(render_targets.depth_buffer_id, ClearDepthSlot);
 }
 
 template <class P>

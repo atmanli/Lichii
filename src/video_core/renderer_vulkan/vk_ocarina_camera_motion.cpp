@@ -1276,9 +1276,6 @@ bool OcarinaUpscaler::Record(VkImageView color, VkImageView depth, VkImageView t
         const bool fsr_reset =
             reset || elapsed > 250.0f || state.output_fsr4 || state.output_xess ||
             state.fsr_history_reset_pending;
-        // Taking over from FSR 4: FSR 3.1 has no history of the frames FSR 4 drew.
-        const bool fsr_reset =
-            reset || elapsed > VideoCommon::OcarinaHistoryStallMs || state.output_fsr4;
         state.fsr->Upscale({
             .color = *resources.color_view,
             .depth = depth,

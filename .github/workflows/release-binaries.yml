@@ -567,9 +567,12 @@ jobs:
                 # function, a static or anonymous-namespace one, main in each executable) may be a
                 # different function in each file, so it is kept apart by the source path clang
                 # prints before the message. The same count goes to lost_file for the check below,
-                # removed first so that a summary that did not finish leaves no number behind.
+                # removed first so that a summary that did not finish leaves no number behind. Its
+                # path goes through the environment: awk -v would read a Windows path's
+                # backslashes as escapes ("D:\a\_temp" has a "\a").
                 rm -f "$RUNNER_TEMP/pgo-lost"
-                awk -v platform='${{ matrix.platform }}' -v lost_file="$RUNNER_TEMP/pgo-lost" '
+                PGO_LOST="$RUNNER_TEMP/pgo-lost" awk -v platform='${{ matrix.platform }}' '
+                  BEGIN { lost_file = ENVIRON["PGO_LOST"] }
                   function mismatch_key(line,    name, at, from, path) {
                     name = match(line, /\(hash mismatch\) [^ ]+/) ? substr(line, RSTART + 16, RLENGTH - 16) : line
                     if ((name ~ /^_Z/ && name !~ /^_ZL/ && name !~ /_GLOBAL__N_/) ||

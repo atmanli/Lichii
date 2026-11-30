@@ -1492,7 +1492,7 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
     }
     {
         Profile::Scope scope{Profile::Zone::RenderTargets};
-        texture_cache.UpdateRenderTargets(false, bounding_scissors);
+        texture_cache.UpdateRenderTargets(false, 1, bounding_scissors);
         const std::span<const VideoCommon::ImageViewInOut> view_span{views.data(), views.size()};
         texture_cache.CheckFeedbackLoop(view_span, bound_view_serial);
         CheckColorFeedbackLoop(view_span, Spec::enabled_stages, fragment_entry);
@@ -1679,7 +1679,7 @@ bool GraphicsPipeline::ConfigureDelta(bool is_indexed, std::optional<PreparedBin
     }
     {
         Profile::Scope scope{Profile::Zone::RenderTargets};
-        texture_cache.UpdateRenderTargets(false, bounding_scissors);
+        texture_cache.UpdateRenderTargets(false, 1, bounding_scissors);
         const std::span<const VideoCommon::ImageViewInOut> view_span{delta_views};
         texture_cache.CheckFeedbackLoop(view_span, bound_view_serial);
         CheckColorFeedbackLoop(view_span, configured_stages, fragment_entry);

@@ -408,13 +408,14 @@ public:
 
     /// Update bound render targets and upload memory if necessary
     /// @param is_clear True when the render targets are being used for clears
+    /// `clear_layers`: the layers a clear writes from clear_surface.layer on (0 writes none).
     /// @param bounding_scissors How many of the guest scissors bound a draw (1, or those the host
     ///                          binds when a shader picks the viewport). Where the runtime cuts
     ///                          attachment-less passes (CutsAttachmentlessRenderArea) such a draw
     ///                          gets a framebuffer cut to them (AttachmentlessRenderArea,
     ///                          NextAttachmentlessSize); 0, for a clear or anything that is not a
     ///                          bounded draw, needs the full surface clip.
-    void UpdateRenderTargets(bool is_clear, u32 bounding_scissors = 0);
+    void UpdateRenderTargets(bool is_clear, u32 clear_layers = 1, u32 bounding_scissors = 0);
 
     /// Find a framebuffer with the currently bound render targets
     /// UpdateRenderTargets should be called before this
@@ -716,14 +717,14 @@ private:
         ImageId, const ImageViewInfo& view_info);
 
     /// Returns true if the current clear parameters clear the whole image of a given image view
-    [[nodiscard]] bool IsFullClear(ImageViewId id);
+    [[nodiscard]] bool IsFullClear(ImageViewId id, u32 slot);
 
     /// Returns true if the current clear's render area and scissor cover a width x height image
     [[nodiscard]] bool ClearCovers(u32 width, u32 height) const;
 
     /// Whether the current clear writes every byte of a single-level, single-layer 2D image with
     /// this info at gpu_addr (every channel, the whole image, a target bound at that address)
-    [[nodiscard]] bool ClearWritesWhole(const ImageInfo& info, GPUVAddr gpu_addr) const;
+    [[nodiscard]] bool ClearWritesWhole(const ImageInfo& info, GPUVAddr gpu_addr, u32 slot) const;
 
     /// Notes the bound targets the current clear writes whole as loaded at their clear's tick
     void NoteClearedWhole();
@@ -924,6 +925,8 @@ private:
     /// True while a clear binds its render targets (UpdateRenderTargets(true)), so JoinImages can
     /// skip the upload of a new target the clear overwrites whole.
     bool clearing_render_targets = false;
+    /// The layers the clear binding its render targets writes (UpdateRenderTargets).
+    u32 clear_layer_count = 1;
     /// True while a draw binds its render targets (UpdateRenderTargets(false)): only these writes
     /// set first_written_frame, not blits, copies or DMA.
     bool drawing_render_targets = false;

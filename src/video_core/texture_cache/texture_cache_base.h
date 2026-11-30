@@ -731,10 +731,10 @@ private:
     /// down, and the images after it are never given a scaled copy. False if one was refused.
     bool ScaleUpTogether(std::span<const ImageId> image_ids);
     /// Whether ScaleUp left `image` unscaled because it refused it (its scaled copy could not be
-    /// allocated or is over the dense image limit). The paths that scale a set together take the set back
-    /// down only then: an image a backend leaves unscaled for another reason (OpenGL's compressed
-    /// images, a format Vulkan's scale helper cannot scale) is handled as before. A refusal is
-    /// sticky, so it ends a retry.
+    /// allocated or is over the dense image limit). The paths that scale a set together take the
+    /// set back down only then: an image a backend leaves unscaled for another reason (OpenGL's
+    /// compressed images, a format Vulkan's scale helper cannot scale) is handled as before. A
+    /// refusal is sticky, so it ends a retry.
     static bool ScaleRefused(const ImageBase& image) noexcept {
         return image.scale_refused && False(image.flags & ImageFlagBits::Rescaled);
     }

@@ -1237,8 +1237,8 @@ TEST_CASE("A guard refusal clears the yes an alias cached while the image was be
           "[video_core][texture_cache][rescale_fallback]") {
     const Scaled2x scaled;
     Fixture f;
-    // A's scaled copy is over the dense limit; B, its alias, fits. Asking A walks B first, and B, finding A being
-    // checked, caches a yes; then A's guard refuses A.
+    // A's scaled copy is over the dense limit; B, its alias, fits. Asking A walks B first, and B,
+    // finding A being checked, caches a yes; then A's guard refuses A.
     auto large = Rescaleable();
     large.size.width *= 2;
     f.runtime.too_large_width = large.size.width;

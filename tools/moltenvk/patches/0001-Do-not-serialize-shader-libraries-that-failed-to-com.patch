@@ -15,10 +15,6 @@ thus discards every pipeline the application had cached, every time the cache is
 MVKShaderCacheIterator now skips libraries without a compiled MTLLibrary when the cache is
 serialized. The library stays in the in-memory cache, so a pipeline that asks for it again still
 finds it there and fails as before, without converting and compiling it again.
-
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
-Claude-Session: https://claude.ai/code/session_01RcHkcxd9kdiChCGMgXMqmQ
-Claude-Session: https://claude.ai/code/session_01RcHkcx3CbFgcY6d7BpdyKC
 ---
  MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm | 10 +++++++++-
  1 file changed, 9 insertions(+), 1 deletion(-)

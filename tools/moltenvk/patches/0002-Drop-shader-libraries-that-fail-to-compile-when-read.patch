@@ -13,10 +13,6 @@ A library that does not compile is now removed from the cache as it is read, and
 error no longer counts against the pipeline cache when the read was otherwise successful. A
 warning says how many were dropped, and the cache is marked dirty so the next
 vkGetPipelineCacheData() writes it without them.
-
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
-Claude-Session: https://claude.ai/code/session_01RcHkcxd9kdiChCGMgXMqmQ
-Claude-Session: https://claude.ai/code/session_01RcHkcx3CbFgcY6d7BpdyKC
 ---
  MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm    | 18 +++++++++++++++++-
  MoltenVK/MoltenVK/GPUObjects/MVKShaderModule.h |  3 +++

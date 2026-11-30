@@ -4,7 +4,8 @@ name: sanitizers
 # on pull requests that touch the parsers, the fuzzers or their tests, instead of in build-check
 # on every pull request: a cold build takes over an hour. Pull requests restore the nightly
 # compiler cache, so theirs only rebuild what they change. The check is not required: a failure
-# reports the crashing inputs as an artifact.
+# reports the crashing inputs as an artifact. Pull requests fuzz with a fixed seed and run count;
+# the nightly and manual runs add longer runs with a random seed.
 on:
   schedule:
     - cron: "23 3 * * *"
@@ -34,7 +35,7 @@ jobs:
     permissions:
       contents: read
       actions: write # drops the older compiler cache
-    timeout-minutes: 120
+    timeout-minutes: 180
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_MAXSIZE: 1G
@@ -43,8 +44,13 @@ jobs:
       # The clang the fuzz tree is known to build with, from apt.llvm.org as release-binaries.yml
       # installs its PGO clang; Ubuntu 24.04's clang 18 is untested here.
       SAN_LLVM_VERSION: "21"
-      ASAN_OPTIONS: detect_leaks=0
+      # max_allocation_size_mb: a request above the fuzzers' 2 GiB malloc limit stops at once as
+      # allocation-size-too-big. libFuzzer's -malloc_limit_mb only sees an allocation that
+      # succeeded, so one ASan can't back otherwise ends as a bare out-of-memory abort.
+      ASAN_OPTIONS: detect_leaks=0:max_allocation_size_mb=2048
       UBSAN_OPTIONS: print_stacktrace=1
+      # From the llvm package of SAN_LLVM_VERSION; keep the two in step. UBSan uses it too.
+      ASAN_SYMBOLIZER_PATH: /usr/lib/llvm-21/bin/llvm-symbolizer
     steps:
       - name: Check out source
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
@@ -59,7 +65,7 @@ jobs:
             sudo tee /etc/apt/sources.list.d/llvm.list > /dev/null
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            "clang-$SAN_LLVM_VERSION" "libclang-rt-$SAN_LLVM_VERSION-dev" \
+            "clang-$SAN_LLVM_VERSION" "libclang-rt-$SAN_LLVM_VERSION-dev" "llvm-$SAN_LLVM_VERSION" \
             autoconf git glslang-tools libglu1-mesa-dev \
             libpulse-dev libtool libudev-dev mesa-common-dev nasm ninja-build \
             libavfilter-dev libavcodec-dev libswscale-dev pkg-config zlib1g-dev \
@@ -68,6 +74,16 @@ jobs:
             libasound2-dev ccache pipx
           pipx install cmake==4.4.4
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      # Without it, sanitizer reports print bare addresses and the run still passes or fails as
+      # before, so a missing symbolizer has to fail here.
+      - name: Check the symbolizer
+        run: |
+          if [ ! -x "$ASAN_SYMBOLIZER_PATH" ]; then
+            echo "::error::No llvm-symbolizer at $ASAN_SYMBOLIZER_PATH: stacks would be bare addresses."
+            exit 1
+          fi
+          "$ASAN_SYMBOLIZER_PATH" --version
 
       - name: Restore dependencies and compiler objects
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
@@ -115,25 +131,64 @@ jobs:
           build-san/bin/tests \
             "[fuzz_regressions],[edge_values],[file_sys],[crypto],[cheats],[ncz],[nup-validation]"
 
-      # A short run of each harness, to catch a parser change that crashes on the first inputs.
-      # The NUP, NCA, package and NCZ ones start from made-up seeds: from an empty corpus the NCA
-      # and NCZ ones never get past their header magic. Longer runs are done by hand
-      # (docs/Fuzzing.md).
-      - name: Smoke-run the fuzzers
+      # The NUP, NCA, package and NCZ harnesses start from made-up seeds: from an empty corpus the
+      # NCA and NCZ ones never get past their header magic.
+      - name: Write the fuzzers' seeds
         run: |
           mkdir -p fuzz-ci/nup
           FUZZ_NUP_SEED=fuzz-ci/nup/seed.nup build-san/bin/fuzz_nup
           FUZZ_NCA_SEED=fuzz-ci/nca build-san/bin/fuzz_nca -runs=0
           FUZZ_PACKAGE_SEED=fuzz-ci/package build-san/bin/fuzz_package -runs=0
           FUZZ_NCZ_SEED=fuzz-ci/ncz build-san/bin/fuzz_ncz -runs=0
-          for harness in partition_romfs nca package cheats ips meta nup ncz keys; do
+
+      # Every run, and the only fuzzing on pull requests: each harness with a fixed seed and a
+      # fixed number of runs, about a minute each on the runner (the fewest its first 60 s runs
+      # made). A time limit would make the count depend on the runner's speed, so there is none;
+      # the job's timeout bounds it. Address randomization is off for these runs: with it on, no
+      # harness repeated its coverage. With it off, on the same tree and toolchain, most harnesses
+      # retry the same inputs on a rerun, so a red check mostly belongs to the change, not the
+      # draw. fuzz_ncz still drifts between runs, and fuzz_ips once did. This makes the gate
+      # repeatable, not exhaustive and not exact: it covers only what this seed reaches.
+      - name: Fuzz with a fixed seed
+        run: |
+          failed=0
+          while read -r harness runs; do
             mkdir -p "fuzz-ci/$harness"
             echo "::group::fuzz_$harness"
+            (cd "fuzz-ci/$harness" && setarch "$(uname -m)" -R \
+              "../../build-san/bin/fuzz_$harness" . -seed=1 -runs="$runs" -reload=0 \
+              -max_len=32768 -rss_limit_mb=2048 -malloc_limit_mb=2048 -timeout=25 \
+              -print_final_stats=1) || failed=1
+            echo "::endgroup::"
+          done <<'EOF'
+          partition_romfs 3700000
+          nca 650000
+          package 390000
+          cheats 900000
+          ips 1600000
+          meta 50000
+          nup 740000
+          ncz 1000000
+          keys 140000
+          EOF
+          exit "$failed"
+
+      # Each night and by hand, never on pull requests: five minutes per harness with a random
+      # seed, from the corpus the fixed-seed runs left, to reach inputs the fixed seed doesn't.
+      # libFuzzer prints the seed it drew ("INFO: Seed:"). Longer runs are done by hand
+      # (docs/Fuzzing.md).
+      - name: Fuzz with a random seed
+        if: github.event_name != 'pull_request'
+        run: |
+          failed=0
+          for harness in partition_romfs nca package cheats ips meta nup ncz keys; do
+            echo "::group::fuzz_$harness"
             (cd "fuzz-ci/$harness" && "../../build-san/bin/fuzz_$harness" . \
-              -max_total_time=60 -max_len=32768 -rss_limit_mb=2048 -malloc_limit_mb=2048 \
-              -timeout=25 -print_final_stats=1)
+              -max_total_time=300 -max_len=32768 -rss_limit_mb=2048 -malloc_limit_mb=2048 \
+              -timeout=25 -print_final_stats=1) || failed=1
             echo "::endgroup::"
           done
+          exit "$failed"
 
       - name: Keep fuzzer crash inputs
         if: failure()

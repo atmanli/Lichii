@@ -86,7 +86,8 @@ published under an existing name.
 The same steps run in GitHub Actions
 (`.github/workflows/moltenvk-dylib.yml`): a push to a `capy/moltenvk-*` branch builds and checks the
 dylib, a manual run with `publish` creates or uploads the release asset, and a push whose commit
-message carries `[tester build]` also packages a macOS app from the pin.
+message carries `[tester build]` also packages a macOS app from the pin and publishes it on the
+`lichii-tester` release.
 
 ## Pinning it
 

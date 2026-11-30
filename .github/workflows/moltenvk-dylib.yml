@@ -151,7 +151,7 @@ jobs:
             grep -qx "$ASSET"; then
             echo "::notice::$RELEASE_TAG already holds $ASSET, which cpmfile.json pins by SHA512: not publishing."
             echo "::notice::A different SPIRV-Cross revision or recipe (build-dylib.sh, patches/) publishes under a different tag and name."
-            echo "::notice::A tester app built in this run uses the pinned package, and only when the pin names this run's tag."
+            echo "::notice::A tester app built in this run uses the pinned package and publishes to the lichii-tester release, and only when the pin names this run's tag."
             exit 0
           fi
           notes="MoltenVK from \`$MOLTENVK_TAG\`, built with SPIRV-Cross at \`$SPIRV_CROSS\` and recipe \`$RECIPE\` (tools/moltenvk/recipe-id.sh)."
@@ -312,5 +312,13 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          gh release upload "$RELEASE_TAG" lichii-macos-arm64-moltenvk-test.zip --clobber
-          echo "published lichii-macos-arm64-moltenvk-test.zip on $RELEASE_TAG"
+          # Tester packages go on a release of their own. The pin's release is the artefact every
+          # build downloads, and a package sitting next to it is one upload away from being mistaken
+          # for it.
+          tag=lichii-tester
+          if ! gh release view "$tag" > /dev/null 2>&1; then
+            gh release create "$tag" --prerelease --title "Lichii tester packages" \
+              --notes "macOS ARM64 packages built from the pinned MoltenVK dylib for testers. No build downloads anything from here."
+          fi
+          gh release upload "$tag" lichii-macos-arm64-moltenvk-test.zip --clobber
+          echo "published lichii-macos-arm64-moltenvk-test.zip on $tag"

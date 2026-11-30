@@ -5621,6 +5621,8 @@ bool RasterizerVulkan::TryOcarinaUpscale(const ComputePipeline& pipeline, u64 na
         : window_sized_output ? window_extent
         : upscale_4k ? VkExtent2D{3840, 2160}
                      : target_extent;
+    const u32 max_image_dimension =
+        device.GetPhysical().GetProperties().limits.maxImageDimension2D;
     VkExtent2D fsr_output_extent = output_extent;
     bool fsr_ratio_clamped = false;
     if (fsr_output_extent.width < extent.width || fsr_output_extent.height < extent.height) {
@@ -5629,9 +5631,14 @@ bool RasterizerVulkan::TryOcarinaUpscale(const ComputePipeline& pipeline, u64 na
     const f64 fsr_ratio = std::max(
         static_cast<f64>(fsr_output_extent.width) / extent.width,
         static_cast<f64>(fsr_output_extent.height) / extent.height);
-    if (fsr_ratio > 4.0) {
-        fsr_output_extent = {static_cast<u32>(std::llround(extent.width * 4.0)),
-                             static_cast<u32>(std::llround(extent.height * 4.0))};
+    const f64 fsr_max_ratio = std::min(
+        4.0, std::min(static_cast<f64>(max_image_dimension) / extent.width,
+                      static_cast<f64>(max_image_dimension) / extent.height));
+    if (fsr_ratio > fsr_max_ratio) {
+        fsr_output_extent = {
+            static_cast<u32>(std::llround(extent.width * fsr_max_ratio)),
+            static_cast<u32>(std::llround(extent.height * fsr_max_ratio)),
+        };
         fsr_ratio_clamped = true;
     }
     if (oot_allocation_failed) {
@@ -5650,8 +5657,6 @@ bool RasterizerVulkan::TryOcarinaUpscale(const ComputePipeline& pipeline, u64 na
         }
         oot_allocation_failed = false;
     }
-    const u32 max_image_dimension =
-        device.GetPhysical().GetProperties().limits.maxImageDimension2D;
     if ((oot_backend == VideoCommon::OcarinaUpscaleBackend::Fsr ||
          oot_backend == VideoCommon::OcarinaUpscaleBackend::Xess) &&
         (fsr_output_extent.width > max_image_dimension ||
@@ -5689,11 +5694,13 @@ bool RasterizerVulkan::TryOcarinaUpscale(const ComputePipeline& pipeline, u64 na
             oot_4k_guest_present = VK_NULL_HANDLE;
             oot_temporal_output_extent = output_extent;
         }
-        const char* upscaler_name =
-            oot_backend == VideoCommon::OcarinaUpscaleBackend::Xess ? "XeSS"
-            : oot_backend == VideoCommon::OcarinaUpscaleBackend::Fsr ? "FSR 3.1"
-                                                                     : "Off";
         const bool used_xess = oot_live_dlss->UsedXeSS();
+        const auto actual_backend = oot_live_dlss->UsedBackend();
+        const char* upscaler_name =
+            actual_backend == VideoCommon::OcarinaUpscaleBackend::Xess ? "XeSS"
+            : actual_backend == VideoCommon::OcarinaUpscaleBackend::Fsr ? "FSR 3.1"
+            : actual_backend == VideoCommon::OcarinaUpscaleBackend::Dlss ? "DLSS"
+                                                                         : "Off";
         const VkExtent2D xess_output = used_xess ? oot_live_dlss->XessOutputExtent()
                                                  : VkExtent2D{};
         if (fsr_ratio_clamped && !used_xess &&
@@ -5707,9 +5714,10 @@ bool RasterizerVulkan::TryOcarinaUpscale(const ComputePipeline& pipeline, u64 na
                 warned_input = extent;
                 warned_output = output_extent;
                 LOG_WARNING(Render_Vulkan,
-                            "Ocarina FSR reconstruction ratio {:.2f} exceeded 4.0; clamped to "
-                            "{}x{}",
-                            fsr_ratio, fsr_output_extent.width, fsr_output_extent.height);
+                            "Ocarina FSR reconstruction ratio {:.2f} exceeded limit {:.2f}; "
+                            "clamped to {}x{}",
+                            fsr_ratio, fsr_max_ratio, fsr_output_extent.width,
+                            fsr_output_extent.height);
             }
         }
         const f32 log_ratio = static_cast<f32>(
@@ -5725,7 +5733,7 @@ bool RasterizerVulkan::TryOcarinaUpscale(const ComputePipeline& pipeline, u64 na
             extent.width, extent.height, output_extent.width, output_extent.height,
             window_extent.width, window_extent.height, xess_output.width, xess_output.height,
         };
-        const bool contract_changed = !logged_contract || logged_backend != *oot_backend ||
+        const bool contract_changed = !logged_contract || logged_backend != actual_backend ||
                                       logged_dimensions != dimensions;
         const bool trace_frame = trace_contract && logged_contract_frame != render_trace_frame;
         if (contract_changed || trace_frame) {
@@ -5737,7 +5745,7 @@ bool RasterizerVulkan::TryOcarinaUpscale(const ComputePipeline& pipeline, u64 na
         }
         logged_contract_frame = render_trace_frame;
         logged_contract = true;
-        logged_backend = *oot_backend;
+        logged_backend = actual_backend;
         logged_dimensions = dimensions;
         oot_dlss_frame.store(render_trace_frame, std::memory_order_release);
         // AMD's jitter phase count for FSR: 8 * (output / render width)^2, so 18 for 1440p -> 4K

@@ -33,6 +33,7 @@
 #include "common/settings_enums.h"
 #include "core/frontend/framebuffer_layout.h"
 #include "core/core.h"
+#include "video_core/vulkan_common/xess_runtime.h"
 #include "qt_common/config/uisettings.h"
 #include "qt_common/util/vk.h"
 #include "ui_configure_graphics.h"
@@ -91,7 +92,7 @@ ConfigureGraphics::ConfigureGraphics(
         vsync_mode_combobox->setCurrentIndex(index);
     }
 
-    connect(api_combobox, qOverload<int>(&QComboBox::activated), this, [this] {
+    connect(api_combobox, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int) {
         UpdateAPILayout();
         PopulateVSyncModeSelection(false);
     });
@@ -231,7 +232,6 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder) {
     QComboBox* frame_gen_type_combobox = nullptr;
     QCheckBox* nvidia_dlss_checkbox = nullptr;
     QComboBox* nvidia_dlss_quality_combobox = nullptr;
-    QCheckBox* ocarina_xess_checkbox = nullptr;
     QComboBox* ocarina_render_scale_combobox = nullptr;
     QWidget* xess_quality_widget = nullptr;
     QSpinBox* custom_input_width = nullptr;
@@ -494,7 +494,7 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder) {
 
     const auto update_ocarina_details = [this, hold_graphics, ocarina_custom_input_widgets,
                                          ocarina_custom_output_widgets,
-                                         ocarina_xess_checkbox, xess_quality_widget,
+                                         xess_quality_widget,
                                          custom_input_width,
                                          custom_output_width, custom_output_height,
                                          ocarina_render_scale_combobox, nvidia_dlss_checkbox,
@@ -606,10 +606,9 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder) {
             const bool legacy_xess =
                 ocarina_upscaler_combobox->currentData().toUInt() ==
                     static_cast<u32>(Settings::OcarinaUpscaler::Legacy) &&
-                ocarina_xess_checkbox != nullptr &&
-                                     ocarina_xess_checkbox->isChecked();
+                ocarina_xess_checkbox != nullptr && ocarina_xess_checkbox->isChecked();
             const bool xess = explicit_xess || legacy_xess;
-            ocarina_preset_widget->setVisible(xess);
+            UpdateOcarinaPresetVisibility();
             if (xess_quality_widget != nullptr) {
                 xess_quality_widget->setVisible(xess);
             }
@@ -873,10 +872,27 @@ void ConfigureGraphics::UpdateAPILayout() {
     if (ocarina_xess_group) {
         ocarina_xess_group->setVisible(is_vulkan);
     }
+    UpdateOcarinaPresetVisibility();
     if (is_vulkan && int(vulkan_device) < vulkan_device_combobox->count()) {
         vulkan_device_combobox->setCurrentIndex(vulkan_device);
     }
     UpdateAmdFsr4Visibility();
+}
+
+void ConfigureGraphics::UpdateOcarinaPresetVisibility() {
+    if (ocarina_preset_widget == nullptr || ocarina_upscaler_combobox == nullptr) {
+        return;
+    }
+    const bool explicit_xess = ocarina_upscaler_combobox->currentData().toUInt() ==
+                               static_cast<u32>(Settings::OcarinaUpscaler::Xess);
+    const bool legacy_xess =
+        ocarina_upscaler_combobox->currentData().toUInt() ==
+            static_cast<u32>(Settings::OcarinaUpscaler::Legacy) &&
+        ocarina_xess_checkbox != nullptr && ocarina_xess_checkbox->isChecked();
+    const bool is_vulkan = GetCurrentGraphicsBackend() == Settings::RendererBackend::Vulkan;
+    const bool xess_available = !Vulkan::XeSS::IsRequested() || Vulkan::XeSS::IsAvailable();
+    ocarina_preset_widget->setVisible(
+        is_vulkan && (explicit_xess || legacy_xess) && xess_available);
 }
 
 void ConfigureGraphics::UpdateAmdFsr4Visibility() {

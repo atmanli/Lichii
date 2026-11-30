@@ -901,6 +901,19 @@ bool OcarinaUpscaler::UsedXeSS() const {
     return impl->output_xess;
 }
 
+VideoCommon::OcarinaUpscaleBackend OcarinaUpscaler::UsedBackend() const {
+    if (impl->output_xess) {
+        return VideoCommon::OcarinaUpscaleBackend::Xess;
+    }
+#ifdef EGLANTINE_STREAMLINE
+    if (impl->dlss) {
+        return VideoCommon::OcarinaUpscaleBackend::Dlss;
+    }
+#endif
+    return impl->fsr ? VideoCommon::OcarinaUpscaleBackend::Fsr
+                     : VideoCommon::OcarinaUpscaleBackend::Native;
+}
+
 bool OcarinaUpscaler::XeSSFailed() const {
     return impl->xess && impl->xess->Failed();
 }
@@ -1274,7 +1287,8 @@ bool OcarinaUpscaler::Record(VkImageView color, VkImageView depth, VkImageView t
             static_cast<f32>(Settings::values.fsr_sharpening_slider.GetValue()) / 100.0f);
         // Taking over from FSR 4 or XeSS: FSR 3.1 has no history of those frames.
         const bool fsr_reset =
-            reset || elapsed > 250.0f || state.output_fsr4 || state.output_xess ||
+            reset || elapsed > VideoCommon::OcarinaHistoryStallMs || state.output_fsr4 ||
+            state.output_xess ||
             state.fsr_history_reset_pending;
         state.fsr->Upscale({
             .color = *resources.color_view,

@@ -87,7 +87,8 @@ The same steps run in GitHub Actions
 (`.github/workflows/moltenvk-dylib.yml`): a push to a `capy/moltenvk-*` branch builds and checks the
 dylib, a manual run with `publish` creates or uploads the release asset for a new SPIRV-Cross
 revision (a recipe change is published by hand: see "Pinning it"), and a push whose commit message
-carries `[tester build]` also packages a macOS app from the pin.
+carries `[tester build]` also packages a macOS app from the pin and publishes it on the `lichii-tester`
+release.
 
 ## Pinning it
 
@@ -143,10 +144,10 @@ revision only, so publish a recipe change by hand under the names above:
 The workflow's publish step stops with a notice, because an asset with the old name exists. That is
 expected.
 
-Do not run a tester build of a recipe change through the workflow. Its pin check only looks for the
-SPIRV-Cross revision somewhere in `version`, which the new version also contains, so it passes. The
-app is then uploaded with `--clobber` to the old, SPIRV-Cross-only tag, and replaces the tester app
-already published there.
+Run tester builds of a recipe change only after the re-pin. The workflow's pin check only looks for
+the SPIRV-Cross revision somewhere in `version`, which the new version also contains, so it passes.
+The app is then published with `--clobber` to the `lichii-tester` release, replacing the tester
+package there, though before the re-pin it packages the old dylib.
 
 ## A new dylib discards each user's driver pipeline cache once
 

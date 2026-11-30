@@ -41,6 +41,9 @@ public:
     static std::string GetFullPath(ProgramId program_id, VirtualDir dir, SaveDataSpaceId space,
                                    SaveDataType type, u64 title_id, u128 user_id, u64 save_id);
     static std::string GetUserGameSaveDataRoot(u128 user_id, bool future);
+    /// The account or device save directory of a title, without its save slot.
+    static std::string GetTitleSavePath(VirtualDir dir, SaveDataSpaceId space, SaveDataType type,
+                                        u64 title_id, u128 user_id);
 
     SaveDataSize ReadSaveDataSize(SaveDataType type, u64 title_id, u128 user_id) const;
     void WriteSaveDataSize(SaveDataType type, u64 title_id, u128 user_id,

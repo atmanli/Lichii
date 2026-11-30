@@ -285,6 +285,7 @@ add_executable(tests
     core/nextendo_redirect.cpp
     core/filesystem_full_disk.cpp
     core/filesystem_rename.cpp
+    core/save_slots.cpp
     core/thread_startup_policy.cpp
     core/nup_writer.cpp
     core/nup_metadata.cpp

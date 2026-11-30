@@ -91,6 +91,8 @@ public:
     void LoadInterfaceLayout();
 
     QStandardItemModel* GetModel() const;
+    /// The listed name of a game, or empty if it is not in the list.
+    QString GameTitle(u64 program_id) const;
 
     /// Disables events from the emulated controller
     void UnloadController();
@@ -175,8 +177,6 @@ private:
     void StartArtworkLookups();
     /// Shows the program's custom artwork in every library entry of it, without a rescan.
     void ShowCustomArtwork(u64 program_id);
-    QString GameTitle(u64 program_id) const;
-
     friend class GameListSearchField;
 
     std::shared_ptr<FileSys::VfsFilesystem> vfs;

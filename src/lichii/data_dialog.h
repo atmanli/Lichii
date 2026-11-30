@@ -3,8 +3,11 @@
 
 #pragma once
 
+#include <functional>
+
 #include <QDialog>
 #include "frontend_common/data_manager.h"
+#include "lichii/save_slots_widget.h"
 #include "qt_common/qt_string_lookup.h"
 
 #include "ui_data_widget.h"
@@ -17,7 +20,7 @@ class DataDialog : public QDialog {
     Q_OBJECT
 
 public:
-    explicit DataDialog(QWidget* parent = nullptr);
+    explicit DataDialog(SaveSlotsWidget::Context save_slots, QWidget* parent = nullptr);
     ~DataDialog();
 
 private:
@@ -39,10 +42,18 @@ public slots:
 
     void scan();
 
+signals:
+    void DataChanged();
+
 private:
     std::unique_ptr<Ui::DataWidget> ui;
     FrontendCommon::DataManager::DataDir m_dir;
     const QString m_exportName;
 
     std::optional<std::string> selectProfile();
+    /// False, with `error` set, if the profile's saves could not all be listed.
+    bool ForEachTitle(const std::string& user_id, const std::function<void(u64)>& visit,
+                      std::string* error) const;
+    bool RecoverSaveSlots(const std::string& user_id, std::string* error);
+    bool MarkSaveSlots(const std::string& user_id, std::string* error);
 };

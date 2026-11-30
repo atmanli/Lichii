@@ -156,6 +156,12 @@ struct TestImage : VideoCommon::ImageBase {
             return false;
         }
         ++scale_attempts;
+        if (!has_scaled && runtime != nullptr && !runtime->CanBackScaledImage(info)) {
+            // As the Vulkan image's: its first scaled copy asks the guard's question itself, so a
+            // path that scales without ImageCanRescale cannot make one over the limit.
+            scale_refused = true;
+            return false;
+        }
         if (scale_fails) {
             scale_refused = true;
             return false;
@@ -953,6 +959,31 @@ TEST_CASE("An alias whose scaled copy cannot be allocated takes the image back d
     Access::SynchronizeAliases(*f.cache, image_id);
     // The alias stayed unscaled; the image went back down, so the copy is between equals.
     CHECK_FALSE(Access::Image(*f.cache, alias_id).IsRescaled());
+    CHECK_FALSE(Access::Image(*f.cache, image_id).IsRescaled());
+    CHECK(f.runtime.copies == 1);
+    CHECK(f.runtime.copies_mixed == 0);
+}
+
+TEST_CASE("An alias scaled without its own check is refused over the limit, image back down",
+          "[video_core][texture_cache][rescale_fallback]") {
+    const Scaled2x scaled;
+    Fixture f;
+    // SynchronizeAliases scales a newer alias up without asking ImageCanRescale for it: its
+    // scaled copy over the limit is refused by ScaleUp itself, not made, and the image goes back
+    // down with it, as for a copy that cannot be allocated.
+    const auto image_id = Access::Insert(*f.cache, Rescaleable(), 0x100000, 0x10000);
+    auto large = Rescaleable();
+    large.size.width *= 2;
+    const auto alias_id = Access::Insert(*f.cache, large, 0x104000, 0x14000);
+    REQUIRE(Access::ScaleUp(*f.cache, image_id));
+    f.runtime.too_large_width = large.size.width;
+    const u32 asks = f.runtime.back_asks;
+    Access::AliasNewer(*f.cache, image_id, alias_id);
+    Access::SynchronizeAliases(*f.cache, image_id);
+    CHECK(f.runtime.back_asks > asks);
+    CHECK(Access::Image(*f.cache, alias_id).scale_refused);
+    CHECK_FALSE(Access::Image(*f.cache, alias_id).IsRescaled());
+    CHECK_FALSE(Access::Image(*f.cache, alias_id).HasScaled());
     CHECK_FALSE(Access::Image(*f.cache, image_id).IsRescaled());
     CHECK(f.runtime.copies == 1);
     CHECK(f.runtime.copies_mixed == 0);

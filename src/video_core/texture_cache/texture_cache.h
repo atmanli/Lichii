@@ -4369,8 +4369,8 @@ bool TextureCache<P>::ImageCanRescale(ImageBase& image) {
     }
     image.flags &= ~ImageFlagBits::CheckingRescalable;
     if constexpr (requires { runtime.CanBackScaledImage(image.info); }) {
-        // A scaled copy too large for the allocator to back would be refused when ScaleUp makes
-        // it, after the image's group had been scaled up, only to go back down. Ocarina of Time's
+        // A scaled copy over the dense image limit would be refused when ScaleUp makes it, after
+        // the image's group had been scaled up, only to go back down. Ocarina of Time's
         // sun shadow map at 2x is 24576x24576, 1.125 GiB in D16. Asked after the alias walk, so
         // that a yes is cached with the walk's (IsRescalable), and only with the scale active:
         // again whenever that cache is cleared (a refusal in the image's alias group, or an
@@ -4385,8 +4385,8 @@ bool TextureCache<P>::ImageCanRescale(ImageBase& image) {
                 const auto& resolution = Settings::values.resolution_info;
                 LOG_WARNING(
                     HW_GPU,
-                    "A {}x{} image (format {}) is not scaled: its {}x{} scaled copy is too "
-                    "large to back",
+                    "A {}x{} image (format {}) is not scaled: its {}x{} scaled copy is over the "
+                    "dense image limit, past which scaled copies are not made",
                     image.info.size.width, image.info.size.height,
                     static_cast<u32>(image.info.format), resolution.ScaleUp(image.info.size.width),
                     image.info.type == ImageType::e2D ? resolution.ScaleUp(image.info.size.height)
@@ -4790,8 +4790,9 @@ bool TextureCache<P>::ScaleUp(Image& image) {
             const auto& resolution = Settings::values.resolution_info;
             const bool is_2d = image.info.type == ImageType::e2D;
             LOG_WARNING(HW_GPU,
-                        "Could not allocate the {}x{} scaled copy of a {}x{} image (format {}; no "
-                        "memory, or too large to back): it and its alias group stay unscaled",
+                        "Could not make the {}x{} scaled copy of a {}x{} image (format {}; no "
+                        "memory, or over the dense image limit): it and its alias group stay "
+                        "unscaled",
                         resolution.ScaleUp(image.info.size.width),
                         is_2d ? resolution.ScaleUp(image.info.size.height) : image.info.size.height,
                         image.info.size.width, image.info.size.height,

@@ -3138,8 +3138,9 @@ u64 TextureCacheRuntime::GetDeviceMemorySlack() const {
 }
 
 bool TextureCacheRuntime::CanBackScaledImage(const VideoCommon::ImageInfo& info) {
-    // Mirrors Image::ScaleUp's scaled copy (its size and create info), and must stay in step with
-    // it: a copy this says yes to is one ScaleUp's allocation would accept.
+    // Mirrors Image::MakeScaledImage's scaled copy (its size and create info), and must stay in
+    // step with it: it asks this before making one, and a copy this says yes to is one its
+    // allocation accepts on every device, memory permitting.
     auto scaled_info = info;
     scaled_info.size.width = resolution.ScaleUp(info.size.width);
     if (info.type == ImageType::e2D) {
@@ -4617,6 +4618,33 @@ bool Image::IsRescaled() const noexcept {
     return True(flags & ImageFlagBits::Rescaled);
 }
 
+bool Image::MakeScaledImage() {
+    // The scaled copy is an option, not the image: without it the image stays at its own size, and
+    // is not asked to scale again. The dense image limit refuses it here as ImageCanRescale's guard
+    // does (CanBackScaledImage), whichever path asks for it: JoinImages and SynchronizeAliases
+    // scale an image up without that image's own check, and on a unified-memory device without
+    // sparse residency the allocator would admit a copy over the limit from the heap's spare
+    // memory (AdmitLargeImage), which a scaled copy is not given. Under the limit it may still
+    // fail for want of memory.
+    if (!runtime->CanBackScaledImage(info)) {
+        scale_refused = true;
+        return false;
+    }
+    const auto& resolution = runtime->resolution;
+    auto scaled_info = info;
+    scaled_info.size.width = resolution.ScaleUp(info.size.width);
+    if (info.type == ImageType::e2D) {
+        scaled_info.size.height = resolution.ScaleUp(info.size.height);
+    }
+    scaled_image = MakeImage(runtime->device, runtime->memory_allocator, scaled_info,
+                             runtime->ViewFormats(info.format), {}, false, false, true);
+    if (!scaled_image) {
+        scale_refused = true;
+        return false;
+    }
+    return true;
+}
+
 bool Image::ScaleUp(bool ignore) {
     const auto& resolution = runtime->resolution;
     if (!resolution.active || True(flags & ImageFlagBits::CompactLayers)) {
@@ -4637,20 +4665,8 @@ bool Image::ScaleUp(bool ignore) {
     }
 
     if (!scaled_image) {
-        const bool is_2d = info.type == ImageType::e2D;
-        const u32 scaled_width = resolution.ScaleUp(info.size.width);
-        const u32 scaled_height = is_2d ? resolution.ScaleUp(info.size.height) : info.size.height;
-        auto scaled_info = info;
-        scaled_info.size.width = scaled_width;
-        scaled_info.size.height = scaled_height;
-        // May fail: the scaled copy is an option, not the image. Without memory for it (or one too
-        // large to back, which would otherwise become an unbacked image or end the process), the
-        // image stays at its own size, and is not asked to scale again.
-        scaled_image = MakeImage(runtime->device, runtime->memory_allocator, scaled_info,
-                                 runtime->ViewFormats(info.format), {}, false, false, true);
-        if (!scaled_image) {
+        if (!MakeScaledImage()) {
             // The texture cache refuses the image's alias group, then logs it.
-            scale_refused = true;
             return false;
         }
         ignore = false;

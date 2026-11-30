@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <utility>
 
 #include "common/core_pinning.h"
 
@@ -15,20 +16,30 @@ GpuThreadPinning PlanGpuThreadPinning(std::span<const LogicalProcessor> processo
     }
     const u8 fastest =
         std::ranges::max(processors, {}, &LogicalProcessor::efficiency_class).efficiency_class;
-    std::vector<u32> cores;
+    // Each physical performance core with its cache domain, in core order.
+    using PhysicalCore = std::pair<u32, u32>;
+    std::vector<PhysicalCore> cores;
     for (const LogicalProcessor& processor : processors) {
         if (processor.efficiency_class == fastest) {
-            cores.push_back(processor.core);
+            cores.emplace_back(processor.core, processor.cache_domain);
         }
     }
     std::ranges::sort(cores);
-    cores.erase(std::unique(cores.begin(), cores.end()), cores.end());
+    const auto siblings = std::ranges::unique(cores, {}, &PhysicalCore::first);
+    cores.erase(siblings.begin(), siblings.end());
+    const auto shares_first_cache = [domain = cores.front().second](const PhysicalCore& entry) {
+        return entry.second == domain;
+    };
+    if (static_cast<std::size_t>(std::ranges::count_if(cores, shares_first_cache)) >=
+        MinCoresForOneCacheDomain) {
+        std::erase_if(cores, [&](const PhysicalCore& entry) { return !shares_first_cache(entry); });
+    }
     plan.performance_cores = cores.size();
     if (cores.size() < MinCoresForGpuThreadPinning) {
         return plan;
     }
-    const u32 front_core = cores[1];
-    const u32 back_core = cores[2];
+    const u32 front_core = cores[1].first;
+    const u32 back_core = cores[2].first;
     for (const LogicalProcessor& processor : processors) {
         if (processor.efficiency_class != fastest) {
             continue;
@@ -37,7 +48,7 @@ GpuThreadPinning PlanGpuThreadPinning(std::span<const LogicalProcessor> processo
             plan.front.push_back(processor.id);
         } else if (processor.core == back_core) {
             plan.back.push_back(processor.id);
-        } else {
+        } else if (std::ranges::binary_search(cores, processor.core, {}, &PhysicalCore::first)) {
             plan.guest.push_back(processor.id);
         }
     }

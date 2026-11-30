@@ -571,8 +571,37 @@ cpu_set_t ReadCpuList(const char* path) {
     return set;
 }
 
-// The logical processors this process may run on, with their physical core (package and core id)
-// and, on hybrid CPUs, their relative capacity as the efficiency class.
+// The lowest CPU behind this CPU's last-level cache, which names its cache domain. 0 when sysfs
+// doesn't describe the CPU's caches: a host that describes none has one domain.
+u32 LastLevelCacheDomain(int cpu) {
+    const std::string caches = "/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/cache/index";
+    u32 last_level = 0;
+    u32 domain = 0;
+    for (u32 index = 0;; ++index) {
+        const std::string cache = caches + std::to_string(index);
+        std::ifstream level_file{cache + "/level"};
+        u32 level{};
+        if (!(level_file >> level)) {
+            break;
+        }
+        if (level <= last_level) {
+            continue;
+        }
+        std::ifstream shared_file{cache + "/shared_cpu_list"};
+        std::string shared;
+        if (!(shared_file >> shared)) {
+            continue;
+        }
+        if (const std::vector<u32> cpus = Common::ParseCpuList(shared); !cpus.empty()) {
+            last_level = level;
+            domain = cpus.front();
+        }
+    }
+    return domain;
+}
+
+// The logical processors this process may run on, with their physical core (package and core id),
+// on hybrid CPUs their relative capacity as the efficiency class, and their cache domain.
 std::vector<Common::LogicalProcessor> LinuxProcessors() {
     std::vector<Common::LogicalProcessor> processors;
     cpu_set_t allowed;
@@ -606,7 +635,8 @@ std::vector<Common::LogicalProcessor> LinuxProcessors() {
         const u32 capacity =
             read(cpu, "cpu_capacity").value_or(CPU_ISSET(cpu, &efficiency) ? 512U : 1024U);
         processors.push_back({static_cast<u32>(cpu), (*package << 16) | *core,
-                              static_cast<u8>((std::min)(capacity, 1024U) >> 3)});
+                              static_cast<u8>((std::min)(capacity, 1024U) >> 3),
+                              LastLevelCacheDomain(cpu)});
     }
     return processors;
 }

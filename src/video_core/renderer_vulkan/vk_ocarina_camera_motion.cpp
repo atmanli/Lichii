@@ -901,6 +901,10 @@ bool OcarinaUpscaler::UsedXeSS() const {
     return impl->output_xess;
 }
 
+bool OcarinaUpscaler::UsedFsr4() const {
+    return impl->output_fsr4;
+}
+
 VideoCommon::OcarinaUpscaleBackend OcarinaUpscaler::UsedBackend() const {
     if (impl->output_xess) {
         return VideoCommon::OcarinaUpscaleBackend::Xess;
@@ -963,8 +967,21 @@ bool OcarinaUpscaler::CompositeOutput(VkImageView native_composite, VkExtent2D o
         return false;
     }
     if (!state.composite_pass) {
-        state.composite_pass = std::make_unique<OcarinaCompositePass>(
-            state.device, state.scheduler, state.pool);
+        try {
+            state.composite_pass = std::make_unique<OcarinaCompositePass>(
+                state.device, state.scheduler, state.pool);
+        } catch (const vk::Exception& error) {
+            const VkResult result = error.GetResult();
+            if (result != VK_ERROR_OUT_OF_HOST_MEMORY &&
+                result != VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+                throw;
+            }
+            LOG_WARNING(Render_Vulkan,
+                        "Ocarina temporal composite pass allocation failed: {}; "
+                        "using native presentation",
+                        error.what());
+            return false;
+        }
     }
     if (!state.composite || state.composite_extent.width != output_extent.width ||
         state.composite_extent.height != output_extent.height) {

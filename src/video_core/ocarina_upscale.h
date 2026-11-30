@@ -20,7 +20,7 @@ constexpr bool IsOcarinaXeSSRequested(Settings::OcarinaUpscaler selection,
     }
     switch (selection) {
     case Settings::OcarinaUpscaler::Xess:
-        return true;
+        return replacement_override != "fsr";
     case Settings::OcarinaUpscaler::Legacy:
         if (replacement_override == "xess") {
             return true;

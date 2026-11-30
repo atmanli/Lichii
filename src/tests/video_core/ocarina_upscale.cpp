@@ -44,6 +44,7 @@ TEST_CASE("OoT XeSS runtime request follows backend selection and override", "[v
     CHECK_FALSE(IsOcarinaXeSSRequested(Setting::Legacy, true, "fsr"));
     CHECK_FALSE(IsOcarinaXeSSRequested(Setting::Legacy, true, "dlss"));
     CHECK(IsOcarinaXeSSRequested(Setting::Xess, false, "dlss"));
+    CHECK_FALSE(IsOcarinaXeSSRequested(Setting::Xess, false, "fsr"));
     CHECK_FALSE(IsOcarinaXeSSRequested(Setting::Xess, false, "native"));
     CHECK_FALSE(IsOcarinaXeSSRequested(Setting::Fsr, true, "xess"));
     CHECK_FALSE(IsOcarinaXeSSRequested(Setting::Off, true, "xess"));

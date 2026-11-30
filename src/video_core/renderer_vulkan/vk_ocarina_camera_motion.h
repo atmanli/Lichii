@@ -46,6 +46,7 @@ public:
     [[nodiscard]] std::shared_ptr<std::atomic<bool>> EvaluationFailureFlag() const;
     [[nodiscard]] VkExtent2D XessOutputExtent() const;
     [[nodiscard]] bool UsedXeSS() const;
+    [[nodiscard]] bool UsedFsr4() const;
     [[nodiscard]] VideoCommon::OcarinaUpscaleBackend UsedBackend() const;
     [[nodiscard]] bool XeSSFailed() const;
     [[nodiscard]] bool XeSSPending() const;

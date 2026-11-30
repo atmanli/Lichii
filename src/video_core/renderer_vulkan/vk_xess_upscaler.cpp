@@ -158,7 +158,7 @@ struct XessUpscaler::Impl {
     void CreateOutput(VkExtent2D extent) {
         output_view = {};
         output_image = {};
-        output_image = allocator.CreateImage(VkImageCreateInfo{
+        output_image = allocator.TryCreateImage(VkImageCreateInfo{
             .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
             .pNext = nullptr,
             .flags = 0,
@@ -176,6 +176,9 @@ struct XessUpscaler::Impl {
             .pQueueFamilyIndices = nullptr,
             .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
         });
+        if (!output_image) {
+            throw vk::Exception(VK_ERROR_OUT_OF_DEVICE_MEMORY);
+        }
         output_view = device.GetLogical().CreateImageView(VkImageViewCreateInfo{
             .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
             .pNext = nullptr,
@@ -196,7 +199,7 @@ struct XessUpscaler::Impl {
     void CreateIntermediate(VkExtent2D extent) {
         intermediate_view = {};
         intermediate_image = {};
-        intermediate_image = allocator.CreateImage(VkImageCreateInfo{
+        intermediate_image = allocator.TryCreateImage(VkImageCreateInfo{
             .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
             .pNext = nullptr,
             .flags = 0,
@@ -214,6 +217,9 @@ struct XessUpscaler::Impl {
             .pQueueFamilyIndices = nullptr,
             .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
         });
+        if (!intermediate_image) {
+            throw vk::Exception(VK_ERROR_OUT_OF_DEVICE_MEMORY);
+        }
         intermediate_view = device.GetLogical().CreateImageView(VkImageViewCreateInfo{
             .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
             .pNext = nullptr,
@@ -790,6 +796,14 @@ bool XessUpscaler::Upscale(const Inputs& inputs) {
     const bool use_intermediate = input_larger || !aspect_matches;
     state.UpdateFallbackConfiguration(inputs.render_size, inputs.output_size, use_aa,
                                      use_intermediate);
+    const u32 max_image_dimension =
+        state.device.GetPhysical().GetProperties().limits.maxImageDimension2D;
+    if (inputs.output_size.width > max_image_dimension ||
+        inputs.output_size.height > max_image_dimension) {
+        state.LogFallback(inputs.render_size, inputs.output_size, use_aa, use_intermediate, {},
+                          {}, {}, {}, "output extent exceeds the device image limit");
+        return false;
+    }
     const bool output_changed = state.output_size.width != 0 &&
         (state.output_size.width != inputs.output_size.width ||
          state.output_size.height != inputs.output_size.height);

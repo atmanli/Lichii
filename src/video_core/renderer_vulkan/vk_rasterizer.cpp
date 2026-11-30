@@ -5698,7 +5698,8 @@ bool RasterizerVulkan::TryOcarinaUpscale(const ComputePipeline& pipeline, u64 na
         const auto actual_backend = oot_live_dlss->UsedBackend();
         const char* upscaler_name =
             actual_backend == VideoCommon::OcarinaUpscaleBackend::Xess ? "XeSS"
-            : actual_backend == VideoCommon::OcarinaUpscaleBackend::Fsr ? "FSR 3.1"
+            : actual_backend == VideoCommon::OcarinaUpscaleBackend::Fsr
+                ? (oot_live_dlss->UsedFsr4() ? "FSR 4" : "FSR 3.1")
             : actual_backend == VideoCommon::OcarinaUpscaleBackend::Dlss ? "DLSS"
                                                                          : "Off";
         const VkExtent2D xess_output = used_xess ? oot_live_dlss->XessOutputExtent()

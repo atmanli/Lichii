@@ -36,6 +36,10 @@ fix how MoltenVK's pipeline cache handles a shader whose MSL Metal does not comp
   the whole `vkCreatePipelineCache()`. The tag compiles every library in the data while it creates
   the cache, and one compile error fails all of it with `VK_ERROR_INITIALIZATION_FAILED`. A library
   dropped this way is no longer in the cache, so the next save leaves it out.
+  The library is gone from memory too. If a pipeline needs that shader later in the session,
+  MoltenVK converts and compiles it again, and the compile fails once more, on top of the one failed
+  try while loading. That is at most once per session, not per frame, and it is intended: 0002 keeps
+  nothing that did not compile.
 
 Without them, one shader Metal rejects poisons the driver pipeline cache file: every later load of
 the file fails, Lichii deletes it (`Driver rejected the Vulkan pipeline cache file`), and the

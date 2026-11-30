@@ -309,6 +309,7 @@ add_executable(tests
     core/priority_queue.cpp
     core/internal_network/network.cpp
     core/bsd_sockopt_ipc.cpp
+    core/block_game_network.cpp
     core/bsd_ipv6_ipc.cpp
     core/bsd_airplane_loopback_ipc.cpp
     core/ipv6_sockets.cpp

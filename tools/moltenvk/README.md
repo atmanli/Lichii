@@ -81,9 +81,8 @@ published under an existing name.
 
 The same steps run in GitHub Actions
 (`.github/workflows/moltenvk-dylib.yml`): a push to a `capy/moltenvk-*` branch builds and checks the
-dylib, a manual run with `publish` creates or uploads the release asset for a new SPIRV-Cross
-revision (a recipe change is published by hand: see "Pinning it"), and a push whose commit message
-carries `[tester build]` also packages a macOS app from the pin.
+dylib, a manual run with `publish` creates or uploads the release asset, and a push whose commit
+message carries `[tester build]` also packages a macOS app from the pin.
 
 ## Pinning it
 
@@ -129,20 +128,14 @@ pin those bytes and keep downloading them. This holds for a new SPIRV-Cross revi
 to the recipe itself, such as a CMake flag or a patch: the tag and the asset name carry both the
 SPIRV-Cross revision and the recipe id.
 
-`.github/workflows/moltenvk-dylib.yml` still names the tag and the asset after the SPIRV-Cross
-revision only, so publish a recipe change by hand under the names above:
+`.github/workflows/moltenvk-dylib.yml` names the tag and the asset this way: it runs
+`recipe-id.sh` once, and its publish step and tester app use the result. A recipe change goes out in
+this order:
 
-1. `gh release create <version> --prerelease`, then `gh release upload <version>` with the tar
-   renamed to the `artifact` name.
-2. Re-pin `cpmfile.json` to them.
-
-The workflow's publish step stops with a notice, because an asset with the old name exists. That is
-expected.
-
-Do not run a tester build of a recipe change through the workflow. Its pin check only looks for the
-SPIRV-Cross revision somewhere in `version`, which the new version also contains, so it passes. The
-app is then uploaded with `--clobber` to the old, SPIRV-Cross-only tag, and replaces the tester app
-already published there.
+1. A manual run with `publish` creates the new tag and its asset.
+2. A commit re-pins `cpmfile.json` to them.
+3. Then tester builds. Before the re-pin, a tester build stops at "Check the pin names this run's
+   release". That is on purpose: it would otherwise package the old dylib as if it were the new one.
 
 ## A new dylib discards each user's driver pipeline cache once
 

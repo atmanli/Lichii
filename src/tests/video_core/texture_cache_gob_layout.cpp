@@ -980,7 +980,9 @@ TEST_CASE("An alias scaled without its own check is refused over the limit, imag
     const u32 asks = f.runtime.back_asks;
     Access::AliasNewer(*f.cache, image_id, alias_id);
     Access::SynchronizeAliases(*f.cache, image_id);
-    CHECK(f.runtime.back_asks > asks);
+    // Asked once, by the alias's ScaleUp: SynchronizeAliases does not run its ImageCanRescale.
+    CHECK(f.runtime.back_asks == asks + 1);
+    CHECK(Access::Image(*f.cache, alias_id).scale_attempts == 1);
     CHECK(Access::Image(*f.cache, alias_id).scale_refused);
     CHECK_FALSE(Access::Image(*f.cache, alias_id).IsRescaled());
     CHECK_FALSE(Access::Image(*f.cache, alias_id).HasScaled());
@@ -1209,7 +1211,7 @@ TEST_CASE("A refusal reaches exactly the refused image's alias group and clears 
     }
 }
 
-TEST_CASE("A scaled copy too large to back is refused before it is attempted, and asked once",
+TEST_CASE("A scaled copy over the dense limit is refused before it is attempted, asked once",
           "[video_core][texture_cache][rescale_fallback]") {
     const Scaled2x scaled;
     Fixture f;
@@ -1235,7 +1237,7 @@ TEST_CASE("A guard refusal clears the yes an alias cached while the image was be
           "[video_core][texture_cache][rescale_fallback]") {
     const Scaled2x scaled;
     Fixture f;
-    // A is too large to back; B, its alias, fits. Asking A walks B first, and B, finding A being
+    // A's scaled copy is over the dense limit; B, its alias, fits. Asking A walks B first, and B, finding A being
     // checked, caches a yes; then A's guard refuses A.
     auto large = Rescaleable();
     large.size.width *= 2;

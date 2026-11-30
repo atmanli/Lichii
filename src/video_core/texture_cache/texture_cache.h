@@ -4408,10 +4408,10 @@ void TextureCache<P>::RefuseScaleGroup(ImageBase& image) noexcept {
     //
     // It runs when a scaled copy could not be allocated, which includes the host being out of
     // memory, so it allocates nothing. It also runs from ImageCanRescale's guard, for every new
-    // image whose scaled copy would be too large to back, which a title can do every frame. An
-    // image with no aliases is its own group, refused at once. Otherwise the images reached are
-    // marked with a flag, and the live images are scanned, marking the aliases of the marked
-    // ones, until a scan marks none: at least two scans of the cache.
+    // image whose scaled copy would be over the dense image limit, which a title can do every
+    // frame. An image with no aliases is its own group, refused at once. Otherwise the images
+    // reached are marked with a flag, and the live images are scanned, marking the aliases of the
+    // marked ones, until a scan marks none: at least two scans of the cache.
     //
     // `image` must be a live element of slot_images: the scans reach only those. It is refused
     // and its flag cleared directly as well, so a root the scans missed is not left flagged.

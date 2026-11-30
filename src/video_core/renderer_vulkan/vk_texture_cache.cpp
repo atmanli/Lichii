@@ -3146,7 +3146,7 @@ bool TextureCacheRuntime::CanBackScaledImage(const VideoCommon::ImageInfo& info)
     if (info.type == ImageType::e2D) {
         scaled_info.size.height = resolution.ScaleUp(info.size.height);
     }
-    // The same create info Image::ScaleUp makes the copy with, without its log.
+    // The same create info Image::MakeScaledImage makes the copy with, without its log.
     return WithImageCreateInfo(
         device, scaled_info, ViewFormats(info.format), {}, false,
         [this](const VkImageCreateInfo& ci) { return !memory_allocator.TooLargeToBack(ci); });

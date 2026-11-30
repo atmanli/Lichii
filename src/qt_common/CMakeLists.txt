@@ -27,6 +27,7 @@ add_library(qt_common STATIC
     util/compress.h util/compress.cpp
     util/fs.h util/fs.cpp
     util/mod.h util/mod.cpp
+    util/save_backup.h util/save_backup.cpp
     util/vk.h util/vk.cpp
 
     abstract/frontend.h abstract/frontend.cpp

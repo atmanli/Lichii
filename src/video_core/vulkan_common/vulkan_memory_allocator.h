@@ -112,10 +112,13 @@ namespace Vulkan {
         /// Returns a backed image, or a null image when memory is unavailable.
         vk::Image TryCreateImage(const VkImageCreateInfo &ci, bool dedicated = false) const;
 
-        /// Whether an image is past the size this allocator backs with memory (IsTooLargeToBack:
-        /// more than 2^28 texels and more than 1 GiB). Such an image is never allocated: it
-        /// becomes an unbacked sparse image where the device can make one, and fails otherwise.
-        /// Creates and destroys a probe image to ask its size when it has that many texels.
+        /// Whether an image is past the dense image limit (IsTooLargeToBack: more than 2^28 texels
+        /// and more than 1 GiB). AllocateImage admits such an image only on a unified-memory
+        /// device without sparse residency, from a quarter of the heap's spare memory
+        /// (AdmitLargeImage); elsewhere it becomes an unbacked sparse image where the device can
+        /// make one, and fails otherwise. This answer is the limit alone, so what it accepts
+        /// AllocateImage accepts on every device. Creates and destroys a probe image to ask its
+        /// size when it has that many texels.
         [[nodiscard]] bool TooLargeToBack(const VkImageCreateInfo& ci) const;
 
         /// A sparse resident image with nothing bound (reads return zero, writes are dropped), or

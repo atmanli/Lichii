@@ -234,6 +234,46 @@ vk::Image MemoryAllocator::TryCreateImage(const VkImageCreateInfo &ci, bool dedi
     return image;
 }
 
+namespace {
+
+/// The memory an image with this many texels needs, asked of the driver with a probe image (its
+/// size decides past MaxBackedImageTexels: an image the driver won't create is too large to back,
+/// ~0); 0 below that many texels, where the texel count alone keeps it within the limit.
+u64 ProbedImageBytes(const Device& device, const VkImageCreateInfo& ci, u64 texels) {
+    if (texels <= MaxBackedImageTexels) {
+        return 0;
+    }
+    const auto& dld = device.GetDispatchLoader();
+    VkImage probe{};
+    u64 bytes = ~u64{0};
+    if (dld.vkCreateImage(*device.GetLogical(), &ci, nullptr, &probe) == VK_SUCCESS) {
+        bytes = device.GetLogical().GetImageMemoryRequirements(probe).size;
+        dld.vkDestroyImage(*device.GetLogical(), probe, nullptr);
+    }
+    return bytes;
+}
+
+/// What the allocator needs to place an image over the dense limit: the largest allocation the
+/// device accepts, how much of the heap is free, and whether the two memories are the same one.
+LargeImageAdmission MakeLargeImageAdmission(const Device& device, u64 texels, u64 bytes) {
+    LargeImageAdmission admission{};
+    admission.texels = texels;
+    admission.bytes = bytes;
+    admission.max_allocation_size = device.GetMaxMemoryAllocationSize();
+    admission.unified_memory = device.IsIntegrated();
+    admission.sparse_residency = device.IsSparseResidencyImage2DSupported();
+    const u64 budget = device.GetDeviceMemoryBudget();
+    if (budget != 0) {
+        const u64 usage = device.GetDeviceMemoryUsage();
+        admission.free_bytes = budget > usage ? budget - usage : 0;
+    } else {
+        admission.free_bytes = device.GetDeviceLocalHeapSize();
+    }
+    return admission;
+}
+
+} // Anonymous namespace
+
 VkResult MemoryAllocator::AllocateImage(const VkImageCreateInfo &ci, bool dedicated, bool may_fail,
                                         vk::Image &image) const {
     const VmaAllocationCreateInfo alloc_ci = {
@@ -255,7 +295,25 @@ VkResult MemoryAllocator::AllocateImage(const VkImageCreateInfo &ci, bool dedica
     VkImage handle{};
     VmaAllocation allocation{};
     VmaAllocationInfo alloc_info{};
-    const bool huge = TooLargeToBack(ci);
+    const u64 texels = u64{ci.extent.width} * ci.extent.height * ci.extent.depth * ci.arrayLayers;
+    const u64 bytes = ProbedImageBytes(device, ci, texels);
+    // Only an image over the limit needs the device's limits and the heap's spare memory, and
+    // reading the budget costs two driver queries per allocation.
+    const LargeImageAdmission admission =
+        IsTooLargeToBack(texels, bytes) ? MakeLargeImageAdmission(device, texels, bytes)
+                                        : LargeImageAdmission{.texels = texels, .bytes = bytes};
+    const LargeImagePlan plan = AdmitLargeImage(admission);
+    if (plan == LargeImagePlan::Admit) {
+        static std::atomic<u32> admitted{};
+        if (admitted.fetch_add(1, std::memory_order_relaxed) < 32) {
+            LOG_WARNING(Render_Vulkan,
+                        "Image {}x{}x{} ({} levels, {} layers, format {}): {} MiB is over the dense "
+                        "limit, admitted from the heap's spare memory on a unified-memory device",
+                        ci.extent.width, ci.extent.height, ci.extent.depth, ci.mipLevels,
+                        ci.arrayLayers, static_cast<u32>(ci.format), bytes >> 20);
+        }
+    }
+    const bool huge = plan == LargeImagePlan::Reject;
     if (huge && may_fail) {
         static std::atomic<u32> rejected{};
         if (rejected.fetch_add(1, std::memory_order_relaxed) < 32) {
@@ -387,18 +445,7 @@ void MemoryAllocator::NoteHostPlacement(VmaAllocation allocation, VkDeviceSize s
 
 bool MemoryAllocator::TooLargeToBack(const VkImageCreateInfo& ci) const {
     const u64 texels = u64{ci.extent.width} * ci.extent.height * ci.extent.depth * ci.arrayLayers;
-    u64 bytes = 0;
-    if (texels > MaxBackedImageTexels) {
-        // Its memory size decides: an image the driver won't create is too large to back.
-        const auto& dld = device.GetDispatchLoader();
-        VkImage probe{};
-        bytes = ~u64{0};
-        if (dld.vkCreateImage(*device.GetLogical(), &ci, nullptr, &probe) == VK_SUCCESS) {
-            bytes = device.GetLogical().GetImageMemoryRequirements(probe).size;
-            dld.vkDestroyImage(*device.GetLogical(), probe, nullptr);
-        }
-    }
-    return IsTooLargeToBack(texels, bytes);
+    return IsTooLargeToBack(texels, ProbedImageBytes(device, ci, texels));
 }
 
 vk::Image MemoryAllocator::CreateUnbackedImage(const VkImageCreateInfo &ci, bool aliased) const {

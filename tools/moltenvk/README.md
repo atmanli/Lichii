@@ -134,8 +134,8 @@ to the recipe itself, such as a CMake flag or a patch: the tag and the asset nam
 SPIRV-Cross revision and the recipe id.
 
 `.github/workflows/moltenvk-dylib.yml` names the tag and the asset this way: it runs
-`recipe-id.sh` once, and its publish step and tester app use the result. A recipe change goes out in
-this order:
+`recipe-id.sh` once, its publish step uses the result, and the tester app checks the pin against it;
+the app itself goes to the `lichii-tester` release. A recipe change goes out in this order:
 
 1. A manual run with `publish` creates the new tag and its asset.
 2. A commit re-pins `cpmfile.json` to them.

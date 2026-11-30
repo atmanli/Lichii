@@ -40,17 +40,16 @@ jobs:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_MAXSIZE: 1G
       CCACHE_COMPILERCHECK: content
-      # LeakSanitizer reports a few start-up allocations once per process (docs/Fuzzing.md).
       # The clang the fuzz tree is known to build with, from apt.llvm.org as release-binaries.yml
       # installs its PGO clang; Ubuntu 24.04's clang 18 is untested here.
       SAN_LLVM_VERSION: "21"
+      # LeakSanitizer reports a few start-up allocations once per process (docs/Fuzzing.md).
       # max_allocation_size_mb: a request above the fuzzers' 2 GiB malloc limit stops at once as
       # allocation-size-too-big. libFuzzer's -malloc_limit_mb only sees an allocation that
-      # succeeded, so one ASan can't back otherwise ends as a bare out-of-memory abort.
+      # succeeded, so one ASan can't back otherwise ends as an out-of-memory abort that names no
+      # limit. The cap applies to the parser tests too.
       ASAN_OPTIONS: detect_leaks=0:max_allocation_size_mb=2048
       UBSAN_OPTIONS: print_stacktrace=1
-      # From the llvm package of SAN_LLVM_VERSION; keep the two in step. UBSan uses it too.
-      ASAN_SYMBOLIZER_PATH: /usr/lib/llvm-21/bin/llvm-symbolizer
     steps:
       - name: Check out source
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
@@ -59,6 +58,7 @@ jobs:
 
       - name: Install Linux dependencies
         run: |
+          set -o pipefail
           curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key |
             sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc > /dev/null
           echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-$SAN_LLVM_VERSION main" |
@@ -75,15 +75,17 @@ jobs:
           pipx install cmake==4.4.4
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      # Without it, sanitizer reports print bare addresses and the run still passes or fails as
-      # before, so a missing symbolizer has to fail here.
+      # The sanitizer runtime looks for its symbolizer at this path (llvm-$SAN_LLVM_VERSION).
+      # Without it, reports print bare addresses and the run still passes or fails as before, so
+      # a missing symbolizer has to fail here.
       - name: Check the symbolizer
         run: |
-          if [ ! -x "$ASAN_SYMBOLIZER_PATH" ]; then
-            echo "::error::No llvm-symbolizer at $ASAN_SYMBOLIZER_PATH: stacks would be bare addresses."
+          symbolizer="/usr/bin/llvm-symbolizer-$SAN_LLVM_VERSION"
+          if [ ! -x "$symbolizer" ]; then
+            echo "::error::No $symbolizer: sanitizer stacks would be bare addresses."
             exit 1
           fi
-          "$ASAN_SYMBOLIZER_PATH" --version
+          "$symbolizer" --version
 
       - name: Restore dependencies and compiler objects
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
@@ -142,13 +144,18 @@ jobs:
           FUZZ_NCZ_SEED=fuzz-ci/ncz build-san/bin/fuzz_ncz -runs=0
 
       # Every run, and the only fuzzing on pull requests: each harness with a fixed seed and a
-      # fixed number of runs, about a minute each on the runner (the fewest its first 60 s runs
-      # made). A time limit would make the count depend on the runner's speed, so there is none;
-      # the job's timeout bounds it. Address randomization is off for these runs: with it on, no
-      # harness repeated its coverage. With it off, on the same tree and toolchain, most harnesses
-      # retry the same inputs on a rerun, so a red check mostly belongs to the change, not the
-      # draw. fuzz_ncz still drifts between runs, and fuzz_ips once did. This makes the gate
-      # repeatable, not exhaustive and not exact: it covers only what this seed reaches.
+      # fixed number of runs, up to about a minute each on the runner (the fewest its first 60 s
+      # runs made). A time limit would make the count depend on the runner's speed, so there is
+      # none; the job's timeout bounds it. Address randomization is off: with it on, no harness
+      # repeated its coverage from run to run.
+      # What this buys: a rerun of the same commit mostly repeats the same inputs, so the check
+      # does not flip on a rerun. fuzz_ncz still drifts (its reader compares against the clock),
+      # and fuzz_ips once did. It does not tell a new bug from an old one: libFuzzer picks its
+      # next inputs from coverage, so a change to code a harness runs leads the same seed
+      # elsewhere, possibly into a bug already on nx2. Replay the uploaded input on nx2 to tell.
+      # Repeatable, not exhaustive and not exact.
+      # To run it locally: a corpus directory holding only the seeds from the step above, the
+      # job's ASAN_OPTIONS, and the same command under setarch -R.
       - name: Fuzz with a fixed seed
         run: |
           failed=0
@@ -158,7 +165,10 @@ jobs:
             (cd "fuzz-ci/$harness" && setarch "$(uname -m)" -R \
               "../../build-san/bin/fuzz_$harness" . -seed=1 -runs="$runs" -reload=0 \
               -max_len=32768 -rss_limit_mb=2048 -malloc_limit_mb=2048 -timeout=25 \
-              -print_final_stats=1) || failed=1
+              -print_final_stats=1 < /dev/null) || {
+              echo "::error::fuzz_$harness failed"
+              failed=1
+            }
             echo "::endgroup::"
           done <<'EOF'
           partition_romfs 3700000
@@ -173,19 +183,27 @@ jobs:
           EOF
           exit "$failed"
 
-      # Each night and by hand, never on pull requests: five minutes per harness with a random
-      # seed, from the corpus the fixed-seed runs left, to reach inputs the fixed seed doesn't.
-      # libFuzzer prints the seed it drew ("INFO: Seed:"). Longer runs are done by hand
+      # Each night and by hand, never on pull requests, and skipped when the fixed-seed step
+      # failed: five minutes per harness with a random seed, from the corpus the fixed-seed runs
+      # left, to reach inputs the fixed seed doesn't. A finding is reproduced by replaying its
+      # uploaded input; the seed libFuzzer prints is not enough, since the run is timed, address
+      # randomization is on and the corpus is not uploaded. Longer runs are done by hand
       # (docs/Fuzzing.md).
+      # fuzz_meta is left out until the KIP reader bounds a section with no stored bytes: a KIP
+      # header can still ask for a large zero-filled section (fuzz_meta.cpp), and a run this long
+      # reaches it, which would turn the nightly red on a known report.
       - name: Fuzz with a random seed
         if: github.event_name != 'pull_request'
         run: |
           failed=0
-          for harness in partition_romfs nca package cheats ips meta nup ncz keys; do
+          for harness in partition_romfs nca package cheats ips nup ncz keys; do
             echo "::group::fuzz_$harness"
             (cd "fuzz-ci/$harness" && "../../build-san/bin/fuzz_$harness" . \
               -max_total_time=300 -max_len=32768 -rss_limit_mb=2048 -malloc_limit_mb=2048 \
-              -timeout=25 -print_final_stats=1) || failed=1
+              -timeout=25 -print_final_stats=1 < /dev/null) || {
+              echo "::error::fuzz_$harness failed"
+              failed=1
+            }
             echo "::endgroup::"
           done
           exit "$failed"

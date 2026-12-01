@@ -20,14 +20,23 @@ struct LogicalProcessor {
     u32 core;
     /// Higher is faster. Equal on every processor of a CPU that is not hybrid.
     u8 efficiency_class;
+    /// The last-level cache the processor sits behind: equal for every processor sharing it, and
+    /// 0 where the host doesn't report one.
+    u32 cache_domain{};
 };
 
 /// Physical cores of the fastest class needed before the GPU threads are pinned.
 constexpr std::size_t MinCoresForGpuThreadPinning = 6;
 
+/// Physical cores a cache domain needs before the plan keeps to it: one each for the GPU front,
+/// the GPU back and the six guest cores.
+constexpr std::size_t MinCoresForOneCacheDomain = 8;
+
 /// Logical processor ids for each pinned role. All three are empty when the host has fewer than
 /// MinCoresForGpuThreadPinning performance cores.
 struct GpuThreadPinning {
+    /// The physical performance cores the plan spreads over: those of one cache domain when it
+    /// keeps to one.
     std::size_t performance_cores{};
     std::vector<u32> front;
     std::vector<u32> back;
@@ -36,7 +45,10 @@ struct GpuThreadPinning {
 
 /// The split GPU thread's front and back each get a whole physical performance core, so no SMT
 /// sibling shares it, and the guest cores get the remaining performance cores. Core 0 takes most
-/// interrupts, so the GPU threads get the next two.
+/// interrupts, so the GPU threads get the next two. The pinned threads hand work to each other
+/// every frame, so on a CPU with several last-level caches (the two CCDs of a 16-core Ryzen, two
+/// sockets) the plan leaves out the cores behind the other caches when the first core's cache
+/// domain has MinCoresForOneCacheDomain of them.
 [[nodiscard]] GpuThreadPinning PlanGpuThreadPinning(std::span<const LogicalProcessor> processors);
 
 /// The CPUs of a Linux sysfs CPU list such as "0-3,8,10-11", in order. Empty for an empty or

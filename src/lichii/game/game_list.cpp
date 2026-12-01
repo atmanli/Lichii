@@ -88,6 +88,17 @@ public:
         return !query.isEmpty() || platform_filter != Lichii::LibraryPlatform::All;
     }
 
+    // A game is copied by its drag, never moved: the drop only reorders the library.
+    Qt::DropActions supportedDragActions() const override {
+        return Qt::CopyAction;
+    }
+
+    // Games go before or after another, not onto one, whichever column they are dropped on.
+    Qt::ItemFlags flags(const QModelIndex& index) const override {
+        const Qt::ItemFlags flags = QSortFilterProxyModel::flags(index);
+        return index.isValid() ? flags & ~Qt::ItemIsDropEnabled : flags;
+    }
+
     void SortLibrary(int column, Qt::SortOrder order, bool recent, bool custom) {
         recent_first = recent;
         custom_order = custom;

@@ -188,6 +188,7 @@ static FileSys::VirtualFile VfsDirectoryCreateFileWrapper(const FileSys::Virtual
 #include "common/logging.h"
 #include "common/memory_detect.h"
 #include "common/nextendo.h"
+#include "common/nextendo_switch2.h"
 #include "common/npln_patch_catalog.h"
 #include "common/scm_rev.h"
 #include "common/scope_exit.h"
@@ -412,6 +413,8 @@ __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
 
 constexpr int default_mouse_hide_timeout = 2500;
 constexpr int default_input_update_timeout = 1;
+// Without a running game the input drivers only serve menus and hotplug.
+constexpr int idle_input_update_timeout = 16;
 constexpr int EmuThreadStopTimeoutMs = 10'000;
 // A teardown that keeps making progress (Common::ShutdownProgress) is waited for this long at
 // most before Lichii gives up on it and exits.
@@ -632,12 +635,23 @@ MainWindow::MainWindow(bool has_broken_vulkan)
             &QFutureWatcher<std::optional<Common::Nextendo::GameCatalog>>::finished, this, [this] {
                 const auto catalog = nextendo_catalog_watcher.result();
                 const auto check = std::exchange(nextendo_version_check, std::nullopt);
-                if (!catalog || !check) {
+                if (!check) {
                     return;
                 }
-                const auto verdict =
-                    Common::Nextendo::CheckGameVersion(*catalog, check->first, check->second);
+                // Switch 2 titles are checked without the catalogue, which doesn't list them.
+                const auto verdict = Common::Nextendo::CheckGameVersion(
+                    catalog.value_or(Common::Nextendo::GameCatalog{}), check->first, check->second);
                 if (!verdict || verdict->kind == Common::Nextendo::VersionVerdict::Kind::Accepted) {
+                    const auto account = Common::Nextendo::LoadAccount(
+                        Service::Account::Nextendo::CurrentProfile(*QtCommon::system));
+                    if (account &&
+                        !Common::Nextendo::MissingSwitch2Scope(check->first, *account).empty()) {
+                        statusBar()->showMessage(
+                            tr("This game plays online through NextRupees. Sign in to Nextendo "
+                               "again in Configure > Network and allow it, then turn on Online "
+                               "play on the NextRupees page of the Nextendo App."),
+                            30000);
+                    }
                     return;
                 }
                 statusBar()->showMessage(
@@ -726,7 +740,7 @@ MainWindow::MainWindow(bool has_broken_vulkan)
     connect(&mouse_hide_timer, &QTimer::timeout, this, &MainWindow::HideMouseCursor);
     connect(ui->menubar, &QMenuBar::hovered, this, &MainWindow::ShowMouseCursor);
 
-    update_input_timer.setInterval(default_input_update_timeout);
+    update_input_timer.setInterval(idle_input_update_timeout);
     connect(&update_input_timer, &QTimer::timeout, this, &MainWindow::UpdateInputDrivers);
     update_input_timer.start();
 
@@ -3093,6 +3107,7 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
 
     emulation_running = true;
     fullscreen_hint_shown = false;
+    update_input_timer.setInterval(default_input_update_timeout);
     if (ui->action_Fullscreen->isChecked()) {
         ShowFullscreen();
     } else if (!UISettings::values.preserve_window_size &&
@@ -3323,6 +3338,7 @@ void MainWindow::OnEmulationStopped() {
     }
 
     emulation_running = false;
+    update_input_timer.setInterval(idle_input_update_timeout);
     nextendo_version_check.reset();
 
     nextendo_social_timer.stop();
@@ -6149,8 +6165,8 @@ void MainWindow::ConvertPackageToNup(const std::string& game_path) {
         [this, source = std::make_shared<FileSys::Nup::GameSource>(std::move(*source)), archive,
          options](const NupJobProgress& report,
                   const std::atomic_bool* cancel) -> std::function<void()> {
-            std::string error;
-            const auto result = FileSys::Nup::ConvertToNup(
+            std::string convert_error;
+            const auto convert_result = FileSys::Nup::ConvertToNup(
                 *source, archive, options,
                 [&](FileSys::Nup::ConvertStep step, const FileSys::Nup::PackProgress& p) {
                     report(step == FileSys::Nup::ConvertStep::Extract
@@ -6158,9 +6174,9 @@ void MainWindow::ConvertPackageToNup(const std::string& game_path) {
                                : tr("Step 2 of 2 · Packing the NUP"),
                            p);
                 },
-                cancel, &error);
-            return [this, result, error, archive] {
-                switch (result) {
+                cancel, &convert_error);
+            return [this, convert_result, convert_error, archive] {
+                switch (convert_result) {
                 case FileSys::Nup::PackResult::Success:
                     ArchiveNotice(
                         this, tr("Conversion Complete"),
@@ -6175,7 +6191,7 @@ void MainWindow::ConvertPackageToNup(const std::string& game_path) {
                 case FileSys::Nup::PackResult::InvalidSource:
                 case FileSys::Nup::PackResult::IoError:
                     ArchiveNotice(this, tr("Conversion Failed"),
-                                          QString::fromStdString(error), ArchiveTone::Error);
+                                  QString::fromStdString(convert_error), ArchiveTone::Error);
                     break;
                 }
             };

@@ -997,15 +997,29 @@ bool OcarinaUpscaler::CompositeOutput(VkImageView native_composite, VkExtent2D o
         VkImageFormatProperties image_properties{};
         const VkResult format_result = state.device.GetPhysical().GetImageFormatProperties(
             format, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage, 0, image_properties);
-        if (format_result != VK_SUCCESS ||
-            output_extent.width > image_properties.maxExtent.width ||
-            output_extent.height > image_properties.maxExtent.height) {
+        const bool extent_exceeds_limits =
+            format_result == VK_SUCCESS &&
+            (output_extent.width > image_properties.maxExtent.width ||
+             output_extent.height > image_properties.maxExtent.height);
+        if (format_result == VK_ERROR_FORMAT_NOT_SUPPORTED || extent_exceeds_limits) {
             state.composite_failed_extent = output_extent;
             LOG_WARNING(Render_Vulkan,
                         "Ocarina temporal composite extent {}x{} is unsupported for its format "
                         "and usage; using native presentation",
                         output_extent.width, output_extent.height);
             return false;
+        }
+        if (format_result == VK_ERROR_OUT_OF_HOST_MEMORY ||
+            format_result == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+            LOG_WARNING(Render_Vulkan,
+                        "Ocarina temporal composite format query failed for {}x{} with {}; "
+                        "using native presentation and retrying",
+                        output_extent.width, output_extent.height,
+                        static_cast<s32>(format_result));
+            return false;
+        }
+        if (format_result != VK_SUCCESS) {
+            throw vk::Exception(format_result);
         }
         try {
             auto composite = CreateOcarinaImage(state.allocator, output_extent, format, usage);

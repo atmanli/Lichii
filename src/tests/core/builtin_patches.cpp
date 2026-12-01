@@ -1336,6 +1336,17 @@ TEST_CASE("Built-in Ocarina render scale follows its setting", "[patch_manager]"
     constexpr u32 ScaleOne = 0x52A7F009;
     struct SettingsGuard {
         u32 custom_input_width = Settings::values.ocarina_custom_input_width.GetValue();
+
+        std::optional<std::vector<std::string>> disabled_addons;
+
+        SettingsGuard() {
+            if (const auto it = Settings::values.disabled_addons.find(OcarinaTitleId);
+                it != Settings::values.disabled_addons.end()) {
+                disabled_addons = it->second;
+            }
+            Settings::values.disabled_addons.erase(OcarinaTitleId);
+        }
+
         ~SettingsGuard() {
             Settings::values.nvidia_dlss.SetValue(false);
             Settings::values.nvidia_dlss_quality.SetValue(Settings::NvidiaDlssQuality::Automatic);
@@ -1343,6 +1354,11 @@ TEST_CASE("Built-in Ocarina render scale follows its setting", "[patch_manager]"
             Settings::values.ocarina_render_input.SetValue(Settings::OcarinaRenderInput::Legacy);
             Settings::values.ocarina_custom_input_width.SetValue(custom_input_width);
             Settings::values.use_docked_mode.SetValue(Settings::ConsoleMode::Handheld);
+            if (disabled_addons) {
+                Settings::values.disabled_addons[OcarinaTitleId] = std::move(*disabled_addons);
+            } else {
+                Settings::values.disabled_addons.erase(OcarinaTitleId);
+            }
         }
     } guard;
     PatchManagerTestContext context;
@@ -1462,6 +1478,22 @@ TEST_CASE("Built-in Ocarina render scale follows its setting", "[patch_manager]"
     const auto expected_custom_legacy_input = Settings::OcarinaCustomRenderInputResolution(1500);
     CHECK(custom_legacy_input.width == expected_custom_legacy_input.width);
     CHECK(custom_legacy_input.height == expected_custom_legacy_input.height);
+
+    Settings::values.nvidia_dlss.SetValue(false);
+    Settings::values.use_docked_mode.SetValue(Settings::ConsoleMode::Docked);
+    Settings::values.ocarina_render_input.SetValue(Settings::OcarinaRenderInput::Custom);
+    Settings::values.ocarina_custom_input_width.SetValue(2230);
+    const u32 custom_87_instruction = scale();
+    const auto custom_87_input = Settings::OcarinaRenderInputResolution();
+    Settings::values.ocarina_render_input.SetValue(Settings::OcarinaRenderInput::Legacy);
+    Settings::values.ocarina_render_scale.SetValue(Scale::Scale87);
+    const u32 legacy_87_instruction = scale();
+    const auto legacy_87_input = Settings::OcarinaRenderInputResolution();
+    CHECK(custom_87_instruction == 0x52A7EBE9);
+    CHECK(legacy_87_instruction == custom_87_instruction);
+    CHECK(legacy_87_input.width == custom_87_input.width);
+    CHECK(legacy_87_input.height == custom_87_input.height);
+
     Settings::values.ocarina_render_scale.SetValue(Scale::Automatic);
     Settings::values.disabled_addons[OcarinaTitleId] = {std::string{MaxResolution}};
     CHECK(scale() == ScaleOne);

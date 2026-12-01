@@ -1217,6 +1217,7 @@ struct OcarinaResolution {
 };
 
 OcarinaResolution OcarinaRenderInputResolution();
+OcarinaResolution OcarinaRenderScaleInputResolution(OcarinaRenderScale scale);
 OcarinaResolution OcarinaCustomRenderInputResolution(u32 width);
 OcarinaResolution OcarinaUpscaleOutputResolution(u32 window_width, u32 window_height);
 

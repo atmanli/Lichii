@@ -666,7 +666,7 @@ target_include_directories(video_core PRIVATE ${HOST_SHADERS_INCLUDE})
 target_include_directories(video_core PRIVATE ${CMAKE_SOURCE_DIR}/externals/ffx-api)
 if (WIN32)
     # Intel's public XeSS Vulkan headers (MIT); the user supplies libxess.dll.
-    target_include_directories(video_core PRIVATE "${intel_xess_sdk_SOURCE_DIR}/inc")
+    target_include_directories(video_core PUBLIC "${intel_xess_sdk_SOURCE_DIR}/inc")
     # Checks AMD's downloaded FSR 4 runtime (vulkan_common/ffx_runtime.cpp).
     target_link_libraries(video_core PRIVATE bcrypt wintrust crypt32)
 endif()

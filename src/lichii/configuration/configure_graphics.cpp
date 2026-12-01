@@ -4,6 +4,7 @@
 // SPDX-FileCopyrightText: 2016 Citra Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <functional>
 #include <vector>
 #include <QBoxLayout>
@@ -521,6 +522,13 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder, bool 
                                          custom_output_width, custom_output_height,
                                          ocarina_render_scale_combobox, nvidia_dlss_checkbox,
                                          nvidia_dlss_quality_combobox]() {
+        constexpr u64 OcarinaTitleId = 0x0400486024DEC000ULL;
+        constexpr char MaxResolutionPatch[] = "Max Resolution (built-in)";
+        const auto disabled_addons = Settings::values.disabled_addons.find(OcarinaTitleId);
+        const bool max_resolution_enabled =
+            disabled_addons == Settings::values.disabled_addons.end() ||
+            std::find(disabled_addons->second.begin(), disabled_addons->second.end(),
+                      MaxResolutionPatch) == disabled_addons->second.end();
         const auto input_mode = static_cast<Settings::OcarinaRenderInput>(
             ocarina_render_input_combobox->currentData().toUInt());
         Settings::OcarinaResolution input{};
@@ -542,7 +550,10 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder, bool 
                         ? static_cast<Settings::OcarinaRenderScale>(
                               ocarina_render_scale_combobox->currentData().toUInt())
                         : Settings::OcarinaRenderScale::Automatic) {
-            case Settings::OcarinaRenderScale::Scale87: input = {2276, 1280}; break;
+            case Settings::OcarinaRenderScale::Scale87:
+                input = Settings::OcarinaRenderScaleInputResolution(
+                    Settings::OcarinaRenderScale::Scale87);
+                break;
             case Settings::OcarinaRenderScale::Scale75: input = {1920, 1080}; break;
             case Settings::OcarinaRenderScale::Scale625: input = {1600, 900}; break;
             case Settings::OcarinaRenderScale::Scale50: input = {1280, 720}; break;
@@ -562,8 +573,14 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder, bool 
                     nvidia_dlss_quality_combobox != nullptr) {
                     switch (static_cast<Settings::NvidiaDlssQuality>(
                         nvidia_dlss_quality_combobox->currentData().toUInt())) {
-                    case Settings::NvidiaDlssQuality::Balanced: input = {2276, 1280}; break;
-                    case Settings::NvidiaDlssQuality::Performance: input = {1920, 1080}; break;
+                    case Settings::NvidiaDlssQuality::Balanced:
+                        input = Settings::OcarinaRenderScaleInputResolution(
+                            Settings::OcarinaRenderScale::Scale87);
+                        break;
+                    case Settings::NvidiaDlssQuality::Performance:
+                        input = max_resolution_enabled ? Settings::OcarinaResolution{1920, 1080}
+                                                       : Settings::OcarinaResolution{2560, 1440};
+                        break;
                     case Settings::NvidiaDlssQuality::UltraPerformance: input = {1280, 720}; break;
                     default: break;
                     }

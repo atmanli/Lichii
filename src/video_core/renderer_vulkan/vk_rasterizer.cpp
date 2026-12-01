@@ -5728,14 +5728,16 @@ bool RasterizerVulkan::TryOcarinaUpscale(const ComputePipeline& pipeline, u64 na
         static bool logged_contract{};
         static VideoCommon::OcarinaUpscaleBackend logged_backend{};
         static std::array<u32, 8> logged_dimensions{};
+        static bool logged_fsr4{};
         static const bool trace_contract =
             std::getenv("EDEN_NX2_DLSS_CONTRACT_TRACE") != nullptr;
+        const bool used_fsr4 = oot_live_dlss->UsedFsr4();
         const std::array<u32, 8> dimensions{
             extent.width, extent.height, output_extent.width, output_extent.height,
             window_extent.width, window_extent.height, xess_output.width, xess_output.height,
         };
         const bool contract_changed = !logged_contract || logged_backend != actual_backend ||
-                                      logged_dimensions != dimensions;
+                                      logged_dimensions != dimensions || logged_fsr4 != used_fsr4;
         const bool trace_frame = trace_contract && logged_contract_frame != render_trace_frame;
         if (contract_changed || trace_frame) {
             LOG_INFO(Render_Vulkan,
@@ -5748,6 +5750,7 @@ bool RasterizerVulkan::TryOcarinaUpscale(const ComputePipeline& pipeline, u64 na
         logged_contract = true;
         logged_backend = actual_backend;
         logged_dimensions = dimensions;
+        logged_fsr4 = used_fsr4;
         oot_dlss_frame.store(render_trace_frame, std::memory_order_release);
         // AMD's jitter phase count for FSR: 8 * (output / render width)^2, so 18 for 1440p -> 4K
         // and 8 for native AA.

@@ -123,7 +123,7 @@ constexpr std::array MAX_RESOLUTION_RECORDS{
 // (main+0x806420: mov w9, #0x3f800000), which DLSS takes to 4K as Quality. The lower scales give
 // the other modes' render sizes.
 constexpr std::array<u8, 4> RENDER_SCALE_ONE{0x09, 0xF0, 0xA7, 0x52};         // 1.0
-constexpr std::array<u8, 4> RENDER_SCALE_BALANCED{0xE9, 0xEB, 0xA7, 0x52};    // 0.871, 2276x1280
+constexpr std::array<u8, 4> RENDER_SCALE_BALANCED{0xE9, 0xEB, 0xA7, 0x52};    // 0.871, 2230x1254
 constexpr std::array<u8, 4> RENDER_SCALE_PERFORMANCE{0x09, 0xE8, 0xA7, 0x52}; // 0.75, 1920x1080
 constexpr std::array<u8, 4> RENDER_SCALE_ULTRA{0x09, 0xE0, 0xA7, 0x52};       // 0.5, 1280x720
 constexpr std::array RENDER_BALANCED_RECORDS{

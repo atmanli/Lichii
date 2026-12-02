@@ -275,6 +275,7 @@ add_executable(lichii
     spotlight/nextendo_live.cpp spotlight/nextendo_live.h
     spotlight/settings_page.cpp spotlight/settings_page.h
     spotlight/settings_get_started.cpp spotlight/settings_get_started.h
+    spotlight/profile_strip.cpp spotlight/profile_strip.h
     spotlight/top_bar.cpp spotlight/top_bar.h
     spotlight/widgets.cpp spotlight/widgets.h
     spotlight/confirm.cpp spotlight/confirm.h

@@ -8,7 +8,9 @@
 #include <atomic>
 #include <deque>
 #include <filesystem>
+#include <functional>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -96,6 +98,14 @@ private:
     GameListPatchCache patch_cache;
     /// Loose dumps found by this scan, sized after the list is shown.
     std::vector<std::string> loose_dumps;
+    /// Loose update dumps waiting on the full scan: they get a row only when no base row shows
+    /// for their game folder (see qt_common/game_list/loose_dump_rows.h).
+    struct DeferredUpdateRow {
+        std::string game_dir_key;
+        std::function<void()> commit;
+    };
+    std::vector<DeferredUpdateRow> deferred_update_rows;
+    std::set<std::string> base_loose_game_dirs;
 
     std::mutex lock;
     std::condition_variable cv;

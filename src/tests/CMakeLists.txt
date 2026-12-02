@@ -361,6 +361,8 @@ add_executable(tests
     video_core/shader_attributes.cpp
     video_core/indirect_reset.cpp
     video_core/stale_pages.cpp
+    qt_common/loose_dump_rows.cpp
+    ../qt_common/game_list/loose_dump_rows.cpp
     input_common/calibration_configuration_job.cpp
     input_common/udp_release.cpp
 )

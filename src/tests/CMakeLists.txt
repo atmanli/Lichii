@@ -97,6 +97,7 @@ add_executable(tests
     core/cheat_parser.cpp
     core/builtin_font_glyphs.cpp
     core/parser_regressions.cpp
+    core/error_applet_code.cpp
     core/system_test_context.cpp
     core/system_test_context.h
     video_core/ampere_branch_modifiers.cpp
@@ -104,6 +105,7 @@ add_executable(tests
     video_core/ampere_fast_fusion_logged.cpp
     video_core/fast_fusion_surface_store.cpp
     video_core/fast_fusion_byte_store.cpp
+    video_core/typeless_read_format.cpp
     video_core/vk_byte_addressed_shadow.cpp
     video_core/global_memory_coherence.cpp
     video_core/storage_buffer_pointer_tracking.cpp
@@ -404,7 +406,7 @@ add_test(NAME texture_conversion_oom_tests COMMAND texture_conversion_oom_tests)
 
 if (TARGET dynarmic::dynarmic)
     target_sources(tests PRIVATE core/jit_codegen_options.cpp core/jit_ordered_loads.cpp
-        core/jit_vector_round_int16.cpp core/window_trace.cpp)
+        core/jit_round_int.cpp core/jit_vector_round_int16.cpp core/window_trace.cpp)
     target_link_libraries(tests PRIVATE dynarmic::dynarmic)
 endif()
 
@@ -571,6 +573,7 @@ if (NOT ANDROID)
 
     add_executable(config_tests
         common/first_run_config.cpp
+        common/online_speed.cpp
         common/recommended_settings.cpp
         common/resolution_scaling.cpp
         ../frontend_common/profile_import.cpp

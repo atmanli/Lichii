@@ -1426,7 +1426,7 @@ SettingsPage::SettingsPage(QWidget* parent, bool per_game) : QWidget(parent) {
     auto* header_bar = new WindowDragBar(background);
     header_bar->setProperty("spotlightTransparent", true);
     header_row = new QHBoxLayout(header_bar);
-    header_row->setContentsMargins(40, 22, ClientFrame ? 14 : 40, 14);
+    header_row->setContentsMargins(40, 22, ClientFrame() ? 14 : 40, 14);
     header_row->setSpacing(12);
     header_row->addLayout(header, 1);
     mode_switch = new Surface(Color::Field(), 19);
@@ -1440,7 +1440,7 @@ SettingsPage::SettingsPage(QWidget* parent, bool per_game) : QWidget(parent) {
     mode_layout->addWidget(everyday_mode);
     mode_layout->addWidget(advanced_mode);
     header_row->addWidget(mode_switch, 0, Qt::AlignTop);
-    if constexpr (ClientFrame) {
+    if (ClientFrame()) {
         header_bar->AddWindowControls(header_row);
         header_row->itemAt(header_row->count() - 1)->setAlignment(Qt::AlignTop);
         edges = new FrameEdges(this);
@@ -1708,8 +1708,13 @@ QVBoxLayout* SettingsPage::NewSection(int category, const QString& title, const 
 
 void SettingsPage::AddPage(int category, QWidget* page, const QString& name, bool advanced_) {
     page->hide();
+    AddPage(category, [page] { return page; }, name, advanced_);
+}
+
+void SettingsPage::AddPage(int category, std::function<QWidget*()> make, const QString& name,
+                           bool advanced_) {
     auto& entry = categories[category];
-    entry.pages.push_back({page, name, advanced_});
+    entry.pages.push_back({.make = std::move(make), .name = name, .advanced = advanced_});
     if (advanced_ ? entry.advanced_built : entry.basic_built) {
         BuildPage(category, entry.pages.back());
         RefreshCategory(category);
@@ -1810,11 +1815,11 @@ void SettingsPage::UpdateMode() {
                 section->findChildren<QWidget*>(QStringLiteral("settingsRow")).size());
         }
     } else {
-        for (const auto& page : entry.pages) {
+        for (auto& page : categories[top].pages) {
             if (!page.advanced) {
                 continue;
             }
-            for (const auto* setting : page.source->findChildren<ConfigurationShared::Widget*>()) {
+            for (const auto* setting : Source(page)->findChildren<ConfigurationShared::Widget*>()) {
                 count += setting->Valid() ? 1 : 0;
             }
         }
@@ -1863,8 +1868,16 @@ void SettingsPage::Build(int index, bool with_advanced) {
     RefreshCategory(index);
 }
 
+QWidget* SettingsPage::Source(Page& page) {
+    if (page.source == nullptr) {
+        page.source = std::exchange(page.make, {})();
+        page.source->hide();
+    }
+    return page.source;
+}
+
 void SettingsPage::BuildPage(int category, Page& page) {
-    QWidget* const source = page.source;
+    QWidget* const source = Source(page);
     const bool in_advanced = page.advanced;
     const QString icon = categories[category].icon;
     const QColor color = categories[category].color;
@@ -2351,7 +2364,7 @@ void SettingsPage::SetCategory(int category) {
             !ShowsAdvanced(category));
     }
     content->setContentsMargins(entry.wide ? 24 : 40, 0, entry.wide ? 24 : 40, 24);
-    header_row->setContentsMargins(entry.wide ? 24 : 40, 22, ClientFrame ? 14 : 40, 14);
+    header_row->setContentsMargins(entry.wide ? 24 : 40, 22, ClientFrame() ? 14 : 40, 14);
     scroll->setHorizontalScrollBarPolicy(entry.wide ? Qt::ScrollBarAsNeeded
                                                     : Qt::ScrollBarAlwaysOff);
     if (entry.parent != -1) {

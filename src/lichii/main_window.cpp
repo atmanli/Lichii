@@ -135,6 +135,7 @@
 #include <QSignalBlocker>
 #include <QSlider>
 #include <QStatusBar>
+#include <QToolTip>
 #include <QVBoxLayout>
 #include <QWidgetAction>
 #include <QtConcurrentRun>
@@ -761,7 +762,13 @@ MainWindow::MainWindow(bool has_broken_vulkan)
         UpdateAPIText();
         renderer_status_action->setDisabled(true);
     } else {
+#ifdef _WIN32
+        // A driver can keep composing a Vulkan surface's window into its top-level window after
+        // the surface is gone, so probe on a window of its own instead of a child of this one.
+        VkDeviceInfo::PopulateRecords(vk_device_records, nullptr);
+#else
         VkDeviceInfo::PopulateRecords(vk_device_records, this->window()->windowHandle());
+#endif
     }
 
     // On macOS, SDL video would pump AppKit events alongside Qt and disrupt native menus.
@@ -1316,6 +1323,15 @@ void MainWindow::InitializeWidgets() {
             render_window->show();
             render_window->setFocus();
             OnToggleStatusBar();
+            if (std::exchange(online_speed_notice_pending, false)) {
+                const auto message = tr("Speed locked to 100% for online play");
+                if (statusBar()->isVisible() && ui->action_Show_Status_Bar->isChecked()) {
+                    statusBar()->showMessage(message, 5000);
+                } else if (!RunningUnderGamescope()) {
+                    QToolTip::showText(render_window->mapToGlobal(QPoint{16, 16}), message,
+                                       render_window, {}, 5000);
+                }
+            }
         }
     });
 
@@ -1724,10 +1740,15 @@ void MainWindow::InitializeWidgets() {
     connect(shaders, &Spotlight::ShaderChip::ShaderSettingsRequested,
             ui->action_Configure_Current_Game, &QAction::trigger);
 
-    fullscreen_hint =
-        new Spotlight::FullscreenHint(Spotlight::FullscreenHint::Kind::Controls, this);
-    fullscreen_shader_toast =
-        new Spotlight::FullscreenHint(Spotlight::FullscreenHint::Kind::Shaders, this);
+    if (RunningUnderGamescope()) {
+        LOG_INFO(Frontend, "Running under Gamescope: overlay windows are off");
+        ui->action_Show_Performance_Overlay->setEnabled(false);
+    } else {
+        fullscreen_hint =
+            new Spotlight::FullscreenHint(Spotlight::FullscreenHint::Kind::Controls, this);
+        fullscreen_shader_toast =
+            new Spotlight::FullscreenHint(Spotlight::FullscreenHint::Kind::Shaders, this);
+    }
     UpdateStatusButtons();
 }
 
@@ -1905,7 +1926,7 @@ bool MainWindow::event(QEvent* event) {
 }
 
 bool MainWindow::nativeEvent(const QByteArray& event_type, void* message, qintptr* result) {
-    if (event_type == QByteArrayLiteral("windows_generic_MSG") &&
+    if (event_type == QByteArrayLiteral("windows_generic_MSG") && Spotlight::ClientFrame() &&
         window_frame.HandleMessage(*this, message, result)) {
         return true;
     }
@@ -1914,7 +1935,7 @@ bool MainWindow::nativeEvent(const QByteArray& event_type, void* message, qintpt
 #endif
 
 void MainWindow::RestoreUIState() {
-    setWindowFlag(Qt::FramelessWindowHint, Spotlight::QtFramelessMainWindow);
+    setWindowFlag(Qt::FramelessWindowHint, Spotlight::QtFramelessMainWindow());
     restoreGeometry(UISettings::values.geometry);
     // Work-around because the games list isn't supposed to be full screen
     if (isFullScreen()) {
@@ -2309,9 +2330,10 @@ void MainWindow::UpdateMenuState() {
     for (QAction* action : running_actions) {
         action->setEnabled(emulation_running);
     }
-    speed_limit_action->setEnabled(emulation_running);
-    turbo_action->setEnabled(emulation_running);
-    slow_action->setEnabled(emulation_running);
+    const bool can_change_speed = emulation_running && !Settings::OnlineSpeedLocked();
+    speed_limit_action->setEnabled(can_change_speed);
+    turbo_action->setEnabled(can_change_speed);
+    slow_action->setEnabled(can_change_speed);
     ingame_menu_action->setEnabled(emulation_running);
 
     ui->action_Firmware_From_Folder->setEnabled(!emulation_running);
@@ -2613,6 +2635,11 @@ bool MainWindow::LoadROM(const QString& filename, Service::AM::FrontendAppletPar
         QtCommon::system->Load(*render_window, filename.toStdString(), params)};
 
     if (result != Core::SystemResultStatus::Success) {
+        // The failed boot may have made a surface on the render widget that never presented.
+        // Destroy its window before the error dialog, whose translucent margins would show
+        // whatever the desktop composes through it.
+        render_window->ReleaseRenderTarget();
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
         switch (result) {
         case Core::SystemResultStatus::ErrorMemoryAllocation:
             QMessageBox::critical(
@@ -3074,6 +3101,7 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
     frame_gen_fps = 0.0;
     frame_gen_fps_timer.invalidate();
     refresh_action->setDisabled(true);
+    online_speed_notice_pending = Settings::OnlineSpeedLocked();
     SetFPSSuffix();
 
     if (UISettings::values.hide_mouse || Settings::values.mouse_panning) {
@@ -4544,6 +4572,9 @@ bool MainWindow::ConfirmShutdownGame() {
 void MainWindow::OnLoadComplete() {
     loading_screen->OnLoadComplete();
 
+    if (RunningUnderGamescope()) {
+        return;
+    }
     perf_overlay = new PerformanceOverlay(this, render_window);
     perf_overlay->setVisible(ui->action_Show_Performance_Overlay->isChecked());
 
@@ -4793,7 +4824,7 @@ void MainWindow::ShowFullscreen() {
         UISettings::values.geometry = saveGeometry();
 
         launcher->SetInlineFullscreen(true);
-        if constexpr (!Spotlight::ClientFrame) {
+        if constexpr (!Spotlight::HiddenMenuBar) {
             ui->menubar->hide();
         }
 
@@ -4802,7 +4833,7 @@ void MainWindow::ShowFullscreen() {
         UISettings::values.renderwindow_geometry = render_window->saveGeometry();
         show_fullscreen(render_window);
     }
-    if (!fullscreen_hint_shown) {
+    if (fullscreen_hint && !fullscreen_hint_shown) {
         fullscreen_hint_shown = true;
         fullscreen_hint->ShowControls(
             ui->action_Single_Window_Mode->isChecked() ? static_cast<QWidget*>(this)
@@ -4816,8 +4847,10 @@ void MainWindow::HideFullscreen() {
     ingame_fullscreen = false;
     fullscreen_shader_active = false;
     ingame_menu->hide();
-    fullscreen_hint->hide();
-    fullscreen_shader_toast->hide();
+    if (fullscreen_hint) {
+        fullscreen_hint->hide();
+        fullscreen_shader_toast->hide();
+    }
 #ifdef _WIN32
     auto* window = ui->action_Single_Window_Mode->isChecked() ? static_cast<QWidget*>(this)
                                                             : render_window;
@@ -4829,14 +4862,14 @@ void MainWindow::HideFullscreen() {
             restoreGeometry(UISettings::values.geometry);
         } else {
             hide();
-            setWindowFlag(Qt::FramelessWindowHint, Spotlight::QtFramelessMainWindow);
+            setWindowFlag(Qt::FramelessWindowHint, Spotlight::QtFramelessMainWindow());
             restoreGeometry(UISettings::values.geometry);
             raise();
             show();
         }
 
         launcher->SetInlineFullscreen(false);
-        if constexpr (!Spotlight::ClientFrame) {
+        if constexpr (!Spotlight::HiddenMenuBar) {
             ui->menubar->show();
         }
     } else {
@@ -7049,7 +7082,7 @@ void MainWindow::UpdateStatusBar() {
     dlss_evaluations = dlss.evaluations;
     const int left = std::max(shader_notify.ShadersLeft(), 0);
     ingame_bar->Shaders()->SetProgress(shaders_building, left);
-    if (ingame_fullscreen && left > 0) {
+    if (fullscreen_shader_toast && ingame_fullscreen && left > 0) {
         if (!fullscreen_shader_active) {
             fullscreen_shader_active = true;
             fullscreen_shader_toast->ShowShaders(ui->action_Single_Window_Mode->isChecked()
@@ -7085,7 +7118,7 @@ void MainWindow::UpdateStatusBar() {
 
     QStringList status{fpsText, tr("Frame: %1 ms").arg(results.frametime * 1000.0, 0, 'f', 2),
                        tr("Scale: %1×").arg(Settings::values.resolution_info.up_factor)};
-    const bool limited = Settings::values.use_speed_limit.GetValue();
+    const bool limited = Settings::SpeedLimitEnabled();
     const auto speed_limit = Settings::SpeedLimit();
     if (!Settings::values.use_multi_core.GetValue()) {
         const double speed = results.emulation_speed * 100.0;
@@ -7500,7 +7533,8 @@ void MainWindow::SetFirmwareVersion() {
 }
 
 void MainWindow::SetFPSSuffix() {
-    const auto mode = Settings::values.current_speed_mode.GetValue();
+    const auto mode = Settings::OnlineSpeedLocked() ? Settings::SpeedMode::Standard
+                                                    : Settings::values.current_speed_mode.GetValue();
     turbo_action->setChecked(mode == Settings::SpeedMode::Turbo);
     slow_action->setChecked(mode == Settings::SpeedMode::Slow);
     switch (mode) {
@@ -7511,7 +7545,7 @@ void MainWindow::SetFPSSuffix() {
         m_fpsSuffix = tr("Turbo");
         break;
     case Settings::SpeedMode::Standard:
-        const bool limited = Settings::values.use_speed_limit.GetValue();
+        const bool limited = Settings::SpeedLimitEnabled();
         m_fpsSuffix = limited ? QString{} : tr("Unlocked");
         break;
     }

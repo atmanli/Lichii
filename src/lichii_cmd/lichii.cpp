@@ -884,10 +884,13 @@ extern "C" SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
 double Nx2KeyClockSeconds(); // emu_window_sdl3.cpp
 
 static void RunKeyScript(InputCommon::InputSubsystem& input_subsystem) {
+    // "g<seconds>:code": that many seconds after the file named by EDEN_NX2_KEY_GO appears (the
+    // harness creates it when it would have pressed the first key; checked every 100 ms).
     struct KeyEvent {
         double seconds; // when frame is 0
         u64 frame;      // "f<frame>:code": after that many presents
         int code;
+        bool after_go = false;
     };
     static const std::vector<KeyEvent> script = [] {
         std::vector<KeyEvent> events;
@@ -908,6 +911,8 @@ static void RunKeyScript(InputCommon::InputSubsystem& input_subsystem) {
                     const int code = std::stoi(item.substr(colon + 1));
                     if (!when.empty() && when[0] == 'f') {
                         events.push_back({0.0, std::stoull(when.substr(1)), code});
+                    } else if (!when.empty() && when[0] == 'g') {
+                        events.push_back({std::stod(when.substr(1)), 0, code, true});
                     } else {
                         events.push_back({std::stod(when), 0, code});
                     }
@@ -919,9 +924,69 @@ static void RunKeyScript(InputCommon::InputSubsystem& input_subsystem) {
     }();
     static size_t next = 0;
     const double elapsed = Nx2KeyClockSeconds();
+    // EDEN_NX2_KEY_PIPE=<file>: keys the harness appends while the game runs ("code," presses,
+    // "-code," releases; read every 100 ms), so it can press until a screenshot shows the game.
+    static const char* const pipe_path = std::getenv("EDEN_NX2_KEY_PIPE");
+    if (pipe_path != nullptr) {
+        static double pipe_checked = -1.0;
+        static std::streamoff pipe_read = 0;
+        static std::string pipe_rest;
+        if (elapsed - pipe_checked >= 0.1) {
+            pipe_checked = elapsed;
+            std::ifstream file{pipe_path, std::ios::binary};
+            if (file) {
+                file.seekg(0, std::ios::end);
+                const std::streamoff size = file.tellg();
+                if (size > pipe_read) {
+                    file.seekg(pipe_read);
+                    std::string text(static_cast<size_t>(size - pipe_read), '\0');
+                    file.read(text.data(), static_cast<std::streamsize>(text.size()));
+                    pipe_read = size;
+                    pipe_rest += text;
+                    size_t comma;
+                    while ((comma = pipe_rest.find(',')) != std::string::npos) {
+                        const std::string item = pipe_rest.substr(0, comma);
+                        pipe_rest.erase(0, comma + 1);
+                        if (item.empty()) {
+                            continue;
+                        }
+                        const int code = std::atoi(item.c_str());
+                        LOG_INFO(Frontend, "Key pipe: {} key {} at {:.1f} s",
+                                 code < 0 ? "release" : "press", code < 0 ? -code : code,
+                                 elapsed);
+                        if (code < 0) {
+                            input_subsystem.GetKeyboard()->ReleaseKey(
+                                static_cast<std::size_t>(-code));
+                        } else if (code > 0) {
+                            input_subsystem.GetKeyboard()->PressKey(static_cast<std::size_t>(code));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (next >= script.size()) {
+        return;
+    }
     const u64 frame = Core::g_nx2_present_count.load();
-    while (next < script.size() && (script[next].frame != 0 ? script[next].frame <= frame
-                                                            : script[next].seconds <= elapsed)) {
+    static const char* const go_path = std::getenv("EDEN_NX2_KEY_GO");
+    static double go_at = -1.0;
+    static double go_checked = -1.0;
+    if (go_path != nullptr && go_at < 0.0 && elapsed - go_checked >= 0.1) {
+        go_checked = elapsed;
+        std::error_code ec;
+        if (std::filesystem::exists(go_path, ec)) {
+            go_at = elapsed;
+            LOG_INFO(Frontend, "Key script: go at {:.1f} s", elapsed);
+        }
+    }
+    const auto due = [&](const KeyEvent& e) {
+        if (e.after_go) {
+            return go_at >= 0.0 && e.seconds <= elapsed - go_at;
+        }
+        return e.frame != 0 ? e.frame <= frame : e.seconds <= elapsed;
+    };
+    while (next < script.size() && due(script[next])) {
         const int code = script[next].code;
         LOG_INFO(Frontend, "Key script: {} key {} at {:.1f} s (frame {})",
                  code < 0 ? "release" : "press", code < 0 ? -code : code, elapsed, frame);

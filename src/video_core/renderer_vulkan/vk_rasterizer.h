@@ -470,6 +470,10 @@ private:
     const char* oot_fallback_reason{};
     u32 oot_fallback_repeats{};
     std::atomic<u64> oot_dlss_frame{~u64{0}};
+    /// The frame the upscaler may be asked again after a reason it keeps declining, 0 when it is
+    /// not parked. Parked frames keep the network bypassed, which costs no upscaler attempt.
+    u64 oot_fallback_retry_frame{};
+    std::optional<u64> oot_dlss_frame;
     std::array<f32, 2> oot_jitter_applied{}; ///< in the viewport state now (render pixels)
     std::array<f32, 2> oot_jitter_offset{};  ///< what oot_jitter_frame's scene draws used
     std::optional<u64> oot_jitter_frame;

@@ -97,10 +97,12 @@ EmuWindow_SDL3_GL::EmuWindow_SDL3_GL(InputCommon::InputSubsystem* input_subsyste
     std::string window_title = fmt::format("{} | {}-{}", Common::g_build_fullname,
                                            Common::g_scm_branch, Common::g_scm_desc);
     render_window =
-        SDL_CreateWindow(window_title.c_str(), Layout::ScreenUndocked::Width,
-                         Layout::ScreenUndocked::Height,
-                         SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE |
-                             SDL_WINDOW_HIGH_PIXEL_DENSITY | Nx2HiddenWindowFlags());
+        CreateRenderWindow(window_title.c_str(),
+                           SDL_WINDOW_OPENGL |
+                               SDL_WINDOW_RESIZABLE |
+                               SDL_WINDOW_HIGH_PIXEL_DENSITY |
+                               Nx2HiddenWindowFlags(),
+                           display_index);
 
     if (render_window == nullptr) {
         LOG_CRITICAL(Frontend, "Failed to create SDL3 window! {}", SDL_GetError());
@@ -110,8 +112,6 @@ EmuWindow_SDL3_GL::EmuWindow_SDL3_GL(InputCommon::InputSubsystem* input_subsyste
     strict_context_required = strcmp(SDL_GetCurrentVideoDriver(), "wayland") == 0;
 
     SetWindowIcon();
-
-    PlaceWindowOnDisplay(display_index);
 
     if (fullscreen) {
         Fullscreen();

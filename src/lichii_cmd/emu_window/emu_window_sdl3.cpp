@@ -193,9 +193,12 @@ void EmuWindow_SDL3::ShowCursor(bool show_cursor) {
     }
 }
 
-void EmuWindow_SDL3::PlaceWindowOnDisplay(int display_index) {
+SDL_Window* EmuWindow_SDL3::CreateRenderWindow(const char* title, SDL_WindowFlags flags,
+                                               int display_index) {
+    const int width = Layout::ScreenUndocked::Width;
+    const int height = Layout::ScreenUndocked::Height;
     if (display_index < 0) {
-        return;
+        return SDL_CreateWindow(title, width, height, flags);
     }
     int display_count = 0;
     SDL_DisplayID* displays = SDL_GetDisplays(&display_count);
@@ -208,27 +211,28 @@ void EmuWindow_SDL3::PlaceWindowOnDisplay(int display_index) {
                     "primary display",
                     display_index, display_count);
     }
-    SDL_Rect bounds{};
-    const bool have_bounds = SDL_GetDisplayBounds(target, &bounds);
     SDL_free(displays);
-    if (!have_bounds) {
-        LOG_WARNING(Frontend, "Could not read the target display's bounds: {}", SDL_GetError());
-        return;
+
+    const SDL_PropertiesID props = SDL_CreateProperties();
+    SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_TITLE_STRING, title);
+    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, width);
+    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, height);
+    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_FLAGS_NUMBER,
+                          static_cast<Sint64>(flags));
+    if (target != 0) {
+        SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_X_NUMBER,
+                              SDL_WINDOWPOS_CENTERED_DISPLAY(target));
+        SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_Y_NUMBER,
+                              SDL_WINDOWPOS_CENTERED_DISPLAY(target));
     }
-    int width = 0;
-    int height = 0;
-    SDL_GetWindowSize(render_window, &width, &height);
-    if (!SDL_SetWindowPosition(render_window, bounds.x + (bounds.w - width) / 2,
-                               bounds.y + (bounds.h - height) / 2)) {
-        LOG_WARNING(Frontend, "Could not move the window to the target display: {}",
-                    SDL_GetError());
-        return;
+    SDL_Window* window = SDL_CreateWindowWithProperties(props);
+    SDL_DestroyProperties(props);
+    if (window != nullptr && !SDL_SyncWindow(window)) {
+        // Fullscreen reads the display the window sits on, so say so if the placement is not
+        // settled yet.
+        LOG_WARNING(Frontend, "Timed out waiting for the window to settle: {}", SDL_GetError());
     }
-    // The move can be asynchronous; wait for it so that fullscreen, which uses the display the
-    // window sits on, sees the target display.
-    if (!SDL_SyncWindow(render_window)) {
-        LOG_WARNING(Frontend, "Timed out waiting for the window move: {}", SDL_GetError());
-    }
+    return window;
 }
 
 void EmuWindow_SDL3::Fullscreen() {

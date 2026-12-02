@@ -156,23 +156,24 @@ OcarinaResolution OcarinaRenderInputResolution() {
 }
 
 OcarinaResolution OcarinaRenderScaleInputResolution(OcarinaRenderScale scale) {
+    const bool docked = IsDockedMode();
     switch (scale) {
     case OcarinaRenderScale::Scale87:
-        return OcarinaCustomRenderInputResolution(2230);
+        return OcarinaCustomRenderInputResolution(docked ? 2230 : 1673);
     case OcarinaRenderScale::Scale75:
-        return {1920, 1080};
+        return docked ? OcarinaResolution{1920, 1080} : OcarinaResolution{1440, 810};
     case OcarinaRenderScale::Scale625:
-        return {1600, 900};
+        return docked ? OcarinaResolution{1600, 900} : OcarinaResolution{1200, 675};
     case OcarinaRenderScale::Scale50:
-        return {1280, 720};
+        return docked ? OcarinaResolution{1280, 720} : OcarinaResolution{960, 540};
     case OcarinaRenderScale::Scale375:
-        return {960, 540};
+        return docked ? OcarinaResolution{960, 540} : OcarinaResolution{720, 405};
     case OcarinaRenderScale::ScaleCustom:
         return OcarinaCustomRenderInputResolution(values.ocarina_custom_input_width.GetValue());
     case OcarinaRenderScale::Scale100:
     case OcarinaRenderScale::Automatic:
     default:
-        return {2560, 1440};
+        return docked ? OcarinaResolution{2560, 1440} : OcarinaResolution{1920, 1080};
     }
 }
 

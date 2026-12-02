@@ -2586,8 +2586,10 @@ VideoCommon::OotNetwork::BypassState* RasterizerVulkan::OotNetworkBypass() {
     // upscaler is parked between declines, because that dispatch is how it is tried again.
     const bool temporal = OcarinaTemporalEnabled();
     const bool failed = oot_live_dlss && oot_live_dlss->EvaluationFailed();
+    const u64 upscale_frame = oot_dlss_frame.load(std::memory_order_acquire);
+    const u64 last_upscale_frame = upscale_frame == ~u64{0} ? 0 : upscale_frame;
     const bool upscaling = VideoCommon::OotNetwork::UpscaleRanRecently(
-        temporal, oot_live_dlss != nullptr, failed, oot_dlss_frame.value_or(0), render_trace_frame);
+        temporal, oot_live_dlss != nullptr, failed, last_upscale_frame, render_trace_frame);
     if (upscaling) {
         static bool logged = false;
         if (!std::exchange(logged, true)) {
@@ -5282,8 +5284,7 @@ void RasterizerVulkan::ApplyOcarinaFacts(const OcarinaDrawFacts& facts) {
 
 void RasterizerVulkan::UpdateOcarinaJitter() {
     std::array<f32, 2> want{};
-    // Only while FSR or XeSS replaced the previous frame's upscale: a frame the game upscales itself
-    // Only while FSR or DLSS replaced the previous frame's upscale: a frame the game upscales itself
+    // Only while an upscaler replaced the previous frame's upscale: a frame the game upscales itself
     // would show the offset as a shake. Only draws that depth-test against the scene depth at
     // the scene size, so a depth pre-pass and the colour passes move together; shadow maps,
     // half-size passes and full-screen passes (which keep the depth bound without using it, as
@@ -5291,15 +5292,10 @@ void RasterizerVulkan::UpdateOcarinaJitter() {
     const auto& regs = DrawEngine().regs;
     const u64 upscale_frame = oot_dlss_frame.load(std::memory_order_acquire);
     if ((oot_backend == VideoCommon::OcarinaUpscaleBackend::Fsr ||
+         oot_backend == VideoCommon::OcarinaUpscaleBackend::Dlss ||
          oot_backend == VideoCommon::OcarinaUpscaleBackend::Xess) &&
         oot_motion.extent.width != 0 && upscale_frame != ~u64{0} &&
         upscale_frame + 1 >= render_trace_frame && regs.depth_test_enable) {
-    // DLSS takes the same offsets as FSR: unjittered, it saw the same samples every frame and
-    // built horizontal stripes in its history over smooth skies and haze.
-    const bool jittered = oot_backend == VideoCommon::OcarinaUpscaleBackend::Fsr ||
-                          oot_backend == VideoCommon::OcarinaUpscaleBackend::Dlss;
-    if (jittered && oot_motion.extent.width != 0 &&
-        oot_dlss_frame && *oot_dlss_frame + 1 >= render_trace_frame && regs.depth_test_enable) {
         const auto& targets = texture_cache.GetRenderTargets();
         if (targets.depth_buffer_id) {
             const auto& depth = texture_cache.GetImageView(targets.depth_buffer_id);
@@ -5309,8 +5305,9 @@ void RasterizerVulkan::UpdateOcarinaJitter() {
                 // AMD's phase count for the last FSR frame's scale.
                 const u32 index = static_cast<u32>(render_trace_frame % oot_jitter_phases) + 1;
                 const auto driver = device.GetDriverID();
-                want = VideoCommon::OcarinaJitter(index, driver == VK_DRIVER_ID_AMD_PROPRIETARY ||
-                                                             driver == VK_DRIVER_ID_AMD_OPEN_SOURCE);
+                const bool amd_driver = driver == VK_DRIVER_ID_AMD_PROPRIETARY ||
+                                        driver == VK_DRIVER_ID_AMD_OPEN_SOURCE;
+                want = VideoCommon::OcarinaJitter(index, amd_driver);
                 oot_jitter_frame = render_trace_frame;
                 oot_jitter_offset = want;
             }
@@ -5752,30 +5749,33 @@ bool RasterizerVulkan::TryOcarinaUpscale(const ComputePipeline& pipeline, u64 na
                             fsr_output_extent.height);
             }
         }
-        const f32 log_ratio = static_cast<f32>(
-            used_xess && xess_output.width != 0 ? xess_output.width : fsr_output_extent.width) /
-            static_cast<f32>(std::max(extent.width, 1U));
+        const VkExtent2D reconstruction_extent =
+            used_xess && xess_output.width != 0 ? xess_output : fsr_output_extent;
+        const f32 log_ratio = static_cast<f32>(reconstruction_extent.width) /
+                              static_cast<f32>(std::max(extent.width, 1U));
         static u64 logged_contract_frame{};
         static bool logged_contract{};
         static VideoCommon::OcarinaUpscaleBackend logged_backend{};
-        static std::array<u32, 8> logged_dimensions{};
+        static std::array<u32, 10> logged_dimensions{};
         static bool logged_fsr4{};
         static const bool trace_contract =
             std::getenv("EDEN_NX2_DLSS_CONTRACT_TRACE") != nullptr;
         const bool used_fsr4 = oot_live_dlss->UsedFsr4();
-        const std::array<u32, 8> dimensions{
-            extent.width, extent.height, output_extent.width, output_extent.height,
-            window_extent.width, window_extent.height, xess_output.width, xess_output.height,
+        const std::array<u32, 10> dimensions{
+            extent.width, extent.height, reconstruction_extent.width, reconstruction_extent.height,
+            output_extent.width, output_extent.height, window_extent.width, window_extent.height,
+            xess_output.width, xess_output.height,
         };
         const bool contract_changed = !logged_contract || logged_backend != actual_backend ||
                                       logged_dimensions != dimensions || logged_fsr4 != used_fsr4;
         const bool trace_frame = trace_contract && logged_contract_frame != render_trace_frame;
         if (contract_changed || trace_frame) {
             LOG_INFO(Render_Vulkan,
-                     "Ocarina upscale: upscaler={} input={}x{} output={}x{} window={}x{} "
-                     "ratio={:.2f}",
-                     upscaler_name, extent.width, extent.height, output_extent.width,
-                     output_extent.height, window_extent.width, window_extent.height, log_ratio);
+                     "Ocarina upscale: upscaler={} input={}x{} reconstruction={}x{} "
+                     "presentation={}x{} window={}x{} ratio={:.2f}",
+                     upscaler_name, extent.width, extent.height, reconstruction_extent.width,
+                     reconstruction_extent.height, output_extent.width, output_extent.height,
+                     window_extent.width, window_extent.height, log_ratio);
         }
         logged_contract_frame = render_trace_frame;
         logged_contract = true;

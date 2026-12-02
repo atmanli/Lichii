@@ -6,9 +6,11 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstring>
+#include <deque>
 #include <future>
 #include <optional>
 #include <span>
+#include <string>
 #include <vector>
 
 #include "common/common_types.h"
@@ -22,7 +24,6 @@
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 #ifdef EGLANTINE_STREAMLINE
 #include <algorithm>
-#include <string>
 #include "video_core/vulkan_common/streamline.h"
 #endif
 #include "video_core/vulkan_common/xess_runtime.h"
@@ -45,7 +46,8 @@ namespace {
 
 [[nodiscard]] std::vector<const char*> RequiredExtensions(
     const vk::InstanceDispatch& dld, std::vector<VkExtensionProperties> const& properties,
-    Core::Frontend::WindowSystemType window_type, bool enable_validation) {
+    Core::Frontend::WindowSystemType window_type, bool enable_validation,
+    std::deque<std::string>& extension_names) {
     std::vector<const char*> extensions;
     extensions.reserve(7);
     // Headless presents to VK_EXT_headless_surface where the driver has it (GPU trace replay).
@@ -112,22 +114,20 @@ namespace {
         AreExtensionsSupported(dld, properties, std::array{VK_EXT_DEBUG_UTILS_EXTENSION_NAME}))
         extensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
 #ifdef EGLANTINE_STREAMLINE
-    // What NVIDIA's DLSS asks for through Streamline, where available. Static: the returned
-    // pointers must outlive this call.
-    static std::vector<std::string> streamline;
-    streamline = Streamline::InstanceExtensions();
+    // What NVIDIA's DLSS asks for through Streamline, where available.
+    const auto streamline = Streamline::InstanceExtensions();
     for (const std::string& name : streamline) {
         const bool available = std::ranges::any_of(properties, [&](const VkExtensionProperties& p) {
             return name == p.extensionName;
         });
         const bool listed = std::ranges::any_of(extensions, [&](const char* e) { return name == e; });
         if (available && !listed) {
-            extensions.push_back(name.c_str());
+            extension_names.push_back(name);
+            extensions.push_back(extension_names.back().c_str());
         }
     }
 #endif
-    static std::vector<std::string> xess;
-    xess = XeSS::InstanceExtensions();
+    const auto xess = XeSS::InstanceExtensions();
     if (XeSS::IsAvailable()) {
         const auto missing = std::ranges::find_if(xess, [&](const std::string& name) {
             return !std::ranges::any_of(properties, [&](const VkExtensionProperties& property) {
@@ -143,7 +143,8 @@ namespace {
                 return name == extension;
             });
             if (!listed) {
-                extensions.push_back(name.c_str());
+                extension_names.push_back(name);
+                extensions.push_back(extension_names.back().c_str());
             }
         }
     }
@@ -203,8 +204,9 @@ vk::Instance CreateInstance(const Common::DynamicLibrary& library, vk::InstanceD
         LOG_ERROR(Render_Vulkan, "Failed to query instance extension properties");
         throw vk::Exception(VK_ERROR_EXTENSION_NOT_PRESENT);
     }
+    std::deque<std::string> extension_names;
     std::vector<const char*> const extensions =
-        RequiredExtensions(dld, *properties, window_type, enable_validation);
+        RequiredExtensions(dld, *properties, window_type, enable_validation, extension_names);
     if (!AreExtensionsSupported(dld, *properties, extensions))
         throw vk::Exception(VK_ERROR_EXTENSION_NOT_PRESENT);
     std::vector<const char*> layers = Layers(enable_validation);

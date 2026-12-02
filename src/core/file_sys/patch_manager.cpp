@@ -1542,6 +1542,8 @@ std::vector<u8> PatchManager::PatchNSO(const std::vector<u8>& nso, const std::st
         }
         if (patch.dlss_quality) {
 #ifdef EGLANTINE_STREAMLINE
+            const auto max_resolution =
+                std::ranges::find(BUILTIN_PATCHES, MAX_RESOLUTION_NAME, &BuiltinPatch::name);
             const bool wanted =
                 max_resolution_applied &&
                 Settings::values.ocarina_render_input.GetValue() ==
@@ -1549,12 +1551,7 @@ std::vector<u8> PatchManager::PatchNSO(const std::vector<u8>& nso, const std::st
                 Settings::values.ocarina_render_scale.GetValue() ==
                     Settings::OcarinaRenderScale::Automatic &&
                 Settings::OcarinaDlssRenderScale() == patch.dlss_quality &&
-                std::find(disabled.cbegin(), disabled.cend(), MAX_RESOLUTION_NAME) ==
-                    disabled.cend();
-            const auto max_resolution =
-                std::ranges::find(BUILTIN_PATCHES, MAX_RESOLUTION_NAME, &BuiltinPatch::name);
-            const bool wanted = Settings::OcarinaDlssRenderScale() == patch.dlss_quality &&
-                                IsBuiltinEnabled(*max_resolution, disabled);
+                IsBuiltinEnabled(*max_resolution, disabled);
 #else
             constexpr bool wanted = false;
 #endif

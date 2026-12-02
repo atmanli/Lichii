@@ -66,7 +66,9 @@ public:
     VkImageView CompositedView() const;
 
     /// Queue motion, temporal evaluation and guest writeback for one frame. A false return leaves
-    /// the guest dispatch in charge. The scheduler checks EvaluationFailed before skipping it.
+    /// the guest dispatch in charge; a true return only means evaluation was queued. Before
+    /// suppressing the guest dispatch, callers also check this frame's captured failure flag,
+    /// since XeSS can fail asynchronously after EvaluationFailed() returns false.
     bool Record(VkImageView color, VkImageView depth, VkImageView target, VkExtent2D extent,
                 VkExtent2D output_extent, VkExtent2D fsr_output_extent, bool xess_eligible,
                 VkExtent2D target_extent, const std::array<f32, 16>& current,

@@ -7,10 +7,13 @@
 #include <atomic>
 #include <array>
 #include <cmath>
+#include <chrono>
 #include <limits>
 #include <mutex>
+#include <optional>
 
 #include "common/logging.h"
+#include "video_core/ocarina_camera.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/vulkan_common/vulkan_device.h"
 #include "video_core/vulkan_common/vulkan_memory_allocator.h"
@@ -537,9 +540,14 @@ struct XessUpscaler::Impl {
             params.jitterOffsetX = inputs.jitter[0];
             params.jitterOffsetY = inputs.jitter[1];
             params.exposureScale = 1.0f;
+            const auto evaluation_time = std::chrono::steady_clock::now();
+            const bool evaluation_stalled = last_evaluation &&
+                std::chrono::duration<f32, std::milli>(evaluation_time - *last_evaluation).count() >
+                    VideoCommon::OcarinaHistoryStallMs;
             const bool input_size_changed = last_input_size.width != 0 &&
                 (last_input_size.width != color_size.width || last_input_size.height != color_size.height);
-            params.resetHistory = inputs.reset || first_execution || reset_history || input_size_changed;
+            params.resetHistory = inputs.reset || first_execution || reset_history ||
+                                  input_size_changed || evaluation_stalled;
             params.inputWidth = color_size.width;
             params.inputHeight = color_size.height;
             xess_result_t result{};
@@ -563,6 +571,7 @@ struct XessUpscaler::Impl {
                 if (inputs.execution_succeeded) {
                     inputs.execution_succeeded->store(true, std::memory_order_release);
                 }
+                last_evaluation = evaluation_time;
                 first_execution = false;
                 last_input_size = color_size;
                 if (intermediate_output) {
@@ -721,6 +730,7 @@ struct XessUpscaler::Impl {
     bool fallback_intermediate{};
     bool fallback_logged{};
     bool first_execution{true};
+    std::optional<std::chrono::steady_clock::time_point> last_evaluation;
     std::atomic<bool> history_reset_pending{};
     std::atomic<bool> output_initialized{};
     std::atomic<bool> intermediate_initialized{};
@@ -796,6 +806,13 @@ bool XessUpscaler::Upscale(const Inputs& inputs) {
     const bool use_intermediate = input_larger || !aspect_matches;
     state.UpdateFallbackConfiguration(inputs.render_size, inputs.output_size, use_aa,
                                      use_intermediate);
+    if (inputs.jitter[0] < -0.5f || inputs.jitter[0] > 0.5f ||
+        inputs.jitter[1] < -0.5f || inputs.jitter[1] > 0.5f) {
+        state.LogFallback(inputs.render_size, inputs.output_size, use_aa, use_intermediate,
+                          state.xess_output_size, state.optimal_input, state.minimum_input,
+                          state.maximum_input, "viewport jitter is outside XeSS's supported range");
+        return false;
+    }
     const u32 max_image_dimension =
         state.device.GetPhysical().GetProperties().limits.maxImageDimension2D;
     if (inputs.output_size.width > max_image_dimension ||

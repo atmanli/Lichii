@@ -827,6 +827,7 @@ struct OcarinaUpscaler::Impl {
     vk::ImageView composite_view;
     VkExtent2D composite_extent{};
     VkExtent2D composite_failed_extent{};
+    VkExtent2D composite_unsupported_extent{};
     std::unique_ptr<OcarinaColorPass> reference_pass;
     std::unique_ptr<OcarinaCompositePass> composite_pass;
     vk::Sampler linear_sampler;
@@ -962,8 +963,15 @@ bool OcarinaUpscaler::CompositeOutput(VkImageView native_composite, VkExtent2D o
     if (output_extent.width == 0 || output_extent.height == 0) {
         throw vk::Exception(VK_ERROR_INITIALIZATION_FAILED);
     }
-    if (state.composite_failed_extent.width == output_extent.width &&
-        state.composite_failed_extent.height == output_extent.height) {
+    const bool allocation_failure_matches =
+        state.composite_failed_extent.width == output_extent.width &&
+        state.composite_failed_extent.height == output_extent.height;
+    if (!allocation_failure_matches) {
+        state.composite_failed_extent = {};
+    }
+    if ((state.composite_unsupported_extent.width == output_extent.width &&
+         state.composite_unsupported_extent.height == output_extent.height) ||
+        allocation_failure_matches) {
         return false;
     }
     if (!state.composite_pass) {
@@ -1002,7 +1010,7 @@ bool OcarinaUpscaler::CompositeOutput(VkImageView native_composite, VkExtent2D o
             (output_extent.width > image_properties.maxExtent.width ||
              output_extent.height > image_properties.maxExtent.height);
         if (format_result == VK_ERROR_FORMAT_NOT_SUPPORTED || extent_exceeds_limits) {
-            state.composite_failed_extent = output_extent;
+            state.composite_unsupported_extent = output_extent;
             LOG_WARNING(Render_Vulkan,
                         "Ocarina temporal composite extent {}x{} is unsupported for its format "
                         "and usage; using native presentation",
@@ -1042,9 +1050,21 @@ bool OcarinaUpscaler::CompositeOutput(VkImageView native_composite, VkExtent2D o
             return false;
         }
     }
+    VkSampler sampler{};
+    try {
+        sampler = state.LinearSampler();
+    } catch (const vk::Exception& error) {
+        const VkResult result = error.GetResult();
+        if (result != VK_ERROR_OUT_OF_HOST_MEMORY && result != VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+            throw;
+        }
+        LOG_WARNING(Render_Vulkan,
+                    "Ocarina temporal sampler allocation failed; using native presentation: {}",
+                    error.what());
+        return false;
+    }
     state.scheduler.RequestOutsideRenderPassOperationContext();
     state.queue.Acquire(state.scheduler, 4);
-    const auto sampler = state.LinearSampler();
     state.queue.AddSampledImage(state.OutputView(), sampler);
     state.queue.AddSampledImage(*state.native_scene_view, sampler);
     state.queue.AddSampledImage(native_composite, sampler);

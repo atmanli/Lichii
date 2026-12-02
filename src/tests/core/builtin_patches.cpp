@@ -1458,6 +1458,18 @@ TEST_CASE("Built-in Ocarina render scale follows its setting", "[patch_manager]"
     Settings::values.nvidia_dlss.SetValue(false);
     for (const auto& mode : {Settings::ConsoleMode::Docked, Settings::ConsoleMode::Handheld}) {
         Settings::values.use_docked_mode.SetValue(mode);
+        const bool docked = mode == Settings::ConsoleMode::Docked;
+        const auto check_input = [](Scale selected, u32 width, u32 height) {
+            const auto input = Settings::OcarinaRenderScaleInputResolution(selected);
+            CHECK(input.width == width);
+            CHECK(input.height == height);
+        };
+        check_input(Scale::Scale100, docked ? 2560 : 1920, docked ? 1440 : 1080);
+        check_input(Scale::Scale87, docked ? 2230 : 1673, docked ? 1254 : 941);
+        check_input(Scale::Scale75, docked ? 1920 : 1440, docked ? 1080 : 810);
+        check_input(Scale::Scale625, docked ? 1600 : 1200, docked ? 900 : 675);
+        check_input(Scale::Scale50, docked ? 1280 : 960, docked ? 720 : 540);
+        check_input(Scale::Scale375, docked ? 960 : 720, docked ? 540 : 405);
         for (const auto& [selected, word] :
              std::array<std::pair<Scale, u32>, 4>{{
                  {Scale::Scale100, ScaleOne},

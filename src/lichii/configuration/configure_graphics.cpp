@@ -93,7 +93,7 @@ ConfigureGraphics::ConfigureGraphics(
         vsync_mode_combobox->setCurrentIndex(index);
     }
 
-    connect(api_combobox, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int) {
+    connect(api_combobox, qOverload<int>(&QComboBox::activated), this, [this](int) {
         UpdateAPILayout();
         PopulateVSyncModeSelection(false);
     });
@@ -335,7 +335,10 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder, bool 
             if (!Settings::IsConfiguringGlobal()) {
                 api_restore_global_button->connect(api_restore_global_button,
                                                    &QAbstractButton::clicked,
-                                                   [this](bool) { UpdateAPILayout(); });
+                                                   [this](bool) {
+                                                       UpdateAPILayout();
+                                                       PopulateVSyncModeSelection(true);
+                                                   });
                 // Detach API's restore button and place it where we want
                 // Lets us put it on the side, and it will automatically scale if there's a
                 // second combobox (vulkan_device)
@@ -531,6 +534,7 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder, bool 
                       MaxResolutionPatch) == disabled_addons->second.end();
         const auto input_mode = static_cast<Settings::OcarinaRenderInput>(
             ocarina_render_input_combobox->currentData().toUInt());
+        const bool conditional_ratio = !max_resolution_enabled;
         Settings::OcarinaResolution input{};
         switch (input_mode) {
         case Settings::OcarinaRenderInput::P540: input = {960, 540}; break;
@@ -554,7 +558,10 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder, bool 
                 input = Settings::OcarinaRenderScaleInputResolution(
                     Settings::OcarinaRenderScale::Scale87);
                 break;
-            case Settings::OcarinaRenderScale::Scale75: input = {1920, 1080}; break;
+            case Settings::OcarinaRenderScale::Scale75:
+                input = Settings::OcarinaRenderScaleInputResolution(
+                    Settings::OcarinaRenderScale::Scale75);
+                break;
             case Settings::OcarinaRenderScale::Scale625: input = {1600, 900}; break;
             case Settings::OcarinaRenderScale::Scale50: input = {1280, 720}; break;
             case Settings::OcarinaRenderScale::Scale375: input = {960, 540}; break;
@@ -594,9 +601,18 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder, bool 
         if (output_mode == Settings::OcarinaUpscaleOutput::Legacy ||
             output_mode == Settings::OcarinaUpscaleOutput::MatchWindow) {
             qobject_cast<QLabel*>(ocarina_ratio_widget)->setText(
-                tr("Ocarina scale ratio: depends on game window"));
+                conditional_ratio
+                    ? tr("Ocarina scale ratio: depends on game window and Max Resolution patch")
+                    : tr("Ocarina scale ratio: depends on game window"));
             qobject_cast<QLabel*>(ocarina_preset_widget)->setText(
-                tr("Matching XeSS preset: depends on game window"));
+                conditional_ratio
+                    ? tr("Matching XeSS preset: depends on game window and Max Resolution patch")
+                    : tr("Matching XeSS preset: depends on game window"));
+        } else if (conditional_ratio) {
+            qobject_cast<QLabel*>(ocarina_ratio_widget)->setText(
+                tr("Ocarina scale ratio: conditional on Max Resolution patch"));
+            qobject_cast<QLabel*>(ocarina_preset_widget)->setText(
+                tr("Matching XeSS preset: conditional on Max Resolution patch"));
         } else {
             Settings::OcarinaResolution output{};
             switch (output_mode) {

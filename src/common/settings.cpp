@@ -159,7 +159,7 @@ OcarinaResolution OcarinaRenderScaleInputResolution(OcarinaRenderScale scale) {
     const bool docked = IsDockedMode();
     switch (scale) {
     case OcarinaRenderScale::Scale87:
-        return OcarinaCustomRenderInputResolution(docked ? 2230 : 1673);
+        return docked ? OcarinaResolution{2230, 1254} : OcarinaResolution{1673, 941};
     case OcarinaRenderScale::Scale75:
         return docked ? OcarinaResolution{1920, 1080} : OcarinaResolution{1440, 810};
     case OcarinaRenderScale::Scale625:

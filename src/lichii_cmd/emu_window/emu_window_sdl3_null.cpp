@@ -23,7 +23,8 @@
 #include <SDL3/SDL.h>
 
 EmuWindow_SDL3_Null::EmuWindow_SDL3_Null(InputCommon::InputSubsystem* input_subsystem_,
-                                         Core::System& system_, bool fullscreen)
+                                         Core::System& system_, bool fullscreen,
+                                         int display_index)
     : EmuWindow_SDL3{input_subsystem_, system_} {
     const std::string window_title = fmt::format("Eden {} | {}-{} (Vulkan)", Common::g_build_name,
                                                  Common::g_scm_branch, Common::g_scm_desc);
@@ -38,6 +39,8 @@ EmuWindow_SDL3_Null::EmuWindow_SDL3_Null(InputCommon::InputSubsystem* input_subs
     }
 
     SetWindowIcon();
+
+    PlaceWindowOnDisplay(display_index);
 
     if (fullscreen) {
         Fullscreen();

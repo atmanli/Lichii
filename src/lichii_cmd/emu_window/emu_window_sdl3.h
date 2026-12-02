@@ -98,6 +98,10 @@ protected:
     /// Called when user passes the fullscreen parameter flag
     void Fullscreen();
 
+    /// Centres the window on the display chosen with --display <index>; a no-op when the
+    /// option was not given. Called before Fullscreen() so fullscreen lands on that display.
+    void PlaceWindowOnDisplay(int display_index);
+
     /// Called when a configuration change affects the minimal size of the window
     void OnMinimalClientAreaChangeRequest(std::pair<u32, u32> minimal_size) override;
 

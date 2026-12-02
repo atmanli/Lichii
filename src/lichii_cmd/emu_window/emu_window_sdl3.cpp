@@ -25,6 +25,7 @@
 #include "input_common/drivers/mouse.h"
 #include "input_common/drivers/touch_screen.h"
 #include "input_common/main.h"
+#include "lichii_cmd/emu_window/display_target.h"
 #include "lichii_cmd/emu_window/emu_window_sdl3.h"
 #include "lichii_cmd/lichii_icon.h"
 
@@ -190,6 +191,35 @@ void EmuWindow_SDL3::ShowCursor(bool show_cursor) {
     } else {
         SDL_HideCursor();
     }
+}
+
+void EmuWindow_SDL3::PlaceWindowOnDisplay(int display_index) {
+    if (display_index < 0) {
+        return;
+    }
+    int display_count = 0;
+    SDL_DisplayID* displays = SDL_GetDisplays(&display_count);
+    SDL_DisplayID target = SDL_GetPrimaryDisplay();
+    if (DisplayTargetInRange(display_index, display_count)) {
+        target = displays[display_index];
+    } else {
+        LOG_WARNING(Frontend,
+                    "--display {} does not name a connected display ({} found); using the "
+                    "primary display",
+                    display_index, display_count);
+    }
+    SDL_Rect bounds{};
+    const bool have_bounds = SDL_GetDisplayBounds(target, &bounds);
+    SDL_free(displays);
+    if (!have_bounds) {
+        LOG_WARNING(Frontend, "Could not read the target display's bounds: {}", SDL_GetError());
+        return;
+    }
+    int width = 0;
+    int height = 0;
+    SDL_GetWindowSize(render_window, &width, &height);
+    SDL_SetWindowPosition(render_window, bounds.x + (bounds.w - width) / 2,
+                          bounds.y + (bounds.h - height) / 2);
 }
 
 void EmuWindow_SDL3::Fullscreen() {

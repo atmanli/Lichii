@@ -200,7 +200,7 @@ void EmuWindow_SDL3::PlaceWindowOnDisplay(int display_index) {
     int display_count = 0;
     SDL_DisplayID* displays = SDL_GetDisplays(&display_count);
     SDL_DisplayID target = SDL_GetPrimaryDisplay();
-    if (DisplayTargetInRange(display_index, display_count)) {
+    if (::EmuWindow::DisplayTargetInRange(display_index, display_count)) {
         target = displays[display_index];
     } else {
         LOG_WARNING(Frontend,

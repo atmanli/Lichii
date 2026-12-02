@@ -82,6 +82,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Windows x64 standard variant: clang-cl + ThinLTO, no PGO profile.
+          - platform: windows-x86_64
+            runner: windows-2022
+            pgo: false
           # Windows x64 PGO variant: clang-cl ThinLTO + lichii-windows.profdata (OoT-trained).
           - platform: windows-x86_64-pgo
             runner: windows-2022
@@ -620,19 +624,29 @@ jobs:
           # and 'gh release create dist/*' would choke on a directory).
           rm -rf dist
           mkdir -p dist
-          # This matrix builds only windows-x86_64-pgo. The artifact is the raw build/release/bin
-          # contents (lichii.exe + libraries + Qt plugin folders). download-artifact may place them
-          # directly under artifacts/ or under artifacts/<name>/, so find lichii.exe and zip its
-          # whole directory ONCE into a single package (not one zip per subfolder).
-          exe=$(find artifacts -name lichii.exe -print -quit)
-          if [[ -z "$exe" ]]; then
-            echo "lichii.exe not found under artifacts/:"
+          # Each Windows matrix variant uploads the raw build/release/bin contents (lichii.exe +
+          # libraries + Qt plugin folders) as artifacts/lichii-<platform>-<sha>/. Zip each one ONCE
+          # into dist/lichii-<platform>.zip (lichii-windows-x86_64.zip for the standard build and
+          # lichii-windows-x86_64-pgo.zip for the PGO build), not one zip per subfolder.
+          shopt -s nullglob
+          found=0
+          for d in artifacts/lichii-windows-*-"${GITHUB_SHA}"; do
+            [[ -d "$d" ]] || continue
+            platform=$(basename "$d"); platform=${platform#lichii-}; platform=${platform%-"${GITHUB_SHA}"}
+            exe=$(find "$d" -name lichii.exe -print -quit)
+            if [[ -z "$exe" ]]; then
+              echo "lichii.exe not found under $d"; find "$d" -maxdepth 3 | head -40; continue
+            fi
+            win_root=$(dirname "$exe")
+            echo "Packaging $platform from $win_root"
+            (cd "$win_root" && zip -qr "${GITHUB_WORKSPACE}/dist/lichii-${platform}.zip" .)
+            found=$((found+1))
+          done
+          if [[ "$found" -eq 0 ]]; then
+            echo "No Windows artifacts found under artifacts/:"
             find artifacts -maxdepth 3 | head -80
             exit 1
           fi
-          win_root=$(dirname "$exe")
-          echo "Windows build root: $win_root"
-          (cd "$win_root" && zip -qr "${GITHUB_WORKSPACE}/dist/lichii-windows-x86_64-pgo.zip" .)
           ls -la dist
 
       - name: Generate package checksums

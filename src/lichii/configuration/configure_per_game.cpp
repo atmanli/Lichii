@@ -1047,7 +1047,8 @@ void ConfigurePerGame::BuildSettings() {
              0,
              {QStringLiteral("game_dlss_network"), QStringLiteral("nvidia_dlss"),
               QStringLiteral("nvidia_dlss_quality"), QStringLiteral("nvidia_dlss_preset"),
-              QStringLiteral("amd_fsr4"), QStringLiteral("post_shader_enabled")},
+              QStringLiteral("amd_fsr4"), QStringLiteral("post_shader_enabled"),
+              QStringLiteral("post_shader_preset")},
              graphics_chip},
             {tr("Advanced graphics · Accuracy and memory"),
              tr("Change when this game draws incorrectly"),
@@ -1100,14 +1101,21 @@ void ConfigurePerGame::BuildSettings() {
         },
         {QStringLiteral("mkw_30fps"), QStringLiteral("mkw_60fps"),
          QStringLiteral("hyrule_30fps")});
-    if (resolution_locked) {
-        settings_page->SetAdvancedBuilder(
-            graphics, [this, graphics, resolution_lock_reason, resolution_lock_badge] {
-                settings_page->AddAdvancedRow(graphics, QStringLiteral("resolution_setup"),
-                                              tr("Resolution"), resolution_lock_reason,
-                                              resolution_lock_badge());
-            });
-    }
+    settings_page->SetAdvancedBuilder(graphics, [this, graphics, resolution_locked,
+                                                 resolution_lock_reason, resolution_lock_badge] {
+        if (resolution_locked) {
+            settings_page->AddAdvancedRow(graphics, QStringLiteral("resolution_setup"),
+                                          tr("Resolution"), resolution_lock_reason,
+                                          resolution_lock_badge());
+        }
+        if (auto* preset =
+                graphics_tab->findChild<QComboBox*>(QStringLiteral("post_shader_preset"))) {
+            settings_page->AddAdvancedRow(graphics, QStringLiteral("post_shader_preset"),
+                                          tr("Effects preset"),
+                                          tr("The effects preset this game loads when it starts"),
+                                          SettingsPage::BindCombo(preset));
+        }
+    });
     settings_page->SetAdvancedSections(
         system_category,
         {

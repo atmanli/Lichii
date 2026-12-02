@@ -127,7 +127,7 @@ namespace {
         }
     }
 #endif
-    const auto xess = XeSS::InstanceExtensions();
+    auto xess = XeSS::InstanceExtensions();
     if (XeSS::IsAvailable()) {
         const auto missing = std::ranges::find_if(xess, [&](const std::string& name) {
             return !std::ranges::any_of(properties, [&](const VkExtensionProperties& property) {

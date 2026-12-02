@@ -15,7 +15,7 @@ QPushButton[pill="true"] { font: 600 13px "Lexend"; min-height: 34px; max-height
                            border-radius: 17px; background: #14ffffff; border: none; color: #ffffff; }
 QPushButton[pill="true"]:hover { background: #1fffffff; }
 QPushButton[pill="true"]:disabled { color: #73ffffff; }
-QComboBox { min-height: 34px; max-height: 34px; border-radius: 12px; }
+QComboBox, QSpinBox { min-height: 34px; max-height: 34px; border-radius: 12px; }
 QListView#udp_server_list { background: #0dffffff; border: 1px solid #14ffffff; border-radius: 18px; padding: 0; outline: none; }
 QListView#udp_server_list::item { font: 600 14px "Lexend"; color: #ffffff; padding: 8px 14px; border: none; }
 QListView#udp_server_list::item:selected { background: #24ff6b95; border: 2px solid #ff6b95; border-radius: 10px; }</string></property>
@@ -25,6 +25,59 @@ QListView#udp_server_list::item:selected { background: #24ff6b95; border: 2px so
    <property name="topMargin"><number>0</number></property>
    <property name="rightMargin"><number>0</number></property>
    <property name="bottomMargin"><number>0</number></property>
+   <item>
+    <widget class="QLabel" name="labelMotionSection">
+     <property name="text"><string>Motion</string></property>
+     <property name="section" stdset="0"><bool>true</bool></property>
+    </widget>
+   </item>
+   <item>
+    <widget class="QFrame" name="motion_group_box">
+     <property name="card" stdset="0"><bool>true</bool></property>
+     <layout class="QHBoxLayout" name="gyroSensitivityRow">
+      <property name="spacing"><number>12</number></property>
+      <property name="leftMargin"><number>13</number></property>
+      <property name="topMargin"><number>13</number></property>
+      <property name="rightMargin"><number>13</number></property>
+      <property name="bottomMargin"><number>13</number></property>
+      <item>
+       <layout class="QVBoxLayout" name="gyroSensitivityColumn">
+        <property name="spacing"><number>8</number></property>
+        <property name="leftMargin"><number>0</number></property>
+        <property name="topMargin"><number>0</number></property>
+        <property name="rightMargin"><number>0</number></property>
+        <property name="bottomMargin"><number>0</number></property>
+        <item>
+         <widget class="QLabel" name="gyro_sensitivity_label">
+          <property name="text"><string>Gyro sensitivity:</string></property>
+          <property name="toolTip"><string>Scales how fast the game sees the controller turn. Raise it for faster aiming, lower it for finer aiming.</string></property>
+          <property name="field" stdset="0"><bool>true</bool></property>
+         </widget>
+        </item>
+        <item>
+         <widget class="QSpinBox" name="gyro_sensitivity">
+          <property name="toolTip"><string>Scales how fast the game sees the controller turn. Raise it for faster aiming, lower it for finer aiming.</string></property>
+          <property name="minimumSize"><size><width>120</width><height>0</height></size></property>
+          <property name="alignment"><set>Qt::AlignmentFlag::AlignCenter</set></property>
+          <property name="suffix"><string>%</string></property>
+          <property name="minimum"><number>10</number></property>
+          <property name="maximum"><number>500</number></property>
+          <property name="singleStep"><number>10</number></property>
+          <property name="value"><number>100</number></property>
+         </widget>
+        </item>
+       </layout>
+      </item>
+      <item>
+       <spacer name="gyroSensitivitySpacer">
+        <property name="orientation"><enum>Qt::Orientation::Horizontal</enum></property>
+        <property name="sizeType"><enum>QSizePolicy::Policy::Expanding</enum></property>
+        <property name="sizeHint"><size><width>0</width><height>0</height></size></property>
+       </spacer>
+      </item>
+     </layout>
+    </widget>
+   </item>
    <item>
     <widget class="QLabel" name="labelTouchSection">
      <property name="text"><string>Touch</string></property>

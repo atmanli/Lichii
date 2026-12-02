@@ -218,8 +218,17 @@ void EmuWindow_SDL3::PlaceWindowOnDisplay(int display_index) {
     int width = 0;
     int height = 0;
     SDL_GetWindowSize(render_window, &width, &height);
-    SDL_SetWindowPosition(render_window, bounds.x + (bounds.w - width) / 2,
-                          bounds.y + (bounds.h - height) / 2);
+    if (!SDL_SetWindowPosition(render_window, bounds.x + (bounds.w - width) / 2,
+                               bounds.y + (bounds.h - height) / 2)) {
+        LOG_WARNING(Frontend, "Could not move the window to the target display: {}",
+                    SDL_GetError());
+        return;
+    }
+    // The move can be asynchronous; wait for it so that fullscreen, which uses the display the
+    // window sits on, sees the target display.
+    if (!SDL_SyncWindow(render_window)) {
+        LOG_WARNING(Frontend, "Timed out waiting for the window move: {}", SDL_GetError());
+    }
 }
 
 void EmuWindow_SDL3::Fullscreen() {

@@ -14,6 +14,7 @@
 #include "core/core.h"
 #include "core/hle/service/acc/profile_manager.h"
 #include "core/launch_params.h"
+#include "lichii_cmd/emu_window/display_target.h"
 
 #undef _UNICODE
 #include <getopt.h>
@@ -110,11 +111,9 @@ LaunchParams ParseLaunchParams(Core::System& system, int argc, char *argv[], wch
                 p.edit_nup_publisher = std::string{};
                 break;
             case 0x108: {
-                char* end = nullptr;
-                const long index = std::strtol(optarg, &end, 10);
-                if (end != optarg && *end == '\0' && index >= 0 && index <= 255) {
-                    p.display_index = static_cast<int>(index);
-                    LOG_INFO(Frontend, "Placing the window on display {}...", index);
+                if (const auto index = EmuWindow::ParseDisplayIndex(optarg)) {
+                    p.display_index = *index;
+                    LOG_INFO(Frontend, "Placing the window on display {}...", *index);
                 } else {
                     LOG_WARNING(Frontend, "Ignoring invalid --display value '{}'", optarg);
                 }

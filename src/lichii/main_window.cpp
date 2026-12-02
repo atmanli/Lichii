@@ -1303,6 +1303,8 @@ void MainWindow::InitializeWidgets() {
                                        content);
     ui->horizontalLayout->addWidget(launcher);
     connect(launcher, &Spotlight::Launcher::RescanRequested, this, &MainWindow::OnGameListRefresh);
+    connect(launcher, &Spotlight::Launcher::CurrentUserChanged, this,
+            [this] { config->SaveAllValues(); });
     connect(game_list, &GameList::OpenGameModsRequested, this,
             [this](u64 title_id, const std::string& file_name) {
                 QSet<QString> store_toggled;

@@ -159,6 +159,7 @@ Launcher::Launcher(QMainWindow* window, GameList* games_, GameListPlaceholder* p
     column->addWidget(new NextendoBar(games, this));
 
     connect(top, &TopBar::PlatformChanged, games, &GameList::SetPlatform);
+    connect(top, &TopBar::CurrentUserChanged, this, &Launcher::CurrentUserChanged);
     connect(hero, &Hero::PlayRequested, games, &GameList::PlaySelected);
     connect(hero, &Hero::MenuRequested, games, &GameList::ShowSelectedGameMenu);
     connect(hero, &Hero::AddDirectoryRequested, games, &GameList::AddDirectory);

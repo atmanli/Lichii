@@ -56,6 +56,7 @@ public:
 
 signals:
     void RescanRequested();
+    void CurrentUserChanged(int index);
 
 protected:
     void changeEvent(QEvent* event) override;

@@ -19,6 +19,7 @@ class QMenu;
 
 namespace Spotlight {
 
+class ProfileStrip;
 class SegmentedControl;
 
 #ifdef Q_OS_MACOS
@@ -94,6 +95,7 @@ public:
 
 signals:
     void PlatformChanged(Lichii::LibraryPlatform platform);
+    void CurrentUserChanged(int index);
 
 protected:
     void resizeEvent(QResizeEvent* event) override;
@@ -102,6 +104,7 @@ private:
     QHBoxLayout* row;
     QHBoxLayout* compact_row;
     SegmentedControl* platforms;
+    ProfileStrip* profiles;
     GameListSearchField* search_field;
     int wide_minimum = 0;
     int compact_minimum = 0;

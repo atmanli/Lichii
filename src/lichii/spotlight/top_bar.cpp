@@ -23,6 +23,7 @@
 #endif
 
 #include "lichii/game/search_field.h"
+#include "lichii/spotlight/profile_strip.h"
 #include "lichii/spotlight/theme.h"
 #include "lichii/spotlight/top_bar.h"
 #include "lichii/spotlight/widgets.h"
@@ -504,7 +505,7 @@ TopBar::TopBar(GameListSearchField* search, QMenu* add, QAction* settings, QMenu
     : WindowDragBar(parent), row(new QHBoxLayout), compact_row(new QHBoxLayout),
       platforms(new SegmentedControl({tr("All"), tr("Switch 2"), tr("Switch 1")},
                                      SegmentedControl::Kind::Light, 40, this)),
-      search_field(search) {
+      profiles(new ProfileStrip(this)), search_field(search) {
     setObjectName(QStringLiteral("spotlightTopBar"));
     setFixedHeight(64);
     auto* layout = new QVBoxLayout(this);
@@ -536,6 +537,13 @@ TopBar::TopBar(GameListSearchField* search, QMenu* add, QAction* settings, QMenu
         emit PlatformChanged(static_cast<Lichii::LibraryPlatform>(index));
     });
     row->addWidget(platforms);
+    connect(profiles, &ProfileStrip::CurrentUserChanged, this, &TopBar::CurrentUserChanged);
+    connect(profiles, &ProfileStrip::WidthChanged, this, [this](int delta) {
+        wide_minimum += delta;
+        compact_minimum += delta;
+        updateGeometry();
+    });
+    row->addWidget(profiles);
     row->addStretch();
     row->addWidget(search);
 
@@ -563,7 +571,8 @@ TopBar::TopBar(GameListSearchField* search, QMenu* add, QAction* settings, QMenu
     link_menu(add_button(QStringLiteral("dots-three"), tr("More menus")), more);
     AddWindowControls(row);
     wide_minimum = row->minimumSize().width();
-    const int filters_width = platforms->sizeHint().width() + search_field->minimumWidth();
+    const int filters_width = platforms->sizeHint().width() + profiles->sizeHint().width() +
+                              search_field->minimumWidth() + row->spacing();
     compact_minimum = std::max(wide_minimum - filters_width - 2 * row->spacing(),
                                filters_width + row->spacing() + row->contentsMargins().left() +
                                    row->contentsMargins().right());
@@ -579,10 +588,12 @@ void TopBar::resizeEvent(QResizeEvent* event) {
         compact = needs_compact;
         if (compact) {
             compact_row->addWidget(platforms);
+            compact_row->addWidget(profiles);
             compact_row->addWidget(search_field, 1);
         } else {
             row->insertWidget(3, platforms);
-            row->insertWidget(5, search_field);
+            row->insertWidget(4, profiles);
+            row->insertWidget(6, search_field);
         }
         setFixedHeight(compact ? 108 : 64);
     }

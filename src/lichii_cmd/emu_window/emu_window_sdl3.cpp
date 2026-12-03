@@ -25,6 +25,7 @@
 #include "input_common/drivers/mouse.h"
 #include "input_common/drivers/touch_screen.h"
 #include "input_common/main.h"
+#include "lichii_cmd/emu_window/display_target.h"
 #include "lichii_cmd/emu_window/emu_window_sdl3.h"
 #include "lichii_cmd/lichii_icon.h"
 
@@ -190,6 +191,48 @@ void EmuWindow_SDL3::ShowCursor(bool show_cursor) {
     } else {
         SDL_HideCursor();
     }
+}
+
+SDL_Window* EmuWindow_SDL3::CreateRenderWindow(const char* title, SDL_WindowFlags flags,
+                                               int display_index) {
+    const int width = Layout::ScreenUndocked::Width;
+    const int height = Layout::ScreenUndocked::Height;
+    if (display_index < 0) {
+        return SDL_CreateWindow(title, width, height, flags);
+    }
+    int display_count = 0;
+    SDL_DisplayID* displays = SDL_GetDisplays(&display_count);
+    SDL_DisplayID target = SDL_GetPrimaryDisplay();
+    if (::EmuWindow::DisplayTargetInRange(display_index, display_count)) {
+        target = displays[display_index];
+    } else {
+        LOG_WARNING(Frontend,
+                    "--display {} does not name a connected display ({} found); using the "
+                    "primary display",
+                    display_index, display_count);
+    }
+    SDL_free(displays);
+
+    const SDL_PropertiesID props = SDL_CreateProperties();
+    SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_TITLE_STRING, title);
+    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, width);
+    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, height);
+    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_FLAGS_NUMBER,
+                          static_cast<Sint64>(flags));
+    if (target != 0) {
+        SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_X_NUMBER,
+                              SDL_WINDOWPOS_CENTERED_DISPLAY(target));
+        SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_Y_NUMBER,
+                              SDL_WINDOWPOS_CENTERED_DISPLAY(target));
+    }
+    SDL_Window* window = SDL_CreateWindowWithProperties(props);
+    SDL_DestroyProperties(props);
+    if (window != nullptr && !SDL_SyncWindow(window)) {
+        // Fullscreen reads the display the window sits on, so say so if the placement is not
+        // settled yet.
+        LOG_WARNING(Frontend, "Timed out waiting for the window to settle: {}", SDL_GetError());
+    }
+    return window;
 }
 
 void EmuWindow_SDL3::Fullscreen() {

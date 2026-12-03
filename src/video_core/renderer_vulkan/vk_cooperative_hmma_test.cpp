@@ -139,6 +139,20 @@ Matrices MakeRoundingMatrices(u32 seed) {
     });
 }
 
+/// Normal inputs and outputs, but a subnormal accumulator after the first group of 8.
+Matrices MakeSubnormalMatrices() {
+    Matrices m;
+    for (size_t row = 0; row < m.a.size(); ++row) {
+        const u16 value = row % 2 == 0 ? 0x0400 : 0x8400;
+        m.a[row][0] = value;
+        m.a[row][8] = value;
+    }
+    m.b[0].fill(0x3800);
+    m.b[8].fill(0x3c00);
+    Multiply(m);
+    return m;
+}
+
 /// Random halves between 1/8 and 4 in magnitude, with random signs.
 Matrices MakeRandomMatrices(u32 seed) {
     u32 state = seed;
@@ -421,31 +435,33 @@ bool RunTest(const Device& device) {
     return true;
 }
 
-// Warp 0 decides: integers that need rounding, compared bit for bit. The random warps after it
-// compare with the software helper's arithmetic, whose fp32 sums the matrix hardware may order
-// differently; they are logged.
+// The first two warps decide: rounding and intermediate half subnormal preservation.
+// The random warps compare with the software helper's arithmetic, whose fp32 sums the matrix
+// hardware may order differently; they are logged.
 constexpr u32 RANDOM_TILE_WARPS = 63;
 
 bool RunTileTest(const Device& device) {
     const std::vector<u32> code =
         Shader::Backend::SPIRV::EmitCooperativeHmmaTileTest(device.SupportedSpirvVersion());
-    std::vector<Matrices> warps{MakeRoundingMatrices(0x9e3779b9)};
+    std::vector<Matrices> warps{MakeRoundingMatrices(0x9e3779b9), MakeSubnormalMatrices()};
     for (u32 warp = 0; warp < RANDOM_TILE_WARPS; ++warp) {
         warps.push_back(MakeRandomMatrices(0x2545f491 + warp * 0x6c8e9cf5));
     }
     const std::vector<u32> words = RunShader(device, code, WriteWarps(warps));
     const auto [rounding_wrong, rounding_lanes] = CountWrong(warps[0], WarpWords(words, 0));
+    const auto [subnormal_wrong, subnormal_lanes] = CountWrong(warps[1], WarpWords(words, 1));
     u32 random_wrong = 0;
-    for (size_t warp = 1; warp < warps.size(); ++warp) {
+    for (size_t warp = 2; warp < warps.size(); ++warp) {
         random_wrong += CountWrong(warps[warp], WarpWords(words, warp)).first;
     }
     const u32 random_results = RANDOM_TILE_WARPS * 16 * 8;
-    if (rounding_wrong != 0) {
+    if (rounding_wrong != 0 || subnormal_wrong != 0) {
         LOG_WARNING(Render_Vulkan,
-                    "8x8x8 cooperative matrices give other results than the guest's HMMA ({} of "
-                    "128 results in {} lanes; {} of {} on random halves): guest tensor operations "
-                    "stay in shader emulation",
-                    rounding_wrong, rounding_lanes, random_wrong, random_results);
+                    "8x8x8 cooperative matrices give other results than the guest's HMMA (rounding: "
+                    "{} of 128 in {} lanes; subnormal: {} of 128 in {} lanes; random: {} of {}): "
+                    "guest tensor operations stay in shader emulation",
+                    rounding_wrong, rounding_lanes, subnormal_wrong, subnormal_lanes,
+                    random_wrong, random_results);
         return false;
     }
     LOG_INFO(Render_Vulkan,

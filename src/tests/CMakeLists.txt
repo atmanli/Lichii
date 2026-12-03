@@ -12,6 +12,7 @@ add_executable(tests
     video_core/vulkan_pipeline_cache_save_oom.cpp
     video_core/vk_shader_pool_reuse.cpp
     video_core/buffer_cache_ports.cpp
+    video_core/astc_decompress.cpp
     video_core/unswizzle_workers.cpp
     video_core/prefault_pages.cpp
     video_core/block_linear_swizzle.cpp

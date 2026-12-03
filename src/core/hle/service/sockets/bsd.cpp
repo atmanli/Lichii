@@ -1828,8 +1828,9 @@ std::pair<s32, Errno> BSD_USA::SocketImpl(Domain domain, Type type, Protocol pro
     // A loopback-only socket is a host one even in a room: room TCP is only stubbed.
     std::shared_ptr<Network::SocketBase> socket;
     auto room_member = Network::GetRoomMember().lock();
-    if (!LoopbackOnly(IsConnectionBased(type)) && room_member && room_member->IsConnected() &&
-        !Network::IsDirectLanActive()) {
+    // Blocked game network access keeps the guest's sockets on the host's loopback, out of rooms.
+    if (!Network::LocalRedirect::Isolated() && !LoopbackOnly(IsConnectionBased(type)) &&
+        room_member && room_member->IsConnected() && !Network::IsDirectLanActive()) {
         // A room carries IPv4 alone.
         if (domain != Domain::INET) {
             LOG_INFO(Service, "Refusing non-IPv4 socket domain={} in a room",

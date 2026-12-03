@@ -2056,6 +2056,10 @@ void ConfigureDialog::BuildGeneral(int general, int library, int controls) {
                   tr("Pause when Lichii is in the background"),
                   tr("The game waits while you use another window"), QStringLiteral("pause"),
                   Tints::Gold());
+    AddSettingRow(play_rows, general_tab.get(), UISettings::values.show_shader_toast,
+                  tr("Show the shader-building popup in fullscreen"),
+                  tr("Shader progress stays in the in-game bar when this is off"),
+                  QStringLiteral("monitor"), Tints::Blue());
     AddSettingRow(play_rows, general_tab.get(), UISettings::values.confirm_before_stopping,
                   tr("Ask before stopping a game"),
                   tr("Unsaved progress is lost when a game stops"), QStringLiteral("stop"),

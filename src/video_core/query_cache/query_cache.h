@@ -470,6 +470,9 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
 template <typename Traits>
 void QueryCacheBase<Traits>::WriteImmediate(GPUVAddr addr, DAddr cpu_addr, u32 payload,
                                             bool has_timestamp, bool mirrored) {
+    if (auto& split = VideoCommon::GpuSplit::Get(); split.Guarding()) {
+        split.NotePayloadAhead();
+    }
     const u64 report_size = has_timestamp ? 16 : 4;
     // Immediate reports bypass cached_queries.
     page_filter.Mark(cpu_addr, report_size);

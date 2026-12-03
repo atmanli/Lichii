@@ -448,10 +448,14 @@ if (ENABLE_QT_TRANSLATION)
         endif()
         foreach (CANDIDATE ${LANGUAGE} ${LANGUAGE_BASE})
             set(QT_QM "${QT6_INSTALL_PREFIX}/${QT6_INSTALL_TRANSLATIONS}/qtbase_${CANDIDATE}.qm")
-            if (EXISTS ${QT_QM})
+            if (EXISTS "${QT_QM}")
                 if (NOT CANDIDATE IN_LIST QT_LANGUAGES_EMBEDDED)
                     list(APPEND QT_LANGUAGES_EMBEDDED ${CANDIDATE})
-                    file(APPEND ${QT_LANGUAGES_QRC} "<file alias=\"qtbase_${CANDIDATE}.qm\">${QT_QM}</file>\n")
+                    # Copied next to the .qrc and listed by a name of our own: Qt's path can hold
+                    # characters that the .qrc's XML (&, <) or the dependency list
+                    # qt_add_resources reads back from it (;) would misread.
+                    configure_file("${QT_QM}" "${CMAKE_CURRENT_BINARY_DIR}/qt_languages/qtbase_${CANDIDATE}.qm" COPYONLY)
+                    file(APPEND ${QT_LANGUAGES_QRC} "<file alias=\"qtbase_${CANDIDATE}.qm\">qt_languages/qtbase_${CANDIDATE}.qm</file>\n")
                 endif()
                 break()
             endif()

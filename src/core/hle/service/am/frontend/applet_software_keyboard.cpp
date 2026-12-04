@@ -859,6 +859,11 @@ void SoftwareKeyboard::RequestCalcOld() {
         current_cursor_position = swkbd_calc_arg_old.cursor_position;
     }
 
+    // The guest's cursor goes straight to the frontend's insert/erase: keep it inside
+    // the text, including when a text-only update shrank the string past it.
+    current_cursor_position =
+        std::clamp<s32>(current_cursor_position, 0, static_cast<s32>(current_text.size()));
+
     if (swkbd_calc_arg_common.flags.set_utf8_mode) {
         inline_use_utf8 = swkbd_calc_arg_old.utf8_mode;
     }
@@ -908,6 +913,10 @@ void SoftwareKeyboard::RequestCalcNew() {
     if (swkbd_calc_arg_common.flags.set_cursor_position) {
         current_cursor_position = swkbd_calc_arg_new.cursor_position;
     }
+
+    // Same bound as RequestCalcOld: the cursor must stay inside the text.
+    current_cursor_position =
+        std::clamp<s32>(current_cursor_position, 0, static_cast<s32>(current_text.size()));
 
     if (swkbd_calc_arg_common.flags.set_utf8_mode) {
         inline_use_utf8 = swkbd_calc_arg_new.utf8_mode;

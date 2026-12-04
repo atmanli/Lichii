@@ -38,4 +38,29 @@ inline std::optional<int> ParseDisplayIndex(std::string_view text) {
     return static_cast<int>(value);
 }
 
+struct WindowSize {
+    int width;
+    int height;
+};
+
+// Fits a window of the given size inside an area (a display's usable bounds) without changing
+// its aspect ratio. A window that already fits, and an area with no usable size, come back
+// unchanged. The result is never smaller than 1x1.
+inline WindowSize FitWindowToArea(int width, int height, int area_width, int area_height) {
+    if (width <= 0 || height <= 0 || area_width <= 0 || area_height <= 0) {
+        return {width, height};
+    }
+    if (width <= area_width && height <= area_height) {
+        return {width, height};
+    }
+    // Compare area_width / width against area_height / height without floating point.
+    if (static_cast<long long>(area_width) * height <=
+        static_cast<long long>(area_height) * width) {
+        const int fitted = static_cast<int>(static_cast<long long>(height) * area_width / width);
+        return {area_width, fitted < 1 ? 1 : fitted};
+    }
+    const int fitted = static_cast<int>(static_cast<long long>(width) * area_height / height);
+    return {fitted < 1 ? 1 : fitted, area_height};
+}
+
 } // namespace EmuWindow

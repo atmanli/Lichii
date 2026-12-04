@@ -196,8 +196,8 @@ void EmuWindow_SDL3::ShowCursor(bool show_cursor) {
 
 SDL_Window* EmuWindow_SDL3::CreateRenderWindow(const char* title, SDL_WindowFlags flags,
                                                int display_index, bool fullscreen) {
-    const int width = Layout::ScreenUndocked::Width;
-    const int height = Layout::ScreenUndocked::Height;
+    int width = Layout::ScreenUndocked::Width;
+    int height = Layout::ScreenUndocked::Height;
     if (display_index < 0) {
         return SDL_CreateWindow(title, width, height, flags);
     }
@@ -213,6 +213,20 @@ SDL_Window* EmuWindow_SDL3::CreateRenderWindow(const char* title, SDL_WindowFlag
                     display_index, display_count);
     }
     SDL_free(displays);
+
+    // A display smaller than the default window (a small GamePad-sized screen, say) would
+    // otherwise hold a window that spills onto its neighbour. Shrink the window to the
+    // display's usable bounds, keeping its aspect ratio.
+    SDL_Rect usable{};
+    if (target != 0 && SDL_GetDisplayUsableBounds(target, &usable)) {
+        const auto fitted = ::EmuWindow::FitWindowToArea(width, height, usable.w, usable.h);
+        if (fitted.width != width || fitted.height != height) {
+            LOG_INFO(Frontend, "Display is smaller than the {}x{} window; using {}x{}", width,
+                     height, fitted.width, fitted.height);
+            width = fitted.width;
+            height = fitted.height;
+        }
+    }
 
     const SDL_PropertiesID props = SDL_CreateProperties();
     SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_TITLE_STRING, title);
@@ -232,6 +246,24 @@ SDL_Window* EmuWindow_SDL3::CreateRenderWindow(const char* title, SDL_WindowFlag
         // Fullscreen reads the display the window sits on, so say so if the placement is not
         // settled yet.
         LOG_WARNING(Frontend, "Timed out waiting for the window to settle: {}", SDL_GetError());
+    }
+    if (window != nullptr && target != 0 && usable.w > 0 && usable.h > 0) {
+        // The title bar and borders sit outside the client size. If they push the window past
+        // the display, shrink the client area by their size and centre it again.
+        int top = 0;
+        int left = 0;
+        int bottom = 0;
+        int right = 0;
+        if (SDL_GetWindowBordersSize(window, &top, &left, &bottom, &right)) {
+            const auto inner = ::EmuWindow::FitWindowToArea(
+                width, height, usable.w - left - right, usable.h - top - bottom);
+            if (inner.width != width || inner.height != height) {
+                SDL_SetWindowSize(window, inner.width, inner.height);
+                SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED_DISPLAY(target),
+                                      SDL_WINDOWPOS_CENTERED_DISPLAY(target));
+                SDL_SyncWindow(window);
+            }
+        }
     }
     if (window != nullptr && !fullscreen) {
         // Native Wayland does not let a toplevel window place itself: the compositor chooses the

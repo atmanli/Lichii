@@ -131,10 +131,7 @@ struct KernelCore::Impl {
 
     void AbortInitialization(KernelCore& kernel) {
         system.CoreTiming().UnscheduleEvent(preemption_event);
-        for (auto& scheduler : schedulers) {
-            scheduler->GetSchedulerCurrentThread()->Close(kernel);
-            scheduler->GetIdleThread()->Close(kernel);
-        }
+        // Shutdown closes each core's main and idle thread (main_threads, idle_threads).
         Shutdown(kernel);
         global_scheduler_context.reset();
         for (auto& core : cores) {

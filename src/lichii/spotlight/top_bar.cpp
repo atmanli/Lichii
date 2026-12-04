@@ -11,6 +11,7 @@
 #include <QMenu>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPainterPath>
 #include <QTimer>
 #include <QVBoxLayout>
 #include <QWindow>
@@ -143,6 +144,54 @@ private:
 };
 
 namespace {
+
+/// The round profile button: the user's avatar in a ring, opening the profiles menu.
+class AvatarButton final : public QAbstractButton {
+public:
+    explicit AvatarButton(QWidget* parent) : QAbstractButton(parent) {
+        setCursor(Qt::PointingHandCursor);
+        setFocusPolicy(Qt::TabFocus);
+        setFixedSize(Diameter, Diameter);
+    }
+
+    void SetAvatar(const QPixmap& value) {
+        avatar = value;
+        update();
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.setRenderHint(QPainter::SmoothPixmapTransform);
+        const QRectF ring = QRectF(rect()).adjusted(1, 1, -1, -1);
+        QPainterPath circle;
+        circle.addEllipse(ring.adjusted(2, 2, -2, -2));
+        painter.save();
+        painter.setClipPath(circle);
+        painter.setOpacity(isEnabled() ? 1.0 : 0.45);
+        painter.drawPixmap(circle.boundingRect().toRect(), avatar);
+        painter.restore();
+        const QColor stroke = HasKeyboardFocus(this) ? Color::Accent()
+                              : isDown()             ? Color::Text()
+                                                     : Mix(Color::Stroke(), Color::TextSecondary(),
+                                                           isEnabled() ? hover.Value() : 0.0);
+        painter.setPen(QPen(stroke, 2));
+        painter.setBrush(Qt::NoBrush);
+        painter.drawEllipse(ring);
+    }
+    void enterEvent(QEnterEvent*) override {
+        hover.SetHovered(true);
+    }
+    void leaveEvent(QEvent*) override {
+        hover.SetHovered(false);
+    }
+
+private:
+    static constexpr int Diameter = 38;
+    QPixmap avatar;
+    HoverFade hover{this};
+};
 
 /// Keeps a press on the button that opened a menu from reopening it: the press closes the menu,
 /// and Qt would otherwise replay it to the button.
@@ -558,8 +607,9 @@ void WindowDragBar::mouseDoubleClickEvent(QMouseEvent* event) {
 }
 
 TopBar::TopBar(GameListSearchField* search, QMenu* add, QAction* settings, QMenu* more,
-               QWidget* parent)
-    : WindowDragBar(parent), row(new QHBoxLayout), compact_row(new QHBoxLayout),
+               QMenu* profiles, QWidget* parent)
+    : WindowDragBar(parent), profile(new AvatarButton(this)), row(new QHBoxLayout),
+      compact_row(new QHBoxLayout),
       platforms(new SegmentedControl({tr("All"), tr("Switch 2"), tr("Switch 1")},
                                      SegmentedControl::Kind::Light, 40, this)),
       search_field(search) {
@@ -619,6 +669,17 @@ TopBar::TopBar(GameListSearchField* search, QMenu* add, QAction* settings, QMenu
             [configure, settings] { configure->setEnabled(settings->isEnabled()); });
     connect(configure, &QAbstractButton::clicked, settings, &QAction::trigger);
     link_menu(add_button(QStringLiteral("dots-three"), tr("More menus")), more);
+    profiles->installEventFilter(new MenuButtonPress(profile, profiles));
+    connect(profile, &QAbstractButton::pressed, this, [this, profiles] {
+        profile->setDown(false);
+        profiles->popup(profile->mapToGlobal(
+            QPoint(profile->width() - profiles->sizeHint().width(), profile->height() + 5)));
+        // The menu style widens a short menu as it opens: keep its right edge under the button.
+        profiles->move(profile->mapToGlobal(QPoint(profile->width(), 0)).x() - profiles->width(),
+                       profiles->y());
+    });
+    // Shown while the minimum widths are measured, so they leave room for it.
+    row->addWidget(profile);
     AddWindowControls(row);
     wide_minimum = row->minimumSize().width();
     const int filters_width = platforms->sizeHint().width() + search_field->minimumWidth();
@@ -737,6 +798,17 @@ void RunningTitleBar::paintEvent(QPaintEvent*) {
     painter.fillRect(rect(), Color::Panel());
     painter.setPen(Color::Divider());
     painter.drawLine(rect().bottomLeft(), rect().bottomRight());
+}
+
+void TopBar::SetProfile(const QPixmap& avatar, const QString& name, bool enabled) {
+    static_cast<AvatarButton*>(profile)->SetAvatar(avatar);
+    profile->setVisible(!avatar.isNull());
+    profile->setEnabled(enabled);
+    const QString text = enabled
+                             ? tr("%1: switch the profile games start with").arg(name)
+                             : tr("%1: the profile can't be changed while a game runs").arg(name);
+    profile->setToolTip(text);
+    profile->setAccessibleName(text);
 }
 
 } // namespace Spotlight

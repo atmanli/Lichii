@@ -11,11 +11,13 @@
 
 #include "lichii/game/common.h"
 
+class QAbstractButton;
 class QAction;
 class GameListSearchField;
 class QLabel;
 class QHBoxLayout;
 class QMenu;
+class QPixmap;
 
 namespace Spotlight {
 
@@ -110,10 +112,12 @@ class TopBar final : public WindowDragBar {
     Q_OBJECT
 
 public:
-    TopBar(GameListSearchField* search, QMenu* add, QAction* settings, QMenu* more,
+    TopBar(GameListSearchField* search, QMenu* add, QAction* settings, QMenu* more, QMenu* profiles,
            QWidget* parent = nullptr);
 
     QSize minimumSizeHint() const override;
+    /// Shows the user profile games start with; a null avatar hides the profile button.
+    void SetProfile(const QPixmap& avatar, const QString& name, bool enabled);
 
 signals:
     void PlatformChanged(Lichii::LibraryPlatform platform);
@@ -122,6 +126,7 @@ protected:
     void resizeEvent(QResizeEvent* event) override;
 
 private:
+    QAbstractButton* profile;
     QHBoxLayout* row;
     QHBoxLayout* compact_row;
     SegmentedControl* platforms;

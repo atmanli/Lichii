@@ -34,6 +34,7 @@ add_library(qt_common STATIC
 
     game_list/model.h game_list/model.cpp
     game_list/worker.h game_list/worker.cpp
+    game_list/loose_dump_rows.h game_list/loose_dump_rows.cpp
     game_list/patch_cache.h
     game_list/scan_cache.h
     game_list/scan_settings.h

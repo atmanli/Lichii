@@ -1,0 +1,157 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include "hid_core/resources/mouse/jcms.h"
+
+#include <algorithm>
+#include <cmath>
+
+#include "core/hle/kernel/k_process.h"
+#include "core/hle/kernel/k_transfer_memory.h"
+#include "core/hle/kernel/svc_results.h"
+#include "core/memory.h"
+#include "hid_core/frontend/emulated_devices.h"
+#include "hid_core/hid_core.h"
+#include "hid_core/hid_result.h"
+#include "hid_core/resources/applet_resource.h"
+
+namespace Service::HID {
+
+namespace {
+
+class JcmsMemoryWriter {
+public:
+    explicit JcmsMemoryWriter(Kernel::KTransferMemory& transfer_memory)
+        : memory{transfer_memory.GetOwner()->GetMemory()},
+          base{transfer_memory.GetSourceAddress()} {}
+
+    bool operator()(std::size_t offset, u64 value) const {
+        auto* word = reinterpret_cast<u64*>(memory.GetPointerSilent(base + offset));
+        if (!word) {
+            return false;
+        }
+        std::atomic_ref{*word}.store(value, std::memory_order_release);
+        return true;
+    }
+
+    bool operator()(std::size_t offset, const JcmsState& state) const {
+        return memory.WriteBlock(base + offset, &state, sizeof(state));
+    }
+
+private:
+    Core::Memory::Memory& memory;
+    Common::ProcessAddress base;
+};
+
+} // namespace
+
+JcmsInputs DesktopJcms::Sample(Core::HID::MousePosition position, bool connected, bool active,
+                              bool other_contact, JcmsHand hand) {
+    JcmsInputs inputs{};
+    const auto selected = static_cast<std::size_t>(hand);
+    auto& moving = inputs[0][selected];
+    auto& resting = inputs[0][1 - selected];
+    moving.connected = resting.connected = connected;
+    if (!connected || !active || !std::isfinite(position.x) || !std::isfinite(position.y)) {
+        last_position.reset();
+        return inputs;
+    }
+    moving.on_surface = true;
+    resting.on_surface = other_contact;
+    const std::array point{
+        static_cast<s32>(std::lround(std::clamp(position.x, 0.0f, 1.0f) * 1280)),
+        static_cast<s32>(std::lround(std::clamp(position.y, 0.0f, 1.0f) * 720)),
+    };
+    if (last_position) {
+        moving.dx = point[0] - (*last_position)[0];
+        moving.dy = point[1] - (*last_position)[1];
+    }
+    last_position = point;
+    return inputs;
+}
+
+Jcms::Session::Session(Kernel::KernelCore& kernel, Kernel::KTransferMemory* transfer_memory_,
+                       JcmsHand hand_)
+    : transfer_memory{kernel, transfer_memory_}, hand{hand_} {}
+
+Jcms::Session::~Session() = default;
+
+Jcms::Jcms(Core::HID::HIDCore& hid_core_) : hid_core{hid_core_} {}
+
+Jcms::~Jcms() = default;
+
+Result Jcms::Initialize(u64 aruid, u64 size, Kernel::KTransferMemory* transfer_memory,
+                        JcmsHand hand) {
+    R_UNLESS(transfer_memory && transfer_memory->GetOwner() &&
+                 aruid == transfer_memory->GetOwner()->GetProcessId(),
+             Kernel::ResultInvalidHandle);
+    R_UNLESS(size == JcmsTransferMemorySize && transfer_memory->GetSize() == size,
+             Kernel::ResultInvalidSize);
+
+    std::scoped_lock lock{mutex};
+    if (const auto it = sessions.find(aruid); it != sessions.end()) {
+        R_UNLESS(it->second.transfer_memory.GetPointerUnsafe() == transfer_memory,
+                 Kernel::ResultInvalidState);
+        R_SUCCEED();
+    }
+    R_UNLESS(sessions.size() < AruidIndexMax, ResultAruidNoAvailableEntries);
+
+    const auto it = sessions.try_emplace(aruid, hid_core.kernel, transfer_memory, hand).first;
+    static constexpr JcmsTransferMemoryLayout empty{};
+    if (!transfer_memory->GetOwner()->GetMemory().WriteBlock(
+            transfer_memory->GetSourceAddress(), &empty, sizeof(empty))) {
+        sessions.erase(it);
+        return Kernel::ResultInvalidCurrentMemory;
+    }
+    R_SUCCEED();
+}
+
+void Jcms::Finalize(u64 aruid) {
+    decltype(sessions)::node_type session;
+    {
+        std::scoped_lock lock{mutex};
+        session = sessions.extract(aruid);
+    }
+}
+
+Result Jcms::SetStarted(u64 aruid, u32 handle, bool started) {
+    std::scoped_lock lock{mutex};
+    const auto it = sessions.find(aruid);
+    R_UNLESS(it != sessions.end(), ResultAppletResourceNotInitialized);
+    R_UNLESS(it->second.publisher.SetStarted(handle, started), NpadInvalidHandle);
+    R_SUCCEED();
+}
+
+Core::HID::NpadButton Jcms::Update(u64 aruid, s64 now_ns, bool pair_active) {
+    using Core::HID::NpadButton;
+    std::scoped_lock lock{mutex};
+    const auto it = sessions.find(aruid);
+    if (it == sessions.end()) {
+        return NpadButton::None;
+    }
+    auto& session = it->second;
+    const bool active = pair_active && hid_core.IsNmouseHostActive();
+    const auto* devices = hid_core.GetEmulatedDevices();
+    const auto buttons = devices->GetMouseButtons();
+    const bool other_contact = active && buttons.middle != 0;
+    if (now_ns - session.last_sample_ns >= 8'000'000 || pair_active != session.pair_active ||
+        active != session.active || other_contact != session.other_contact) {
+        const auto inputs = session.desktop.Sample(devices->GetMousePosition(), pair_active, active,
+                                                   other_contact, session.hand);
+        if (!session.publisher.Publish(inputs, JcmsMemoryWriter{*session.transfer_memory})) {
+            sessions.erase(it);
+            return NpadButton::None;
+        }
+        session.last_sample_ns = now_ns;
+        session.pair_active = pair_active;
+        session.active = active;
+        session.other_contact = other_contact;
+    }
+    if (!active || !session.publisher.IsStarted(session.hand)) {
+        return NpadButton::None;
+    }
+    const bool left = session.hand == JcmsHand::Left;
+    return (buttons.left ? (left ? NpadButton::L : NpadButton::R) : NpadButton::None) |
+           (buttons.right ? (left ? NpadButton::ZL : NpadButton::ZR) : NpadButton::None);
+}
+
+} // namespace Service::HID

@@ -14,7 +14,7 @@
 namespace Lichii {
 
 enum class LibraryPlatform { All, Switch2, Switch1 };
-enum class LibrarySort { Recent, Name, PlayTime, Size };
+enum class LibrarySort { Recent, Name, PlayTime, Size, Custom };
 
 inline LibraryPlatform PlatformOf(const QModelIndex& game) {
     if (game.data(GameListItemPath::ProgramIdRole).toULongLong() == 0) {

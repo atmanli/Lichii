@@ -10,6 +10,7 @@ class QComboBox;
 class QLabel;
 class QProgressBar;
 class QPushButton;
+class QSpinBox;
 class QSlider;
 class QTimer;
 namespace Core {
@@ -44,7 +45,7 @@ private:
     QPushButton* refresh;
     QPushButton* test;
     QSlider* volume;
-    QLabel* volume_label;
+    QSpinBox* volume_value;
     QLabel* status;
     QProgressBar* level;
     QTimer* timer;

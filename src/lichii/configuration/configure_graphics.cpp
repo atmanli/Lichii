@@ -277,6 +277,9 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder, bool 
                 return builder.BuildWidget(setting, apply_funcs,
                                            ConfigurationShared::RequestType::Slider, true, 1.0f,
                                            nullptr, tr(" Hz", "Frame rate limit (e.g. 120 Hz)"));
+            } else if (setting->Id() == Settings::values.frame_gen_flow_scale.Id()) {
+                return builder.BuildWidget(setting, apply_funcs,
+                                           ConfigurationShared::RequestType::Slider);
             } else {
                 return builder.BuildWidget(setting, apply_funcs);
             }

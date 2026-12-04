@@ -7,15 +7,19 @@
 #include <string>
 
 #include <QComboBox>
+#include <QAbstractSpinBox>
+#include <QDoubleSpinBox>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
 #include <QScrollArea>
 #include <QSlider>
+#include <QSpinBox>
 #include <QVBoxLayout>
 
 #include "common/settings.h"
 #include "lichii/configuration/configure_post_processing.h"
+#include "lichii/configuration/shared_widget.h"
 #include "lichii/spotlight/settings_page.h"
 #include "lichii/spotlight/theme.h"
 #include "lichii/spotlight/widgets.h"
@@ -47,32 +51,12 @@ int SliderSteps(const VideoCore::FxUniformDesc& uniform) {
     return steps;
 }
 
-QString FormatValue(const VideoCore::FxUniformDesc& uniform, float value) {
-    if (uniform.kind == VideoCore::FxUniformKind::Floating) {
-        return QString::number(value, 'f', 3);
-    }
-    return QString::number(static_cast<int>(std::lround(value)));
-}
-
 QString SlotLabel(const VideoCore::FxEffectDesc& effect, const std::string& technique) {
     const QString name = QString::fromStdString(effect.label);
     if (effect.techniques.size() == 1) {
         return name;
     }
     return name + QStringLiteral(" · ") + QString::fromStdString(technique);
-}
-
-QWidget* Line(QWidget* first, QWidget* second = nullptr) {
-    auto* line = new QWidget;
-    line->setProperty("spotlightTransparent", true);
-    auto* layout = new QHBoxLayout(line);
-    layout->setContentsMargins(0, 0, 0, 0);
-    layout->setSpacing(8);
-    layout->addWidget(first);
-    if (second != nullptr) {
-        layout->addWidget(second);
-    }
-    return line;
 }
 
 } // Anonymous namespace
@@ -401,15 +385,6 @@ void ConfigurePostProcessing::BuildUniformRow(int index, const VideoCore::FxUnif
             component_label = label + QStringLiteral(" [%1]").arg(component);
         }
 
-        auto* value_label = SettingsPage::Text(FormatValue(uniform, value[component]), 12, 600);
-        value_label->setAlignment(Qt::AlignCenter);
-        value_label->setMinimumWidth(64);
-        value_label->setStyleSheet(
-            QStringLiteral("QLabel { background: %1; border: 1px solid %2; border-radius: 10px; "
-                           "padding: 5px 10px; }")
-                .arg(Color::FillFaint().name(QColor::HexArgb),
-                     Color::StrokeSubtle().name(QColor::HexArgb)));
-
         auto* slider = new QSlider(Qt::Horizontal, sources);
         slider->setMinimum(0);
         slider->setMaximum(SliderSteps(uniform));
@@ -417,18 +392,69 @@ void ConfigurePostProcessing::BuildUniformRow(int index, const VideoCore::FxUnif
             static_cast<int>(std::lround((value[component] - uniform.ui_min) / uniform.ui_step)));
 
         const auto desc = uniform;
-        connect(slider, &QSlider::valueChanged, this,
-                [index, name, desc, component, value_label](int steps) {
-                    auto next = CurrentValue(index, desc);
-                    next[component] = desc.ui_min + static_cast<float>(steps) * desc.ui_step;
-                    VideoCore::FxChain::Instance().SetValue(static_cast<size_t>(index), name, next);
-                    VideoCore::FxChain::Instance().StoreToSettings();
-                    value_label->setText(FormatValue(desc, next[component]));
+        const auto store_value = [index, name, desc, component](float value) {
+            auto next = CurrentValue(index, desc);
+            if (next[component] == value) {
+                return;
+            }
+            next[component] = value;
+            VideoCore::FxChain::Instance().SetValue(static_cast<size_t>(index), name, next);
+            VideoCore::FxChain::Instance().StoreToSettings();
+        };
+        connect(slider, &QSlider::valueChanged, this, [store_value, desc](int steps) {
+            store_value(desc.ui_min + static_cast<float>(steps) * desc.ui_step);
+        });
+
+        const double minimum = uniform.ui_min;
+        const double step = uniform.ui_step;
+        const int slider_steps = SliderSteps(uniform);
+        const double maximum = minimum + slider_steps * step;
+        QAbstractSpinBox* value_field;
+        if (uniform.kind == VideoCore::FxUniformKind::Integer) {
+            auto* spinbox = new QSpinBox(sources);
+            const int min_value = static_cast<int>(std::lround(minimum));
+            const int max_value = static_cast<int>(std::lround(maximum));
+            spinbox->setRange(min_value, max_value);
+            spinbox->setSingleStep(std::max(1, static_cast<int>(std::lround(step))));
+            spinbox->setValue(static_cast<int>(std::lround(value[component])));
+            spinbox->setAccessibleName(component_label);
+            ConfigurationShared::LinkSliderToSpinBox(
+                slider, spinbox,
+                [minimum, step](int position) {
+                    return static_cast<int>(std::lround(minimum + position * step));
+                },
+                [minimum, step](int current) {
+                    return static_cast<int>(std::lround((current - minimum) / step));
                 });
-        auto* bound = SettingsPage::BindSlider(slider);
+            connect(spinbox, qOverload<int>(&QSpinBox::valueChanged), this,
+                    [spinbox, store_value](int) {
+                        store_value(static_cast<float>(spinbox->value()));
+                    });
+            value_field = spinbox;
+        } else {
+            auto* spinbox = new QDoubleSpinBox(sources);
+            spinbox->setDecimals(3);
+            spinbox->setRange(minimum, maximum);
+            spinbox->setSingleStep(step);
+            spinbox->setValue(value[component]);
+            spinbox->setAccessibleName(component_label);
+            ConfigurationShared::LinkSliderToSpinBox(
+                slider, spinbox,
+                [minimum, step](int position) { return minimum + position * step; },
+                [minimum, step](double current) {
+                    return static_cast<int>(std::lround((current - minimum) / step));
+                });
+            connect(spinbox, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
+                    [spinbox, store_value](double) {
+                        store_value(static_cast<float>(spinbox->value()));
+                    });
+            value_field = spinbox;
+        }
+
+        auto* bound = SettingsPage::BindSlider(slider, value_field);
         bound->setMinimumWidth(240);
         bound->setAccessibleName(component_label);
-        add(component_label, Line(value_label, bound));
+        add(component_label, bound);
     }
 }
 

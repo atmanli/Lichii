@@ -244,10 +244,14 @@ private:
 
     std::array<QLabel*, Settings::NativeAnalog::NumAnalogs> analog_map_deadzone_label;
     std::array<QSlider*, Settings::NativeAnalog::NumAnalogs> analog_map_deadzone_slider;
+    std::array<QSpinBox*, Settings::NativeAnalog::NumAnalogs> analog_map_deadzone_spinbox;
+    std::array<QWidget*, Settings::NativeAnalog::NumAnalogs> analog_map_deadzone_field;
     std::array<QGroupBox*, Settings::NativeAnalog::NumAnalogs> analog_map_modifier_groupbox;
     std::array<QPushButton*, Settings::NativeAnalog::NumAnalogs> analog_map_modifier_button;
     std::array<QLabel*, Settings::NativeAnalog::NumAnalogs> analog_map_modifier_label;
     std::array<QSlider*, Settings::NativeAnalog::NumAnalogs> analog_map_modifier_slider;
+    std::array<QSpinBox*, Settings::NativeAnalog::NumAnalogs> analog_map_modifier_spinbox;
+    std::array<QWidget*, Settings::NativeAnalog::NumAnalogs> analog_map_modifier_field;
     std::array<QGroupBox*, Settings::NativeAnalog::NumAnalogs> analog_map_range_groupbox;
     std::array<QSpinBox*, Settings::NativeAnalog::NumAnalogs> analog_map_range_spinbox;
 

@@ -3,9 +3,14 @@
 #include <utility>
 
 #include <QCloseEvent>
+#include <QHBoxLayout>
 #include <QMessageBox>
+#include <QSpinBox>
 
+#include "common/assert.h"
 #include "common/settings.h"
+#include "lichii/configuration/shared_widget.h"
+#include "lichii/spotlight/settings_page.h"
 #include "ui_configure_mouse_panning.h"
 #include "lichii/configuration/configure_mouse_panning.h"
 #include "lichii/spotlight/theme.h"
@@ -74,11 +79,21 @@ void ConfigureMousePanning::ConnectEvents() {
         {ui->min_decay, ui->min_decay_value},
     };
     for (const auto& [slider, label] : sliders) {
-        const auto show = [slider, label] {
-            label->setText(QStringLiteral("%1%").arg(slider->value()));
-        };
-        connect(slider, &QSlider::valueChanged, label, show);
-        show();
+        auto* value = new QSpinBox(this);
+        value->setRange(slider->minimum(), slider->maximum());
+        value->setSuffix(QStringLiteral("%"));
+        value->setAccessibleName(slider->accessibleName());
+        ConfigurationShared::LinkSliderToSpinBox(slider, value);
+        auto* field = Spotlight::SettingsPage::BindSpin(value, false);
+        field->setAccessibleName(slider->accessibleName());
+        value->hide();
+        auto* row = findChild<QHBoxLayout*>(slider->objectName() + QStringLiteral("Row"));
+        ASSERT(row != nullptr);
+        ASSERT(row->indexOf(label) >= 0);
+        auto* old_item = row->replaceWidget(label, field);
+        ASSERT(old_item != nullptr);
+        delete old_item;
+        label->hide();
     }
     connect(ui->default_button, &QPushButton::clicked, this,
             &ConfigureMousePanning::SetDefaultConfiguration);

@@ -15,6 +15,7 @@
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDialog>
+#include <QDialogButtonBox>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
@@ -26,7 +27,6 @@
 #include <QHBoxLayout>
 #include <QImage>
 #include <QImageReader>
-#include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMouseEvent>
@@ -35,6 +35,7 @@
 #include <QPixmap>
 #include <QPushButton>
 #include <QRegularExpression>
+#include <QSpinBox>
 #include <QTemporaryFile>
 #include <QTimer>
 #include <QVBoxLayout>
@@ -45,6 +46,7 @@
 
 #include "common/fs/fs_util.h"
 #include "common/fs/path_util.h"
+#include "common/assert.h"
 #include "common/logging.h"
 #include "core/file_sys/card_image.h"
 #include "core/file_sys/common_funcs.h"
@@ -60,6 +62,8 @@
 #include "qt_common/qt_common.h"
 #include "lichii/nup_dialogs.h"
 #include "lichii/nx_tools.h"
+#include "lichii/spotlight/dialog.h"
+#include "lichii/spotlight/settings_page.h"
 
 namespace {
 
@@ -655,15 +659,34 @@ void NxTools::ManageNx(const std::string& archive_path) {
         if (QFileInfo(folder + QStringLiteral("/exefs")).isDir()) {
             auto version = VersionFromName(QFileInfo(folder).fileName());
             if (!version) {
-                bool ok = false;
-                const int value = QInputDialog::getInt(
-                    parent_widget, title,
-                    tr("Version number of this update (for example 196608 for v196608):"), 65536,
-                    1, std::numeric_limits<int>::max(), 1, &ok);
-                if (!ok) {
+                Spotlight::Dialog dialog(parent_widget);
+                dialog.setWindowTitle(title);
+                dialog.SetSubtitle(
+                    tr("Version number of this update (for example 196608 for v196608):"));
+                dialog.SetCardWidth(440);
+                auto* layout = new QVBoxLayout(&dialog);
+                layout->setContentsMargins(0, 0, 0, 0);
+                layout->setSpacing(14);
+                auto* value = new QSpinBox(&dialog);
+                value->setRange(1, std::numeric_limits<int>::max());
+                value->setValue(65536);
+                value->setAccessibleName(tr("Version number"));
+                auto* field = Spotlight::SettingsPage::BindSpin(value, false);
+                value->hide();
+                auto* editor = field->findChild<QSpinBox*>();
+                ASSERT(editor != nullptr);
+                editor->selectAll();
+                editor->setFocus();
+                layout->addWidget(field);
+                auto* buttons =
+                    new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+                QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+                QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+                layout->addWidget(buttons);
+                if (dialog.exec() != QDialog::Accepted) {
                     return;
                 }
-                version = static_cast<u32>(value);
+                version = static_cast<u32>(value->value());
             }
             job->args.push_back("--update-version");
             job->args.push_back(std::to_string(*version));

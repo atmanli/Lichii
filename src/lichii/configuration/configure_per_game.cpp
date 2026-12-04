@@ -771,6 +771,9 @@ void ConfigurePerGame::BuildSettings() {
         if (source->spinbox != nullptr) {
             connect(source->spinbox, &QSpinBox::valueChanged, label, update);
         }
+        if (source->slider_spinbox != nullptr) {
+            connect(source->slider_spinbox, &QSpinBox::valueChanged, label, update);
+        }
         if (source->checkbox != nullptr) {
             connect(source->checkbox, &QCheckBox::toggled, label, update);
         }

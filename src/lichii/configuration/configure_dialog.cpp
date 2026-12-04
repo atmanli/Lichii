@@ -37,6 +37,7 @@
 #include <QScopedValueRollback>
 #include <QSignalBlocker>
 #include <QSlider>
+#include <QSpinBox>
 #include <QStackedWidget>
 #include <QStandardItemModel>
 #include <QTabWidget>
@@ -2227,7 +2228,7 @@ void ConfigureDialog::BuildGraphics(int graphics) {
             line_layout->setSpacing(14);
             line_layout->addWidget(SettingsPage::Text(tr("RCAS sharpness"), 12, 500, true));
             auto* slider = SettingsPage::BindSetting(sharpness);
-            slider->setFixedWidth(240);
+            slider->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Preferred);
             line_layout->addWidget(slider);
             line_layout->addStretch();
             new VisibilityFollower(sharpness, line);
@@ -2331,9 +2332,6 @@ void ConfigureDialog::BuildControls(int category, int shortcuts) {
     vibration_strength.clear();
     const auto player_vibration = [](const Settings::PlayerInput& player) {
         return player.vibration_enabled ? player.vibration_strength : 0;
-    };
-    const auto vibration_text = [](int value) {
-        return value == 0 ? tr("Off") : tr("%1%").arg(value);
     };
     QList<QSlider*> vibration_sliders;
     const auto configure_pair = [](QGroupBox* group, QPushButton* configure) {
@@ -2457,16 +2455,17 @@ void ConfigureDialog::BuildControls(int category, int shortcuts) {
         slider->setRange(0, 150);
         slider->setValue(vibration_strength[i]);
         vibration_sliders.append(slider);
-        auto* strength = SettingsPage::Text(vibration_text(slider->value()), 13, 600);
-        strength->setMinimumWidth(44);
-        strength->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-        connect(slider, &QSlider::valueChanged, strength,
-                [this, i, strength, vibration_text](int value) {
-                    vibration_strength[i] = value;
-                    strength->setText(vibration_text(value));
-                });
-        vibration_layout->addWidget(SettingsPage::BindSlider(slider));
-        vibration_layout->addWidget(strength);
+        auto* strength = new QSpinBox(vibration);
+        strength->setRange(0, 150);
+        strength->setSuffix(QStringLiteral("%"));
+        strength->setSpecialValueText(tr("Off"));
+        strength->setAccessibleName(tr("Vibration strength"));
+        ConfigurationShared::LinkSliderToSpinBox(slider, strength);
+        connect(slider, &QSlider::valueChanged, this,
+                [this, i](int value) { vibration_strength[i] = value; });
+        auto* strength_control = SettingsPage::BindSlider(slider, strength);
+        strength->hide();
+        vibration_layout->addWidget(strength_control);
         SettingsPage::AddRow(rows, tr("Vibration"), tr("Rumble strength for this player"),
                              QStringLiteral("vibrate"), Tints::Gold(), vibration);
         player_pages->addWidget(card);
@@ -2605,6 +2604,8 @@ void ConfigureDialog::BuildMicrophone(int category, ConfigureMicrophone* microph
     auto* mic_devices = microphone->findChild<QComboBox*>(QStringLiteral("microphone_device"));
     auto* refresh = microphone->findChild<QPushButton*>(QStringLiteral("microphone_refresh"));
     auto* volume = microphone->findChild<QSlider*>(QStringLiteral("microphone_volume"));
+    auto* volume_value =
+        microphone->findChild<QSpinBox*>(QStringLiteral("microphone_volume_value"));
     auto* level = microphone->findChild<QProgressBar*>(QStringLiteral("microphone_level"));
     auto* test = microphone->findChild<QPushButton*>(QStringLiteral("microphone_test"));
     auto* status = microphone->findChild<QLabel*>(QStringLiteral("microphone_status"));
@@ -2624,17 +2625,7 @@ void ConfigureDialog::BuildMicrophone(int category, ConfigureMicrophone* microph
     SettingsPage::AddRow(rows, tr("Input device"), tr("The microphone games hear"),
                          QStringLiteral("record"), Tints::Blue(), device_control);
 
-    auto* volume_control = new QWidget;
-    auto* volume_layout = new QHBoxLayout(volume_control);
-    volume_layout->setContentsMargins(0, 0, 0, 0);
-    volume_layout->setSpacing(10);
-    volume_layout->addWidget(SettingsPage::BindSlider(volume));
-    auto* volume_value = SettingsPage::Text(tr("%1%").arg(volume->value()), 13, 600);
-    volume_value->setMinimumWidth(44);
-    volume_value->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-    connect(volume, &QSlider::valueChanged, volume_value,
-            [volume_value](int value) { volume_value->setText(tr("%1%").arg(value)); });
-    volume_layout->addWidget(volume_value);
+    auto* volume_control = SettingsPage::BindSlider(volume, volume_value);
     SettingsPage::AddRow(rows, tr("Microphone volume"), tr("Gain applied to the input"),
                          QStringLiteral("speaker-high"), Tints::Blue(), volume_control);
 

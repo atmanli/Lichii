@@ -40,7 +40,7 @@ private:
 
     std::array<QCheckBox*, NUM_PLAYERS> vibration_checkboxes;
     std::array<QSlider*, NUM_PLAYERS> vibration_sliders;
-    std::array<QLabel*, NUM_PLAYERS> vibration_labels;
+    std::array<QWidget*, NUM_PLAYERS> vibration_values;
 
     /// Callback index to stop the controllers events
     std::array<int, NUM_PLAYERS> controller_callback_key;

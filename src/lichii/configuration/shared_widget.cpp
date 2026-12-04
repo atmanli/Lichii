@@ -7,6 +7,7 @@
 
 #include <functional>
 #include <limits>
+#include <memory>
 #include <typeindex>
 #include <typeinfo>
 #include <utility>
@@ -20,6 +21,7 @@
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDateTimeEdit>
+#include <QDoubleSpinBox>
 #include <QIcon>
 #include <QLabel>
 #include <QLayout>
@@ -28,6 +30,8 @@
 #include <QPushButton>
 #include <QRadioButton>
 #include <QRegularExpression>
+#include <QScopedValueRollback>
+#include <QSignalBlocker>
 #include <QSizePolicy>
 #include <QSlider>
 #include <QSpinBox>
@@ -297,19 +301,101 @@ QWidget* Widget::CreateLineEdit(std::function<std::string()>& serializer,
     return line_edit;
 }
 
-static void CreateIntSlider(Settings::BasicSetting& setting, bool reversed, float multiplier,
-                            QLabel* feedback, const QString& use_format, QSlider* slider,
+// Spotlight mirrors these source spin boxes; keep valueChanged observable to those proxies.
+void LinkSliderToSpinBox(QSlider* slider, QSpinBox* spinbox,
+                         std::function<int(int)> slider_to_value,
+                         std::function<int(int)> value_to_slider,
+                         SliderBindingInitialSource initial_source) {
+    if (!slider_to_value) {
+        slider_to_value = [](int value) { return value; };
+    }
+    if (!value_to_slider) {
+        value_to_slider = [](int value) { return value; };
+    }
+
+    const auto syncing_from_slider = std::make_shared<bool>(false);
+    const auto sync_spinbox = [spinbox, slider_to_value, syncing_from_slider](int value) {
+        const int next = slider_to_value(value);
+        if (spinbox->value() != next) {
+            const QScopedValueRollback syncing(*syncing_from_slider, true);
+            spinbox->setValue(next);
+        }
+    };
+    if (initial_source == SliderBindingInitialSource::Slider) {
+        sync_spinbox(slider->value());
+    } else {
+        slider->setValue(qBound(slider->minimum(), value_to_slider(spinbox->value()),
+                                slider->maximum()));
+    }
+    QObject::connect(slider, &QSlider::valueChanged, spinbox, sync_spinbox);
+    QObject::connect(spinbox, qOverload<int>(&QSpinBox::valueChanged), slider,
+                     [slider, spinbox, slider_to_value, value_to_slider,
+                      syncing_from_slider](int value) {
+                         if (*syncing_from_slider) {
+                             return;
+                         }
+                         const int next = qBound(slider->minimum(), value_to_slider(value),
+                                                 slider->maximum());
+                         if (slider->value() != next) {
+                             slider->setValue(next);
+                             emit slider->actionTriggered(QAbstractSlider::SliderMove);
+                         }
+                         const int current = slider_to_value(slider->value());
+                         if (spinbox->value() != current) {
+                             spinbox->setValue(current);
+                         }
+                     });
+}
+
+void LinkSliderToSpinBox(QSlider* slider, QDoubleSpinBox* spinbox,
+                         std::function<double(int)> slider_to_value,
+                         std::function<int(double)> value_to_slider,
+                         SliderBindingInitialSource initial_source) {
+    if (!slider_to_value) {
+        slider_to_value = [](int value) { return static_cast<double>(value); };
+    }
+    if (!value_to_slider) {
+        value_to_slider = [](double value) { return static_cast<int>(std::lround(value)); };
+    }
+
+    const auto syncing_from_slider = std::make_shared<bool>(false);
+    const auto sync_spinbox = [spinbox, slider_to_value, syncing_from_slider](int value) {
+        const double next = slider_to_value(value);
+        if (spinbox->value() != next) {
+            const QScopedValueRollback syncing(*syncing_from_slider, true);
+            spinbox->setValue(next);
+        }
+    };
+    if (initial_source == SliderBindingInitialSource::Slider) {
+        sync_spinbox(slider->value());
+    } else {
+        slider->setValue(qBound(slider->minimum(), value_to_slider(spinbox->value()),
+                                slider->maximum()));
+    }
+    QObject::connect(slider, &QSlider::valueChanged, spinbox, sync_spinbox);
+    QObject::connect(spinbox, qOverload<double>(&QDoubleSpinBox::valueChanged), slider,
+                     [slider, spinbox, slider_to_value, value_to_slider,
+                      syncing_from_slider](double value) {
+                         if (*syncing_from_slider) {
+                             return;
+                         }
+                         const int next = qBound(slider->minimum(), value_to_slider(value),
+                                                 slider->maximum());
+                         if (slider->value() != next) {
+                             slider->setValue(next);
+                             emit slider->actionTriggered(QAbstractSlider::SliderMove);
+                         }
+                         const double current = slider_to_value(slider->value());
+                         if (spinbox->value() != current) {
+                             spinbox->setValue(current);
+                         }
+                     });
+}
+
+static void CreateIntSlider(Settings::BasicSetting& setting, QSlider* slider,
                             std::function<std::string()>& serializer,
                             std::function<void()>& restore_func) {
     const int max_val = std::strtol(setting.MaxVal().c_str(), nullptr, 0);
-
-    const auto update_feedback = [=](int value) {
-        int present = (reversed ? max_val - value : value) * multiplier + 0.5f;
-        feedback->setText(use_format.arg(QVariant::fromValue(present).value<QString>()));
-    };
-
-    slider->connect(slider, &QAbstractSlider::valueChanged, update_feedback);
-    update_feedback(std::strtol(setting.ToString().c_str(), nullptr, 0));
 
     slider->setMinimum(std::strtol(setting.MinVal().c_str(), nullptr, 0));
     slider->setMaximum(max_val);
@@ -321,22 +407,13 @@ static void CreateIntSlider(Settings::BasicSetting& setting, bool reversed, floa
     };
 }
 
-static void CreateFloatSlider(Settings::BasicSetting& setting, bool reversed, float multiplier,
-                              QLabel* feedback, const QString& use_format, QSlider* slider,
+static void CreateFloatSlider(Settings::BasicSetting& setting, float multiplier, QSlider* slider,
                               std::function<std::string()>& serializer,
                               std::function<void()>& restore_func) {
     const float max_val = std::strtof(setting.MaxVal().c_str(), nullptr);
     const float min_val = std::strtof(setting.MinVal().c_str(), nullptr);
     const float use_multiplier =
         multiplier == default_multiplier ? default_float_multiplier : multiplier;
-
-    const auto update_feedback = [=](float value) {
-        int present = (reversed ? max_val - value : value) + 0.5f;
-        feedback->setText(use_format.arg(QVariant::fromValue(present).value<QString>()));
-    };
-
-    slider->connect(slider, &QAbstractSlider::valueChanged, update_feedback);
-    update_feedback(std::strtof(setting.ToString().c_str(), nullptr));
 
     slider->setMinimum(min_val * use_multiplier);
     slider->setMaximum(max_val * use_multiplier);
@@ -359,30 +436,67 @@ QWidget* Widget::CreateSlider(bool reversed, float multiplier, const QString& gi
                   setting.GetLabel());
         return nullptr;
     }
+    if (!std::isfinite(multiplier) || multiplier == 0.0f) {
+        LOG_ERROR(Frontend, "Invalid slider multiplier for \"{}\".", setting.GetLabel());
+        return nullptr;
+    }
 
     QWidget* container = new QWidget(this);
     QHBoxLayout* layout = new QHBoxLayout(container);
 
-    slider = new QSlider(Qt::Horizontal, this);
-    QLabel* feedback = new QLabel(this);
-
-    layout->addWidget(slider);
-    layout->addWidget(feedback);
+    slider = new QSlider(Qt::Horizontal, container);
+    slider_spinbox = new QSpinBox(container);
+    slider_spinbox->setButtonSymbols(QAbstractSpinBox::NoButtons);
+    slider_spinbox->setAlignment(Qt::AlignCenter);
+    slider_spinbox->setMinimumWidth(80);
+    slider_spinbox->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Preferred);
+    layout->addWidget(slider, 1);
+    layout->addWidget(slider_spinbox);
 
     container->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
 
     layout->setContentsMargins(0, 0, 0, 0);
 
     QString suffix = given_suffix == default_suffix ? DefaultSuffix(this, setting) : given_suffix;
-
-    const QString use_format = QStringLiteral("%1").append(suffix);
+    slider_spinbox->setSuffix(suffix);
+    if (setting.Id() == Settings::values.fps_limit.Id()) {
+        slider_spinbox->setSpecialValueText(tr("Auto"));
+    } else if (setting.Id() == Settings::values.frame_gen_target_rate.Id()) {
+        slider_spinbox->setSpecialValueText(tr("Off"));
+    }
 
     if (setting.IsIntegral()) {
-        CreateIntSlider(setting, reversed, multiplier, feedback, use_format, slider, serializer,
-                        restore_func);
+        CreateIntSlider(setting, slider, serializer, restore_func);
+        const int max_val = std::strtol(setting.MaxVal().c_str(), nullptr, 0);
+        const auto slider_to_value = [reversed, multiplier, max_val](int value) {
+            const float present = (reversed ? max_val - value : value) * multiplier + 0.5f;
+            return static_cast<int>(present);
+        };
+        const auto value_to_slider = [reversed, multiplier, max_val](int value) {
+            const int raw = static_cast<int>(std::lround(value / multiplier));
+            return reversed ? max_val - raw : raw;
+        };
+        const int first = slider_to_value(slider->minimum());
+        const int last = slider_to_value(slider->maximum());
+        slider_spinbox->setRange(std::min(first, last), std::max(first, last));
+        slider_spinbox->setSingleStep(std::max(1, static_cast<int>(std::lround(std::abs(multiplier)))));
+        LinkSliderToSpinBox(slider, slider_spinbox, slider_to_value, value_to_slider,
+                            SliderBindingInitialSource::Slider);
     } else {
-        CreateFloatSlider(setting, reversed, multiplier, feedback, use_format, slider, serializer,
-                          restore_func);
+        CreateFloatSlider(setting, multiplier, slider, serializer, restore_func);
+        const int max_val = slider->maximum();
+        const auto slider_to_value = [reversed, max_val](int value) {
+            return reversed ? max_val - value : value;
+        };
+        const auto value_to_slider = [reversed, max_val](int value) {
+            return reversed ? max_val - value : value;
+        };
+        const int first = slider_to_value(slider->minimum());
+        const int last = slider_to_value(slider->maximum());
+        slider_spinbox->setRange(std::min(first, last), std::max(first, last));
+        slider_spinbox->setSingleStep(1);
+        LinkSliderToSpinBox(slider, slider_spinbox, slider_to_value, value_to_slider,
+                            SliderBindingInitialSource::Slider);
     }
 
     slider->setInvertedAppearance(reversed);
@@ -408,7 +522,9 @@ QWidget* Widget::CreateSpinBox(const QString& given_suffix,
     spinbox->setRange(min_val, max_val);
     spinbox->setValue(default_val);
     spinbox->setSuffix(suffix);
-    spinbox->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    spinbox->setAlignment(Qt::AlignCenter);
+    spinbox->setMinimumWidth(80);
+    spinbox->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Preferred);
 
     serializer = [this]() { return std::to_string(spinbox->value()); };
 
@@ -442,7 +558,9 @@ QWidget* Widget::CreateDoubleSpinBox(const QString& given_suffix,
     double_spinbox->setRange(min_val, max_val);
     double_spinbox->setValue(default_val);
     double_spinbox->setSuffix(suffix);
-    double_spinbox->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    double_spinbox->setAlignment(Qt::AlignCenter);
+    double_spinbox->setMinimumWidth(80);
+    double_spinbox->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Preferred);
 
     serializer = [this]() { return fmt::format("{:f}", double_spinbox->value()); };
 

@@ -26,6 +26,7 @@
 #include <QRadioButton>
 #include <QScrollArea>
 #include <QSlider>
+#include <QSpinBox>
 #include <QUrl>
 #include <QVBoxLayout>
 
@@ -35,6 +36,7 @@
 #include "common/fs/fs.h"
 #include "common/fs/path_util.h"
 #include "lichii/spotlight/menu.h"
+#include "lichii/spotlight/settings_page.h"
 #include "lichii/spotlight/theme.h"
 #include "lichii/spotlight/widgets.h"
 #include "lichii/util/icon_search.h"
@@ -688,17 +690,22 @@ public:
         zoom->setSingleStep(10);
         zoom->setPageStep(20);
         zoom->setAccessibleName(tr("Zoom"));
+        auto* zoom_value = new QSpinBox(card);
+        zoom_value->setRange(100, 400);
+        zoom_value->setSuffix(QStringLiteral("%"));
+        zoom_value->setAccessibleName(tr("Zoom"));
+        zoom_value->setValue(zoom->value());
+        auto* zoom_field = Spotlight::SettingsPage::BindSpin(zoom_value, false);
+        zoom_value->hide();
+        connect(zoom, &QSlider::valueChanged, zoom_value, &QSpinBox::setValue);
+        connect(zoom_value, qOverload<int>(&QSpinBox::valueChanged), zoom,
+                &QSlider::setValue);
         auto* out = new FlatButton({}, QStringLiteral("magnifying-glass-minus"), false, 28, card);
         auto* in = new FlatButton({}, QStringLiteral("magnifying-glass-plus"), false, 28, card);
         out->setToolTip(tr("Zoom out"));
         in->setToolTip(tr("Zoom in"));
-        auto* percent = TextLabel(QStringLiteral("100%"), 13, 600, Spotlight::Color::Text());
-        percent->setFixedWidth(44);
-        percent->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-        connect(zoom, &QSlider::valueChanged, area, [this, percent](int value) {
-            area->SetZoom(value);
-            percent->setText(QStringLiteral("%1%").arg(value));
-        });
+        connect(zoom, &QSlider::valueChanged, area,
+                [this](int value) { area->SetZoom(value); });
         connect(out, &QAbstractButton::clicked, zoom,
                 [zoom] { zoom->setValue(zoom->value() - zoom->pageStep()); });
         connect(in, &QAbstractButton::clicked, zoom,
@@ -706,7 +713,7 @@ public:
         zoom_row->addWidget(out);
         zoom_row->addWidget(zoom, 1);
         zoom_row->addWidget(in);
-        zoom_row->addWidget(percent);
+        zoom_row->addWidget(zoom_field);
         body->addLayout(zoom_row);
         AddButtons(tr("Use this crop"), {});
         area->setFocus();

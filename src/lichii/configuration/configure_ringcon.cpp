@@ -4,12 +4,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <memory>
+#include <QHBoxLayout>
 #include <QKeyEvent>
 #include <QMenu>
 #include <QMessageBox>
+#include <QSpinBox>
 #include <QTimer>
 #include <fmt/ranges.h>
 
+#include "common/assert.h"
 #include "hid_core/frontend/emulated_controller.h"
 #include "hid_core/hid_core.h"
 #include "input_common/drivers/keyboard.h"
@@ -19,6 +22,8 @@
 #include "ui_configure_ringcon.h"
 #include "lichii/bootmanager.h"
 #include "lichii/configuration/configure_ringcon.h"
+#include "lichii/configuration/shared_widget.h"
+#include "lichii/spotlight/settings_page.h"
 #include "lichii/spotlight/theme.h"
 
 const std::array<std::string, ConfigureRingController::ANALOG_SUB_BUTTONS_NUM>
@@ -125,6 +130,18 @@ ConfigureRingController::ConfigureRingController(QWidget* parent,
 
       ui(std::make_unique<Ui::ConfigureRingController>()) {
     ui->setupUi(this);
+    auto* deadzone_value = new QSpinBox(this);
+    deadzone_value->setRange(ui->sliderRingAnalogDeadzone->minimum(),
+                            ui->sliderRingAnalogDeadzone->maximum());
+    deadzone_value->setSuffix(QStringLiteral("%"));
+    deadzone_value->setAccessibleName(tr("Deadzone"));
+    ConfigurationShared::LinkSliderToSpinBox(ui->sliderRingAnalogDeadzone, deadzone_value);
+    auto* deadzone_field = Spotlight::SettingsPage::BindSpin(deadzone_value, false);
+    deadzone_field->setAccessibleName(deadzone_value->accessibleName());
+    deadzone_value->hide();
+    auto* deadzone_row = findChild<QHBoxLayout*>(QStringLiteral("deadzoneRow"));
+    ASSERT(deadzone_row != nullptr);
+    deadzone_row->addWidget(deadzone_field);
     SetIcon(QStringLiteral("circle-notch"), Spotlight::Color::Success());
     SetSubtitle(tr("Map the flex sensor"));
 
@@ -193,7 +210,6 @@ ConfigureRingController::ConfigureRingController(QWidget* parent,
     connect(ui->sliderRingAnalogDeadzone, &QSlider::valueChanged, [=, this] {
         Common::ParamPackage param = emulated_controller->GetRingParam();
         const auto slider_value = ui->sliderRingAnalogDeadzone->value();
-        ui->labelRingAnalogDeadzone->setText(tr("Deadzone: %1%").arg(slider_value));
         param.Set("deadzone", slider_value / 100.0f);
         emulated_controller->SetRingParam(param);
     });
@@ -253,11 +269,9 @@ void ConfigureRingController::UpdateUI() {
         analog_button->setText(AnalogToText(param, analog_sub_buttons[sub_button_id]));
     }
 
-    const auto deadzone_label = ui->labelRingAnalogDeadzone;
     const auto deadzone_slider = ui->sliderRingAnalogDeadzone;
 
     int slider_value = static_cast<int>(param.Get("deadzone", 0.15f) * 100);
-    deadzone_label->setText(tr("Deadzone: %1%").arg(slider_value));
     deadzone_slider->setValue(slider_value);
 }
 

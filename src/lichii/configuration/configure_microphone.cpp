@@ -8,6 +8,7 @@
 #include <QLabel>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QSpinBox>
 #include <QSlider>
 #include <QTimer>
 #include <QVBoxLayout>
@@ -17,6 +18,7 @@
 #include "common/settings.h"
 #include "core/core.h"
 #include "lichii/configuration/configure_microphone.h"
+#include "lichii/configuration/shared_widget.h"
 
 /// Build device, gain, and level controls; keep device selection fixed during emulation.
 ConfigureMicrophone::ConfigureMicrophone(Core::System& system_, QWidget* parent)
@@ -39,10 +41,18 @@ ConfigureMicrophone::ConfigureMicrophone(Core::System& system_, QWidget* parent)
     volume->setObjectName(QStringLiteral("microphone_volume"));
     volume->setRange(0, 200);
     volume->setValue(Settings::values.microphone_volume.GetValue());
-    volume_label = new QLabel(tr("%1%").arg(volume->value()), this);
+    volume_value = new QSpinBox(this);
+    volume_value->setObjectName(QStringLiteral("microphone_volume_value"));
+    volume_value->setRange(0, 200);
+    volume_value->setSuffix(QStringLiteral("%"));
+    volume_value->setAlignment(Qt::AlignCenter);
+    volume_value->setFixedWidth(80);
+    volume_value->setValue(volume->value());
+    volume_value->setAccessibleName(tr("Microphone volume"));
+    ConfigurationShared::LinkSliderToSpinBox(volume, volume_value);
     auto* gain_layout = new QHBoxLayout;
     gain_layout->addWidget(volume);
-    gain_layout->addWidget(volume_label);
+    gain_layout->addWidget(volume_value);
     form->addRow(tr("Microphone volume:"), gain_layout);
     level = new QProgressBar(this);
     level->setObjectName(QStringLiteral("microphone_level"));
@@ -79,7 +89,6 @@ ConfigureMicrophone::ConfigureMicrophone(Core::System& system_, QWidget* parent)
     connect(refresh, &QPushButton::clicked, this, [this] { RefreshDevices(); });
     connect(devices, &QComboBox::currentIndexChanged, this, [this] { StopTest(); });
     connect(volume, &QSlider::valueChanged, this, [this](int value) {
-        volume_label->setText(tr("%1%").arg(value));
         if (preview_stream) {
             preview_stream->SetInputPreviewGain(value / 100.0f);
         }
@@ -89,6 +98,7 @@ ConfigureMicrophone::ConfigureMicrophone(Core::System& system_, QWidget* parent)
     devices->setEnabled(!system.IsPoweredOn());
     refresh->setEnabled(!system.IsPoweredOn());
     volume->setEnabled(!system.IsPoweredOn());
+    volume_value->setEnabled(!system.IsPoweredOn());
     if (system.IsPoweredOn()) {
         status->setText(tr("Stop emulation to change the microphone input device or volume."));
     }

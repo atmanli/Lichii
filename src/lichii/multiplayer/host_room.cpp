@@ -8,10 +8,14 @@
 #include <QColor>
 #include <QList>
 #include <QLocale>
+#include <QLayout>
+#include <QLayoutItem>
 #include <QMessageBox>
 #include <QMetaType>
+#include <QSpinBox>
 #include <QTime>
 #include <QtConcurrentRun>
+#include "common/assert.h"
 #include "common/logging.h"
 #include "common/settings.h"
 #include "core/core.h"
@@ -23,6 +27,7 @@
 #include "lichii/multiplayer/message.h"
 #include "lichii/multiplayer/state.h"
 #include "lichii/multiplayer/validation.h"
+#include "lichii/spotlight/settings_page.h"
 #include "lichii/spotlight/theme.h"
 #include "lichii/spotlight/widgets.h"
 #include "network/announce_multiplayer_session.h"
@@ -40,6 +45,15 @@ HostRoomWindow::HostRoomWindow(QWidget* parent, QStandardItemModel* list,
                         Qt::WindowTitleHint | Qt::WindowCloseButtonHint | Qt::WindowSystemMenuHint),
       ui(std::make_unique<Ui::HostRoom>()), announce_multiplayer_session(session), system{system_} {
     ui->setupUi(this);
+    ui->max_player->setAccessibleName(tr("Max Players"));
+    auto* max_player_field = Spotlight::SettingsPage::BindSpin(ui->max_player, false);
+    auto* old_item = ui->game_grid->replaceWidget(ui->max_player, max_player_field);
+    ASSERT(old_item != nullptr);
+    delete old_item;
+    ui->max_player->hide();
+    auto* max_player_editor = max_player_field->findChild<QSpinBox*>();
+    ASSERT(max_player_editor != nullptr);
+    ui->label_2->setBuddy(max_player_editor);
     SetIcon(u"plus", Spotlight::Color::Success());
     setFixedWidth(712);
     for (auto* label : {ui->label, ui->label_2, ui->label_3, ui->label_4, ui->label_5, ui->label_6,

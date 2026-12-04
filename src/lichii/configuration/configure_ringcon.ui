@@ -120,7 +120,7 @@ QLineEdit#tas_path_edit { min-height: 38px; max-height: 38px; border-radius: 12p
        <property name="bottomMargin"><number>0</number></property>
        <item>
         <widget class="QLabel" name="labelRingAnalogDeadzone">
-         <property name="text"><string>Deadzone: 0%</string></property>
+         <property name="text"><string>Deadzone</string></property>
          <property name="sliderLabel" stdset="0"><bool>true</bool></property>
         </widget>
        </item>

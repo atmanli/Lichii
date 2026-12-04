@@ -403,8 +403,8 @@
             <item>
              <widget class="QGroupBox" name="buttonLStickRangeGroup">
               <property name="bare" stdset="0"><bool>true</bool></property>
-              <layout class="QHBoxLayout" name="buttonLStickRangeGroupLayout">
-               <property name="spacing"><number>8</number></property>
+              <layout class="QVBoxLayout" name="buttonLStickRangeGroupLayout">
+               <property name="spacing"><number>6</number></property>
                <property name="leftMargin"><number>0</number></property>
                <property name="topMargin"><number>0</number></property>
                <property name="rightMargin"><number>0</number></property>
@@ -416,23 +416,33 @@
                 </widget>
                </item>
                <item>
-                <spacer name="spacer18">
-                 <property name="orientation"><enum>Qt::Orientation::Horizontal</enum></property>
-                 <property name="sizeType"><enum>QSizePolicy::Policy::Expanding</enum></property>
-                 <property name="sizeHint"><size><width>0</width><height>0</height></size></property>
-                </spacer>
-               </item>
-               <item>
-                <widget class="QSpinBox" name="spinboxLStickRange">
-                 <property name="buttonSymbols"><enum>QAbstractSpinBox::ButtonSymbols::NoButtons</enum></property>
-                 <property name="alignment"><set>Qt::AlignmentFlag::AlignCenter</set></property>
-                 <property name="suffix"><string> %</string></property>
-                 <property name="minimum"><number>25</number></property>
-                 <property name="maximum"><number>150</number></property>
-                 <property name="value"><number>95</number></property>
-                 <property name="minimumSize"><size><width>64</width><height>34</height></size></property>
-                 <property name="maximumSize"><size><width>64</width><height>34</height></size></property>
-                </widget>
+                 <layout class="QHBoxLayout" name="sliderLStickRangeInputRow">
+                  <property name="spacing"><number>6</number></property>
+                  <property name="leftMargin"><number>0</number></property>
+                  <property name="topMargin"><number>0</number></property>
+                  <property name="rightMargin"><number>0</number></property>
+                  <property name="bottomMargin"><number>0</number></property>
+                  <item>
+                   <widget class="QSlider" name="sliderLStickRange">
+                    <property name="minimum"><number>25</number></property>
+                    <property name="maximum"><number>150</number></property>
+                    <property name="orientation"><enum>Qt::Orientation::Horizontal</enum></property>
+                    <property name="minimumSize"><size><width>56</width><height>18</height></size></property>
+                   </widget>
+                  </item>
+                  <item>
+                   <widget class="QSpinBox" name="spinboxLStickRange">
+                    <property name="buttonSymbols"><enum>QAbstractSpinBox::ButtonSymbols::NoButtons</enum></property>
+                    <property name="alignment"><set>Qt::AlignmentFlag::AlignCenter</set></property>
+                    <property name="suffix"><string>%</string></property>
+                    <property name="minimum"><number>25</number></property>
+                    <property name="maximum"><number>150</number></property>
+                    <property name="value"><number>95</number></property>
+                    <property name="minimumSize"><size><width>80</width><height>34</height></size></property>
+                    <property name="maximumSize"><size><width>80</width><height>34</height></size></property>
+                   </widget>
+                  </item>
+                 </layout>
                </item>
               </layout>
              </widget>
@@ -446,15 +456,35 @@
               <property name="bottomMargin"><number>0</number></property>
               <item>
                <widget class="QLabel" name="labelLStickDeadzone">
-                <property name="text"><string>Deadzone: 0%</string></property>
+                <property name="text"><string>Deadzone</string></property>
                 <property name="caption" stdset="0"><bool>true</bool></property>
                </widget>
               </item>
               <item>
-               <widget class="QSlider" name="sliderLStickDeadzone">
-                <property name="maximum"><number>100</number></property>
-                <property name="orientation"><enum>Qt::Orientation::Horizontal</enum></property>
-               </widget>
+               <layout class="QHBoxLayout" name="sliderLStickDeadzoneInputRow">
+                <property name="spacing"><number>6</number></property>
+                <property name="leftMargin"><number>0</number></property>
+                <property name="topMargin"><number>0</number></property>
+                <property name="rightMargin"><number>0</number></property>
+                <property name="bottomMargin"><number>0</number></property>
+                <item>
+                 <widget class="QSlider" name="sliderLStickDeadzone">
+                  <property name="maximum"><number>100</number></property>
+                  <property name="orientation"><enum>Qt::Orientation::Horizontal</enum></property>
+                 </widget>
+                </item>
+                <item>
+                 <widget class="QSpinBox" name="spinboxLStickDeadzone">
+                  <property name="buttonSymbols"><enum>QAbstractSpinBox::ButtonSymbols::NoButtons</enum></property>
+                  <property name="alignment"><set>Qt::AlignmentFlag::AlignCenter</set></property>
+                  <property name="suffix"><string>%</string></property>
+                  <property name="minimum"><number>0</number></property>
+                  <property name="maximum"><number>100</number></property>
+                  <property name="minimumSize"><size><width>80</width><height>34</height></size></property>
+                  <property name="maximumSize"><size><width>80</width><height>34</height></size></property>
+                 </widget>
+                </item>
+               </layout>
               </item>
              </layout>
             </item>
@@ -467,15 +497,35 @@
               <property name="bottomMargin"><number>0</number></property>
               <item>
                <widget class="QLabel" name="labelLStickModifierRange">
-                <property name="text"><string>Modifier Range: 0%</string></property>
+                <property name="text"><string>Modifier Range</string></property>
                 <property name="caption" stdset="0"><bool>true</bool></property>
                </widget>
               </item>
               <item>
-               <widget class="QSlider" name="sliderLStickModifierRange">
-                <property name="maximum"><number>100</number></property>
-                <property name="orientation"><enum>Qt::Orientation::Horizontal</enum></property>
-               </widget>
+               <layout class="QHBoxLayout" name="sliderLStickModifierRangeInputRow">
+                <property name="spacing"><number>6</number></property>
+                <property name="leftMargin"><number>0</number></property>
+                <property name="topMargin"><number>0</number></property>
+                <property name="rightMargin"><number>0</number></property>
+                <property name="bottomMargin"><number>0</number></property>
+                <item>
+                 <widget class="QSlider" name="sliderLStickModifierRange">
+                  <property name="maximum"><number>100</number></property>
+                  <property name="orientation"><enum>Qt::Orientation::Horizontal</enum></property>
+                 </widget>
+                </item>
+                <item>
+                 <widget class="QSpinBox" name="spinboxLStickModifierRange">
+                  <property name="buttonSymbols"><enum>QAbstractSpinBox::ButtonSymbols::NoButtons</enum></property>
+                  <property name="alignment"><set>Qt::AlignmentFlag::AlignCenter</set></property>
+                  <property name="suffix"><string>%</string></property>
+                  <property name="minimum"><number>0</number></property>
+                  <property name="maximum"><number>100</number></property>
+                  <property name="minimumSize"><size><width>80</width><height>34</height></size></property>
+                  <property name="maximumSize"><size><width>80</width><height>34</height></size></property>
+                 </widget>
+                </item>
+               </layout>
               </item>
              </layout>
             </item>
@@ -756,7 +806,7 @@
                   </widget>
                  </item>
                  <item>
-                  <layout class="QHBoxLayout" name="sliderZLThresholdRow">
+                  <layout class="QVBoxLayout" name="sliderZLThresholdRow">
                    <property name="spacing"><number>6</number></property>
                    <property name="leftMargin"><number>0</number></property>
                    <property name="topMargin"><number>0</number></property>
@@ -766,22 +816,20 @@
                     <widget class="QSlider" name="sliderZLThreshold">
                      <property name="maximum"><number>100</number></property>
                      <property name="orientation"><enum>Qt::Orientation::Horizontal</enum></property>
-                     <property name="minimumSize"><size><width>72</width><height>18</height></size></property>
-                     <property name="maximumSize"><size><width>72</width><height>18</height></size></property>
+                     <property name="minimumSize"><size><width>0</width><height>18</height></size></property>
+                     <property name="maximumSize"><size><width>16777215</width><height>18</height></size></property>
                     </widget>
                    </item>
                    <item>
-                    <widget class="QLabel" name="labelZLThreshold">
-                     <property name="text"><string notr="true">0%</string></property>
-                     <property name="caption" stdset="0"><bool>true</bool></property>
+                    <widget class="QSpinBox" name="spinboxZLThreshold">
+                     <property name="buttonSymbols"><enum>QAbstractSpinBox::ButtonSymbols::NoButtons</enum></property>
+                     <property name="alignment"><set>Qt::AlignmentFlag::AlignCenter</set></property>
+                     <property name="suffix"><string>%</string></property>
+                     <property name="minimum"><number>0</number></property>
+                     <property name="maximum"><number>100</number></property>
+                     <property name="minimumSize"><size><width>80</width><height>34</height></size></property>
+                     <property name="maximumSize"><size><width>80</width><height>34</height></size></property>
                     </widget>
-                   </item>
-                   <item>
-                    <spacer name="spacer28">
-                     <property name="orientation"><enum>Qt::Orientation::Horizontal</enum></property>
-                     <property name="sizeType"><enum>QSizePolicy::Policy::Expanding</enum></property>
-                     <property name="sizeHint"><size><width>0</width><height>0</height></size></property>
-                    </spacer>
                    </item>
                   </layout>
                  </item>
@@ -875,7 +923,7 @@
                   </widget>
                  </item>
                  <item>
-                  <layout class="QHBoxLayout" name="sliderZRThresholdRow">
+                  <layout class="QVBoxLayout" name="sliderZRThresholdRow">
                    <property name="spacing"><number>6</number></property>
                    <property name="leftMargin"><number>0</number></property>
                    <property name="topMargin"><number>0</number></property>
@@ -885,22 +933,20 @@
                     <widget class="QSlider" name="sliderZRThreshold">
                      <property name="maximum"><number>100</number></property>
                      <property name="orientation"><enum>Qt::Orientation::Horizontal</enum></property>
-                     <property name="minimumSize"><size><width>72</width><height>18</height></size></property>
-                     <property name="maximumSize"><size><width>72</width><height>18</height></size></property>
+                     <property name="minimumSize"><size><width>0</width><height>18</height></size></property>
+                     <property name="maximumSize"><size><width>16777215</width><height>18</height></size></property>
                     </widget>
                    </item>
                    <item>
-                    <widget class="QLabel" name="labelZRThreshold">
-                     <property name="text"><string notr="true">0%</string></property>
-                     <property name="caption" stdset="0"><bool>true</bool></property>
+                    <widget class="QSpinBox" name="spinboxZRThreshold">
+                     <property name="buttonSymbols"><enum>QAbstractSpinBox::ButtonSymbols::NoButtons</enum></property>
+                     <property name="alignment"><set>Qt::AlignmentFlag::AlignCenter</set></property>
+                     <property name="suffix"><string>%</string></property>
+                     <property name="minimum"><number>0</number></property>
+                     <property name="maximum"><number>100</number></property>
+                     <property name="minimumSize"><size><width>80</width><height>34</height></size></property>
+                     <property name="maximumSize"><size><width>80</width><height>34</height></size></property>
                     </widget>
-                   </item>
-                   <item>
-                    <spacer name="spacer29">
-                     <property name="orientation"><enum>Qt::Orientation::Horizontal</enum></property>
-                     <property name="sizeType"><enum>QSizePolicy::Policy::Expanding</enum></property>
-                     <property name="sizeHint"><size><width>0</width><height>0</height></size></property>
-                    </spacer>
                    </item>
                   </layout>
                  </item>
@@ -1557,8 +1603,8 @@
             <item>
              <widget class="QGroupBox" name="buttonRStickRangeGroup">
               <property name="bare" stdset="0"><bool>true</bool></property>
-              <layout class="QHBoxLayout" name="buttonRStickRangeGroupLayout">
-               <property name="spacing"><number>8</number></property>
+              <layout class="QVBoxLayout" name="buttonRStickRangeGroupLayout">
+               <property name="spacing"><number>6</number></property>
                <property name="leftMargin"><number>0</number></property>
                <property name="topMargin"><number>0</number></property>
                <property name="rightMargin"><number>0</number></property>
@@ -1570,23 +1616,33 @@
                 </widget>
                </item>
                <item>
-                <spacer name="spacer26">
-                 <property name="orientation"><enum>Qt::Orientation::Horizontal</enum></property>
-                 <property name="sizeType"><enum>QSizePolicy::Policy::Expanding</enum></property>
-                 <property name="sizeHint"><size><width>0</width><height>0</height></size></property>
-                </spacer>
-               </item>
-               <item>
-                <widget class="QSpinBox" name="spinboxRStickRange">
-                 <property name="buttonSymbols"><enum>QAbstractSpinBox::ButtonSymbols::NoButtons</enum></property>
-                 <property name="alignment"><set>Qt::AlignmentFlag::AlignCenter</set></property>
-                 <property name="suffix"><string> %</string></property>
-                 <property name="minimum"><number>25</number></property>
-                 <property name="maximum"><number>150</number></property>
-                 <property name="value"><number>95</number></property>
-                 <property name="minimumSize"><size><width>64</width><height>34</height></size></property>
-                 <property name="maximumSize"><size><width>64</width><height>34</height></size></property>
-                </widget>
+                 <layout class="QHBoxLayout" name="sliderRStickRangeInputRow">
+                  <property name="spacing"><number>6</number></property>
+                  <property name="leftMargin"><number>0</number></property>
+                  <property name="topMargin"><number>0</number></property>
+                  <property name="rightMargin"><number>0</number></property>
+                  <property name="bottomMargin"><number>0</number></property>
+                  <item>
+                   <widget class="QSlider" name="sliderRStickRange">
+                    <property name="minimum"><number>25</number></property>
+                    <property name="maximum"><number>150</number></property>
+                    <property name="orientation"><enum>Qt::Orientation::Horizontal</enum></property>
+                    <property name="minimumSize"><size><width>56</width><height>18</height></size></property>
+                   </widget>
+                  </item>
+                  <item>
+                   <widget class="QSpinBox" name="spinboxRStickRange">
+                    <property name="buttonSymbols"><enum>QAbstractSpinBox::ButtonSymbols::NoButtons</enum></property>
+                    <property name="alignment"><set>Qt::AlignmentFlag::AlignCenter</set></property>
+                    <property name="suffix"><string>%</string></property>
+                    <property name="minimum"><number>25</number></property>
+                    <property name="maximum"><number>150</number></property>
+                    <property name="value"><number>95</number></property>
+                    <property name="minimumSize"><size><width>80</width><height>34</height></size></property>
+                    <property name="maximumSize"><size><width>80</width><height>34</height></size></property>
+                   </widget>
+                  </item>
+                 </layout>
                </item>
               </layout>
              </widget>
@@ -1600,15 +1656,35 @@
               <property name="bottomMargin"><number>0</number></property>
               <item>
                <widget class="QLabel" name="labelRStickDeadzone">
-                <property name="text"><string>Deadzone: 0%</string></property>
+                <property name="text"><string>Deadzone</string></property>
                 <property name="caption" stdset="0"><bool>true</bool></property>
                </widget>
               </item>
               <item>
-               <widget class="QSlider" name="sliderRStickDeadzone">
-                <property name="maximum"><number>100</number></property>
-                <property name="orientation"><enum>Qt::Orientation::Horizontal</enum></property>
-               </widget>
+               <layout class="QHBoxLayout" name="sliderRStickDeadzoneInputRow">
+                <property name="spacing"><number>6</number></property>
+                <property name="leftMargin"><number>0</number></property>
+                <property name="topMargin"><number>0</number></property>
+                <property name="rightMargin"><number>0</number></property>
+                <property name="bottomMargin"><number>0</number></property>
+                <item>
+                 <widget class="QSlider" name="sliderRStickDeadzone">
+                  <property name="maximum"><number>100</number></property>
+                  <property name="orientation"><enum>Qt::Orientation::Horizontal</enum></property>
+                 </widget>
+                </item>
+                <item>
+                 <widget class="QSpinBox" name="spinboxRStickDeadzone">
+                  <property name="buttonSymbols"><enum>QAbstractSpinBox::ButtonSymbols::NoButtons</enum></property>
+                  <property name="alignment"><set>Qt::AlignmentFlag::AlignCenter</set></property>
+                  <property name="suffix"><string>%</string></property>
+                  <property name="minimum"><number>0</number></property>
+                  <property name="maximum"><number>100</number></property>
+                  <property name="minimumSize"><size><width>80</width><height>34</height></size></property>
+                  <property name="maximumSize"><size><width>80</width><height>34</height></size></property>
+                 </widget>
+                </item>
+               </layout>
               </item>
              </layout>
             </item>
@@ -1621,15 +1697,35 @@
               <property name="bottomMargin"><number>0</number></property>
               <item>
                <widget class="QLabel" name="labelRStickModifierRange">
-                <property name="text"><string>Modifier Range: 0%</string></property>
+                <property name="text"><string>Modifier Range</string></property>
                 <property name="caption" stdset="0"><bool>true</bool></property>
                </widget>
               </item>
               <item>
-               <widget class="QSlider" name="sliderRStickModifierRange">
-                <property name="maximum"><number>100</number></property>
-                <property name="orientation"><enum>Qt::Orientation::Horizontal</enum></property>
-               </widget>
+               <layout class="QHBoxLayout" name="sliderRStickModifierRangeInputRow">
+                <property name="spacing"><number>6</number></property>
+                <property name="leftMargin"><number>0</number></property>
+                <property name="topMargin"><number>0</number></property>
+                <property name="rightMargin"><number>0</number></property>
+                <property name="bottomMargin"><number>0</number></property>
+                <item>
+                 <widget class="QSlider" name="sliderRStickModifierRange">
+                  <property name="maximum"><number>100</number></property>
+                  <property name="orientation"><enum>Qt::Orientation::Horizontal</enum></property>
+                 </widget>
+                </item>
+                <item>
+                 <widget class="QSpinBox" name="spinboxRStickModifierRange">
+                  <property name="buttonSymbols"><enum>QAbstractSpinBox::ButtonSymbols::NoButtons</enum></property>
+                  <property name="alignment"><set>Qt::AlignmentFlag::AlignCenter</set></property>
+                  <property name="suffix"><string>%</string></property>
+                  <property name="minimum"><number>0</number></property>
+                  <property name="maximum"><number>100</number></property>
+                  <property name="minimumSize"><size><width>80</width><height>34</height></size></property>
+                  <property name="maximumSize"><size><width>80</width><height>34</height></size></property>
+                 </widget>
+                </item>
+               </layout>
               </item>
              </layout>
             </item>

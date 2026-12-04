@@ -8,7 +8,6 @@
 #include <memory>
 #include <utility>
 #include <QDialogButtonBox>
-#include <QFontDatabase>
 #include <QLabel>
 #include <QMessageBox>
 #include <QMouseEvent>
@@ -32,8 +31,10 @@
 #include "lichii/configuration/configure_input_player_widget.h"
 #include "lichii/configuration/configure_mouse_panning.h"
 #include "lichii/configuration/input_profiles.h"
+#include "lichii/configuration/shared_widget.h"
 #include "lichii/spotlight/dialog.h"
 #include "lichii/spotlight/menu.h"
+#include "lichii/spotlight/settings_page.h"
 #include "lichii/spotlight/theme.h"
 #include "lichii/spotlight/widgets.h"
 #include "lichii/util/limitable_input_dialog.h"
@@ -232,10 +233,6 @@ QLabel[small="true"] {
     font: 600 12px "Lexend";
     color: @textSecondary@;
 }
-QLabel#labelZLThreshold,
-QLabel#labelZRThreshold {
-    font: 600 11px "Lexend";
-}
 QComboBox {
     background-color: @fill@;
     border: 1px solid transparent;
@@ -291,14 +288,6 @@ QPushButton#motionButton {
 QPushButton[keyboardFocus="true"] {
     border-color: @text@;
 }
-QSpinBox {
-    background-color: @field@;
-    border: 1px solid @menuStroke@;
-    border-radius: 12px;
-    min-height: 32px;
-    max-height: 32px;
-    padding: 0 6px;
-}
 QSlider {
     min-height: 18px;
     max-height: 18px;
@@ -351,12 +340,14 @@ int AskThreshold(QWidget* parent, int value) {
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(24);
     layout->setSizeConstraint(QLayout::SetFixedSize);
-    auto* spin = new QSpinBox;
+    auto* spin = new QSpinBox(&dialog);
     spin->setRange(0, 100);
     spin->setValue(value);
-    spin->setSuffix(QStringLiteral(" %"));
-    spin->setFixedWidth(80);
-    layout->addWidget(spin, 0, Qt::AlignLeft);
+    spin->setSuffix(QStringLiteral("%"));
+    spin->setAccessibleName(QObject::tr("Threshold"));
+    auto* field = Spotlight::SettingsPage::BindSpin(spin, false);
+    spin->hide();
+    layout->addWidget(field, 0, Qt::AlignLeft);
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
     buttons->setMinimumWidth(296);
     QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
@@ -598,18 +589,34 @@ ConfigureInputPlayer::ConfigureInputPlayer(QWidget* parent, std::size_t player_i
     ui->deviceWarningIcon->setPixmap(Spotlight::IconPixmap(
         QStringLiteral("warning-circle"), 16, Spotlight::Color::Warning(), devicePixelRatioF()));
     ui->comboDevices->setIconSize(QSize(15, 15));
-    QFont range_font = QFontDatabase::systemFont(QFontDatabase::FixedFont);
-    range_font.setPixelSize(13);
-    range_font.setWeight(QFont::DemiBold);
-    ui->spinboxLStickRange->setFont(range_font);
-    ui->spinboxRStickRange->setFont(range_font);
+    const auto bind_number_box = [](QSlider* slider, QSpinBox* spinbox) {
+        auto* layout = spinbox->parentWidget()->layout();
+        ASSERT(layout != nullptr);
+        auto* field = Spotlight::SettingsPage::BindSpin(
+            spinbox, false, Qt::AlignLeft | Qt::AlignVCenter);
+        auto* old_item = layout->replaceWidget(spinbox, field);
+        ASSERT(old_item != nullptr);
+        delete old_item;
+        spinbox->hide();
+        auto* field_spinbox = field->findChild<QSpinBox*>();
+        ASSERT(field_spinbox != nullptr);
+        QWidget::setTabOrder(slider, field_spinbox);
+        return field;
+    };
+    analog_map_deadzone_field = {
+        bind_number_box(ui->sliderLStickDeadzone, ui->spinboxLStickDeadzone),
+        bind_number_box(ui->sliderRStickDeadzone, ui->spinboxRStickDeadzone),
+    };
+    analog_map_modifier_field = {
+        bind_number_box(ui->sliderLStickModifierRange, ui->spinboxLStickModifierRange),
+        bind_number_box(ui->sliderRStickModifierRange, ui->spinboxRStickModifierRange),
+    };
+    bind_number_box(ui->sliderLStickRange, ui->spinboxLStickRange);
+    bind_number_box(ui->sliderRStickRange, ui->spinboxRStickRange);
+    bind_number_box(ui->sliderZLThreshold, ui->spinboxZLThreshold);
+    bind_number_box(ui->sliderZRThreshold, ui->spinboxZRThreshold);
     for (auto* column : {ui->bottomLeft, ui->bottomRight}) {
         column->setFixedWidth(214);
-    }
-    for (const auto& [slider, label] : {std::pair{ui->sliderZLThreshold, ui->labelZLThreshold},
-                                        std::pair{ui->sliderZRThreshold, ui->labelZRThreshold}}) {
-        connect(slider, &QSlider::valueChanged, label,
-                [label](int value) { label->setText(QStringLiteral("%1%").arg(value)); });
     }
     connect(ui->connectedToggle, &QAbstractButton::toggled, ui->groupConnectedController,
             &QGroupBox::setChecked);
@@ -651,12 +658,26 @@ ConfigureInputPlayer::ConfigureInputPlayer(QWidget* parent, std::size_t player_i
 
     analog_map_deadzone_label = {ui->labelLStickDeadzone, ui->labelRStickDeadzone};
     analog_map_deadzone_slider = {ui->sliderLStickDeadzone, ui->sliderRStickDeadzone};
+    analog_map_deadzone_spinbox = {ui->spinboxLStickDeadzone, ui->spinboxRStickDeadzone};
     analog_map_modifier_groupbox = {ui->buttonLStickModGroup, ui->buttonRStickModGroup};
     analog_map_modifier_button = {ui->buttonLStickMod, ui->buttonRStickMod};
     analog_map_modifier_label = {ui->labelLStickModifierRange, ui->labelRStickModifierRange};
     analog_map_modifier_slider = {ui->sliderLStickModifierRange, ui->sliderRStickModifierRange};
+    analog_map_modifier_spinbox = {ui->spinboxLStickModifierRange,
+                                   ui->spinboxRStickModifierRange};
     analog_map_range_groupbox = {ui->buttonLStickRangeGroup, ui->buttonRStickRangeGroup};
     analog_map_range_spinbox = {ui->spinboxLStickRange, ui->spinboxRStickRange};
+
+    ConfigurationShared::LinkSliderToSpinBox(ui->sliderLStickRange, ui->spinboxLStickRange);
+    ConfigurationShared::LinkSliderToSpinBox(ui->sliderRStickRange, ui->spinboxRStickRange);
+    ConfigurationShared::LinkSliderToSpinBox(ui->sliderZLThreshold, ui->spinboxZLThreshold);
+    ConfigurationShared::LinkSliderToSpinBox(ui->sliderZRThreshold, ui->spinboxZRThreshold);
+    for (int analog_id = 0; analog_id < Settings::NativeAnalog::NumAnalogs; ++analog_id) {
+        ConfigurationShared::LinkSliderToSpinBox(analog_map_deadzone_slider[analog_id],
+                                                  analog_map_deadzone_spinbox[analog_id]);
+        ConfigurationShared::LinkSliderToSpinBox(analog_map_modifier_slider[analog_id],
+                                                  analog_map_modifier_spinbox[analog_id]);
+    }
 
     ui->controllerFrame->SetController(emulated_controller);
 
@@ -993,7 +1014,6 @@ ConfigureInputPlayer::ConfigureInputPlayer(QWidget* parent, std::size_t player_i
         connect(analog_map_deadzone_slider[analog_id], &QSlider::valueChanged, [=, this] {
             Common::ParamPackage param = emulated_controller->GetStickParam(analog_id);
             const auto slider_value = analog_map_deadzone_slider[analog_id]->value();
-            analog_map_deadzone_label[analog_id]->setText(tr("Deadzone: %1%").arg(slider_value));
             param.Set("deadzone", slider_value / 100.0f);
             emulated_controller->SetStickParam(analog_id, param);
         });
@@ -1001,8 +1021,6 @@ ConfigureInputPlayer::ConfigureInputPlayer(QWidget* parent, std::size_t player_i
         connect(analog_map_modifier_slider[analog_id], &QSlider::valueChanged, [=, this] {
             Common::ParamPackage param = emulated_controller->GetStickParam(analog_id);
             const auto slider_value = analog_map_modifier_slider[analog_id]->value();
-            analog_map_modifier_label[analog_id]->setText(
-                tr("Modifier Range: %1%").arg(slider_value));
             param.Set("modifier_scale", slider_value / 100.0f);
             emulated_controller->SetStickParam(analog_id, param);
         });
@@ -1403,20 +1421,20 @@ void ConfigureInputPlayer::UpdateUI() {
 
         if (is_controller) {
             slider_value = static_cast<int>(param.Get("deadzone", 0.15f) * 100);
-            deadzone_label->setText(tr("Deadzone: %1%").arg(slider_value));
             deadzone_slider->setValue(slider_value);
             range_spinbox->setValue(static_cast<int>(param.Get("range", 0.95f) * 100));
         } else {
             slider_value = static_cast<int>(param.Get("modifier_scale", 0.5f) * 100);
-            modifier_label->setText(tr("Modifier Range: %1%").arg(slider_value));
             modifier_slider->setValue(slider_value);
         }
 
         deadzone_label->setVisible(is_controller);
         deadzone_slider->setVisible(is_controller);
+        analog_map_deadzone_field[analog_id]->setVisible(is_controller);
         modifier_groupbox->setVisible(!is_controller);
         modifier_label->setVisible(!is_controller);
         modifier_slider->setVisible(!is_controller);
+        analog_map_modifier_field[analog_id]->setVisible(!is_controller);
         range_groupbox->setVisible(is_controller);
     }
 }

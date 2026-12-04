@@ -8,11 +8,21 @@ add_executable(nup_dialog_tests
     ../../lichii/nup_dialogs.h
     ../../lichii/util/icon_search.cpp
     ../../lichii/util/icon_search.h
+    ../../lichii/configuration/configure_post_processing.cpp
+    ../../lichii/configuration/configure_post_processing.h
+    ../../lichii/configuration/shared_widget.cpp
+    ../../lichii/configuration/shared_widget.h
     ../../lichii/spotlight/dialog.cpp
+    ../../lichii/spotlight/dither.cpp
+    ../../lichii/spotlight/dither.h
     ../../lichii/spotlight/menu.cpp
     ../../lichii/spotlight/notice.cpp
+    ../../lichii/spotlight/settings_page.cpp
+    ../../lichii/spotlight/settings_page.h
     ../../lichii/spotlight/style.cpp
     ../../lichii/spotlight/theme.cpp
+    ../../lichii/spotlight/top_bar.cpp
+    ../../lichii/spotlight/top_bar.h
     ../../lichii/spotlight/widgets.cpp
     ../../../dist/qt_themes/lichii/spotlight.qrc
 )

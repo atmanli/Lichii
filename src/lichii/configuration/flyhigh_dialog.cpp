@@ -8,6 +8,7 @@
 #include "lichii/configuration/flyhigh_dialog.h"
 #include "lichii/configuration/flyhigh_panel.h"
 #include "lichii/configuration/graphics_panel_widgets.h"
+#include "lichii/spotlight/settings_page.h"
 
 FlyHighDialog::FlyHighDialog(QWidget* parent) : QDialog(parent) {
     using namespace GraphicsPanel;
@@ -50,30 +51,26 @@ FlyHighDialog::FlyHighDialog(QWidget* parent) : QDialog(parent) {
     Divider(rows);
     auto* target_row =
         Row(rows, tr("Target frame rate"), tr("0–240 FPS. Off uses the multiplier."));
-    target_rate = new QSpinBox;
+    target_rate = new QSpinBox(this);
     target_rate->setAccessibleName(tr("Target frame rate"));
-    target_rate->setButtonSymbols(QAbstractSpinBox::NoButtons);
-    target_rate->setFont(Spotlight::Font(13, 600));
-    target_rate->setFixedHeight(34);
-    target_rate->setMinimumWidth(62);
-    target_rate->setStyleSheet(QStringLiteral("QSpinBox { %1 } QSpinBox:focus { border-color: "
-                                              "#ff6b95; }")
-                                   .arg(FieldStyle()));
     target_rate->setRange(0, 240);
     target_rate->setSuffix(tr(" FPS"));
     target_rate->setSpecialValueText(tr("Off"));
     target_rate->setValue(static_cast<int>(Settings::values.frame_gen_target_rate.GetValue()));
-    target_rate->setToolTip(tr("Generates up to %1 frames per game frame, as many as reach this "
-                               "frame rate.")
-                                .arg(Settings::MAX_FRAME_GEN_MULTIPLIER - 1));
-    target_row->addWidget(target_rate);
+    const QString target_rate_tooltip =
+        tr("Generates up to %1 frames per game frame, as many as reach this frame rate.")
+            .arg(Settings::MAX_FRAME_GEN_MULTIPLIER - 1);
+    target_rate->setToolTip(target_rate_tooltip);
+    auto* target_rate_field = Spotlight::SettingsPage::BindSpin(target_rate, false);
+    target_rate->hide();
+    target_rate_field->setToolTip(target_rate_tooltip);
+    target_row->addWidget(target_rate_field);
     const auto update_multiplier = [this, multiplier_title, multiplier_description] {
         const bool enabled = target_rate->value() == 0;
         multiplier->setEnabled(enabled);
         Spotlight::SetTextColor(multiplier_title, enabled ? Text() : QColor(255, 255, 255, 115));
         Spotlight::SetTextColor(multiplier_description,
                                 enabled ? TextSecondary() : QColor(255, 255, 255, 71));
-        target_rate->setFixedWidth(target_rate->value() == 0 ? 62 : 88);
     };
     update_multiplier();
     connect(target_rate, &QSpinBox::valueChanged, this, update_multiplier);

@@ -15,6 +15,7 @@
 #include "common/settings_enums.h"
 
 class QComboBox;
+class QAbstractSpinBox;
 class QGroupBox;
 class QHBoxLayout;
 class QLabel;
@@ -187,8 +188,11 @@ public:
     static QString ClosedSettingLabel(const QComboBox* source, u32 setting_id, int index);
     static QWidget* BindToggle(QAbstractButton* source);
     static QWidget* BindToggle(QGroupBox* source);
-    static QWidget* BindSpin(QWidget* source);
-    static QWidget* BindSlider(QSlider* source);
+    static QWidget* BindSpin(QWidget* source, bool step_buttons = true,
+                              Qt::Alignment alignment = Qt::AlignCenter);
+    static QWidget* BindSlider(QSlider* source, bool step_buttons = true);
+    static QWidget* BindSlider(QSlider* source, QAbstractSpinBox* value,
+                               bool step_buttons = true);
     static QWidget* BindLineEdit(QLineEdit* source);
     static QAbstractButton* BindButton(QAbstractButton* source, const QString& text = {});
     static void WatchOverride(ConfigurationShared::Widget* source, QWidget* context,

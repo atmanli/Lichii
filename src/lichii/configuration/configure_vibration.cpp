@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <QFont>
+#include <QHBoxLayout>
+#include <QLabel>
 #include <QLayout>
+#include <QSpinBox>
+#include "common/assert.h"
 #include "common/settings.h"
+#include "lichii/configuration/shared_widget.h"
+#include "lichii/spotlight/settings_page.h"
 #include "hid_core/frontend/emulated_controller.h"
 #include "hid_core/hid_core.h"
 #include "hid_core/hid_types.h"
@@ -11,16 +17,31 @@
 #include "lichii/spotlight/theme.h"
 
 namespace {
-void ShowPercent(QSlider* slider, QLabel* label) {
-    const auto update = [label](int value) { label->setText(QStringLiteral("%1%").arg(value)); };
-    QObject::connect(slider, &QSlider::valueChanged, label, update);
-    update(slider->value());
+QWidget* BindSliderValue(QSlider* slider, QLabel* label, QHBoxLayout* row, QWidget* parent,
+                         const QString& accessible_name) {
+    ASSERT(slider != nullptr);
+    ASSERT(label != nullptr);
+    ASSERT(row != nullptr);
+    ASSERT(row->indexOf(label) >= 0);
+    auto* value = new QSpinBox(parent);
+    value->setRange(slider->minimum(), slider->maximum());
+    value->setSuffix(QStringLiteral("%"));
+    value->setAccessibleName(accessible_name);
+    ConfigurationShared::LinkSliderToSpinBox(slider, value);
+    auto* field = Spotlight::SettingsPage::BindSpin(value, false);
+    field->setAccessibleName(accessible_name);
+    value->hide();
+    auto* old_item = row->replaceWidget(label, field);
+    ASSERT(old_item != nullptr);
+    delete old_item;
+    label->hide();
+    return field;
 }
 
-void LinkEnabled(QCheckBox* box, QSlider* slider, QLabel* label) {
-    const auto update = [slider, label](bool on) {
+void LinkEnabled(QCheckBox* box, QSlider* slider, QWidget* value) {
+    const auto update = [slider, value](bool on) {
         slider->setEnabled(on);
-        label->setEnabled(on);
+        value->setEnabled(on);
     };
     QObject::connect(box, &QCheckBox::toggled, slider, update);
     update(box->isChecked());
@@ -49,7 +70,7 @@ ConfigureVibration::ConfigureVibration(QWidget* parent, Core::HID::HIDCore& hid_
         ui->sliderPlayer5, ui->sliderPlayer6, ui->sliderPlayer7, ui->sliderPlayer8,
     };
 
-    vibration_labels = {
+    const std::array<QLabel*, NUM_PLAYERS> vibration_labels = {
         ui->labelPlayer1, ui->labelPlayer2, ui->labelPlayer3, ui->labelPlayer4,
         ui->labelPlayer5, ui->labelPlayer6, ui->labelPlayer7, ui->labelPlayer8,
     };
@@ -66,8 +87,13 @@ ConfigureVibration::ConfigureVibration(QWidget* parent, Core::HID::HIDCore& hid_
         controller_callback_key[i] = controller->SetCallback(engine_callback);
         vibration_checkboxes[i]->setChecked(players[i].vibration_enabled);
         vibration_sliders[i]->setValue(players[i].vibration_strength);
-        ShowPercent(vibration_sliders[i], vibration_labels[i]);
-        LinkEnabled(vibration_checkboxes[i], vibration_sliders[i], vibration_labels[i]);
+        const auto row_name =
+            QStringLiteral("playerRow%1").arg(static_cast<int>(i + 1));
+        auto* row = findChild<QHBoxLayout*>(row_name);
+        vibration_values[i] =
+            BindSliderValue(vibration_sliders[i], vibration_labels[i], row, this,
+                            tr("Player %1 rumble strength").arg(static_cast<int>(i + 1)));
+        LinkEnabled(vibration_checkboxes[i], vibration_sliders[i], vibration_values[i]);
     }
 
     ui->checkBoxAccurateVibration->setChecked(
@@ -80,8 +106,11 @@ ConfigureVibration::ConfigureVibration(QWidget* parent, Core::HID::HIDCore& hid_
     if (trigger_rumble > 0) {
         ui->sliderTriggerRumble->setValue(trigger_rumble);
     }
-    ShowPercent(ui->sliderTriggerRumble, ui->labelTriggerRumble);
-    LinkEnabled(ui->checkBoxTriggerRumble, ui->sliderTriggerRumble, ui->labelTriggerRumble);
+    auto* trigger_value = BindSliderValue(ui->sliderTriggerRumble, ui->labelTriggerRumble,
+                                          findChild<QHBoxLayout*>(
+                                              QStringLiteral("triggerRumbleLayout")),
+                                          this, tr("Trigger rumble strength"));
+    LinkEnabled(ui->checkBoxTriggerRumble, ui->sliderTriggerRumble, trigger_value);
 
     if (!Settings::IsConfiguringGlobal()) {
         ui->checkBoxAccurateVibration->setDisabled(true);
@@ -89,7 +118,7 @@ ConfigureVibration::ConfigureVibration(QWidget* parent, Core::HID::HIDCore& hid_
         ui->checkBoxFrequencyRumble->setDisabled(true);
         ui->checkBoxTriggerRumble->setDisabled(true);
         ui->sliderTriggerRumble->setDisabled(true);
-        ui->labelTriggerRumble->setDisabled(true);
+        trigger_value->setDisabled(true);
     }
 
     RetranslateUI();

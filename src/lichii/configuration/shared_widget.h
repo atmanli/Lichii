@@ -51,6 +51,22 @@ constexpr float default_multiplier{1.f};
 constexpr float default_float_multiplier{100.f};
 static const QString default_suffix = QString();
 
+enum class SliderBindingInitialSource {
+    SpinBox,
+    Slider,
+};
+
+void LinkSliderToSpinBox(QSlider* slider, QSpinBox* spinbox,
+                         std::function<int(int)> slider_to_value = {},
+                         std::function<int(int)> value_to_slider = {},
+                         SliderBindingInitialSource initial_source =
+                             SliderBindingInitialSource::SpinBox);
+void LinkSliderToSpinBox(QSlider* slider, QDoubleSpinBox* spinbox,
+                         std::function<double(int)> slider_to_value = {},
+                         std::function<int(double)> value_to_slider = {},
+                         SliderBindingInitialSource initial_source =
+                             SliderBindingInitialSource::SpinBox);
+
 class Widget : public QWidget {
     Q_OBJECT
 
@@ -102,6 +118,7 @@ public:
     QDoubleSpinBox* double_spinbox{};
     QCheckBox* checkbox{};
     QSlider* slider{};
+    QSpinBox* slider_spinbox{};
     QComboBox* combobox{};
     QDateTimeEdit* date_time_edit{};
     std::vector<std::pair<u32, QRadioButton*>> radio_buttons{};

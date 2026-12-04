@@ -64,7 +64,10 @@ void ConfigureAudio::Setup(const ConfigurationShared::Builder& builder) {
             setting->Id() == Settings::values.audio_input_device_id.Id()) {
             continue;
         }
-        auto* widget = builder.BuildWidget(setting, apply_funcs);
+        auto* widget =
+            setting->Id() == Settings::values.volume.Id()
+                ? builder.BuildWidget(setting, apply_funcs, ConfigurationShared::RequestType::Slider)
+                : builder.BuildWidget(setting, apply_funcs);
 
         if (widget == nullptr) {
             continue;

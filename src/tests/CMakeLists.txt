@@ -6,6 +6,7 @@
 add_executable(tests
     common/addon_config.cpp
     common/thread_worker.cpp
+    lichii_cmd/display_target.cpp
     lichii_cmd/key_script.cpp
     video_core/vulkan_overlay_filter.cpp
     video_core/vulkan_pipeline_cache_save_oom.cpp
@@ -202,6 +203,7 @@ add_executable(tests
     video_core/maxwell_fast_method.cpp
     video_core/nx2_fast_draw_landing.cpp
     hid_core/emulated_controller_config.cpp
+    hid_core/joycon2_pair.cpp
     hid_core/npad_assignment.cpp
     hid_core/sensor_info.cpp
     common/flat_allocator.cpp
@@ -230,6 +232,7 @@ add_executable(tests
     video_core/vulkan_pipeline_binaries.cpp
     video_core/vulkan_buffer_oom.cpp
     video_core/vk_staging_buffer_entries.cpp
+    video_core/vk_staging_buffer_pool.cpp
     video_core/pipeline_layout_cache.cpp
     video_core/shader_precache.cpp
     video_core/shader_object_pool.cpp
@@ -413,8 +416,9 @@ target_link_libraries(texture_conversion_oom_tests PRIVATE common stb Catch2::Ca
 add_test(NAME texture_conversion_oom_tests COMMAND texture_conversion_oom_tests)
 
 if (TARGET dynarmic::dynarmic)
-    target_sources(tests PRIVATE core/jit_codegen_options.cpp core/jit_ordered_loads.cpp
-        core/jit_round_int.cpp core/jit_vector_round_int16.cpp core/window_trace.cpp)
+    target_sources(tests PRIVATE core/jit_block_links.cpp core/jit_codegen_options.cpp
+        core/jit_ordered_loads.cpp core/jit_round_int.cpp core/jit_vector_round_int16.cpp
+        core/window_trace.cpp)
     target_link_libraries(tests PRIVATE dynarmic::dynarmic)
 endif()
 

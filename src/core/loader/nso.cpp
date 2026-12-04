@@ -29,6 +29,7 @@
 #include "core/hle/kernel/k_page_table.h"
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/kernel/k_thread.h"
+#include "core/loader/ffr_transition_patch.h"
 #include "core/loader/nso.h"
 #include "core/memory.h"
 
@@ -377,6 +378,28 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
                         "Mario Kart World FPS patch skipped (mode matches {}, frame-time matches "
                         "{}, vblank-wait matches {}, room after .text {})",
                         mode_matches, frame_time_matches, vblank_wait_matches, cave_fits);
+        }
+    }
+
+    // Final Fantasy Resonance's transition routine frees the record array its own loop is still
+    // indexing, and the next item reads the freed block's first word as a table pointer
+    // (loader/ffr_transition_patch.h, #1222).
+    if (Settings::values.ffr_transition_fix.GetValue() && name == "main" &&
+        (process.GetProgramId() == 0x0100606026F12000ULL ||
+         process.GetProgramId() == 0x0100B8A026F14000ULL)) {
+        const auto& text = nso_header.segments[0];
+        const auto patch = FfrTransitionPatch::Apply(std::span{codeset.memory}.subspan(module_start),
+                                                    text.location, text.size);
+        if (patch.applied) {
+            LOG_INFO(Loader,
+                     "Final Fantasy Resonance: transition free fix applied (main+{:#x} skips the "
+                     "free of main+{:#x})",
+                     patch.site + 8, patch.site);
+        } else {
+            LOG_INFO(Loader,
+                     "Final Fantasy Resonance: transition free fix skipped (analysed code {}, "
+                     "main+{:#x})",
+                     patch.words_match, u64{FfrTransitionPatch::SiteOffset});
         }
     }
 

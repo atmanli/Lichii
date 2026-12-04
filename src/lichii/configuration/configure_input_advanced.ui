@@ -2562,7 +2562,7 @@
                 <item row="1" column="1" colspan="2">
                   <widget class="QCheckBox" name="joycon2_mouse_left">
                     <property name="toolTip">
-                      <string>Move the mouse over the game to place the selected Joy-Con 2. Hold the middle mouse button to place the other Joy-Con 2 without moving it.</string>
+                      <string>Changes reach the running game after it restarts. Move the mouse over the game to place the selected Joy-Con 2. Hold the middle mouse button to place the other Joy-Con 2 without moving it.</string>
                     </property>
                     <property name="text">
                       <string>Use left Joy-Con 2 for mouse mode</string>

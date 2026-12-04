@@ -121,15 +121,17 @@ Result Jcms::SetStarted(u64 aruid, u32 handle, bool started) {
     R_SUCCEED();
 }
 
-Core::HID::NpadButton Jcms::Update(u64 aruid, s64 now_ns, bool pair_active) {
+std::optional<Core::HID::NpadButton> Jcms::Update(u64 aruid, s64 now_ns, bool pair_active) {
     using Core::HID::NpadButton;
     std::scoped_lock lock{mutex};
     const auto it = sessions.find(aruid);
     if (it == sessions.end()) {
-        return NpadButton::None;
+        return std::nullopt;
     }
     auto& session = it->second;
-    const bool active = pair_active && hid_core.IsNmouseHostActive();
+    const bool owns_pointer = pair_active && (session.publisher.IsStarted(JcmsHand::Left) ||
+                                               session.publisher.IsStarted(JcmsHand::Right));
+    const bool active = owns_pointer && hid_core.IsNmouseHostActive();
     const auto* devices = hid_core.GetEmulatedDevices();
     const auto buttons = devices->GetMouseButtons();
     const bool other_contact = active && buttons.middle != 0;
@@ -139,12 +141,15 @@ Core::HID::NpadButton Jcms::Update(u64 aruid, s64 now_ns, bool pair_active) {
                                                    other_contact, session.hand);
         if (!session.publisher.Publish(inputs, JcmsMemoryWriter{*session.transfer_memory})) {
             sessions.erase(it);
-            return NpadButton::None;
+            return std::nullopt;
         }
         session.last_sample_ns = now_ns;
         session.pair_active = pair_active;
         session.active = active;
         session.other_contact = other_contact;
+    }
+    if (!owns_pointer) {
+        return std::nullopt;
     }
     if (!active || !session.publisher.IsStarted(session.hand)) {
         return NpadButton::None;

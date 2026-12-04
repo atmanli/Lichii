@@ -167,7 +167,7 @@ public:
     Result Initialize(u64 aruid, u64 size, Kernel::KTransferMemory* transfer_memory, JcmsHand hand);
     void Finalize(u64 aruid);
     Result SetStarted(u64 aruid, u32 handle, bool started);
-    Core::HID::NpadButton Update(u64 aruid, s64 now_ns, bool pair_active);
+    std::optional<Core::HID::NpadButton> Update(u64 aruid, s64 now_ns, bool pair_active);
 
 private:
     struct Session {

@@ -65,6 +65,7 @@ NPad::NPad(Core::HID::HIDCore& hid_core_, KernelHelpers::ServiceContext& service
 }
 
 NPad::~NPad() {
+    hid_core.SetJoycon2GuestMouseActive(false);
     for (std::size_t aruid = 0; aruid < AruidIndexMax; ++aruid) {
         for (std::size_t i = 0; i < controller_data[aruid].size(); ++i) {
             if (auto& controller = controller_data[aruid][i]; controller.device && controller.callback_key) {
@@ -504,10 +505,12 @@ void NPad::RequestPadStateUpdate(Kernel::KernelCore& kernel, u64 aruid, Core::HI
 
 void NPad::OnUpdate(Kernel::KernelCore& kernel, const Core::Timing::CoreTiming& core_timing) {
     if (ref_counter == 0) {
+        hid_core.SetJoycon2GuestMouseActive(false);
         return;
     }
 
     std::scoped_lock lock{*applet_resource_holder.shared_mutex};
+    bool guest_mouse_active = false;
     for (std::size_t aruid_index = 0; aruid_index < AruidIndexMax; ++aruid_index) {
         const auto* data = applet_resource_holder.applet_resource->GetAruidDataByIndex(aruid_index);
 
@@ -530,10 +533,17 @@ void NPad::OnUpdate(Kernel::KernelCore& kernel, const Core::Timing::CoreTiming& 
                 data->flag.enable_pad_input && p1.is_active && p1.device->IsConnected() &&
                 True(p1_state.style_tag.raw & Core::HID::NpadStyleSet::JoyDual2);
             if (nmouse) {
-                mouse_buttons |= nmouse->Update(aruid, pair_active);
+                if (const auto buttons = nmouse->Update(aruid, pair_active)) {
+                    guest_mouse_active = true;
+                    mouse_buttons |= *buttons;
+                }
             }
             if (jcms) {
-                mouse_buttons |= jcms->Update(aruid, core_timing.GetGlobalTimeNs().count(), pair_active);
+                if (const auto buttons =
+                        jcms->Update(aruid, core_timing.GetGlobalTimeNs().count(), pair_active)) {
+                    guest_mouse_active = true;
+                    mouse_buttons |= *buttons;
+                }
             }
         }
         for (std::size_t i = 0; i < controller_data[aruid_index].size(); ++i) {
@@ -683,6 +693,7 @@ void NPad::OnUpdate(Kernel::KernelCore& kernel, const Core::Timing::CoreTiming& 
             press_state |= static_cast<u64>(pad_state.npad_buttons.raw);
         }
     }
+    hid_core.SetJoycon2GuestMouseActive(guest_mouse_active);
 }
 
 Result NPad::SetSupportedNpadStyleSet(Kernel::KernelCore& kernel, u64 aruid, Core::HID::NpadStyleSet supported_style_set) {

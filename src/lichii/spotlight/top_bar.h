@@ -83,8 +83,12 @@ class WindowDragBar : public QWidget {
     Q_OBJECT
 
 public:
+    enum class WindowControlSet { All, CloseOnly };
+
     explicit WindowDragBar(QWidget* parent);
-    void AddWindowControls(QHBoxLayout* row);
+    void AddWindowControls(QHBoxLayout* row,
+                           WindowControlSet set = WindowControlSet::All);
+    void SetDoubleClickMaximizationEnabled(bool enabled);
 
 protected:
     void mousePressEvent(QMouseEvent* event) override;
@@ -94,6 +98,7 @@ protected:
 
 private:
     QPoint drag_origin;
+    bool double_click_maximization_enabled = true;
     bool drag_pending = false;
 };
 

@@ -1381,6 +1381,7 @@ SettingsPage::SettingsPage(QWidget* parent, bool per_game) : QWidget(parent) {
     sidebar->addWidget(search_pill);
     sidebar->addSpacing(8);
     auto* sidebar_drag = new WindowDragBar(navigation);
+    sidebar_drag->SetDoubleClickMaximizationEnabled(false);
     sidebar_drag->setProperty("spotlightTransparent", true);
     sidebar->addWidget(sidebar_drag, 1);
 
@@ -1460,7 +1461,7 @@ SettingsPage::SettingsPage(QWidget* parent, bool per_game) : QWidget(parent) {
     mode_layout->addWidget(advanced_mode);
     header_row->addWidget(mode_switch, 0, Qt::AlignTop);
     if (ClientFrame()) {
-        header_bar->AddWindowControls(header_row);
+        header_bar->AddWindowControls(header_row, WindowDragBar::WindowControlSet::CloseOnly);
         header_row->itemAt(header_row->count() - 1)->setAlignment(Qt::AlignTop);
         edges = new FrameEdges(this);
     }

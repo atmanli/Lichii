@@ -555,7 +555,7 @@ GetStarted::GetStarted(QWidget* parent, Core::System& system_, Setup setup_)
     bar_column->setContentsMargins(0, 8, 14, 0);
     auto* bar_row = new QHBoxLayout;
     bar_row->addStretch();
-    bar->AddWindowControls(bar_row);
+    bar->AddWindowControls(bar_row, WindowDragBar::WindowControlSet::CloseOnly);
     bar_column->addLayout(bar_row);
     bar_column->addStretch();
     title_bar = bar;

@@ -204,6 +204,7 @@ add_executable(tests
     video_core/nx2_fast_draw_landing.cpp
     hid_core/emulated_controller_config.cpp
     hid_core/joycon2_pair.cpp
+    hid_core/nmouse.cpp
     hid_core/npad_assignment.cpp
     hid_core/sensor_info.cpp
     common/flat_allocator.cpp
@@ -269,6 +270,7 @@ add_executable(tests
     common/event.cpp
     common/fibers.cpp
     common/fs_iterate.cpp
+    common/fs_utf8_path.cpp
     frontend_common/install_keys.cpp
     frontend_common/play_time.cpp
     common/game_presets.cpp
@@ -302,6 +304,7 @@ add_executable(tests
     core/thread_startup_policy.cpp
     core/nup_convert.cpp
     core/nup_writer.cpp
+    core/launch_params.cpp
     core/nup_metadata.cpp
     core/nup_read_bench.cpp
     core/nup_zstd_read.cpp

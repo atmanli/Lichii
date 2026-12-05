@@ -250,3 +250,88 @@ TEST_CASE("A bulk call before any exec writes nothing", "[video_core][inline_upl
     state.ProcessData(0x33U, true);
     CHECK(rasterizer.writes.empty());
 }
+
+TEST_CASE("Words collected without native partial writes are written first after a switch to them",
+          "[video_core][inline_upload]") {
+    UploadFixture upload{false};
+    const std::array<u32, 2> first{0x11, 0x22};
+    upload.state.ProcessData(first.data(), first.size());
+    CHECK(upload.rasterizer.writes.empty());
+    upload.state.SetNativePartialTransfers(true);
+    const std::array<u32, 2> second{0x33, 0x44};
+    upload.state.ProcessData(second.data(), second.size());
+    REQUIRE(upload.rasterizer.writes.size() == 2);
+    CHECK(upload.rasterizer.writes[0].address == Gpu);
+    CHECK(upload.rasterizer.writes[1].address == Gpu + 8);
+    CHECK(upload.Written() == Expected);
+}
+
+TEST_CASE("An upload whose size is not a multiple of 4 keeps its last bytes",
+          "[video_core][inline_upload]") {
+    UploadFixture upload{false, 6, 1};
+    upload.state.ProcessData(0x11U, false);
+    upload.state.ProcessData(0x0605'0022U, true);
+    REQUIRE(upload.rasterizer.writes.size() == 1);
+    CHECK(upload.rasterizer.writes[0].bytes == std::vector<u8>{0x11, 0, 0, 0, 0x22, 0});
+}
+
+TEST_CASE("An upload whose size does not fit in 32 bits writes nothing",
+          "[video_core][inline_upload]") {
+    UploadFixture upload{false, 0x1'0000, 0x1'0000};
+    CHECK(upload.state.GetUploadSize() == 0);
+    const std::array<u32, 4> words{0x11, 0x22, 0x33, 0x44};
+    upload.state.ProcessData(words.data(), words.size());
+    upload.state.ProcessData(0x55U, true);
+    CHECK(upload.rasterizer.writes.empty());
+}
+
+TEST_CASE("Words past the end of an upload are ignored", "[video_core][inline_upload]") {
+    SECTION("in one bulk call") {
+        UploadFixture upload{false};
+        const std::array<u32, 6> words{0x11, 0x22, 0x33, 0x44, 0x55, 0x66};
+        upload.state.ProcessData(words.data(), words.size());
+        REQUIRE(upload.rasterizer.writes.size() == 1);
+        CHECK(upload.rasterizer.writes[0].bytes == Expected);
+    }
+    SECTION("in a bulk call that completes collected words") {
+        UploadFixture upload{false};
+        upload.state.ProcessData(0x11U, false);
+        const std::array<u32, 4> rest{0x22, 0x33, 0x44, 0x55};
+        upload.state.ProcessData(rest.data(), rest.size());
+        REQUIRE(upload.rasterizer.writes.size() == 1);
+        CHECK(upload.rasterizer.writes[0].bytes == Expected);
+    }
+}
+
+TEST_CASE("A second bulk call without a new exec is dropped", "[video_core][inline_upload]") {
+    UploadFixture upload{false};
+    const std::array<u32, 4> words{0x11, 0x22, 0x33, 0x44};
+    upload.state.ProcessData(words.data(), words.size());
+    const std::array<u32, 4> again{0x99, 0x99, 0x99, 0x99};
+    upload.state.ProcessData(again.data(), again.size());
+    REQUIRE(upload.rasterizer.writes.size() == 1);
+    CHECK(upload.Written() == Expected);
+}
+
+TEST_CASE("Data before any exec writes nothing, whatever the registers hold",
+          "[video_core][inline_upload]") {
+    ScopedSystemTestContext context;
+    Core::System system;
+    Core::DeviceMemory physical;
+    Tegra::MaxwellDeviceMemoryManager device_memory{physical};
+    RecordingRasterizer rasterizer;
+    Tegra::MemoryManager memory{system, device_memory, 40, 1ULL << 34, 16};
+    memory.BindRasterizer(&rasterizer);
+    Tegra::Engines::Upload::Registers regs{};
+    regs.line_length_in = 16;
+    regs.line_count = 1;
+    regs.dest.address_high = static_cast<u32>(Gpu >> 32);
+    regs.dest.address_low = static_cast<u32>(Gpu);
+    regs.dest.pitch = 16;
+    Tegra::Engines::Upload::State state{memory, regs};
+    state.BindRasterizer(&rasterizer);
+    const std::array<u32, 4> words{0x11, 0x22, 0x33, 0x44};
+    state.ProcessData(words.data(), words.size());
+    state.ProcessData(0x55U, true);
+    CHECK(rasterizer.writes.empty());
+}

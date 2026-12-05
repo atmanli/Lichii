@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright 2025 Eden Emulator Project
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // SPDX-License-Identifier: GPL-2.0-or-later
@@ -88,10 +88,10 @@ void State::ProcessData(const u32 data, const bool is_last_call) {
     ProcessData(std::span<const u8>{inner_buffer.data(), write_offset});
 }
 
-// inner_buffer always holds every word received so far, also those written straight from the
-// command list, and writes from it cover only [0, write_offset): a later call that writes from it
-// (a switch of mode between calls, or a final single word) never writes bytes that were not
-// received.
+// inner_buffer holds every word received so far that a later write may read (native bulk writes
+// copy theirs in; a whole upload written straight from the command list is never read back), and
+// writes from it cover only [0, write_offset): a later call that writes from it (a switch of mode
+// between calls, or a final single word) never writes bytes that were not received.
 void State::ProcessData(const u32* data, size_t num_data) {
     if (native_partial && is_linear && regs.line_count == 1) {
         // Words that earlier single-word calls left in inner_buffer go first, so a bulk call never
@@ -115,10 +115,8 @@ void State::ProcessData(const u32* data, size_t num_data) {
     }
     std::span<const u8> read_buffer(reinterpret_cast<const u8*>(data), num_data * sizeof(u32));
     if (write_offset == 0 && read_buffer.size() >= copy_size) {
-        // The whole upload in one call: write it straight from the command list.
-        if (copy_size != 0) {
-            std::memcpy(inner_buffer.data(), read_buffer.data(), copy_size);
-        }
+        // The whole upload in one call: write it straight from the command list. inner_buffer is
+        // not read again before the next exec (write_offset and flushed_offset are at the end).
         write_offset = copy_size;
         flushed_offset = copy_size;
         ProcessData(read_buffer.first(copy_size));

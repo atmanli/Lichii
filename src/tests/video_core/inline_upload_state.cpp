@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
 #include <array>
 #include <exception>
 #include <span>
@@ -321,6 +322,66 @@ TEST_CASE("An upload that single words completed is written by the next bulk cal
     // Written once: another call without a new exec adds nothing.
     upload.state.ProcessData(extra.data(), extra.size());
     CHECK(upload.rasterizer.writes.size() == 1);
+}
+
+TEST_CASE("An upload of a size not a multiple of 4 that single words completed is written by the "
+          "next bulk call",
+          "[video_core][inline_upload]") {
+    UploadFixture upload{false, 10};
+    upload.state.ProcessData(0x11U, false);
+    upload.state.ProcessData(0x22U, false);
+    upload.state.ProcessData(0x33U, false);
+    CHECK(upload.rasterizer.writes.empty());
+    const std::array<u32, 1> extra{0x99};
+    upload.state.ProcessData(extra.data(), extra.size());
+    REQUIRE(upload.rasterizer.writes.size() == 1);
+    CHECK(upload.rasterizer.writes[0].address == Gpu);
+    const std::vector<u8> ten{0x11, 0, 0, 0, 0x22, 0, 0, 0, 0x33, 0};
+    CHECK(upload.rasterizer.writes[0].bytes == ten);
+}
+
+TEST_CASE("An upload partly written by a last call, then completed by single words, is written "
+          "whole by the next bulk call",
+          "[video_core][inline_upload]") {
+    UploadFixture upload{false};
+    upload.state.ProcessData(0x11U, true);
+    REQUIRE(upload.rasterizer.writes.size() == 1);
+    upload.state.ProcessData(0x22U, false);
+    upload.state.ProcessData(0x33U, false);
+    upload.state.ProcessData(0x44U, false);
+    CHECK(upload.rasterizer.writes.size() == 1);
+    const std::array<u32, 1> extra{0x99};
+    upload.state.ProcessData(extra.data(), extra.size());
+    // Without native partial writes an upload is written from its start: the first word, written
+    // by the last call, is written again here with the same bytes.
+    REQUIRE(upload.rasterizer.writes.size() == 2);
+    CHECK(upload.rasterizer.writes[1].address == Gpu);
+    CHECK(upload.rasterizer.writes[1].bytes == Expected);
+    CHECK(upload.Written() == Expected);
+    upload.state.ProcessData(extra.data(), extra.size());
+    CHECK(upload.rasterizer.writes.size() == 2);
+}
+
+TEST_CASE("With native partial writes, an upload that single words completed is written once by "
+          "the next bulk call",
+          "[video_core][inline_upload]") {
+    UploadFixture upload{true};
+    upload.state.ProcessData(0x11U, false);
+    upload.state.ProcessData(0x22U, false);
+    upload.state.ProcessData(0x33U, false);
+    upload.state.ProcessData(0x44U, false);
+    const std::array<u32, 1> extra{0x99};
+    upload.state.ProcessData(extra.data(), extra.size());
+    upload.state.ProcessData(extra.data(), extra.size());
+    // Each byte of the upload written exactly once, and nothing past it.
+    std::vector<int> times(16, 0);
+    for (const auto& write : upload.rasterizer.writes) {
+        for (size_t i = 0; i < write.bytes.size(); ++i) {
+            ++times.at(write.address - Gpu + i);
+        }
+    }
+    CHECK(std::ranges::all_of(times, [](int count) { return count == 1; }));
+    CHECK(upload.Written() == Expected);
 }
 
 TEST_CASE("A second bulk call without a new exec is dropped", "[video_core][inline_upload]") {

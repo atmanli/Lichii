@@ -2757,6 +2757,16 @@ void TextureCache<P>::UnmapMemory(DAddr cpu_addr, size_t size) {
     ForEachImageInRegion(cpu_addr, size, [&](ImageId id, Image&) { deleted_images.push_back(id); });
     for (const ImageId id : deleted_images) {
         Image& image = slot_images[id];
+        if constexpr (requires { &Image::ResetTiles; }) {
+            // A Switch 2 game unmapping one tile of a large sparse texture (title 1's 16384x16384
+            // R8 pair, ~160 times a session) deleted the whole image, and re-creating it (a sparse
+            // image bound block by block to a zeroed block, then waited on) stalled ~0.75 s each on
+            // AMD. The image stays; its tiles are brought up to date before its next use.
+            if (True(image.flags & ImageFlagBits::SparseTiles) && image.SparseTilesShareZeroBlock()) {
+                image.flags |= ImageFlagBits::SparseTilesUnmapped;
+                continue;
+            }
+        }
         if (True(image.flags & ImageFlagBits::Tracked)) {
             UntrackImage(image, id);
         }
@@ -3882,6 +3892,106 @@ void TextureCache<P>::MarkRangeWritten(Image& image, DAddr cpu_addr, size_t size
     }
     image.flags |= ImageFlagBits::CpuModified;
     image.dirty_ranges.emplace_back(begin - image.cpu_addr, end - begin);
+}
+
+template <class P>
+void TextureCache<P>::DetachAliasesAndOverlaps(ImageBase& image, ImageId image_id) {
+    for (const AliasedImage& alias : image.aliased_images) {
+        ImageBase& other_image = slot_images[alias.id];
+        [[maybe_unused]] const size_t num_removed_aliases =
+            std::erase_if(other_image.aliased_images, [image_id](const AliasedImage& other_alias) {
+                return other_alias.id == image_id;
+            });
+        other_image.CheckAliasState();
+        ASSERT_MSG(num_removed_aliases == 1, "Invalid number of removed aliases: {}",
+                   num_removed_aliases);
+    }
+    for (const ImageId overlap_id : image.overlapping_images) {
+        ImageBase& other_image = slot_images[overlap_id];
+        [[maybe_unused]] const size_t num_removed_overlaps = std::erase_if(
+            other_image.overlapping_images,
+            [image_id](const ImageId other_overlap_id) { return other_overlap_id == image_id; });
+        other_image.CheckBadOverlapState();
+        ASSERT_MSG(num_removed_overlaps == 1, "Invalid number of removed overlapps: {}",
+                   num_removed_overlaps);
+    }
+}
+
+template <class P>
+void TextureCache<P>::RefreshUnmappedSparseTiles(Image& image, ImageId image_id) {
+    image.flags &= ~ImageFlagBits::SparseTilesUnmapped;
+    if constexpr (requires { &Image::ResetTiles; }) {
+        // Its views of guest memory are made again from the mappings now, its blocks go back to
+        // the zeroed one, and every tile mapped now is loaded: what a new image would get.
+        const bool tracked = True(image.flags & ImageFlagBits::Tracked);
+        if (tracked) {
+            UntrackImage(image, image_id);
+        }
+        using Segment = std::tuple<GPUVAddr, DAddr, size_t>;
+        std::vector<Segment> old_backing;
+        if (True(image.flags & ImageFlagBits::Sparse)) {
+            for (const ImageMapId map_id : sparse_views.at(image_id)) {
+                const ImageMapView& map = slot_map_views[map_id];
+                old_backing.emplace_back(map.gpu_addr, map.cpu_addr, map.size);
+            }
+        } else {
+            old_backing.emplace_back(image.gpu_addr, image.cpu_addr, image.guest_size_bytes);
+        }
+        UnregisterImage(image_id);
+        total_used_memory -= (std::min)(total_used_memory, ImageMemoryBytes(image));
+        // Its GPU range may map other device memory now: take the address and the mapping's
+        // shape from the mappings now, as JoinImages would.
+        if (const std::optional<DAddr> cpu_addr =
+                ImageCpuAddress(image.gpu_addr, image.guest_size_bytes)) {
+            image.cpu_addr = *cpu_addr;
+            image.cpu_addr_end = *cpu_addr + image.guest_size_bytes;
+        }
+        image.flags &= ~(ImageFlagBits::NonContiguous | ImageFlagBits::Sparse);
+        if (!gpu_memory->IsContinuousRange(image.gpu_addr, image.guest_size_bytes)) {
+            image.flags |= ImageFlagBits::NonContiguous;
+            if (image.info.is_sparse) {
+                image.flags |= ImageFlagBits::Sparse;
+            }
+        }
+        std::vector<Segment> new_backing;
+        if (True(image.flags & ImageFlagBits::Sparse)) {
+            ForEachSparseSegment(image, [&](GPUVAddr gpu_addr, DAddr cpu_addr, size_t size) {
+                new_backing.emplace_back(gpu_addr, cpu_addr, size);
+            });
+        } else {
+            new_backing.emplace_back(image.gpu_addr, image.cpu_addr, image.guest_size_bytes);
+        }
+        if (True(image.flags & ImageFlagBits::Remapped) || new_backing != old_backing) {
+            // The aliases and overlaps were found over other memory. Like any image whose
+            // mapping changed, it is Remapped: the next lookup that misses it makes a new image,
+            // which JoinImages links and this one is dropped for.
+            DetachAliasesAndOverlaps(image, image_id);
+            image.aliased_images.clear();
+            image.overlapping_images.clear();
+            image.CheckAliasState();
+            image.CheckBadOverlapState();
+            image.flags |= ImageFlagBits::Remapped;
+        }
+        if (!image.ResetTiles()) {
+            LOG_WARNING(HW_GPU, "Sparse tiled image {:#x}: could not reset its blocks",
+                        image.gpu_addr);
+            // Retried on the next use.
+            image.flags |= ImageFlagBits::SparseTilesUnmapped;
+        }
+        RegisterImage(image_id);
+        if (tracked) {
+            TrackImage(image, image_id);
+        }
+        image.dirty_ranges.clear();
+        image.flags |= ImageFlagBits::CpuModified;
+        ++sparse_tiles_refreshed;
+        static u32 logged{};
+        if (logged++ < 16 || (sparse_tiles_refreshed & 63) == 0) {
+            LOG_INFO(HW_GPU,
+                     "Sparse tiled image {:#x}: tiles unmapped, reloaded in place ({} so far)",
+                     image.gpu_addr, sparse_tiles_refreshed);
+        }
+    }
 }
 
 template <class P>
@@ -5931,25 +6041,7 @@ void TextureCache<P>::DeleteImage(ImageId image_id, bool immediate_delete) {
     RemoveImageViewReferences(image_view_ids);
     RemoveFramebuffers(image_view_ids);
 
-    for (const AliasedImage& alias : image.aliased_images) {
-        ImageBase& other_image = slot_images[alias.id];
-        [[maybe_unused]] const size_t num_removed_aliases =
-            std::erase_if(other_image.aliased_images, [image_id](const AliasedImage& other_alias) {
-                return other_alias.id == image_id;
-            });
-        other_image.CheckAliasState();
-        ASSERT_MSG(num_removed_aliases == 1, "Invalid number of removed aliases: {}",
-                   num_removed_aliases);
-    }
-    for (const ImageId overlap_id : image.overlapping_images) {
-        ImageBase& other_image = slot_images[overlap_id];
-        [[maybe_unused]] const size_t num_removed_overlaps = std::erase_if(
-            other_image.overlapping_images,
-            [image_id](const ImageId other_overlap_id) { return other_overlap_id == image_id; });
-        other_image.CheckBadOverlapState();
-        ASSERT_MSG(num_removed_overlaps == 1, "Invalid number of removed overlapps: {}",
-                   num_removed_overlaps);
-    }
+    DetachAliasesAndOverlaps(image, image_id);
     for (const ImageViewId image_view_id : image_view_ids) {
         if (!immediate_delete) {
             sentenced_image_view.Push(std::move(slot_image_views[image_view_id]));
@@ -6216,6 +6308,9 @@ void TextureCache<P>::PrepareImage(ImageId image_id, bool is_modification, bool 
         }
     }
     Image& image = slot_images[image_id];
+    if (True(image.flags & ImageFlagBits::SparseTilesUnmapped)) {
+        RefreshUnmappedSparseTiles(image, image_id);
+    }
     if (is_modification && !invalidate && !async_overlap_downloads.empty() &&
         WritebackWouldReload(image)) {
         // Its write-back landing would reload it, but not once the GPU has written to it: a
@@ -6242,6 +6337,8 @@ void TextureCache<P>::PrepareImage(ImageId image_id, bool is_modification, bool 
                 LOG_INFO(HW_GPU, "GPU write into sparse tiled image {:#x}; backing it whole",
                          image.gpu_addr);
                 if (BackSparseTilesWhole(image)) {
+                    // Cleared and reloaded whole: nothing is left for a pending reset to do.
+                    image.flags &= ~ImageFlagBits::SparseTilesUnmapped;
                     image.dirty_ranges.clear();
                     RefreshSparseTiles(image);
                 } else {

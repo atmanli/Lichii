@@ -303,6 +303,26 @@ TEST_CASE("Words past the end of an upload are ignored", "[video_core][inline_up
     }
 }
 
+TEST_CASE("An upload that single words completed is written by the next bulk call",
+          "[video_core][inline_upload]") {
+    // No last call among the single words: the bulk call after them has no room left, and writes
+    // the upload they completed.
+    UploadFixture upload{false};
+    upload.state.ProcessData(0x11U, false);
+    upload.state.ProcessData(0x22U, false);
+    upload.state.ProcessData(0x33U, false);
+    upload.state.ProcessData(0x44U, false);
+    CHECK(upload.rasterizer.writes.empty());
+    const std::array<u32, 1> extra{0x99};
+    upload.state.ProcessData(extra.data(), extra.size());
+    REQUIRE(upload.rasterizer.writes.size() == 1);
+    CHECK(upload.rasterizer.writes[0].address == Gpu);
+    CHECK(upload.Written() == Expected);
+    // Written once: another call without a new exec adds nothing.
+    upload.state.ProcessData(extra.data(), extra.size());
+    CHECK(upload.rasterizer.writes.size() == 1);
+}
+
 TEST_CASE("A second bulk call without a new exec is dropped", "[video_core][inline_upload]") {
     UploadFixture upload{false};
     const std::array<u32, 4> words{0x11, 0x22, 0x33, 0x44};

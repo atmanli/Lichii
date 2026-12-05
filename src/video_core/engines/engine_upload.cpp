@@ -125,12 +125,13 @@ void State::ProcessData(const u32* data, size_t num_data) {
     // Part of the upload: a call may stop at the end of a command list, and single-word calls may
     // come before or after it. Collect the words, and write the upload once they are all here.
     const size_t count = (std::min)(read_buffer.size(), size_t{copy_size - write_offset});
-    if (count == 0) {
-        return;
+    if (count != 0) {
+        std::memcpy(inner_buffer.data() + write_offset, read_buffer.data(), count);
+        write_offset += static_cast<u32>(count);
     }
-    std::memcpy(inner_buffer.data() + write_offset, read_buffer.data(), count);
-    write_offset += static_cast<u32>(count);
-    if (write_offset == copy_size) {
+    // Complete and not written yet: also when single words that were not a last call completed it,
+    // and this call brings nothing more it can use.
+    if (write_offset == copy_size && flushed_offset != copy_size) {
         flushed_offset = copy_size;
         ProcessData(inner_buffer);
     }

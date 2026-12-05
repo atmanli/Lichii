@@ -416,6 +416,8 @@ struct GraphicsProgramFixture {
         maxwell3d.regs.pipelines[VertexB].offset = 0;
     }
     ~GraphicsProgramFixture() {
+        // The cache first: a rejection it holds watches the device page unmapped below.
+        cache.reset();
         device.Unmap(device_page, 0x1000);
         device.UnregisterProcess(asid);
         system.Kernel().UnregisterKernelObject(&*process);

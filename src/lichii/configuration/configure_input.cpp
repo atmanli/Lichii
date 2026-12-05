@@ -261,33 +261,33 @@ QWidget* ConfigureInput::MappingPage() {
     auto* layout = new QVBoxLayout(mapping_page);
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(16);
-    const int advanced_index = static_cast<int>(player_count);
-    const auto options = [advanced_index](int current) {
-        QStringList labels;
-        for (int i = 0; i < advanced_index; ++i) {
-            labels.append(i == current ? ConfigureInput::tr("Player %1").arg(i + 1)
-                                       : QString::number(i + 1));
+    const int player_pages_count = static_cast<int>(player_count);
+    QStringList player_names;
+    for (int i = 0; i < player_pages_count; ++i) {
+        player_names.append(tr("P%1").arg(i + 1));
+    }
+    if (ui->tabWidget->currentIndex() < 0 ||
+        ui->tabWidget->currentIndex() >= player_pages_count) {
+        if (player_pages_count > 0) {
+            ui->tabWidget->setCurrentIndex(0);
         }
-        labels.append(ConfigureInput::tr("Advanced"));
-        return labels;
-    };
+    }
     auto* players = new Spotlight::SegmentedControl(
-        options(ui->tabWidget->currentIndex()), Spotlight::SegmentedControl::Kind::Light, 38);
+        player_names, Spotlight::SegmentedControl::Kind::Accent, 38);
     players->setAccessibleName(tr("Player"));
-    const auto show_player = [players, options](int index) {
+    const auto show_player = [players, player_pages_count](int index) {
+        if (index < 0 || index >= player_pages_count) {
+            return;
+        }
         const QSignalBlocker blocker(players);
-        players->SetOptions(options(index));
         players->SetCurrentIndex(index);
     };
     show_player(ui->tabWidget->currentIndex());
     connect(players, &Spotlight::SegmentedControl::CurrentChanged, this,
-            [this, advanced_index, show_player](int index) {
-                if (index == advanced_index) {
-                    show_player(ui->tabWidget->currentIndex());
-                    emit AdvancedRequested();
-                    return;
+            [this, player_pages_count](int index) {
+                if (index >= 0 && index < player_pages_count) {
+                    ui->tabWidget->setCurrentIndex(index);
                 }
-                ui->tabWidget->setCurrentIndex(index);
             });
     connect(ui->tabWidget, &QTabWidget::currentChanged, players, show_player);
     const auto size_to_current = [this] {

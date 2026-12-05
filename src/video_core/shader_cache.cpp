@@ -244,8 +244,17 @@ bool ShaderCache::RefreshStages(std::array<u64, 6>& unique_hashes) try {
                 GraphicsEnvironment env{*maxwell3d, *gpu_memory, program, native ? shader_addr : base_addr, start_address,
                                         {}, shader_cache_v2};
                 shader_info = MakeShaderInfo(env, *cpu_shader_addr);
-            } catch (const Shader::Exception&) {
+            } catch (const Shader::Exception& rejection) {
                 RememberRejection(*cpu_shader_addr, shader_addr, seen_map_serial);
+                if (!native) {
+                    // Once per program, with the stage it is bound to (a bounded set: a game
+                    // that keeps writing new programs stops being reported, not remembered).
+                    static std::unordered_set<GPUVAddr> logged;
+                    if (logged.size() < 512 && logged.insert(shader_addr).second) {
+                        LOG_ERROR(HW_GPU, "Graphics program {:#x} for stage {} rejected: {}",
+                                  shader_addr, index, rejection.what());
+                    }
+                }
                 // Once per program: which stage slot it is bound to, its header and the slot's
                 // registers (to tell how a pipeline with task/mesh programs is set up).
                 static std::unordered_set<GPUVAddr> described;
@@ -303,12 +312,8 @@ bool ShaderCache::RefreshStages(std::array<u64, 6>& unique_hashes) try {
     auto& native = maxwell3d->GetNativeMacroEngine();
     last_shaders_valid = false;
     if (!native.native_turing) {
-        // A program the recompiler cannot take (remembered as rejected above) skips its draws, as a
+        // A program the recompiler cannot take (remembered and logged above) skips its draws, as a
         // compute program's dispatches do. Thrown on, the error ended the GPU thread.
-        static std::unordered_set<std::string> logged_guest;
-        if (logged_guest.insert(error.what()).second) {
-            LOG_ERROR(HW_GPU, "Graphics shader rejected: {}", error.what());
-        }
         return false;
     }
     native.native_execution_failed = true;

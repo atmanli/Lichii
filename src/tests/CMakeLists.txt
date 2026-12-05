@@ -253,6 +253,7 @@ add_executable(tests
     video_core/vulkan_pipeline_binaries.cpp
     video_core/vulkan_push_descriptor_limit.cpp
     video_core/vulkan_buffer_oom.cpp
+    video_core/vulkan_instance_extensions.cpp
     video_core/vk_staging_buffer_entries.cpp
     video_core/vk_staging_buffer_pool.cpp
     video_core/pipeline_layout_cache.cpp
@@ -660,6 +661,9 @@ if (NOT ANDROID)
         ../frontend_common/recommended_settings.cpp)
     target_link_libraries(config_tests PRIVATE common SimpleIni::SimpleIni Catch2::Catch2WithMain
         ${PLATFORM_LIBRARIES})
+    # Tests::InitializeTestLog, the same folder as the tests target's.
+    target_compile_definitions(config_tests PRIVATE
+        LICHII_TESTS_LOG_DIR="${CMAKE_CURRENT_BINARY_DIR}/test-log")
     add_test(NAME config_tests COMMAND config_tests)
 
     add_executable(profile_import_tests

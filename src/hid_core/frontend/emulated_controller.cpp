@@ -90,20 +90,23 @@ void EmulatedController::ReloadFromSettings() {
     const auto player_index = Service::HID::NpadIdTypeToIndex(npad_id_type);
     const auto& player = Settings::values.players.GetValue()[player_index];
 
-    for (std::size_t index = 0; index < player.buttons.size(); ++index) {
-        button_params[index] = Common::ParamPackage(player.buttons[index]);
-    }
-    for (std::size_t index = 0; index < player.analogs.size(); ++index) {
-        stick_params[index] = Common::ParamPackage(player.analogs[index]);
-    }
-    for (std::size_t index = 0; index < player.motions.size(); ++index) {
-        motion_params[index] = Common::ParamPackage(player.motions[index]);
+    {
+        // Another loader may be reading the params in LoadDevices.
+        std::scoped_lock load_lock{load_mutex};
+        for (std::size_t index = 0; index < player.buttons.size(); ++index) {
+            button_params[index] = Common::ParamPackage(player.buttons[index]);
+        }
+        for (std::size_t index = 0; index < player.analogs.size(); ++index) {
+            stick_params[index] = Common::ParamPackage(player.analogs[index]);
+        }
+        for (std::size_t index = 0; index < player.motions.size(); ++index) {
+            motion_params[index] = Common::ParamPackage(player.motions[index]);
+        }
+        ring_params[0] = Common::ParamPackage(Settings::values.ringcon_analogs);
     }
 
     controller.color_values = {};
     ReloadColorsFromSettings();
-
-    ring_params[0] = Common::ParamPackage(Settings::values.ringcon_analogs);
 
     // Other or debug controller should always be a pro controller
     if (npad_id_type != NpadIdType::Other) {
@@ -405,6 +408,10 @@ void EmulatedController::LoadVirtualGamepadParams() {
 
 void EmulatedController::ReloadInput() {
     std::scoped_lock load_lock{load_mutex};
+    ReloadInputLocked();
+}
+
+void EmulatedController::ReloadInputLocked() {
     // If you load any device here add the equivalent to the UnloadInput() function
     LoadDevices();
     for (std::size_t index = 0; index < button_devices.size(); ++index) {
@@ -796,24 +803,27 @@ void EmulatedController::SetButtonParam(std::size_t index, Common::ParamPackage 
     if (index >= button_params.size()) {
         return;
     }
+    std::scoped_lock load_lock{load_mutex};
     button_params[index] = std::move(param);
-    ReloadInput();
+    ReloadInputLocked();
 }
 
 void EmulatedController::SetStickParam(std::size_t index, Common::ParamPackage param) {
     if (index >= stick_params.size()) {
         return;
     }
+    std::scoped_lock load_lock{load_mutex};
     stick_params[index] = std::move(param);
-    ReloadInput();
+    ReloadInputLocked();
 }
 
 void EmulatedController::SetMotionParam(std::size_t index, Common::ParamPackage param) {
     if (index >= motion_params.size()) {
         return;
     }
+    std::scoped_lock load_lock{load_mutex};
     motion_params[index] = std::move(param);
-    ReloadInput();
+    ReloadInputLocked();
 }
 
 void EmulatedController::StartMotionCalibration() {
@@ -1475,8 +1485,9 @@ Common::ParamPackage EmulatedController::GetRingParam() const {
 }
 
 void EmulatedController::SetRingParam(Common::ParamPackage param) {
+    std::scoped_lock load_lock{load_mutex};
     ring_params[0] = std::move(param);
-    ReloadInput();
+    ReloadInputLocked();
 }
 
 bool EmulatedController::HasNfc() const {

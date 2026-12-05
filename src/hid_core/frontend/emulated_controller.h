@@ -495,6 +495,9 @@ public:
     void StatusUpdate();
 
 private:
+    /// ReloadInput with load_mutex already held
+    void ReloadInputLocked();
+
     /// creates input devices from params
     void LoadDevices();
 
@@ -647,8 +650,9 @@ private:
     ButtonDevices button_devices;
     StickDevices stick_devices;
     /// Serialises the threads that load or unload devices (the UI thread, the HID service at
-    /// start, Android's input thread), which use the device arrays directly. Taken before any
-    /// other lock of the controller or of an input engine.
+    /// start, Android's input thread), which use the device and param arrays directly. Taken
+    /// before any other lock of the controller or of an input engine. A controller callback must
+    /// not load input: it would wait on this lock while its own loader holds it.
     std::mutex load_mutex;
     /// Guards which devices motion_devices and output_devices hold (not the devices' state), for
     /// the threads that call them. Never held while a device is called or destroyed.

@@ -3,6 +3,8 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <thread>
@@ -11,6 +13,7 @@
 #include <fmt/format.h>
 
 #include "common/input.h"
+#include "common/logging.h"
 #include "common/param_package.h"
 #include "common/settings.h"
 #include "hid_core/frontend/emulated_controller.h"
@@ -138,16 +141,24 @@ bool WaitFor(const auto& predicate) {
     return true;
 }
 
-// Lets a held call go and joins its thread, also when a REQUIRE fails first.
+// Lets a held call go and joins its thread, also when a REQUIRE fails first. A thread that has
+// not finished 10 s later is stuck (a broken wait): abort with a message instead of hanging.
 struct Joiner {
-    explicit Joiner(std::thread& thread_) : thread{thread_} {}
+    Joiner(std::thread& thread_, const std::atomic<bool>& finished_)
+        : thread{thread_}, finished{finished_} {}
     ~Joiner() {
         gate.release = true;
-        if (thread.joinable()) {
-            thread.join();
+        if (!thread.joinable()) {
+            return;
         }
+        if (!WaitFor([&] { return finished.load(); })) {
+            std::fputs("emulated_controller_devices: a thread did not finish in 10 s\n", stderr);
+            std::abort();
+        }
+        thread.join();
     }
     std::thread& thread;
+    const std::atomic<bool>& finished;
 };
 
 // Runs `call` on one thread until it is inside the armed device, then runs `replace` (a reload or
@@ -157,11 +168,15 @@ struct Joiner {
 void CheckReplaceWaitsForCall(int serial, const auto& call, const auto& replace,
                               const auto& reached) {
     gate.armed = serial;
-    std::thread caller{call};
+    std::atomic<bool> called{false};
     std::atomic<bool> replaced{false};
+    std::thread caller{[&] {
+        call();
+        called = true;
+    }};
     std::thread replacer;
-    const Joiner join_replacer{replacer};
-    const Joiner join_caller{caller};
+    const Joiner join_replacer{replacer, replaced};
+    const Joiner join_caller{caller, called};
     REQUIRE(WaitFor([&] { return gate.entered.load() == serial; }));
 
     replacer = std::thread{[&] {
@@ -175,9 +190,9 @@ void CheckReplaceWaitsForCall(int serial, const auto& call, const auto& replace,
     CHECK_FALSE(replaced.load());
 
     gate.release = true;
+    REQUIRE(WaitFor([&] { return called.load() && replaced.load(); }));
     caller.join();
     replacer.join();
-    CHECK(replaced.load());
     CHECK(gate.destroyed_while_inside.load() == 0);
 }
 
@@ -238,6 +253,10 @@ TEST_CASE("A controller's devices can be called while it is unloaded and reloade
     const Fixture fixture;
     EmulatedController controller(NpadIdType::Player1);
     controller.ReloadFromSettings();
+    // Each round would log the polling mode change and the virtual devices' engines, which this
+    // test does not register.
+    Common::Log::Filter quiet{Common::Log::Level::Critical};
+    Common::Log::SetGlobalFilter(quiet);
     std::atomic<bool> stop{false};
     std::thread caller{[&] {
         while (!stop.load()) {
@@ -255,6 +274,7 @@ TEST_CASE("A controller's devices can be called while it is unloaded and reloade
     }
     stop = true;
     caller.join();
+    Common::Log::SetGlobalFilter(Common::Log::Filter{});
     CHECK(gate.destroyed_while_inside.load() == 0);
     controller.UnloadInput();
 }

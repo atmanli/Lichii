@@ -67,10 +67,6 @@ public:
     /// each with the console row under it. Built on the first call.
     QWidget* MappingPage();
 
-signals:
-    /// The picker's Advanced option was chosen.
-    void AdvancedRequested();
-
 private:
     void changeEvent(QEvent* event) override;
     void RetranslateUI();

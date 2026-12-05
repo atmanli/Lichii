@@ -198,7 +198,7 @@ QGroupBox[bare="true"] {
     border: 0;
     border-radius: 0;
     margin: 0;
-    padding: 20px 0 0 0;
+    padding: 16px 0 0 0;
     font: 600 11px "Lexend";
 }
 QGroupBox[bare="true"] {
@@ -233,7 +233,9 @@ QLabel[small="true"] {
     color: @textSecondary@;
 }
 QLabel#labelZLThreshold,
-QLabel#labelZRThreshold {
+QLabel#labelZRThreshold,
+QLabel#labelZLThresholdCaption,
+QLabel#labelZRThresholdCaption {
     font: 600 11px "Lexend";
 }
 QComboBox {
@@ -414,14 +416,16 @@ void InputBindingButton::paintEvent(QPaintEvent*) {
     p.setRenderHint(QPainter::Antialiasing);
     const bool unset = text() == QObject::tr("[not set]");
     QColor fill = Color::Field();
-    QColor stroke = Color::StrokeSubtle();
+    QColor stroke;
     QColor ink = unset ? Color::TextMuted() : Color::Text();
     qreal stroke_width = 1;
+    bool draw_stroke = false;
     if (waiting) {
         fill = Color::AccentSoft();
         stroke = Color::Accent();
         ink = Color::DestructiveText();
         stroke_width = 1.5;
+        draw_stroke = true;
     } else if (!isEnabled()) {
         fill = Color::FillFaint();
         ink = Color::TextDisabled();
@@ -432,9 +436,10 @@ void InputBindingButton::paintEvent(QPaintEvent*) {
     }
     if (HasKeyboardFocus(this)) {
         stroke = Color::Text();
+        draw_stroke = true;
     }
     const qreal inset = stroke_width / 2;
-    p.setPen(QPen(stroke, stroke_width));
+    p.setPen(draw_stroke ? QPen(stroke, stroke_width) : QPen(Qt::NoPen));
     p.setBrush(fill);
     p.drawRoundedRect(QRectF(rect()).adjusted(inset, inset, -inset, -inset), Radius::Small,
                       Radius::Small);

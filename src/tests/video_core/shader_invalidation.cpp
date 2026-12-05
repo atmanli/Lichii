@@ -18,6 +18,9 @@
 #include "video_core/memory_manager.h"
 #include "video_core/nx2_debug_control.h"
 #include "video_core/renderer_null/null_rasterizer.h"
+#include "shader_recompiler/exception.h"
+#include "video_core/dirty_flags.h"
+#include "video_core/engines/maxwell_3d.h"
 #include "video_core/shader_cache.h"
 
 namespace VideoCommon {
@@ -67,6 +70,20 @@ struct ShaderCacheTestAccess {
     static bool IsRejected(ShaderCache& cache, VAddr address, GPUVAddr gpu_addr) {
         const u64 serial = cache.gpu_memory ? cache.gpu_memory->HostPointerSerial() : 0;
         return bool(cache.LookupRejection(address, gpu_addr, serial));
+    }
+    static void RejectProgram(ShaderCache& cache, VAddr address, GPUVAddr gpu_addr) {
+        try {
+            throw Shader::RuntimeError("program rejected");
+        } catch (...) {
+            cache.RememberRejection(address, gpu_addr, cache.gpu_memory->HostPointerSerial());
+        }
+    }
+    static void SetMaxwell3D(ShaderCache& cache, Tegra::Engines::Maxwell3D& maxwell3d) {
+        cache.maxwell3d = &maxwell3d;
+    }
+    static bool RefreshStages(ShaderCache& cache) {
+        std::array<u64, 6> hashes{};
+        return cache.RefreshStages(hashes);
     }
     static void SetMemory(ShaderCache& cache, Tegra::MemoryManager& memory) {
         cache.gpu_memory = &memory;
@@ -361,4 +378,58 @@ TEST_CASE("Shader invalidation CPU benchmark", "[.][cache_bench]") {
     }
     std::cout << "Shader invalidation: sequential=" << sequential_ms << " ms batched=" << batched_ms
               << " ms (CPU only, not gameplay FPS)\n";
+}
+
+TEST_CASE("A rejected graphics program skips its draws instead of throwing",
+          "[shader_invalidation]") {
+    ScopedSystemTestContext context;
+    Core::System system;
+    Core::DeviceMemory physical;
+    Tegra::MaxwellDeviceMemoryManager device{physical};
+    Tegra::GPU gpu{system, false, false};
+    Null::RasterizerNull rasterizer{gpu};
+    Tegra::MemoryManager memory{system, device, 32, 1ULL << 31, 16};
+    memory.BindRasterizer(&rasterizer);
+    using Access = ShaderCacheTestAccess;
+
+    constexpr GPUVAddr program_region = 0x100000;
+    constexpr u32 program_offset = 0xf80;
+    constexpr DAddr device_page = 0x200000;
+    system.Initialize();
+    Kernel::KProcess process{system.Kernel()};
+    auto& table = process.GetPageTable().GetImpl();
+    table.Resize(24, 12);
+    const u8* const backing = physical.GetPointerFromRaw<u8>(0x10000);
+    table.entries.GetAndFault(0x10).Store(false, Common::PageType::Memory, 1,
+                                         reinterpret_cast<uintptr_t>(backing) - 0x10000);
+    process.GetMemory().SetCurrentPageTable(process);
+    device.BindInterface(&rasterizer);
+    const Core::Asid asid = device.RegisterProcess(&process.GetMemory());
+    device.Map(device_page, 0x10000, 0x1000, asid);
+    SCOPE_EXIT {
+        device.Unmap(device_page, 0x1000);
+        device.UnregisterProcess(asid);
+        system.Kernel().UnregisterKernelObject(&process);
+    };
+    memory.Map(program_region, device_page, 0x1000, Tegra::PTEKind::PITCH, false);
+
+    auto cache = Access::Create(device);
+    Access::SetMemory(*cache, memory);
+    Tegra::Engines::Maxwell3D maxwell3d{memory};
+    Access::SetMaxwell3D(*cache, maxwell3d);
+    // The vertex program (always enabled) at a program the recompiler rejected before.
+    maxwell3d.regs.program_region.address_high = static_cast<u32>(program_region >> 32);
+    maxwell3d.regs.program_region.address_low = static_cast<u32>(program_region);
+    constexpr auto vertex_b =
+        static_cast<std::size_t>(Tegra::Engines::Maxwell3D::Regs::ShaderType::VertexB);
+    maxwell3d.regs.pipelines[vertex_b].offset = program_offset;
+    REQUIRE_FALSE(maxwell3d.GetNativeMacroEngine().native_turing);
+    Access::RejectProgram(*cache, device_page + program_offset, program_region + program_offset);
+
+    for (int draw = 0; draw < 2; ++draw) {
+        maxwell3d.dirty.flags[VideoCommon::Dirty::Shaders] = true;
+        bool valid = true;
+        CHECK_NOTHROW(valid = Access::RefreshStages(*cache));
+        CHECK_FALSE(valid);
+    }
 }

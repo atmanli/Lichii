@@ -228,12 +228,11 @@ bool ShaderCache::RefreshStages(std::array<u64, 6>& unique_hashes) try {
         }
         const ShaderInfo* shader_info{TryGet(*cpu_shader_addr)};
         if (!shader_info) {
-            if (const auto error = LookupRejection(*cpu_shader_addr, shader_addr, seen_map_serial)) {
-                if (!native) {
-                    std::rethrow_exception(error);
+            if (LookupRejection(*cpu_shader_addr, shader_addr, seen_map_serial)) {
+                // A rejected program skips draws without throwing again.
+                if (native) {
+                    maxwell3d->GetNativeMacroEngine().native_execution_failed = true;
                 }
-                // A rejected native program skips draws without throwing again.
-                maxwell3d->GetNativeMacroEngine().native_execution_failed = true;
                 last_shaders_valid = false;
                 return false;
             }
@@ -302,9 +301,17 @@ bool ShaderCache::RefreshStages(std::array<u64, 6>& unique_hashes) try {
     return true;
 } catch (const Shader::Exception& error) {
     auto& native = maxwell3d->GetNativeMacroEngine();
-    if (!native.native_turing) throw;
-    native.native_execution_failed = true;
     last_shaders_valid = false;
+    if (!native.native_turing) {
+        // A program the recompiler cannot take (remembered as rejected above) skips its draws, as a
+        // compute program's dispatches do. Thrown on, the error ended the GPU thread.
+        static std::unordered_set<std::string> logged_guest;
+        if (logged_guest.insert(error.what()).second) {
+            LOG_ERROR(HW_GPU, "Graphics shader rejected: {}", error.what());
+        }
+        return false;
+    }
+    native.native_execution_failed = true;
     // Each rejected program is logged once (the draws that use it keep failing quietly).
     static std::unordered_set<std::string> logged;
     if (logged.insert(error.what()).second) {

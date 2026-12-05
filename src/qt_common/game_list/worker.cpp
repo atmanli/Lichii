@@ -42,6 +42,7 @@
 #include "qt_common/qt_common.h"
 
 #include "qt_common/game_list/game_list_p.h"
+#include "qt_common/game_list/loose_dump_rows.h"
 
 #include "qt_common/game_list/model.h"
 #include "qt_common/game_list/discovery.h"
@@ -124,6 +125,71 @@ std::optional<u64> LooseDumpFolderSize(const std::string& physical_name,
         return std::nullopt;
     }
     return total;
+}
+
+// Where a loose dump's row stands, from its full path (see
+// qt_common/game_list/loose_dump_rows.h).
+QtCommon::GameList::LooseDumpPlacement PlaceRowLooseDump(const QString& path) {
+    return QtCommon::GameList::PlaceLooseDump(
+        std::filesystem::path(Common::FS::ToU8String(path.toStdString())));
+}
+
+// A loose update dump keeps its row only when no base loose row shows for the same game
+// folder, so a game whose base dump was deleted still lists its update (see
+// qt_common/game_list/loose_dump_rows.h). The base set is built from the whole assembled
+// cache first, so every source is seen before any row is dropped. Returns a filtered copy
+// only when at least one row is hidden; nothing when the rows already show what the rule
+// allows, so the common no-loose-updates scan pays no copy.
+std::optional<Scan::Cache> FilterLooseUpdateRows(const Scan::Cache& cache) {
+    std::set<std::string> base_game_dirs;
+    for (const auto& source : cache.sources) {
+        for (auto it = source.files.cbegin(); it != source.files.cend(); ++it) {
+            for (const auto& row : it->rows) {
+                if (!row.loose) {
+                    continue;
+                }
+                const auto placement = PlaceRowLooseDump(row.path);
+                if (!placement.is_update) {
+                    base_game_dirs.insert(
+                        QtCommon::GameList::LooseDumpGameDirKey(placement.game_dir));
+                }
+            }
+        }
+    }
+    if (base_game_dirs.empty()) {
+        return std::nullopt;
+    }
+    const auto hidden = [&base_game_dirs](const Scan::Row& row) {
+        return row.loose &&
+               !QtCommon::GameList::LooseDumpRowVisible(PlaceRowLooseDump(row.path),
+                                                        base_game_dirs);
+    };
+    const bool any_hidden = std::ranges::any_of(cache.sources, [&hidden](const auto& source) {
+        return std::ranges::any_of(source.files, [&hidden](const auto& file) {
+            return std::ranges::any_of(file.rows, hidden);
+        });
+    });
+    if (!any_hidden) {
+        return std::nullopt;
+    }
+    Scan::Cache out = cache;
+    for (auto& source : out.sources) {
+        for (auto it = source.files.begin(); it != source.files.end(); ++it) {
+            auto& rows = it->rows;
+            if (std::ranges::none_of(rows, hidden)) {
+                continue;
+            }
+            QList<Scan::Row> kept;
+            kept.reserve(rows.size());
+            for (const auto& row : rows) {
+                if (!hidden(row)) {
+                    kept.append(row);
+                }
+            }
+            rows = std::move(kept);
+        }
+    }
+    return out;
 }
 
 QString FormatGameName(const std::string& physical_name) {
@@ -1040,7 +1106,9 @@ void GameListWorker::run() {
         }
     }
     if (snapshot_shown && !stopped()) {
-        PublishRows(previous, false);
+        // Same loose update filter as the verified pass, so the cached first paint matches it.
+        const auto filtered_snapshot = FilterLooseUpdateRows(previous);
+        PublishRows(filtered_snapshot ? *filtered_snapshot : previous, false);
         RecordEvent([](GameListModel* model) { model->ShowCachedScan(); });
         LOG_INFO(Frontend, "Game discovery snapshot: elapsed_ms={} watched={}", elapsed_ms(),
                  WatchPaths(previous).size());
@@ -1258,6 +1326,20 @@ void GameListWorker::run() {
             } else {
                 ++reused;
             }
+        }
+    }
+
+    // A loose update dump keeps its row only when no base loose row shows for the same game
+    // folder. Publish the filtered copy when the rule hid anything; the unfiltered cache is
+    // what SameRows compares and what gets saved, so a later base deletion revives the
+    // update row from the cached file rows.
+    const auto filtered = FilterLooseUpdateRows(current);
+    const Scan::Cache& visible = filtered ? *filtered : current;
+    for (const auto& source : visible.sources) {
+        if (InstalledType(source.path)) {
+            continue;
+        }
+        for (auto it = source.files.cbegin(); it != source.files.cend(); ++it) {
             for (const auto& row : it->rows) {
                 if (row.can_forward && row.program_id != 0) {
                     application_paths.try_emplace(row.program_id, row.path.toStdString());
@@ -1276,7 +1358,7 @@ void GameListWorker::run() {
              elapsed_ms(), watch_list.size(), parsed, reused, listed, manual_parsed, stopped());
     if (!stopped()) {
         if (!snapshot_shown || !SameRows(previous, current)) {
-            PublishRows(current, true);
+            PublishRows(visible, true);
         }
         RecordEvent([this, paths = std::move(application_paths),
                      watch = std::move(watch_list)](GameListModel* model) mutable {

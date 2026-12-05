@@ -53,6 +53,7 @@ add_executable(tests
     core/window_system.cpp
     core/applet_system_data.cpp
     core/native_home_bootstrap.cpp
+    core/kernel_core_threads.cpp
     core/kernel_finish_termination.cpp
     core/nx2_thread_stats.cpp
     core/nx2_debug_server.cpp

@@ -60,7 +60,8 @@ inline constexpr u64 DkbProgramId = 0x040074A01BF12000ULL;
 inline constexpr u64 TotkNs2eProgramId = 0x0400F2C0115B6001ULL;
 
 [[nodiscard]] inline bool UsesXenobladeLutLayout(u64 program_id) {
-    return program_id == 0x0400E95004038001ULL || program_id == 0x0400FF500E34A001ULL;
+    return program_id == 0x0400E95004038001ULL || program_id == 0x0400FF500E34A001ULL ||
+           program_id == 0x0400453019AA8001ULL || program_id == 0x0100453019AA8000ULL;
 }
 
 /// Titles whose hinted textures (header word 2 bit 24) hold texels in the Maxwell GOB order.

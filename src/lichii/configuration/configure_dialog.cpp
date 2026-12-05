@@ -3496,10 +3496,6 @@ void ConfigureDialog::BuildControls(int category, int shortcuts) {
     settings_page->SetBuilder(mapping, [this, mapping] {
         settings_page->AddBlock(mapping, input_tab->MappingPage(), tr("Map buttons"));
     });
-    connect(input_tab.get(), &ConfigureInput::AdvancedRequested, this,
-            [this, category, advanced_page = pages[8]] {
-                settings_page->ShowAdvancedPage(category, advanced_page);
-            });
     auto* colours = settings_page->AddSection(category, tr("Controller colours"), true);
     for (int i = 0; i < 8; ++i) {
         auto* swatches = new QWidget;
@@ -3524,6 +3520,13 @@ void ConfigureDialog::BuildControls(int category, int shortcuts) {
                              QStringLiteral("palette"), Tints::Lavender(), swatches);
     }
     settings_page->AddPage(category, pages[8], tr("Input devices"));
+    connect(settings_page, &SettingsPage::AdvancedModeChanged, this,
+            [this, mapping, category, page = pages[8]](int changed_category, bool advanced,
+                                                       bool filtering) {
+                if (changed_category == mapping && advanced && !filtering) {
+                    settings_page->ShowAdvancedPage(category, page);
+                }
+            });
     BuildMicrophone(category, static_cast<ConfigureMicrophone*>(pages[9]));
 }
 

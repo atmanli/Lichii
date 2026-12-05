@@ -81,8 +81,20 @@ const Themes themes{{
     {"Lichii Light", "lichii_light"},
 }};
 
+namespace {
+bool classic_window = false;
+}
+
+void SetClassicWindow(bool classic) {
+    classic_window = classic;
+}
+
+bool ClassicWindow() {
+    return classic_window;
+}
+
 bool IsLichiiTheme() {
-    return values.theme == "lichii" || values.theme == "lichii_light";
+    return !classic_window && (values.theme == "lichii" || values.theme == "lichii_light");
 }
 
 bool IsDarkTheme() {

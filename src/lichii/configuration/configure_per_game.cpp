@@ -43,6 +43,7 @@
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QPainter>
+#include <QPainterPath>
 #include <QPixmap>
 #include <QPushButton>
 #include <QRegularExpression>
@@ -84,10 +85,13 @@
 #include "lichii/configuration/configure_system.h"
 #include "lichii/configuration/iidb_artwork_dialog.h"
 #include "lichii/configuration/iidb_key_dialog.h"
+#include "lichii/channel/channel_art.h"
+#include "lichii/channel/music.h"
 #include "lichii/game/artwork_image.h"
 #include "lichii/mod_store/mod_store_install.h"
 #include "lichii/nup_dialogs.h"
 #include "lichii/spotlight/dialog.h"
+#include "lichii/spotlight/hero_art.h"
 #include "lichii/spotlight/menu.h"
 #include "lichii/spotlight/settings_page.h"
 #include "lichii/spotlight/theme.h"
@@ -683,7 +687,8 @@ void ConfigurePerGame::BuildSettings() {
         tr("Artwork"),
         archive_icon_file ? tr("How this game looks in your library. Icons go into the game file.")
                           : tr("How this game looks in your library. Stays on this PC."),
-        QStringLiteral("image"), Tints::Gold(), {}, true);
+        QStringLiteral("image"), Tints::Gold(), {},
+        !UISettings::values.alternate_home_screens.GetValue());
     const int info = settings_page->AddCategory(
         tr("Info"), tr("What Lichii knows about this game and its file"), QStringLiteral("info"),
         Tints::Lavender(), tr("Info and file"), true);
@@ -1415,9 +1420,191 @@ void ConfigurePerGame::BuildArtworkPage(int category) {
     artwork_problem->hide();
     layout->addWidget(artwork_problem);
     layout->addWidget(NoteStrip(icon_destination, NoteKind::Info));
+
+    // Banner: the wide picture behind the game on the Lichii and Channel home screens.
+    auto* banner_row = new QHBoxLayout;
+    banner_row->setSpacing(18);
+    banner_image = new QLabel;
+    banner_image->setFixedSize(320, 180);
+    banner_row->addWidget(banner_image, 0, Qt::AlignTop);
+    auto* banner_side = new QVBoxLayout;
+    banner_side->setSpacing(12);
+    banner_side->addWidget(SettingsPage::Text(tr("Banner"), 13, 600, true));
+    auto* banner_hint = SettingsPage::Text(
+        tr("The wide picture shown behind this game on the home screens. Pick any image; wide "
+           "ones (16:9) fit best. Saved right away."),
+        12, 400);
+    Spotlight::SetTextColor(banner_hint, Color::TextMuted());
+    banner_hint->setWordWrap(true);
+    banner_side->addWidget(banner_hint);
+    auto* banner_actions = new QHBoxLayout;
+    banner_actions->setSpacing(8);
+    auto* choose_banner = new ActionPill(tr("Choose banner..."), QStringLiteral("image"), fill,
+                                         Color::Text());
+    auto* remove_banner = new ActionPill(tr("Remove banner"), QStringLiteral("trash"),
+                                         Spotlight::Color::WithAlpha(Spotlight::Color::Destructive(), 0x1f),
+                                         Color::AccentLight());
+    banner_actions->addWidget(choose_banner);
+    banner_actions->addWidget(remove_banner);
+    banner_actions->addStretch();
+    banner_side->addLayout(banner_actions);
+    banner_side->addStretch(1);
+    banner_row->addLayout(banner_side, 1);
+    auto* banner_block = new QWidget;
+    banner_block->setProperty("spotlightTransparent", true);
+    banner_block->setLayout(banner_row);
+    // Like the moving icon, used only once the other home screens are on.
+    const bool other_homes = UISettings::values.alternate_home_screens.GetValue();
+    banner_block->setVisible(title_id != 0 && other_homes);
+    layout->addWidget(banner_block);
+    connect(choose_banner, &QAbstractButton::clicked, this, [this] {
+        const QString selected = QtCommon::Frontend::GetOpenFileName(
+            tr("Select Banner"), QStandardPaths::writableLocation(QStandardPaths::PicturesLocation),
+            Channel::Art::Filter());
+        if (selected.isEmpty() || !Channel::Art::ConfirmLarge(this, selected)) {
+            return;
+        }
+        const bool moving = Channel::Art::IsAnimated(selected);
+        const QImage image = Channel::Art::Load(selected, {3840, 3840});
+        if (image.isNull()) {
+            QMessageBox::warning(this, tr("Invalid Image"),
+                                 tr("Select a PNG, JPEG, BMP, WebP or GIF image."));
+            return;
+        }
+        if (!Spotlight::HeroArt::Instance().SetCustom(title_id, image)) {
+            QMessageBox::warning(this, tr("Banner not saved"),
+                                 tr("The banner couldn't be saved. The previous banner is kept."));
+            return;
+        }
+        // The still is saved now. An animation that can't be saved goes, rather than an older
+        // one playing over the new still.
+        if (!moving || !Channel::Art::SetAnimated(title_id, Channel::Art::Slot::Banner, selected)) {
+            Channel::Art::ClearAnimated(title_id, Channel::Art::Slot::Banner);
+            if (moving) {
+                QMessageBox::warning(this, tr("Animation not saved"),
+                                     tr("The banner was saved, but its animation could not be."));
+            }
+        }
+        UpdateBannerPreview();
+    });
+    connect(remove_banner, &QAbstractButton::clicked, this, [this] {
+        Channel::Art::ClearAnimated(title_id, Channel::Art::Slot::Banner);
+        Spotlight::HeroArt::Instance().ClearCustom(title_id);
+        UpdateBannerPreview();
+    });
+    connect(&Spotlight::HeroArt::Instance(), &Spotlight::HeroArt::Ready, banner_image,
+            [this](u64 program_id) {
+                if (program_id == title_id) {
+                    UpdateBannerPreview();
+                }
+            });
+
+    // A music file for the Channel home to play while this game's tile is chosen.
+    auto* music_side = new QVBoxLayout;
+    music_side->setSpacing(6);
+    music_side->addWidget(SettingsPage::Text(tr("Game music"), 13, 600, true));
+    auto* music_hint = SettingsPage::Text(
+        tr("Plays on the Channel home while this game is selected, in place of the menu music. "
+           "Use the game's soundtrack or any song you have as an MP3, WAV, WMA, M4A or AAC "
+           "file."),
+        12, 400);
+    Spotlight::SetTextColor(music_hint, Color::TextMuted());
+    music_hint->setWordWrap(true);
+    music_side->addWidget(music_hint);
+    auto* music_name = SettingsPage::Text({}, 12, 600);
+    music_side->addWidget(music_name);
+    const auto update_music_name = [this, music_name] {
+        const QString path = Channel::Art::MusicPath(title_id);
+        music_name->setText(path.isEmpty()
+                                ? tr("No music set.")
+                                : tr("Set: %1 file").arg(QFileInfo(path).suffix().toUpper()));
+    };
+    update_music_name();
+    auto* music_actions = new QHBoxLayout;
+    music_actions->setSpacing(8);
+    auto* choose_music = new ActionPill(tr("Choose music..."), QStringLiteral("wave-sine"), fill,
+                                        Color::Text());
+    auto* remove_music = new ActionPill(
+        tr("Remove music"), QStringLiteral("trash"),
+        Spotlight::Color::WithAlpha(Spotlight::Color::Destructive(), 0x1f), Color::AccentLight());
+    music_actions->addWidget(choose_music);
+    music_actions->addWidget(remove_music);
+    music_actions->addStretch();
+    music_side->addLayout(music_actions);
+    auto* music_block = new QWidget;
+    music_block->setProperty("spotlightTransparent", true);
+    music_block->setLayout(music_side);
+    music_block->setVisible(title_id != 0 && other_homes);
+    layout->addWidget(music_block);
+    connect(choose_music, &QAbstractButton::clicked, this, [this, update_music_name] {
+        const QString selected = QtCommon::Frontend::GetOpenFileName(
+            tr("Select Music"), QStandardPaths::writableLocation(QStandardPaths::MusicLocation),
+            Channel::Art::MusicFilter());
+        if (selected.isEmpty()) {
+            return;
+        }
+        // The playing track holds its file open; it starts again with the new one.
+        Channel::Music::Release();
+        const bool set = Channel::Art::SetMusic(title_id, selected);
+        Channel::Music::Refresh();
+        if (!set) {
+            QMessageBox::warning(this, tr("Music not set"),
+                                 tr("Select an MP3, WAV, WMA, M4A or AAC file."));
+            return;
+        }
+        update_music_name();
+    });
+    connect(remove_music, &QAbstractButton::clicked, this, [this, update_music_name] {
+        Channel::Music::Release();
+        Channel::Art::ClearMusic(title_id);
+        Channel::Music::Refresh();
+        update_music_name();
+    });
+
     layout->addStretch(1);
-    settings_page->AddBlock(category, page, tr("Artwork"), true);
+    settings_page->AddBlock(category, page, tr("Artwork"),
+                            !UISettings::values.alternate_home_screens.GetValue());
     UpdateIconPreview(shown_icon);
+    UpdateBannerPreview();
+}
+
+void ConfigurePerGame::UpdateBannerPreview() {
+    if (banner_image == nullptr) {
+        return;
+    }
+    QImage art = Spotlight::HeroArt::Instance().Image(title_id);
+    if (art.isNull() && title_id != 0) {
+        art = QImage(Spotlight::HeroArt::Path(title_id));
+    }
+    const qreal ratio = banner_image->devicePixelRatioF();
+    QPixmap preview(banner_image->size() * ratio);
+    preview.setDevicePixelRatio(ratio);
+    preview.fill(Qt::transparent);
+    QPainter painter(&preview);
+    painter.setRenderHint(QPainter::Antialiasing);
+    painter.setRenderHint(QPainter::SmoothPixmapTransform);
+    const QRectF bounds(QPointF(0, 0), QSizeF(banner_image->size()));
+    QPainterPath round;
+    round.addRoundedRect(bounds.adjusted(0.5, 0.5, -0.5, -0.5), 14, 14);
+    painter.setClipPath(round);
+    painter.fillRect(bounds, Spotlight::Color::Fill());
+    if (!art.isNull()) {
+        const QSizeF scaled = QSizeF(art.size()).scaled(bounds.size(), Qt::KeepAspectRatioByExpanding);
+        painter.drawImage(QRectF(bounds.center().x() - scaled.width() / 2,
+                                 bounds.center().y() - scaled.height() / 2, scaled.width(),
+                                 scaled.height()),
+                          art);
+    } else {
+        painter.setPen(Spotlight::Color::TextMuted());
+        painter.setFont(Spotlight::Font(13, 600));
+        painter.drawText(bounds, Qt::AlignCenter, tr("No banner yet"));
+    }
+    painter.setClipping(false);
+    painter.setPen(QPen(Spotlight::Color::StrokeSubtle(), 1));
+    painter.setBrush(Qt::NoBrush);
+    painter.drawPath(round);
+    painter.end();
+    banner_image->setPixmap(preview);
 }
 
 void ConfigurePerGame::ShowArtworkProblem(const QString& text, bool error) {
@@ -2085,6 +2272,7 @@ void ConfigurePerGame::StageCustomIcon(QImage icon) {
         return;
     }
     pending_custom_icon = std::move(icon);
+    pending_moving_icon.clear();
     remove_custom_icon = false;
     UpdateIconPreview(QPixmap::fromImage(pending_custom_icon));
     UpdateRemoveIconButton();
@@ -2113,20 +2301,29 @@ void ConfigurePerGame::OnUploadNupIcon() {
         file_path.has_parent_path()
             ? QString::fromStdString(Common::FS::PathToUTF8String(file_path.parent_path()))
             : QStandardPaths::writableLocation(QStandardPaths::PicturesLocation);
+    // With the other home screens on, any size works and a GIF also moves on the Channel tiles.
+    // Off, the icon is picked as before.
+    const bool other_homes = UISettings::values.alternate_home_screens.GetValue();
     const QString selected = QtCommon::Frontend::GetOpenFileName(
         tr("Select Game Icon"), default_dir,
-        tr("Images (*.png *.jpg *.jpeg *.bmp *.webp);;All Files (*)"));
-    if (selected.isEmpty()) {
+        other_homes ? Channel::Art::Filter()
+                    : tr("Images (*.png *.jpg *.jpeg *.bmp *.webp);;All Files (*)"));
+    if (selected.isEmpty() || (other_homes && !Channel::Art::ConfirmLarge(this, selected))) {
         return;
     }
-    QImage img = ReadIconFile(selected);
+    QImage img = other_homes ? Channel::Art::Load(selected, {4096, 4096}) : ReadIconFile(selected);
     if (img.isNull()) {
         QMessageBox::warning(this, tr("Invalid Image"),
-                             tr("Select a PNG, JPEG, BMP or WebP image up to 8 MiB, "
-                                "8192 pixels per side and 16 megapixels."));
+                             other_homes
+                                 ? tr("Select a PNG, JPEG, BMP, WebP or GIF image.")
+                                 : tr("Select a PNG, JPEG, BMP or WebP image up to 8 MiB, "
+                                      "8192 pixels per side and 16 megapixels."));
         return;
     }
     StageCustomIcon(ArtworkImage::SquareIcon(img));
+    if (other_homes && Channel::Art::IsAnimated(selected)) {
+        pending_moving_icon = selected;
+    }
 }
 
 void ConfigurePerGame::OnRemoveCustomIcon() {
@@ -2135,6 +2332,7 @@ void ConfigurePerGame::OnRemoveCustomIcon() {
     }
     // Drops a picked image that is not saved yet, and the saved artwork when Game Settings closes.
     pending_custom_icon = {};
+    pending_moving_icon.clear();
     remove_custom_icon = has_custom_icon;
     UpdateIconPreview(file_icon);
     UpdateRemoveIconButton();
@@ -2378,12 +2576,15 @@ bool ConfigurePerGame::SaveCustomMetadata(bool show_error) {
             }
             return false;
         }
+        // The moving copy goes only once the icon itself is gone.
+        Channel::Art::ClearAnimated(title_id, Channel::Art::Slot::Icon);
         remove_custom_icon = false;
         has_custom_icon = false;
         UpdateRemoveIconButton();
         UISettings::values.is_game_list_reload_pending.exchange(true);
         emit CustomArtworkChanged(title_id);
     }
+    const bool icon_staged = !pending_custom_icon.isNull();
     if (!pending_custom_icon.isNull() && icon_in_file) {
         // Written into the NUP or NX file once this dialog has released it. The local artwork,
         // which would hide it, is removed when the write succeeds.
@@ -2403,6 +2604,27 @@ bool ConfigurePerGame::SaveCustomMetadata(bool show_error) {
         UpdateRemoveIconButton();
         UISettings::values.is_game_list_reload_pending.exchange(true);
         emit CustomArtworkChanged(title_id);
+    }
+    if (icon_staged) {
+        // The moving copy of the icon, used only by the Channel tiles, once the icon is saved.
+        if (pending_moving_icon.isEmpty()) {
+            Channel::Art::ClearAnimated(title_id, Channel::Art::Slot::Icon);
+        } else {
+            if (!Channel::Art::SetAnimated(title_id, Channel::Art::Slot::Icon,
+                                           pending_moving_icon)) {
+                // No old animation left beside the new icon.
+                Channel::Art::ClearAnimated(title_id, Channel::Art::Slot::Icon);
+                pending_moving_icon.clear();
+                if (show_error) {
+                    ShowArtworkProblem(tr("The icon was saved, but its animation could not be. "
+                                          "Game Settings remains open so you can select the GIF "
+                                          "again."),
+                                       true);
+                }
+                return false;
+            }
+            pending_moving_icon.clear();
+        }
     }
     const std::string new_title = ui->display_name->text().simplified().toStdString();
     if (title_id == 0 || new_title == initial_title) {

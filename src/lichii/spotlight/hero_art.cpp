@@ -7,6 +7,7 @@
 #include <QApplication>
 #include <QFile>
 #include <QFutureWatcher>
+#include <QImageReader>
 #include <QLinearGradient>
 #include <QPainter>
 #include <QPixmap>
@@ -47,7 +48,13 @@ bool WriteFile(const QString& path, const auto& write) {
     return file.open(QIODevice::WriteOnly) && write(file) && file.commit();
 }
 
-QImage Store(u64 program_id, QImage image) {
+// The user's own banner has its own file, so a lookup finishing later never replaces it.
+constexpr std::string_view CustomExtension = "custom.jpg";
+
+QImage Store(u64 program_id, QImage image, bool* written = nullptr, bool custom = false) {
+    if (written != nullptr) {
+        *written = false;
+    }
     if (image.isNull()) {
         return {};
     }
@@ -55,9 +62,13 @@ QImage Store(u64 program_id, QImage image) {
         image = image.scaled(MaxSide, MaxSide, Qt::KeepAspectRatio, Qt::SmoothTransformation);
     }
     image = image.convertToFormat(QImage::Format_RGB32);
-    if (!WriteFile(ArtPath(program_id, "jpg"),
-                   [&image](QSaveFile& file) { return image.save(&file, "JPG", 90); })) {
+    const bool ok = WriteFile(ArtPath(program_id, custom ? CustomExtension : "jpg"),
+                              [&image](QSaveFile& file) { return image.save(&file, "JPG", 90); });
+    if (!ok) {
         LOG_WARNING(Frontend, "Cannot save the hero art of {:016X}", program_id);
+    }
+    if (written != nullptr) {
+        *written = ok;
     }
     return image;
 }
@@ -67,14 +78,18 @@ struct DiskResult {
     QStringList searched;
     bool failed = false;
     bool ask_iidb = false;
+    bool custom = false; // The image is the user's own banner, read from its file.
 };
 
 DiskResult LoadOrLookUp(u64 program_id, const QString& title, const std::string& steamgriddb_key,
                         bool iidb_key, const std::atomic_bool& cancel) {
     DiskResult out;
-    if (QImage image(ArtPath(program_id, "jpg")); !image.isNull()) {
-        out.image = std::move(image);
-        return out;
+    for (const std::string_view extension : {CustomExtension, std::string_view{"jpg"}}) {
+        if (QImage image(ArtPath(program_id, extension)); !image.isNull()) {
+            out.image = std::move(image);
+            out.custom = extension == CustomExtension;
+            return out;
+        }
     }
     if (QFile marker(ArtPath(program_id, "none")); marker.open(QIODevice::ReadOnly)) {
         out.searched = QString::fromUtf8(marker.read(256)).split(u',', Qt::SkipEmptyParts);
@@ -126,6 +141,39 @@ HeroArt::~HeroArt() {
     pool.waitForDone();
 }
 
+QString HeroArt::Path(u64 program_id) {
+    const QString custom = ArtPath(program_id, CustomExtension);
+    return QFile::exists(custom) ? custom : ArtPath(program_id, "jpg");
+}
+
+bool HeroArt::SetCustom(u64 program_id, const QImage& image) {
+    if (program_id == 0 || image.isNull()) {
+        return false;
+    }
+    bool written = false;
+    const QImage stored = Store(program_id, image, &written, true);
+    if (stored.isNull() || !written) {
+        return false;
+    }
+    QFile::remove(ArtPath(program_id, "none"));
+    without_art.remove(program_id);
+    images.insert(program_id, new QImage(stored), std::max<qsizetype>(1, stored.sizeInBytes() / 1024));
+    emit Ready(program_id);
+    return true;
+}
+
+void HeroArt::ClearCustom(u64 program_id) {
+    if (program_id == 0) {
+        return;
+    }
+    QFile::remove(ArtPath(program_id, CustomExtension));
+    QFile::remove(ArtPath(program_id, "jpg"));
+    QFile::remove(ArtPath(program_id, "none"));
+    images.remove(program_id);
+    without_art.remove(program_id);
+    emit Ready(program_id);
+}
+
 QImage HeroArt::Image(u64 program_id) const {
     const QImage* image = images.object(program_id);
     return image ? *image : QImage{};
@@ -156,7 +204,7 @@ void HeroArt::StartNext() {
             SearchIiDB(lookup, result.searched, result.failed);
             return;
         }
-        Finish(lookup, result.image, result.searched, result.failed);
+        Finish(lookup, result.image, result.searched, result.failed, result.custom);
     });
     watcher->setFuture(QtConcurrent::run(
         &pool, [lookup, key = UISettings::values.steamgriddb_api_key.GetValue(),
@@ -236,9 +284,18 @@ void HeroArt::SearchIiDB(const Lookup& lookup, QStringList searched, bool failed
 }
 
 void HeroArt::Finish(const Lookup& lookup, const QImage& image, const QStringList& searched,
-                     bool failed) {
+                     bool failed, bool from_custom) {
     running = false;
     pending.remove(lookup.program_id);
+    // The user's banner changed while this was looked up: a newly picked one is in the cache
+    // already, an online find never replaces a picked file, and a picked file read here may have
+    // been removed since. Otherwise a picked banner read from its file is shown like any other.
+    // A picked file that can't be read doesn't hold back the fallback found instead.
+    const bool picked = QImageReader(ArtPath(lookup.program_id, CustomExtension)).canRead();
+    if (images.contains(lookup.program_id) || (from_custom ? !picked : picked)) {
+        StartNext();
+        return;
+    }
     if (!image.isNull()) {
         images.insert(lookup.program_id, new QImage(image),
                       std::max<qsizetype>(1, image.sizeInBytes() / 1024));

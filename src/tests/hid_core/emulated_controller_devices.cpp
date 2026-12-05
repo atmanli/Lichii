@@ -12,7 +12,6 @@
 
 #include "common/input.h"
 #include "common/param_package.h"
-#include "common/scope_exit.h"
 #include "common/settings.h"
 #include "hid_core/frontend/emulated_controller.h"
 
@@ -139,27 +138,46 @@ bool WaitFor(const auto& predicate) {
     return true;
 }
 
-// Runs `call` on one thread until it is inside the armed device, reloads the controller's input on
-// another, and checks that the device is not destroyed before the call returns.
-void CheckReloadWaitsForCall(EmulatedController& controller, int serial, const auto& call) {
+// Lets a held call go and joins its thread, also when a REQUIRE fails first.
+struct Joiner {
+    explicit Joiner(std::thread& thread_) : thread{thread_} {}
+    ~Joiner() {
+        gate.release = true;
+        if (thread.joinable()) {
+            thread.join();
+        }
+    }
+    std::thread& thread;
+};
+
+// Runs `call` on one thread until it is inside the armed device, then runs `replace` (a reload or
+// an unload) on another, and checks that the device is not destroyed, nor `replace` finished,
+// before the call returns. `reached` tells when `replace` has got as far as the old devices:
+// without the protection they are destroyed right after it.
+void CheckReplaceWaitsForCall(int serial, const auto& call, const auto& replace,
+                              const auto& reached) {
     gate.armed = serial;
     std::thread caller{call};
+    std::atomic<bool> replaced{false};
+    std::thread replacer;
+    const Joiner join_replacer{replacer};
+    const Joiner join_caller{caller};
     REQUIRE(WaitFor([&] { return gate.entered.load() == serial; }));
 
-    std::atomic<bool> reloaded{false};
-    std::thread reloader{[&] {
-        controller.ReloadFromSettings();
-        reloaded = true;
+    replacer = std::thread{[&] {
+        replace();
+        replaced = true;
     }};
-    // Give the reload time to reach the old devices.
-    std::this_thread::sleep_for(200ms);
-    CHECK_FALSE(reloaded.load());
+    REQUIRE(WaitFor(reached));
+    // Unprotected, the old device goes within microseconds of that point.
+    std::this_thread::sleep_for(500ms);
     CHECK(gate.destroyed_while_inside.load() == 0);
+    CHECK_FALSE(replaced.load());
 
     gate.release = true;
     caller.join();
-    reloader.join();
-    CHECK(reloaded.load());
+    replacer.join();
+    CHECK(replaced.load());
     CHECK(gate.destroyed_while_inside.load() == 0);
 }
 
@@ -173,8 +191,10 @@ TEST_CASE("Reloading a controller waits for a call into its output device",
     const int serial = last_output_left.load();
     REQUIRE(serial >= 0);
 
-    CheckReloadWaitsForCall(controller, serial, [&] { controller.IsVibrationEnabled(0); });
-    CHECK(last_output_left.load() != serial);
+    CheckReplaceWaitsForCall(
+        serial, [&] { controller.IsVibrationEnabled(0); },
+        [&] { controller.ReloadFromSettings(); },
+        [&] { return last_output_left.load() != serial; });
     controller.UnloadInput();
 }
 
@@ -187,8 +207,11 @@ TEST_CASE("Reloading a controller waits for a motion refresh in progress",
     REQUIRE(motion != nullptr);
     // A button-type motion sample asks StatusUpdate to refresh the device every update.
     motion->TriggerOnChange({.type = Common::Input::InputType::Button});
+    const int serial = motion->serial;
 
-    CheckReloadWaitsForCall(controller, motion->serial, [&] { controller.StatusUpdate(); });
+    CheckReplaceWaitsForCall(
+        serial, [&] { controller.StatusUpdate(); }, [&] { controller.ReloadFromSettings(); },
+        [&] { return last_motion.load() != motion; });
     controller.UnloadInput();
 }
 
@@ -199,20 +222,39 @@ TEST_CASE("Unloading a controller waits for a call into its output device",
     controller.ReloadFromSettings();
     const int serial = last_output_left.load();
     REQUIRE(serial >= 0);
+    std::atomic<bool> unloading{false};
 
-    gate.armed = serial;
-    std::thread caller{[&] { controller.IsVibrationEnabled(0); }};
-    REQUIRE(WaitFor([&] { return gate.entered.load() == serial; }));
-    std::atomic<bool> unloaded{false};
-    std::thread unloader{[&] {
-        controller.UnloadInput();
-        unloaded = true;
+    CheckReplaceWaitsForCall(
+        serial, [&] { controller.IsVibrationEnabled(0); },
+        [&] {
+            unloading = true;
+            controller.UnloadInput();
+        },
+        [&] { return unloading.load(); });
+}
+
+TEST_CASE("A controller's devices can be called while it is unloaded and reloaded",
+          "[hid][emulated_controller]") {
+    const Fixture fixture;
+    EmulatedController controller(NpadIdType::Player1);
+    controller.ReloadFromSettings();
+    std::atomic<bool> stop{false};
+    std::thread caller{[&] {
+        while (!stop.load()) {
+            controller.IsVibrationEnabled(0);
+            controller.SetPollingMode(Core::HID::EmulatedDeviceIndex::AllDevices,
+                                      Common::Input::PollingMode::Active);
+            controller.HasNfc();
+            controller.SetLedPattern();
+            controller.StatusUpdate();
+        }
     }};
-    std::this_thread::sleep_for(200ms);
-    CHECK_FALSE(unloaded.load());
-    gate.release = true;
+    for (int round = 0; round < 200; ++round) {
+        controller.UnloadInput();
+        controller.ReloadFromSettings();
+    }
+    stop = true;
     caller.join();
-    unloader.join();
-    CHECK(unloaded.load());
     CHECK(gate.destroyed_while_inside.load() == 0);
+    controller.UnloadInput();
 }

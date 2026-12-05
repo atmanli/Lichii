@@ -205,6 +205,19 @@ void EmulatedController::LoadDevices() {
     ControllerMotionDevices new_motion_devices;
     std::ranges::transform(motion_params, new_motion_devices.begin(),
                            Common::Input::CreateInputDevice);
+    // Their callbacks are set before they are published: StatusUpdate may call one as soon as it
+    // is swapped in.
+    for (std::size_t index = 0; index < new_motion_devices.size(); ++index) {
+        if (!new_motion_devices[index]) {
+            continue;
+        }
+        new_motion_devices[index]->SetCallback({
+            .on_change =
+                [this, index](const Common::Input::CallbackStatus& callback) {
+                    SetMotion(callback, index);
+                },
+        });
+    }
     std::ranges::transform(trigger_params, trigger_devices.begin(),
                            Common::Input::CreateInputDevice);
     std::ranges::transform(battery_params, battery_devices.begin(),
@@ -245,6 +258,13 @@ OutputDevices EmulatedController::LoadOutputDevices() const {
     return output_devices;
 }
 
+bool EmulatedController::AllLoaded(const OutputDevices& outputs) {
+    // LoadDevices makes every output device and UnloadInput drops them all, both under
+    // device_mutex, so a copy holds all of them or none. is_initialized alone can't tell: a copy
+    // taken while unloaded may meet the is_initialized of a reload that finished since.
+    return std::ranges::all_of(outputs, [](const auto& device) { return device != nullptr; });
+}
+
 void EmulatedController::ReplaceSharedDevices(ControllerMotionDevices&& motion,
                                               OutputDevices&& output) {
     {
@@ -256,9 +276,22 @@ void EmulatedController::ReplaceSharedDevices(ControllerMotionDevices&& motion,
     // to one of them (StatusUpdate, vibration, polling mode, NFC...) with its own reference, and
     // no new call can reach them. Wait for those calls, so the devices are destroyed here and
     // not on that thread, whose locks a device's destructor could then wait on.
+    // The wait lasts as long as the longest such call: a Joy-Con's amiibo read or write is the
+    // slowest, synchronous in its driver.
     const auto release = [](auto& device) {
-        while (device && device.use_count() > 1) {
-            std::this_thread::yield();
+        const auto start = std::chrono::steady_clock::now();
+        bool logged = false;
+        for (u32 spins = 0; device && device.use_count() > 1; ++spins) {
+            if (spins < 64) {
+                std::this_thread::yield();
+                continue;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds{1});
+            if (!logged && std::chrono::steady_clock::now() - start > std::chrono::seconds{1}) {
+                logged = true;
+                LOG_WARNING(Input, "Replacing a controller device waits for a call on another "
+                                   "thread for over 1 s");
+            }
         }
         device.reset();
     };
@@ -371,6 +404,7 @@ void EmulatedController::LoadVirtualGamepadParams() {
 }
 
 void EmulatedController::ReloadInput() {
+    std::scoped_lock load_lock{load_mutex};
     // If you load any device here add the equivalent to the UnloadInput() function
     LoadDevices();
     for (std::size_t index = 0; index < button_devices.size(); ++index) {
@@ -445,14 +479,8 @@ void EmulatedController::ReloadInput() {
         if (!motion_devices[index]) {
             continue;
         }
-        motion_devices[index]->SetCallback({
-            .on_change =
-                [this, index](const Common::Input::CallbackStatus& callback) {
-                    SetMotion(callback, index);
-                },
-        });
 
-        // Restore motion state
+        // Restore motion state (the device's callback was set in LoadDevices)
         auto& emulated_motion = controller.motion_values[index].emulated;
         auto& motion = controller.motion_state[index];
         emulated_motion.ResetRotations();
@@ -564,6 +592,7 @@ void EmulatedController::ReloadInput() {
 }
 
 void EmulatedController::UnloadInput() {
+    std::scoped_lock load_lock{load_mutex};
     is_initialized = false;
     for (auto& button : button_devices) {
         button.reset();
@@ -617,11 +646,14 @@ void EmulatedController::DisableConfiguration() {
     is_configuring = false;
 
     // Get Joycon colors before turning on the controller
-    for (const auto& color_device : color_devices) {
-        if (color_device == nullptr) {
-            continue;
+    {
+        std::scoped_lock load_lock{load_mutex};
+        for (const auto& color_device : color_devices) {
+            if (color_device == nullptr) {
+                continue;
+            }
+            color_device->ForceUpdate();
         }
-        color_device->ForceUpdate();
     }
 
     // Apply temporary npad type to the real controller
@@ -1267,7 +1299,7 @@ bool EmulatedController::SetVibration(DeviceIndex device_index, const VibrationV
 bool EmulatedController::SetVibration(DeviceIndex device_index, const VibrationValue& vibration,
                                       Common::Input::VibrationSide side) {
     const auto outputs = LoadOutputDevices();
-    if (!is_initialized) {
+    if (!is_initialized || !AllLoaded(outputs)) {
         return false;
     }
     if (device_index >= DeviceIndex::MaxDeviceIndex) {
@@ -1347,7 +1379,7 @@ bool EmulatedController::IsVibrationEnabled(std::size_t device_index) {
     const auto player_index = Service::HID::NpadIdTypeToIndex(npad_id_type);
     const auto& player = Settings::values.players.GetValue()[player_index];
 
-    if (!is_initialized) {
+    if (!is_initialized || !AllLoaded(outputs)) {
         return false;
     }
 
@@ -1371,7 +1403,7 @@ Common::Input::DriverResult EmulatedController::SetPollingMode(
     const auto outputs = LoadOutputDevices();
     LOG_INFO(Service_HID, "Set polling mode {}, device_index={}", polling_mode, device_index);
 
-    if (!is_initialized) {
+    if (!is_initialized || !AllLoaded(outputs)) {
         return Common::Input::DriverResult::InvalidHandle;
     }
 
@@ -1421,7 +1453,7 @@ bool EmulatedController::SetCameraFormat(
     const auto outputs = LoadOutputDevices();
     LOG_INFO(Service_HID, "Set camera format {}", camera_format);
 
-    if (!is_initialized) {
+    if (!is_initialized || !AllLoaded(outputs)) {
         return false;
     }
 
@@ -1450,7 +1482,7 @@ void EmulatedController::SetRingParam(Common::ParamPackage param) {
 bool EmulatedController::HasNfc() const {
     const auto outputs = LoadOutputDevices();
 
-    if (!is_initialized) {
+    if (!is_initialized || !AllLoaded(outputs)) {
         return false;
     }
 
@@ -1492,7 +1524,7 @@ bool EmulatedController::RemoveNfcHandle() {
 
 bool EmulatedController::StartNfcPolling() {
     const auto outputs = LoadOutputDevices();
-    if (!is_initialized) {
+    if (!is_initialized || !AllLoaded(outputs)) {
         return false;
     }
 
@@ -1508,7 +1540,7 @@ bool EmulatedController::StartNfcPolling() {
 
 bool EmulatedController::StopNfcPolling() {
     const auto outputs = LoadOutputDevices();
-    if (!is_initialized) {
+    if (!is_initialized || !AllLoaded(outputs)) {
         return false;
     }
 
@@ -1524,7 +1556,7 @@ bool EmulatedController::StopNfcPolling() {
 
 bool EmulatedController::ReadAmiiboData(std::vector<u8>& data) {
     const auto outputs = LoadOutputDevices();
-    if (!is_initialized) {
+    if (!is_initialized || !AllLoaded(outputs)) {
         return false;
     }
 
@@ -1541,7 +1573,7 @@ bool EmulatedController::ReadAmiiboData(std::vector<u8>& data) {
 bool EmulatedController::ReadMifareData(const Common::Input::MifareRequest& request,
                                         Common::Input::MifareRequest& out_data) {
     const auto outputs = LoadOutputDevices();
-    if (!is_initialized) {
+    if (!is_initialized || !AllLoaded(outputs)) {
         return false;
     }
 
@@ -1558,7 +1590,7 @@ bool EmulatedController::ReadMifareData(const Common::Input::MifareRequest& requ
 
 bool EmulatedController::WriteMifareData(const Common::Input::MifareRequest& request) {
     const auto outputs = LoadOutputDevices();
-    if (!is_initialized) {
+    if (!is_initialized || !AllLoaded(outputs)) {
         return false;
     }
 
@@ -1574,7 +1606,7 @@ bool EmulatedController::WriteMifareData(const Common::Input::MifareRequest& req
 
 bool EmulatedController::WriteNfc(const std::vector<u8>& data) {
     const auto outputs = LoadOutputDevices();
-    if (!is_initialized) {
+    if (!is_initialized || !AllLoaded(outputs)) {
         return false;
     }
 
@@ -1590,7 +1622,7 @@ bool EmulatedController::WriteNfc(const std::vector<u8>& data) {
 
 void EmulatedController::SetLedPattern() {
     const auto outputs = LoadOutputDevices();
-    if (!is_initialized) {
+    if (!is_initialized || !AllLoaded(outputs)) {
         return;
     }
 

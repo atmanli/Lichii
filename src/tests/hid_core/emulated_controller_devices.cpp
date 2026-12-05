@@ -27,19 +27,23 @@ using Core::HID::NpadIdType;
 constexpr char Engine[] = "device_lifetime_test";
 
 // A device call that the test holds open until it lets it go, and a record of which devices were
-// destroyed meanwhile. Devices get a serial number; the test arms one device's call.
+// destroyed meanwhile. Devices get a serial number; the test arms one device, and the gate holds
+// only the first call into it: any later call, such as the test's own probe, passes through, so
+// nothing but that first call ever waits for the test.
 struct Gate {
     std::atomic<int> next_serial{0};
     std::atomic<int> armed{-1};
     std::atomic<int> entered{-1};
     std::atomic<bool> release{false};
+    /// Taken by the first call into the armed device.
+    std::atomic<bool> held{false};
     std::atomic<int> destroyed_while_inside{0};
     /// The device that a call last entered, armed or not.
     std::atomic<int> last_called{-1};
 
     void Enter(int serial) {
         last_called = serial;
-        if (armed.load() != serial) {
+        if (armed.load() != serial || held.exchange(true)) {
             return;
         }
         entered = serial;
@@ -122,6 +126,7 @@ struct Fixture {
             motion = fmt::format("engine:{},motion:1", Engine);
         }
         gate.armed = -1;
+        gate.held = false;
         gate.release = false;
         gate.destroyed_while_inside = 0;
     }
@@ -164,12 +169,42 @@ struct Joiner {
     const std::atomic<bool>& finished;
 };
 
+// Bounds a whole test case: if it has not ended 60 s after it began (a wait that never returns,
+// on any thread, the test's own included), abort with a message instead of hanging the runner.
+// Declared first in a case, so it outlives the case's Joiners and covers their waits too.
+class CaseDeadline {
+public:
+    explicit CaseDeadline(const char* name_) : name{name_} {
+        watchdog = std::thread{[this] {
+            const auto deadline = std::chrono::steady_clock::now() + 60s;
+            while (!done.load()) {
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    std::fprintf(stderr,
+                                 "emulated_controller_devices: \"%s\" did not end in 60 s\n", name);
+                    std::abort();
+                }
+                std::this_thread::sleep_for(10ms);
+            }
+        }};
+    }
+    ~CaseDeadline() {
+        done = true;
+        watchdog.join();
+    }
+
+private:
+    const char* name;
+    std::atomic<bool> done{false};
+    std::thread watchdog;
+};
+
 // Runs `call` on one thread until it is inside the armed device, then runs `replace` (a reload or
 // an unload) on another, and checks that the device is not destroyed, nor `replace` finished,
 // before the call returns. `reached` tells when `replace` has got as far as the old devices:
 // without the protection they are destroyed right after it.
 void CheckReplaceWaitsForCall(int serial, const auto& call, const auto& replace,
                               const auto& reached) {
+    gate.held = false;
     gate.armed = serial;
     std::atomic<bool> called{false};
     std::atomic<bool> replaced{false};
@@ -208,14 +243,17 @@ void CheckReplaceWaitsForCall(int serial, const auto& call, const auto& replace,
 
 TEST_CASE("Reloading a controller waits for a call into its output device",
           "[hid][emulated_controller]") {
+    const CaseDeadline deadline{"Reloading a controller waits for a call into its output device"};
     const Fixture fixture;
     EmulatedController controller(NpadIdType::Player1);
     controller.ReloadFromSettings();
     const int serial = last_output_left.load();
     REQUIRE(serial >= 0);
 
-    // Reached once a call from here enters the new device: the old one is out of reach by then
-    // (swapped out and waiting, or, unprotected, already destroyed).
+    // Reached once a probe from this thread enters the new device: by then the old one is out of
+    // reach (swapped out, its release waiting for the held call; unprotected, already replaced and
+    // being destroyed). The probe never blocks: the held call took the gate, so a probe that still
+    // lands in the old device passes through.
     CheckReplaceWaitsForCall(
         serial, [&] { controller.IsVibrationEnabled(0); },
         [&] { controller.ReloadFromSettings(); },
@@ -229,6 +267,7 @@ TEST_CASE("Reloading a controller waits for a call into its output device",
 
 TEST_CASE("Reloading a controller waits for a motion refresh in progress",
           "[hid][emulated_controller]") {
+    const CaseDeadline deadline{"Reloading a controller waits for a motion refresh in progress"};
     const Fixture fixture;
     EmulatedController controller(NpadIdType::Player1);
     controller.ReloadFromSettings();
@@ -246,6 +285,7 @@ TEST_CASE("Reloading a controller waits for a motion refresh in progress",
 
 TEST_CASE("Unloading a controller waits for a call into its output device",
           "[hid][emulated_controller]") {
+    const CaseDeadline deadline{"Unloading a controller waits for a call into its output device"};
     const Fixture fixture;
     EmulatedController controller(NpadIdType::Player1);
     controller.ReloadFromSettings();
@@ -264,6 +304,8 @@ TEST_CASE("Unloading a controller waits for a call into its output device",
 
 TEST_CASE("A controller's devices can be called while it is unloaded and reloaded",
           "[hid][emulated_controller]") {
+    const CaseDeadline deadline{
+        "A controller's devices can be called while it is unloaded and reloaded"};
     // For the sanitizers: device calls on one thread while the devices are dropped and remade on
     // another. Not StatusUpdate or a reload from the settings, whose turbo and polling mode
     // fields this change does not guard.
@@ -292,26 +334,10 @@ TEST_CASE("A controller's devices can be called while it is unloaded and reloade
     // The rounds below must overlap the calls: start them once the caller runs.
     REQUIRE(WaitFor([&] { return calls.load() != 0; }));
     const u64 calls_before = calls.load();
-    std::atomic<bool> done{false};
-    // A regression that leaves a drain stuck would otherwise hang the runner: 60 s is far past
-    // what 200 rounds take, even under a sanitizer.
-    std::thread watchdog{[&] {
-        const auto deadline = std::chrono::steady_clock::now() + 60s;
-        while (!done.load()) {
-            if (std::chrono::steady_clock::now() >= deadline) {
-                std::fputs("emulated_controller_devices: unload and reload stuck for 60 s\n",
-                           stderr);
-                std::abort();
-            }
-            std::this_thread::sleep_for(10ms);
-        }
-    }};
     for (int round = 0; round < 200; ++round) {
         controller.UnloadInput();
         controller.ReloadInput();
     }
-    done = true;
-    watchdog.join();
     CHECK(calls.load() > calls_before);
     stop = true;
     REQUIRE(WaitFor([&] { return stopped.load(); }));

@@ -34,8 +34,11 @@ struct Gate {
     std::atomic<int> entered{-1};
     std::atomic<bool> release{false};
     std::atomic<int> destroyed_while_inside{0};
+    /// The device that a call last entered, armed or not.
+    std::atomic<int> last_called{-1};
 
     void Enter(int serial) {
+        last_called = serial;
         if (armed.load() != serial) {
             return;
         }
@@ -184,8 +187,13 @@ void CheckReplaceWaitsForCall(int serial, const auto& call, const auto& replace,
         replaced = true;
     }};
     REQUIRE(WaitFor(reached));
-    // Unprotected, the old device goes within microseconds of that point.
-    std::this_thread::sleep_for(500ms);
+    // Unprotected, the old device goes within microseconds of that point: give it 2 s, and stop at
+    // the first sign of it.
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (std::chrono::steady_clock::now() < deadline && gate.destroyed_while_inside.load() == 0 &&
+           !replaced.load()) {
+        std::this_thread::sleep_for(1ms);
+    }
     CHECK(gate.destroyed_while_inside.load() == 0);
     CHECK_FALSE(replaced.load());
 
@@ -206,10 +214,16 @@ TEST_CASE("Reloading a controller waits for a call into its output device",
     const int serial = last_output_left.load();
     REQUIRE(serial >= 0);
 
+    // Reached once a call from here enters the new device: the old one is out of reach by then
+    // (swapped out and waiting, or, unprotected, already destroyed).
     CheckReplaceWaitsForCall(
         serial, [&] { controller.IsVibrationEnabled(0); },
         [&] { controller.ReloadFromSettings(); },
-        [&] { return last_output_left.load() != serial; });
+        [&] {
+            controller.IsVibrationEnabled(0);
+            const int called = gate.last_called.load();
+            return called != serial && called > serial;
+        });
     controller.UnloadInput();
 }
 
@@ -250,6 +264,9 @@ TEST_CASE("Unloading a controller waits for a call into its output device",
 
 TEST_CASE("A controller's devices can be called while it is unloaded and reloaded",
           "[hid][emulated_controller]") {
+    // For the sanitizers: device calls on one thread while the devices are dropped and remade on
+    // another. Not StatusUpdate or a reload from the settings, whose turbo and polling mode
+    // fields this change does not guard.
     const Fixture fixture;
     EmulatedController controller(NpadIdType::Player1);
     controller.ReloadFromSettings();
@@ -258,6 +275,8 @@ TEST_CASE("A controller's devices can be called while it is unloaded and reloade
     Common::Log::Filter quiet{Common::Log::Level::Critical};
     Common::Log::SetGlobalFilter(quiet);
     std::atomic<bool> stop{false};
+    std::atomic<bool> stopped{false};
+    std::atomic<u64> calls{0};
     std::thread caller{[&] {
         while (!stop.load()) {
             controller.IsVibrationEnabled(0);
@@ -265,16 +284,38 @@ TEST_CASE("A controller's devices can be called while it is unloaded and reloade
                                       Common::Input::PollingMode::Active);
             controller.HasNfc();
             controller.SetLedPattern();
-            controller.StatusUpdate();
+            calls.fetch_add(1);
+        }
+        stopped = true;
+    }};
+    const Joiner join_caller{caller, stopped};
+    // The rounds below must overlap the calls: start them once the caller runs.
+    REQUIRE(WaitFor([&] { return calls.load() != 0; }));
+    const u64 calls_before = calls.load();
+    std::atomic<bool> done{false};
+    // A regression that leaves a drain stuck would otherwise hang the runner: 60 s is far past
+    // what 200 rounds take, even under a sanitizer.
+    std::thread watchdog{[&] {
+        const auto deadline = std::chrono::steady_clock::now() + 60s;
+        while (!done.load()) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                std::fputs("emulated_controller_devices: unload and reload stuck for 60 s\n",
+                           stderr);
+                std::abort();
+            }
+            std::this_thread::sleep_for(10ms);
         }
     }};
     for (int round = 0; round < 200; ++round) {
         controller.UnloadInput();
-        controller.ReloadFromSettings();
+        controller.ReloadInput();
     }
+    done = true;
+    watchdog.join();
+    CHECK(calls.load() > calls_before);
     stop = true;
+    REQUIRE(WaitFor([&] { return stopped.load(); }));
     caller.join();
     Common::Log::SetGlobalFilter(Common::Log::Filter{});
-    CHECK(gate.destroyed_while_inside.load() == 0);
     controller.UnloadInput();
 }

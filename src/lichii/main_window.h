@@ -56,6 +56,7 @@
 #endif
 
 class QtConfig;
+class ControllerNavigation;
 class EmuThread;
 class GameList;
 class GImageInfo;
@@ -89,6 +90,13 @@ class ConfigurePostProcessing;
 enum class GameListOpenTarget;
 enum class DumpRomFSTarget;
 class GameListPlaceholder;
+class QStackedWidget;
+namespace Channel {
+class Home;
+class PauseOverlay;
+class PointerLayer;
+class StyleChooser;
+}
 
 class QtAmiiboSettingsDialog;
 class QtControllerSelectorDialog;
@@ -448,6 +456,44 @@ private slots:
     void ResetWindowSize1080();
 
     void SetGameListMode(Settings::GameListMode mode);
+    // Shows the Spotlight, Basic or Channel home screen. Falls back to Basic if one fails.
+    void ApplyLauncherStyle(Settings::LauncherStyle style);
+    void SetHomeInlineEmulation(bool running);
+    void ShowLauncherStyleChooser(bool startup);
+    // The saved home screen, or Spotlight while the other home screens are turned off.
+    static Settings::LauncherStyle SavedLauncherStyle();
+    /// Basic's old window, or back from it: the frame and theme change only at a restart.
+    void OfferRestartForWindowLook();
+    /// The old status bar's buttons (Basic): renderer, GPU accuracy, console mode, filter,
+    /// anti-aliasing and volume, which click to cycle and right-click for the choices.
+    void InitializeClassicStatusBar();
+    void RefreshClassicStatusBar();
+
+public:
+    /// Set when the user chose to restart Lichii; main() starts it again once this one has closed.
+    static inline bool restart_requested = false;
+
+private:
+    // F11 and Esc on the home screens, while no game runs.
+    bool HomeLooksFullscreen() const;
+    void SetHomeFullscreen(bool fullscreen);
+    // Tells the pointer layer whether a game runs; pointers never read input during play.
+    void UpdatePointerState();
+    // Channel's "Game paused" overlay, suspended game and logo button.
+    void PollGuideButton();
+    void OnGuideButton();
+    void OpenPauseOverlay();
+    void ResumeFromPause();
+    void SuspendToHome();
+    void ResumeSuspended();
+    void CloseChannelGame();
+    // Saves the config with the player's own Mute while a suspended game is muted by Lichii.
+    void SaveConfigKeepingMute();
+    void LaunchFromChannel(const QString& path, u64 program_id);
+    void OpenChannelDiscord();
+    void ResumeWhenButtonsReleased();
+    void ShowGuideButtonTip();
+    void SetChannelGameState(int state);
     void SetGridView();
     void SetTreeView();
     void SetCarouselView();
@@ -600,6 +646,29 @@ private:
     GRenderWindow* render_window = nullptr;
     GameList* game_list = nullptr;
     Spotlight::Launcher* launcher = nullptr;
+    QStackedWidget* home_stack = nullptr;
+    QWidget* basic_page = nullptr;
+    Channel::Home* channel_home = nullptr;
+    bool open_controls_next = false; // The next settings dialog opens on Controls.
+    Channel::PointerLayer* pointer_layer = nullptr;
+    QPointer<Channel::StyleChooser> style_chooser;
+    bool game_suspended = false;
+    bool game_paused = false; // Paused by the user, not by loading or a focus change.
+    int channel_game_state = 0; // Channel::GameState::State
+    QTimer guide_timer;
+    QTimer resume_timer;
+    qint64 resume_wait_start = 0;
+    bool guide_was_down = false;
+    qint64 chord_since = -1;
+    bool chord_fired = false;
+    QPointer<Channel::PauseOverlay> pause_overlay;
+    QImage paused_frame;
+    bool audio_muted_before_suspend = false;
+    Settings::LauncherStyle active_launcher_style{Settings::LauncherStyle::Spotlight};
+    bool home_library_available = false;
+    // Set once the configured NAND's users are loaded at startup.
+    bool profiles_ready = false;
+    QByteArray home_geometry;
     Spotlight::RunningTitleBar* running_title_bar = nullptr;
     LoadingScreen* loading_screen = nullptr;
     QTimer shutdown_timer;
@@ -665,6 +734,16 @@ private:
     double frame_gen_fps = 0.0;
     QElapsedTimer frame_gen_fps_timer;
     QAbstractSlider* volume_slider = nullptr;
+    struct ClassicStatus {
+        QPushButton* renderer;
+        QPushButton* gpu;
+        QPushButton* dock;
+        QPushButton* filter;
+        QPushButton* aa;
+        QPushButton* volume;
+        QLabel* message;
+    };
+    ClassicStatus* classic_status = nullptr;
     QTimer status_bar_update_timer;
 
     // Stores what suffix to add to the FPS counter, e.g. Unlocked.

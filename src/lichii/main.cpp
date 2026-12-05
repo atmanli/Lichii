@@ -12,6 +12,7 @@
 #include <system_error>
 #include <vector>
 #include <QApplication>
+#include <QProcess>
 
 #include "common/fs/fs_paths.h"
 #include "common/fs/path_util.h"
@@ -294,11 +295,25 @@ int main(int argc, char* argv[]) {
     setlocale(LC_ALL, "C");
 
     try {
-        MainWindow main_window{has_broken_vulkan};
-        main_window.show();
-        app.connect(&app, &QGuiApplication::applicationStateChanged, &main_window,
-                    &MainWindow::OnAppFocusStateChanged);
-        return app.exec();
+        int result = 0;
+        {
+            MainWindow main_window{has_broken_vulkan};
+            main_window.show();
+            app.connect(&app, &QGuiApplication::applicationStateChanged, &main_window,
+                        &MainWindow::OnAppFocusStateChanged);
+            result = app.exec();
+        }
+        if (MainWindow::restart_requested) {
+            // Started only now that this one has shut down, so the two never share the user folder.
+            // No arguments: a game named at the first start isn't started again.
+            if (!QProcess::startDetached(QCoreApplication::applicationFilePath(), {})) {
+                Spotlight::StartupPrompt::Notify(
+                    nullptr, Spotlight::StartupPrompt::Tone::Error,
+                    QObject::tr("Lichii could not restart"),
+                    QObject::tr("Open Lichii again to use the new home screen."));
+            }
+        }
+        return result;
     } catch (const std::exception& exception) {
         Spotlight::StartupPrompt::Notify(nullptr, Spotlight::StartupPrompt::Tone::Error,
                                          QObject::tr("Lichii startup stopped"),

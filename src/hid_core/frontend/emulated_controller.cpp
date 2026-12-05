@@ -8,6 +8,7 @@
 #include <common/scope_exit.h>
 
 #include <ranges>
+#include <thread>
 #include "common/thread.h"
 #include "common/assert.h"
 #include "hid_core/frontend/emulated_controller.h"
@@ -201,7 +202,9 @@ void EmulatedController::LoadDevices() {
 
     std::ranges::transform(button_params, button_devices.begin(), Common::Input::CreateInputDevice);
     std::ranges::transform(stick_params, stick_devices.begin(), Common::Input::CreateInputDevice);
-    std::ranges::transform(motion_params, motion_devices.begin(), Common::Input::CreateInputDevice);
+    ControllerMotionDevices new_motion_devices;
+    std::ranges::transform(motion_params, new_motion_devices.begin(),
+                           Common::Input::CreateInputDevice);
     std::ranges::transform(trigger_params, trigger_devices.begin(),
                            Common::Input::CreateInputDevice);
     std::ranges::transform(battery_params, battery_devices.begin(),
@@ -211,8 +214,10 @@ void EmulatedController::LoadDevices() {
     std::ranges::transform(ring_params, ring_analog_devices.begin(),
                            Common::Input::CreateInputDevice);
     std::ranges::transform(nfc_params, nfc_devices.begin(), Common::Input::CreateInputDevice);
-    std::ranges::transform(output_params, output_devices.begin(),
+    OutputDevices new_output_devices;
+    std::ranges::transform(output_params, new_output_devices.begin(),
                            Common::Input::CreateOutputDevice);
+    ReplaceSharedDevices(std::move(new_motion_devices), std::move(new_output_devices));
 
     // Initialize TAS devices
     std::ranges::transform(tas_button_params, tas_button_devices.begin(),
@@ -227,6 +232,38 @@ void EmulatedController::LoadDevices() {
                            Common::Input::CreateInputDevice);
     std::ranges::transform(virtual_motion_params, virtual_motion_devices.begin(),
                            Common::Input::CreateInputDevice);
+}
+
+std::shared_ptr<Common::Input::InputDevice> EmulatedController::LoadMotionDevice(
+    std::size_t index) const {
+    std::scoped_lock lock{device_mutex};
+    return motion_devices[index];
+}
+
+OutputDevices EmulatedController::LoadOutputDevices() const {
+    std::scoped_lock lock{device_mutex};
+    return output_devices;
+}
+
+void EmulatedController::ReplaceSharedDevices(ControllerMotionDevices&& motion,
+                                              OutputDevices&& output) {
+    {
+        std::scoped_lock lock{device_mutex};
+        motion_devices.swap(motion);
+        output_devices.swap(output);
+    }
+    // `motion` and `output` now hold the old devices. Another thread may still be inside a call
+    // to one of them (StatusUpdate, vibration, polling mode, NFC...) with its own reference, and
+    // no new call can reach them. Wait for those calls, so the devices are destroyed here and
+    // not on that thread, whose locks a device's destructor could then wait on.
+    const auto release = [](auto& device) {
+        while (device && device.use_count() > 1) {
+            std::this_thread::yield();
+        }
+        device.reset();
+    };
+    std::ranges::for_each(motion, release);
+    std::ranges::for_each(output, release);
 }
 
 void EmulatedController::LoadTASParams() {
@@ -534,9 +571,7 @@ void EmulatedController::UnloadInput() {
     for (auto& stick : stick_devices) {
         stick.reset();
     }
-    for (auto& motion : motion_devices) {
-        motion.reset();
-    }
+    ReplaceSharedDevices({}, {});
     for (auto& trigger : trigger_devices) {
         trigger.reset();
     }
@@ -545,9 +580,6 @@ void EmulatedController::UnloadInput() {
     }
     for (auto& color : color_devices) {
         color.reset();
-    }
-    for (auto& output : output_devices) {
-        output.reset();
     }
     for (auto& button : tas_button_devices) {
         button.reset();
@@ -1234,6 +1266,7 @@ bool EmulatedController::SetVibration(DeviceIndex device_index, const VibrationV
 
 bool EmulatedController::SetVibration(DeviceIndex device_index, const VibrationValue& vibration,
                                       Common::Input::VibrationSide side) {
+    const auto outputs = LoadOutputDevices();
     if (!is_initialized) {
         return false;
     }
@@ -1241,7 +1274,7 @@ bool EmulatedController::SetVibration(DeviceIndex device_index, const VibrationV
         return false;
     }
     const std::size_t index = static_cast<std::size_t>(device_index);
-    if (!output_devices[index]) {
+    if (!outputs[index]) {
         return false;
     }
 
@@ -1265,7 +1298,7 @@ bool EmulatedController::SetVibration(DeviceIndex device_index, const VibrationV
     }
 
     if (!Settings::values.enable_accurate_vibrations.GetValue() &&
-        !output_devices[index]->IsVibrationStreamed()) {
+        !outputs[index]->IsVibrationStreamed()) {
         using std::chrono::duration_cast;
         using std::chrono::milliseconds;
         using std::chrono::steady_clock;
@@ -1297,9 +1330,9 @@ bool EmulatedController::SetVibration(DeviceIndex device_index, const VibrationV
     };
 
     // Send vibrations to Android's input overlay
-    output_devices[4]->SetVibration(status);
+    outputs[4]->SetVibration(status);
 
-    return output_devices[index]->SetVibration(status) == Common::Input::DriverResult::Success;
+    return outputs[index]->SetVibration(status) == Common::Input::DriverResult::Success;
 }
 
 VibrationValue EmulatedController::GetActualVibrationValue(DeviceIndex device_index) const {
@@ -1310,6 +1343,7 @@ VibrationValue EmulatedController::GetActualVibrationValue(DeviceIndex device_in
 }
 
 bool EmulatedController::IsVibrationEnabled(std::size_t device_index) {
+    const auto outputs = LoadOutputDevices();
     const auto player_index = Service::HID::NpadIdTypeToIndex(npad_id_type);
     const auto& player = Settings::values.players.GetValue()[player_index];
 
@@ -1321,28 +1355,29 @@ bool EmulatedController::IsVibrationEnabled(std::size_t device_index) {
         return false;
     }
 
-    if (device_index >= output_devices.size()) {
+    if (device_index >= outputs.size()) {
         return false;
     }
 
-    if (!output_devices[device_index]) {
+    if (!outputs[device_index]) {
         return false;
     }
 
-    return output_devices[device_index]->IsVibrationEnabled();
+    return outputs[device_index]->IsVibrationEnabled();
 }
 
 Common::Input::DriverResult EmulatedController::SetPollingMode(
     EmulatedDeviceIndex device_index, Common::Input::PollingMode polling_mode) {
+    const auto outputs = LoadOutputDevices();
     LOG_INFO(Service_HID, "Set polling mode {}, device_index={}", polling_mode, device_index);
 
     if (!is_initialized) {
         return Common::Input::DriverResult::InvalidHandle;
     }
 
-    auto& left_output_device = output_devices[static_cast<std::size_t>(DeviceIndex::Left)];
-    auto& right_output_device = output_devices[static_cast<std::size_t>(DeviceIndex::Right)];
-    auto& nfc_output_device = output_devices[3];
+    auto& left_output_device = outputs[static_cast<std::size_t>(DeviceIndex::Left)];
+    auto& right_output_device = outputs[static_cast<std::size_t>(DeviceIndex::Right)];
+    auto& nfc_output_device = outputs[3];
 
     if (device_index == EmulatedDeviceIndex::LeftIndex) {
         controller.left_polling_mode = polling_mode;
@@ -1383,14 +1418,15 @@ Common::Input::PollingMode EmulatedController::GetPollingMode(
 
 bool EmulatedController::SetCameraFormat(
     Core::IrSensor::ImageTransferProcessorFormat camera_format) {
+    const auto outputs = LoadOutputDevices();
     LOG_INFO(Service_HID, "Set camera format {}", camera_format);
 
     if (!is_initialized) {
         return false;
     }
 
-    auto& right_output_device = output_devices[static_cast<std::size_t>(DeviceIndex::Right)];
-    auto& camera_output_device = output_devices[2];
+    auto& right_output_device = outputs[static_cast<std::size_t>(DeviceIndex::Right)];
+    auto& camera_output_device = outputs[2];
 
     if (right_output_device->SetCameraFormat(static_cast<Common::Input::CameraFormat>(
             camera_format)) == Common::Input::DriverResult::Success) {
@@ -1412,12 +1448,13 @@ void EmulatedController::SetRingParam(Common::ParamPackage param) {
 }
 
 bool EmulatedController::HasNfc() const {
+    const auto outputs = LoadOutputDevices();
 
     if (!is_initialized) {
         return false;
     }
 
-    const auto& nfc_output_device = output_devices[3];
+    const auto& nfc_output_device = outputs[3];
 
     switch (npad_type) {
     case NpadStyleIndex::JoyconRight:
@@ -1454,12 +1491,13 @@ bool EmulatedController::RemoveNfcHandle() {
 }
 
 bool EmulatedController::StartNfcPolling() {
+    const auto outputs = LoadOutputDevices();
     if (!is_initialized) {
         return false;
     }
 
-    auto& nfc_output_device = output_devices[static_cast<std::size_t>(DeviceIndex::Right)];
-    auto& nfc_virtual_output_device = output_devices[3];
+    auto& nfc_output_device = outputs[static_cast<std::size_t>(DeviceIndex::Right)];
+    auto& nfc_virtual_output_device = outputs[3];
 
     const auto device_result = nfc_output_device->StartNfcPolling();
     const auto virtual_device_result = nfc_virtual_output_device->StartNfcPolling();
@@ -1469,12 +1507,13 @@ bool EmulatedController::StartNfcPolling() {
 }
 
 bool EmulatedController::StopNfcPolling() {
+    const auto outputs = LoadOutputDevices();
     if (!is_initialized) {
         return false;
     }
 
-    auto& nfc_output_device = output_devices[static_cast<std::size_t>(DeviceIndex::Right)];
-    auto& nfc_virtual_output_device = output_devices[3];
+    auto& nfc_output_device = outputs[static_cast<std::size_t>(DeviceIndex::Right)];
+    auto& nfc_virtual_output_device = outputs[3];
 
     const auto device_result = nfc_output_device->StopNfcPolling();
     const auto virtual_device_result = nfc_virtual_output_device->StopNfcPolling();
@@ -1484,12 +1523,13 @@ bool EmulatedController::StopNfcPolling() {
 }
 
 bool EmulatedController::ReadAmiiboData(std::vector<u8>& data) {
+    const auto outputs = LoadOutputDevices();
     if (!is_initialized) {
         return false;
     }
 
-    auto& nfc_output_device = output_devices[static_cast<std::size_t>(DeviceIndex::Right)];
-    auto& nfc_virtual_output_device = output_devices[3];
+    auto& nfc_output_device = outputs[static_cast<std::size_t>(DeviceIndex::Right)];
+    auto& nfc_virtual_output_device = outputs[3];
 
     if (nfc_output_device->ReadAmiiboData(data) == Common::Input::NfcState::Success) {
         return true;
@@ -1500,12 +1540,13 @@ bool EmulatedController::ReadAmiiboData(std::vector<u8>& data) {
 
 bool EmulatedController::ReadMifareData(const Common::Input::MifareRequest& request,
                                         Common::Input::MifareRequest& out_data) {
+    const auto outputs = LoadOutputDevices();
     if (!is_initialized) {
         return false;
     }
 
-    auto& nfc_output_device = output_devices[static_cast<std::size_t>(DeviceIndex::Right)];
-    auto& nfc_virtual_output_device = output_devices[3];
+    auto& nfc_output_device = outputs[static_cast<std::size_t>(DeviceIndex::Right)];
+    auto& nfc_virtual_output_device = outputs[3];
 
     if (nfc_output_device->ReadMifareData(request, out_data) == Common::Input::NfcState::Success) {
         return true;
@@ -1516,12 +1557,13 @@ bool EmulatedController::ReadMifareData(const Common::Input::MifareRequest& requ
 }
 
 bool EmulatedController::WriteMifareData(const Common::Input::MifareRequest& request) {
+    const auto outputs = LoadOutputDevices();
     if (!is_initialized) {
         return false;
     }
 
-    auto& nfc_output_device = output_devices[static_cast<std::size_t>(DeviceIndex::Right)];
-    auto& nfc_virtual_output_device = output_devices[3];
+    auto& nfc_output_device = outputs[static_cast<std::size_t>(DeviceIndex::Right)];
+    auto& nfc_virtual_output_device = outputs[3];
 
     if (nfc_output_device->WriteMifareData(request) == Common::Input::NfcState::Success) {
         return true;
@@ -1531,12 +1573,13 @@ bool EmulatedController::WriteMifareData(const Common::Input::MifareRequest& req
 }
 
 bool EmulatedController::WriteNfc(const std::vector<u8>& data) {
+    const auto outputs = LoadOutputDevices();
     if (!is_initialized) {
         return false;
     }
 
-    auto& nfc_output_device = output_devices[static_cast<std::size_t>(DeviceIndex::Right)];
-    auto& nfc_virtual_output_device = output_devices[3];
+    auto& nfc_output_device = outputs[static_cast<std::size_t>(DeviceIndex::Right)];
+    auto& nfc_virtual_output_device = outputs[3];
 
     if (nfc_output_device->SupportsNfc() != Common::Input::NfcState::NotSupported) {
         return nfc_output_device->WriteNfcData(data) == Common::Input::NfcState::Success;
@@ -1546,11 +1589,12 @@ bool EmulatedController::WriteNfc(const std::vector<u8>& data) {
 }
 
 void EmulatedController::SetLedPattern() {
+    const auto outputs = LoadOutputDevices();
     if (!is_initialized) {
         return;
     }
 
-    for (auto& device : output_devices) {
+    for (auto& device : outputs) {
         if (!device) {
             continue;
         }
@@ -1940,10 +1984,10 @@ void EmulatedController::StatusUpdate() {
     // Some drivers like key motion need constant refreshing
     for (std::size_t index = 0; index < motion_devices.size(); ++index) {
         const auto& raw_status = controller.motion_values[index].raw_status;
-        auto& device = motion_devices[index];
         if (!raw_status.force_update) {
             continue;
         }
+        const auto device = LoadMotionDevice(index);
         if (!device) {
             continue;
         }

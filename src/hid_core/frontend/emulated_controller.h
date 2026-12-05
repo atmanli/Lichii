@@ -37,8 +37,10 @@ using ButtonDevices =
     std::array<std::unique_ptr<Common::Input::InputDevice>, Settings::NativeButton::NumButtons>;
 using StickDevices =
     std::array<std::unique_ptr<Common::Input::InputDevice>, Settings::NativeAnalog::NumAnalogs>;
+// Motion and output devices are also called from HID service and core timing threads while the
+// frontend replaces them (EmulatedController::LoadDevices), so they are shared (device_mutex).
 using ControllerMotionDevices =
-    std::array<std::unique_ptr<Common::Input::InputDevice>, Settings::NativeMotion::NumMotions>;
+    std::array<std::shared_ptr<Common::Input::InputDevice>, Settings::NativeMotion::NumMotions>;
 using TriggerDevices =
     std::array<std::unique_ptr<Common::Input::InputDevice>, Settings::NativeTrigger::NumTriggers>;
 using ColorDevices =
@@ -51,7 +53,7 @@ using RingAnalogDevices =
     std::array<std::unique_ptr<Common::Input::InputDevice>, max_emulated_controllers>;
 using NfcDevices =
     std::array<std::unique_ptr<Common::Input::InputDevice>, max_emulated_controllers>;
-using OutputDevices = std::array<std::unique_ptr<Common::Input::OutputDevice>, output_devices_size>;
+using OutputDevices = std::array<std::shared_ptr<Common::Input::OutputDevice>, output_devices_size>;
 
 using ButtonParams = std::array<Common::ParamPackage, Settings::NativeButton::NumButtons>;
 using StickParams = std::array<Common::ParamPackage, Settings::NativeAnalog::NumAnalogs>;
@@ -494,6 +496,15 @@ private:
     /// creates input devices from params
     void LoadDevices();
 
+    /// The motion device at `index` and the output devices, for a call from any thread. The call
+    /// is made outside device_mutex: the callbacks it can reach take other locks.
+    std::shared_ptr<Common::Input::InputDevice> LoadMotionDevice(std::size_t index) const;
+    OutputDevices LoadOutputDevices() const;
+
+    /// Swaps in new motion and output devices (empty ones to unload) under device_mutex, then
+    /// destroys the old ones on this thread once no other thread is still calling them.
+    void ReplaceSharedDevices(ControllerMotionDevices&& motion, OutputDevices&& output);
+
     /// Set the params for TAS devices
     void LoadTASParams();
 
@@ -630,6 +641,9 @@ private:
 
     ButtonDevices button_devices;
     StickDevices stick_devices;
+    /// Guards which devices motion_devices and output_devices hold (not the devices' state).
+    /// Never held while a device is called or destroyed.
+    mutable std::mutex device_mutex;
     ControllerMotionDevices motion_devices;
     TriggerDevices trigger_devices;
     BatteryDevices battery_devices;

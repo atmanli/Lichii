@@ -104,6 +104,7 @@ add_executable(tests
     core/builtin_patches.cpp
     core/ffr_transition_patch.cpp
     core/cheat_parser.cpp
+    core/cheat_vm.cpp
     core/builtin_font_glyphs.cpp
     core/error_applet_code.cpp
     core/system_test_context.cpp

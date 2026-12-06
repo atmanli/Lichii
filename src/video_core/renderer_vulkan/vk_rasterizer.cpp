@@ -38,6 +38,7 @@
 #include "common/settings.h"
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/gpu_logging/gpu_logging.h"
+#include "video_core/inline_write_pieces.h"
 #include "video_core/control/channel_state.h"
 #include "video_core/buffer_cache/indirect_buffer.h"
 #include "video_core/native_query_trace.h"
@@ -5984,10 +5985,23 @@ bool RasterizerVulkan::PostInlineToMemory(GPUVAddr address, size_t copy_size,
 
 void RasterizerVulkan::AccelerateInlineToMemory(GPUVAddr address, size_t copy_size,
                                                 std::span<const u8> memory) {
+    // Each device-contiguous piece, and each unmapped gap, on its own: InlineToMemoryPiece
+    // translates the start only.
+    if (VideoCommon::SplitInlineWrite(*gpu_memory, address, copy_size, memory.data(),
+                                      [this](GPUVAddr piece_address, std::span<const u8> piece) {
+                                          InlineToMemoryPiece(piece_address, piece.size(), piece);
+                                      })) {
+        return;
+    }
+    InlineToMemoryPiece(address, copy_size, memory);
+}
+
+void RasterizerVulkan::InlineToMemoryPiece(GPUVAddr address, size_t copy_size,
+                                           std::span<const u8> memory) {
     if (scheduler.RenderRecordersEnabled() && PostInlineToMemory(address, copy_size, memory)) {
         return;
     }
-    RENDER_LEND(AccelerateInlineToMemory(address, copy_size, memory))
+    RENDER_LEND(InlineToMemoryPiece(address, copy_size, memory))
     auto cpu_addr = gpu_memory->GpuToCpuAddress(address);
     TraceInlineToMemory(address, copy_size, memory, cpu_addr);
     if (!cpu_addr) [[unlikely]] {

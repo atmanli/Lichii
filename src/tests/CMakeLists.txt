@@ -127,6 +127,7 @@ add_executable(tests
     core/nx_archive.cpp
     frontend_common/nx_archive.cpp
     core/vfs_vector.cpp
+    core/vfs_bounds.cpp
     core/vfs_real.cpp
     core/vfs_file_flush.cpp
     core/kip_ini.cpp
@@ -153,6 +154,7 @@ add_executable(tests
     video_core/blit_dither.cpp
     video_core/maxwell_numeric.cpp
     video_core/maxwell_r2p.cpp
+    video_core/constant_fold_immediates.cpp
     video_core/maxwell_permute_lod.cpp
     video_core/submission_policy.cpp
     video_core/vertex_bind_tracker.cpp
@@ -285,6 +287,7 @@ add_executable(tests
     common/host_memory_failure.cpp
     common/host_memory_test_access.h
     core/host_memory_failure.cpp
+    common/input_device_callback.cpp
     common/library_exceptions.cpp
     common/memory_detect.cpp
     common/multi_level_page_table.cpp
@@ -607,7 +610,8 @@ target_compile_definitions(shader_translation_tests PRIVATE
 add_test(NAME shader_translation_tests COMMAND shader_translation_tests)
 
 if (NOT ANDROID)
-    target_sources(tests PRIVATE input_common/joycon_subcommand_response.cpp
+    target_sources(tests PRIVATE audio_core/sdl_sink_audio_ref.cpp
+                                 input_common/joycon_subcommand_response.cpp
                                  input_common/rumble_mapping.cpp
                                  input_common/switch2_protocol.cpp)
     target_link_libraries(tests PRIVATE SDL3::SDL3)

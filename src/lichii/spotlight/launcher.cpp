@@ -270,11 +270,11 @@ bool Launcher::eventFilter(QObject* watched, QEvent* event) {
 }
 
 void Launcher::UpdateSelection(const QModelIndex& game, int count) {
+    library->SetCount(count, games->IsPopulating());
     if (!game.isValid() && showing_game && games->IsPopulating()) {
         return;
     }
     showing_game = game.isValid();
-    library->SetCount(count);
     QString title = game.data(GameListItemPath::TitleRole).toString();
     if (title.isEmpty()) {
         title = QFileInfo(game.data(GameListItemPath::FullPathRole).toString()).completeBaseName();

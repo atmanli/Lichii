@@ -3,6 +3,8 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+
 #include "common/input.h"
 #include "common/logging.h"
 #include "input_common/helpers/joycon_protocol/nfc.h"
@@ -523,7 +525,11 @@ Common::Input::DriverResult NfcProtocol::GetMifareData(
         if (output.mcu_report == MCUReport::NFCState && output.mcu_data[1] == 0x10) {
             constexpr std::size_t DATA_LENGTH = 0x10 + 1;
             constexpr std::size_t DATA_START = 11;
-            const u8 number_of_elements = output.mcu_data[10];
+            // The count is the controller's: keep to the entries asked for and to what the report
+            // buffer can hold.
+            const std::size_t number_of_elements =
+                (std::min)({std::size_t{output.mcu_data[10]}, out_data.size(),
+                            (output.mcu_data.size() - DATA_START) / DATA_LENGTH});
             for (std::size_t i = 0; i < number_of_elements; i++) {
                 out_data[i].sector = output.mcu_data[DATA_START + (i * DATA_LENGTH)];
                 memcpy(out_data[i].data.data(),

@@ -315,12 +315,17 @@ Result NfcDevice::ReadMifare(std::span<const MifareReadBlockParameter> parameter
         return ResultInvalidTagType;
     }
 
-    if (parameters.size() == 0) {
+    Common::Input::MifareRequest request{};
+    Common::Input::MifareRequest out_data{};
+
+    // The count comes from the size of the guest's input buffer; a request holds at most 16
+    // commands. read_block_data is sized from the same count, and checked as well in case a
+    // caller ever sizes it apart.
+    if (parameters.size() == 0 || parameters.size() > request.data.size() ||
+        read_block_data.size() > out_data.data.size()) {
         return ResultInvalidArgument;
     }
 
-    Common::Input::MifareRequest request{};
-    Common::Input::MifareRequest out_data{};
     const auto unknown = parameters[0].sector_key.unknown;
     for (std::size_t i = 0; i < parameters.size(); i++) {
         if (unknown != parameters[i].sector_key.unknown) {
@@ -370,7 +375,11 @@ Result NfcDevice::WriteMifare(std::span<const MifareWriteBlockParameter> paramet
         return ResultInvalidTagType;
     }
 
-    if (parameters.size() == 0) {
+    Common::Input::MifareRequest request{};
+
+    // The count comes from the size of the guest's input buffer; a request holds at most 16
+    // commands.
+    if (parameters.size() == 0 || parameters.size() > request.data.size()) {
         return ResultInvalidArgument;
     }
 
@@ -381,7 +390,6 @@ Result NfcDevice::WriteMifare(std::span<const MifareWriteBlockParameter> paramet
         }
     }
 
-    Common::Input::MifareRequest request{};
     for (std::size_t i = 0; i < parameters.size(); i++) {
         if (parameters[i].sector_key.command == MifareCmd::None) {
             continue;

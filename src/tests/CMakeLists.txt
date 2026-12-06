@@ -16,6 +16,7 @@ add_executable(tests
     video_core/unswizzle_workers.cpp
     video_core/prefault_pages.cpp
     video_core/block_linear_swizzle.cpp
+    video_core/download_landing_sources.cpp
     video_core/aftermath_dump.cpp
     video_core/optical_flow_rules.cpp
     video_core/cdma_pusher_teardown.cpp

@@ -20,9 +20,9 @@ Use this when you need to review the logs to determine an issue or provide them 
 
 <aside>
 
-1. Open Lichii.
-2. Navigate to *File > Open Lichii Folders > Log Folder*, a Windows explorer window will appear.
-3. Your log files are now here for your review or upload.
+1. Open the log folder. If Lichii is running, go to *File > Open Lichii Folders > Log Folder* and a Windows explorer window will appear. If Lichii is closed, open the default path in your file manager instead, which does not start a new log: `%APPDATA%\lichii\log` (`C:\Users\<USER>\AppData\Roaming\lichii\log`), or the `log` folder inside the local **user** folder if you have a portable installation.
+2. Find your log. If the session you need is the one running now, or the last one before you closed Lichii, it is `eden_log.txt`. If you have launched Lichii since then, it is now `eden_log.txt.old.txt`.
+3. Copy the log you need somewhere safe before you launch Lichii again, because each launch moves `eden_log.txt` to `eden_log.txt.old.txt` and overwrites the previous `.old.txt`.
 </aside>
 
 ### Linux and Steam Deck
@@ -31,9 +31,9 @@ Use this when you need to review the logs to determine an issue or provide them 
 
 <aside>
 
-1. Open Lichii.
-2. Navigate to *File > Open Lichii Folders > Log Folder*, a file explorer window will appear.
-3. Your log files are now here for your review or upload.
+1. Open the log folder. If Lichii is running, go to *File > Open Lichii Folders > Log Folder* and a file explorer window will appear. If Lichii is closed, open the default path in your file manager instead, which does not start a new log: `~/.local/share/lichii/log` (on a Steam Deck, `/home/deck/.local/share/lichii/log`), or the `log` folder inside the local **user** folder if you have a portable installation.
+2. Find your log. If the session you need is the one running now, or the last one before you closed Lichii, it is `eden_log.txt`. If you have launched Lichii since then, it is now `eden_log.txt.old.txt`.
+3. Copy the log you need somewhere safe before you launch Lichii again, because each launch moves `eden_log.txt` to `eden_log.txt.old.txt` and overwrites the previous `.old.txt`.
 </aside>
 
 ### macOS
@@ -42,14 +42,14 @@ Use this when you need to review the logs to determine an issue or provide them 
 
 <aside>
 
-1. Open Lichii.
-2. Navigate to *File > Open Lichii Folders > Log Folder*, a Finder window will appear.
-3. Your log files are now here for your review or upload.
+1. Open the log folder. If Lichii is running, go to *File > Open Lichii Folders > Log Folder* and a Finder window will appear. If Lichii is closed, open the default path in your file manager instead, which does not start a new log: `~/.local/share/lichii/log`, or the `log` folder inside the local **user** folder if you have a portable installation.
+2. Find your log. If the session you need is the one running now, or the last one before you closed Lichii, it is `eden_log.txt`. If you have launched Lichii since then, it is now `eden_log.txt.old.txt`.
+3. Copy the log you need somewhere safe before you launch Lichii again, because each launch moves `eden_log.txt` to `eden_log.txt.old.txt` and overwrites the previous `.old.txt`.
 </aside>
 
 ### Which file is which
 
-Lichii starts a new log every time it launches. `eden_log.txt` is the current session and `eden_log.txt.old.txt` is the previous one, so copy the log you need before you launch Lichii again.
+Lichii starts a new log every time it launches. `eden_log.txt` is the current session and `eden_log.txt.old.txt` is the previous one, so copy the log you need before you launch Lichii again. If another copy of Lichii is already running, the new session writes to `eden_log_2.txt` instead (and `eden_log_3.txt` and so on for further copies on Linux and macOS), and each numbered log gets its own previous-session copy (`eden_log_2.txt.old.txt`, `eden_log_3.txt.old.txt`, and so on). Match the number to the log you need.
 
 ### Android
 

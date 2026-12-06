@@ -756,6 +756,12 @@
                   </widget>
                  </item>
                  <item>
+                  <widget class="QLabel" name="labelZLThresholdCaption">
+                   <property name="text"><string>Threshold</string></property>
+                   <property name="caption" stdset="0"><bool>true</bool></property>
+                  </widget>
+                 </item>
+                 <item>
                   <layout class="QHBoxLayout" name="sliderZLThresholdRow">
                    <property name="spacing"><number>6</number></property>
                    <property name="leftMargin"><number>0</number></property>
@@ -872,6 +878,12 @@
                  <item>
                   <widget class="InputBindingButton" name="buttonZR">
                    <property name="text"><string>ZR</string></property>
+                  </widget>
+                 </item>
+                 <item>
+                  <widget class="QLabel" name="labelZRThresholdCaption">
+                   <property name="text"><string>Threshold</string></property>
+                   <property name="caption" stdset="0"><bool>true</bool></property>
                   </widget>
                  </item>
                  <item>

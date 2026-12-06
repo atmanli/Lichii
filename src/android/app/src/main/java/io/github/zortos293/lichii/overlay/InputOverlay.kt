@@ -106,10 +106,25 @@ class InputOverlay(context: Context, attrs: AttributeSet?) :
             }
 
             override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
-                repeat(beforeLength.coerceAtLeast(0)) {
+                // The keyboard counts UTF-16 units (an emoji is two), while native removes one
+                // character, a whole surrogate pair, per KEYCODE_DEL, as for the hardware keyboard
+                // and keyboards that send DEL key events: one DEL per character deleted.
+                repeat(delsForUnitsBeforeCursor(imeEditable, beforeLength)) {
                     NativeLibrary.submitInlineKeyboardInput(KeyEvent.KEYCODE_DEL)
                 }
                 return super.deleteSurroundingText(beforeLength, afterLength)
+            }
+
+            override fun deleteSurroundingTextInCodePoints(
+                beforeLength: Int,
+                afterLength: Int
+            ): Boolean {
+                // Already in characters: one DEL each, as for deleteSurroundingText. Not clamped
+                // to the field, which can hold less than native (see delsForUnitsBefore).
+                repeat(beforeLength.coerceAtLeast(0)) {
+                    NativeLibrary.submitInlineKeyboardInput(KeyEvent.KEYCODE_DEL)
+                }
+                return super.deleteSurroundingTextInCodePoints(beforeLength, afterLength)
             }
 
             override fun sendKeyEvent(event: KeyEvent): Boolean {

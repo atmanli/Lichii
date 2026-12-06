@@ -116,7 +116,8 @@ Launcher::Launcher(QMainWindow* window, GameList* games_, GameListPlaceholder* p
                                      .toString(QKeySequence::NativeText)
                                      .replace(QLatin1Char('+'), QLatin1Char(' ')));
     });
-    auto* top = new TopBar(search, add, actions.settings, more, this);
+    auto* top = new TopBar(search, add, actions.settings, more, actions.profiles, this);
+    top_bar = top;
     auto* column = new QVBoxLayout(this);
     column->setContentsMargins(0, 0, 0, 0);
     column->setSpacing(0);
@@ -162,6 +163,10 @@ Launcher::~Launcher() {
     if constexpr (HiddenMenuBar) {
         qApp->removeEventFilter(this);
     }
+}
+
+void Launcher::SetProfile(const QPixmap& avatar, const QString& name, bool enabled) {
+    top_bar->SetProfile(avatar, name, enabled);
 }
 
 void Launcher::SetLibraryAvailable(bool available) {

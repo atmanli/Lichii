@@ -601,6 +601,7 @@ add_test(NAME shader_jobs_tests COMMAND shader_jobs_tests)
 add_executable(shader_translation_tests
     video_core/stage_translation.cpp
     ../video_core/shader_jobs.cpp
+    video_core/storage_atomic_exchange64.cpp
     ../video_core/shader_stage_translation.cpp)
 target_link_libraries(shader_translation_tests PRIVATE common shader_recompiler
     Catch2::Catch2WithMain Threads::Threads)

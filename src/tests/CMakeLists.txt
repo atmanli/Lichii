@@ -277,6 +277,7 @@ add_executable(tests
     common/data_directories.cpp
     common/event.cpp
     common/fibers.cpp
+    common/fixed_string_buffer.cpp
     common/fs_iterate.cpp
     common/fs_utf8_path.cpp
     frontend_common/install_keys.cpp

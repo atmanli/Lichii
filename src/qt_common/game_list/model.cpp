@@ -322,6 +322,12 @@ void GameListModel::ToggleFavorite(u64 program_id) {
         UISettings::values.favorited_ids.removeOne(program_id);
         RemoveFavorite(program_id);
     }
+    // Favorite badges paint straight from favorited_ids, and nothing else
+    // repaints the affected rows on toggle: the flat list's row set does not
+    // change at all, and in the tree the folder copy stays stale too.
+    for (const QModelIndex& row : FavoriteGameRows(*this, program_id)) {
+        emit dataChanged(row, row.siblingAtColumn(COLUMN_COUNT - 1));
+    }
     emit SaveConfig();
 }
 

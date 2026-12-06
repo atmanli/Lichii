@@ -7,11 +7,13 @@
 #include <array>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <utility>
 
 #include <QAbstractItemView>
 #include <QApplication>
 #include <QDir>
+#include <QDropEvent>
 #include <QFileInfo>
 #include <QFutureWatcher>
 #include <QHeaderView>
@@ -56,6 +58,7 @@
 #include "lichii/util/util.h"
 #include "qt_common/config/uisettings.h"
 #include "qt_common/game_list/game_list_p.h"
+#include "qt_common/game_list/game_order.h"
 #include "qt_common/game_list/model.h"
 #include "qt_common/qt_common.h"
 #include "qt_common/util/game.h"
@@ -85,8 +88,25 @@ public:
         return !query.isEmpty() || platform_filter != Lichii::LibraryPlatform::All;
     }
 
-    void SortLibrary(int column, Qt::SortOrder order, bool recent) {
+    // A game is copied by its drag, never moved: the drop only reorders the library.
+    Qt::DropActions supportedDragActions() const override {
+        return Qt::CopyAction;
+    }
+
+    // Games go before or after another, not onto one, whichever column they are dropped on.
+    Qt::ItemFlags flags(const QModelIndex& index) const override {
+        const Qt::ItemFlags flags = QSortFilterProxyModel::flags(index);
+        return index.isValid() ? flags & ~Qt::ItemIsDropEnabled : flags;
+    }
+
+    void SortLibrary(int column, Qt::SortOrder order, bool recent, bool custom) {
         recent_first = recent;
+        custom_order = custom;
+        if (custom) {
+            ranks = GameOrder::Ranks(UISettings::values.game_order);
+            column = 0;
+            order = Qt::AscendingOrder;
+        }
         if (sortColumn() == column && sortOrder() == order) {
             invalidate();
         } else {
@@ -125,6 +145,21 @@ protected:
             return sortOrder() == Qt::AscendingOrder ? left.row() < right.row()
                                                      : left.row() > right.row();
         }
+        if (custom_order) {
+            // Games not in the user's order come after the rest, by name.
+            const auto rank = [this](const QModelIndex& item) {
+                return ranks.value(
+                    GameOrder::Key(item.data(GameListItemPath::ProgramIdRole).toULongLong(),
+                                   item.data(GameListItemPath::FullPathRole).toString()),
+                    std::numeric_limits<int>::max());
+            };
+            if (const auto a = rank(lhs), b = rank(rhs); a != b) {
+                return a < b;
+            }
+            return QString::localeAwareCompare(lhs.data(GameListItemPath::TitleRole).toString(),
+                                               rhs.data(GameListItemPath::TitleRole).toString()) <
+                   0;
+        }
         if (recent_first) {
             const auto rank = [](const QModelIndex& item) {
                 const auto& recent = UISettings::values.recent_files;
@@ -147,6 +182,8 @@ private:
     QString query;
     Lichii::LibraryPlatform platform_filter = Lichii::LibraryPlatform::All;
     bool recent_first = true;
+    bool custom_order = false;
+    QHash<QString, int> ranks;
 };
 
 GameList::GameList(FileSys::VirtualFilesystem vfs_, FileSys::ManualContentProvider* provider_,
@@ -244,7 +281,14 @@ void GameList::SetupViews() {
     grid_view->setModel(library_model);
     carousel_view->setModel(library_model);
 
-    connect(tree_view->header(), &QHeaderView::sortIndicatorChanged, this, &GameList::ApplySort);
+    // Sorting by a column leaves the custom order, which is kept for when it is picked again.
+    connect(tree_view->header(), &QHeaderView::sortIndicatorChanged, this, [this] {
+        if (UISettings::values.custom_game_order.GetValue()) {
+            UISettings::values.custom_game_order = false;
+            emit SaveConfig();
+        }
+        ApplySort();
+    });
 
     for (auto* view : std::array<QAbstractItemView*, 3>{tree_view, grid_view, carousel_view}) {
         view->installEventFilter(this);
@@ -309,7 +353,12 @@ void GameList::SetPlatform(Lichii::LibraryPlatform new_platform) {
 
 void GameList::SetLibrarySort(Lichii::LibrarySort sort) {
     using enum Lichii::LibrarySort;
-    int column = sort == Recent ? -1 : GameListModel::COLUMN_NAME;
+    if (UISettings::values.custom_game_order.GetValue() != (sort == Custom)) {
+        UISettings::values.custom_game_order = sort == Custom;
+        emit SaveConfig();
+    }
+    // The custom order has no column, so a column picked from it starts ascending.
+    int column = sort == Recent || sort == Custom ? -1 : GameListModel::COLUMN_NAME;
     if (sort == PlayTime) {
         column = GameListModel::COLUMN_PLAY_TIME;
     } else if (sort == Size) {
@@ -327,10 +376,54 @@ void GameList::SetLibrarySort(Lichii::LibrarySort sort) {
 void GameList::ApplySort() {
     const auto* header = tree_view->header();
     const int column = header->sortIndicatorSection();
-    library_model->SortLibrary(std::max(0, column), header->sortIndicatorOrder(), column < 0);
-    emit LibrarySortChanged(
-        column < 0 ? QString{} : library_model->headerData(column, Qt::Horizontal).toString());
+    const bool custom = UISettings::values.custom_game_order.GetValue();
+    library_model->SortLibrary(std::max(0, column), header->sortIndicatorOrder(), column < 0,
+                               custom);
+    tree_view->header()->setSortIndicatorShown(!custom);
+    if (custom) {
+        // The sort menu's label for the custom order.
+        emit LibrarySortChanged(
+            QCoreApplication::translate("Spotlight::LibraryHeader", "Custom order"));
+    } else {
+        emit LibrarySortChanged(
+            column < 0 ? QString{} : library_model->headerData(column, Qt::Horizontal).toString());
+    }
     UpdateLibrary();
+}
+
+void GameList::MoveGame(const QModelIndex& game, const QModelIndex& target, bool after) {
+    const QModelIndex moved = game.siblingAtColumn(0);
+    const QModelIndex next_to = target.siblingAtColumn(0);
+    // The shown games, in the order the library shows them.
+    QStringList shown;
+    qsizetype from = -1;
+    qsizetype to = -1;
+    for (int row = 0; row < library_model->rowCount(); ++row) {
+        const QModelIndex index = library_model->index(row, 0);
+        if (index.data(GameListItem::TypeRole).value<GameListItemType>() !=
+            GameListItemType::Game) {
+            continue;
+        }
+        if (index == moved) {
+            from = shown.size();
+        }
+        if (index == next_to) {
+            to = shown.size();
+        }
+        shown.append(GameOrder::Key(index.data(GameListItemPath::ProgramIdRole).toULongLong(),
+                                    index.data(GameListItemPath::FullPathRole).toString()));
+    }
+    if (from < 0 || to < 0 || from == to) {
+        return;
+    }
+    GameOrder::Move(shown, from, to, after);
+    GameOrder::Place(UISettings::values.game_order, shown);
+
+    const QPersistentModelIndex kept{moved};
+    SetLibrarySort(Lichii::LibrarySort::Custom);
+    m_currentView->setCurrentIndex(kept);
+    m_currentView->scrollTo(kept);
+    emit SaveConfig();
 }
 
 void GameList::RefreshLibraryOrder() {
@@ -391,7 +484,7 @@ void GameList::ShowSelectedGameMenu(const QPoint& position) {
     }
     Spotlight::Menu menu(this);
     menu.setMinimumWidth(270);
-    AddGamePopup(menu, game.data(GameListItemPath::ProgramIdRole).toULongLong(),
+    AddGamePopup(menu, game, game.data(GameListItemPath::ProgramIdRole).toULongLong(),
                  game.data(GameListItemPath::FullPathRole).toString().toStdString());
     menu.exec(position);
 }
@@ -941,7 +1034,69 @@ void GameList::SetReportableProgramId(u64 program_id) {
     reportable_program_id = program_id;
 }
 
-void GameList::AddGamePopup(Spotlight::Menu& context_menu, u64 program_id, const std::string& path) {
+void GameList::AddMovePopup(Spotlight::Menu& context_menu, const QModelIndex& game) {
+    // The shown games around this one: a search or a console filter can hide some.
+    QModelIndex first, previous, next, last;
+    bool found = false;
+    for (int row = 0; row < library_model->rowCount(); ++row) {
+        const QModelIndex index = library_model->index(row, 0);
+        if (index.data(GameListItem::TypeRole).value<GameListItemType>() !=
+            GameListItemType::Game) {
+            continue;
+        }
+        if (index == game) {
+            found = true;
+            continue;
+        }
+        if (!found) {
+            if (!first.isValid()) {
+                first = index;
+            }
+            previous = index;
+        } else {
+            if (!next.isValid()) {
+                next = index;
+            }
+            last = index;
+        }
+    }
+
+    auto* move_menu = context_menu.AddSubmenu(
+        Spotlight::Icon(u"arrows-down-up", Spotlight::Color::MenuInk(), 16), tr("Move"));
+    const auto add = [&](const QString& text, const QModelIndex& target, bool after) {
+        QAction* action = move_menu->addAction(text);
+        action->setEnabled(target.isValid());
+        const QPersistentModelIndex moved{game};
+        const QPersistentModelIndex next_to{target};
+        connect(action, &QAction::triggered, this,
+                [this, moved, next_to, after] { MoveGame(moved, next_to, after); });
+    };
+    // The list lays games out down the page, the grid and carousel across it.
+    if (m_isTreeMode) {
+        add(tr("Move up"), previous, false);
+        add(tr("Move down"), next, true);
+        add(tr("Move to top"), first, false);
+        add(tr("Move to bottom"), last, true);
+    } else {
+        add(tr("Move left"), previous, false);
+        add(tr("Move right"), next, true);
+        add(tr("Move to start"), first, false);
+        add(tr("Move to end"), last, true);
+    }
+    move_menu->addSeparator();
+    QAction* reset_order = move_menu->addAction(tr("Reset custom order"));
+    reset_order->setEnabled(!UISettings::values.game_order.isEmpty());
+    connect(reset_order, &QAction::triggered, this, [this] {
+        UISettings::values.game_order.clear();
+        if (UISettings::values.custom_game_order.GetValue()) {
+            SetLibrarySort(Lichii::LibrarySort::Recent);
+        }
+        emit SaveConfig();
+    });
+}
+
+void GameList::AddGamePopup(Spotlight::Menu& context_menu, const QModelIndex& game, u64 program_id,
+                            const std::string& path) {
     const auto group = [](Spotlight::Menu& parent, const QString& label, QStringView icon,
                           const QColor& color = Spotlight::Color::MenuInk()) {
         return parent.AddSubmenu(Spotlight::Icon(icon, color, 16), label);
@@ -1020,6 +1175,7 @@ void GameList::AddGamePopup(Spotlight::Menu& context_menu, u64 program_id, const
 #endif
     context_menu.addSeparator();
     QAction* favorite = context_menu.addAction(tr("Add to favourites\tF"));
+    AddMovePopup(context_menu, game);
     QAction* copy_tid = add(context_menu, tr("Copy title ID"), u"copy");
     auto* dump_verify = group(context_menu, tr("Dump and verify"), u"cube");
     auto* more = group(context_menu, tr("More"), u"dots-three");
@@ -1303,6 +1459,39 @@ bool GameList::eventFilter(QObject* obj, QEvent* event) {
             horizontal_scroll->start();
         }
 
+        return true;
+    }
+
+    // The grid and carousel, static icon mode views, refuse drops between their games.
+    if (obj == m_currentView->viewport() && !m_isTreeMode &&
+        (event->type() == QEvent::DragEnter || event->type() == QEvent::DragMove)) {
+        auto* drag = static_cast<QDropEvent*>(event);
+        if (drag->source() == m_currentView) {
+            drag->setDropAction(Qt::CopyAction);
+            drag->accept();
+        } else {
+            drag->ignore();
+        }
+        return true;
+    }
+
+    if (obj == m_currentView->viewport() && event->type() == QEvent::Drop) {
+        // A game dropped on another takes its place, before or after it. The drop is taken here
+        // so that the view does not move the row itself.
+        auto* drop = static_cast<QDropEvent*>(event);
+        if (drop->source() != m_currentView) {
+            drop->ignore();
+            return true;
+        }
+        const QPoint pos = drop->position().toPoint();
+        if (const QModelIndex target = m_currentView->indexAt(pos); target.isValid()) {
+            const QRect rect = m_currentView->visualRect(target);
+            const bool after =
+                m_isTreeMode ? pos.y() >= rect.center().y() : pos.x() >= rect.center().x();
+            MoveGame(m_currentView->currentIndex(), target, after);
+        }
+        drop->setDropAction(Qt::CopyAction);
+        drop->accept();
         return true;
     }
 

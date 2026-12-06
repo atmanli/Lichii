@@ -164,6 +164,7 @@ LibraryHeader::LibraryHeader(QAction* grid, QAction* list, QMenu* artwork_size, 
         std::tuple{Name, tr("Name"), tr("Name (A–Z)")},
         std::tuple{PlayTime, tr("Play time"), tr("Play time (most first)")},
         std::tuple{Size, tr("Size"), tr("Size (largest first)")},
+        std::tuple{Custom, tr("Custom order"), tr("Custom order")},
     };
     for (const auto& [key, sort_label, text] : options) {
         auto* choice = menu->addAction(text);

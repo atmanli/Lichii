@@ -50,6 +50,7 @@ add_executable(tests
     core/applet_system_data.cpp
     core/native_home_bootstrap.cpp
     core/kernel_finish_termination.cpp
+    core/ldn_ssid.cpp
     core/nx2_thread_stats.cpp
     core/nx2_debug_server.cpp
     core/nx2_zip.cpp
@@ -277,6 +278,7 @@ add_executable(tests
     common/data_directories.cpp
     common/event.cpp
     common/fibers.cpp
+    common/fixed_string_buffer.cpp
     common/fs_iterate.cpp
     common/fs_utf8_path.cpp
     frontend_common/install_keys.cpp
@@ -599,15 +601,23 @@ add_test(NAME shader_jobs_tests COMMAND shader_jobs_tests)
 # -DCMAKE_C_FLAGS=-fsanitize=thread -DCMAKE_CXX_FLAGS=-fsanitize=thread, then build and run
 # shader_translation_tests.
 add_executable(shader_translation_tests
+    video_core/sparse_gather_operands.cpp
     video_core/stage_translation.cpp
+    video_core/undeclared_resource_access.cpp
     ../video_core/shader_jobs.cpp
+    video_core/storage_atomic_exchange64.cpp
     ../video_core/shader_stage_translation.cpp)
+target_sources(shader_translation_tests PRIVATE video_core/unreachable_software_hmma.cpp)
 target_link_libraries(shader_translation_tests PRIVATE common shader_recompiler
     Catch2::Catch2WithMain Threads::Threads)
+target_sources(shader_translation_tests PRIVATE video_core/shader_call_recursion.cpp)
 target_compile_definitions(shader_translation_tests PRIVATE
     SHADER_SWEEP_FIXTURES="${PROJECT_SOURCE_DIR}/tools/shader-sweep/fixtures")
+target_sources(shader_translation_tests PRIVATE video_core/isberd_unhandled_fields.cpp)
 add_test(NAME shader_translation_tests COMMAND shader_translation_tests)
+target_sources(shader_translation_tests PRIVATE video_core/shared_memory_outside_compute.cpp)
 
+target_sources(shader_translation_tests PRIVATE video_core/texture_handle_shift_bound.cpp)
 if (NOT ANDROID)
     target_sources(tests PRIVATE audio_core/sdl_sink_audio_ref.cpp
                                  input_common/joycon_subcommand_response.cpp
@@ -648,3 +658,4 @@ if (NOT MSVC)
         $<$<COMPILE_LANGUAGE:C,CXX>:-Wno-unused-parameter>
         $<$<COMPILE_LANGUAGE:C,CXX>:-Wno-missing-field-initializers>)
 endif()
+target_sources(shader_translation_tests PRIVATE video_core/texture_track_loop.cpp)

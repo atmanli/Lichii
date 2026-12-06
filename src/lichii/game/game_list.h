@@ -183,7 +183,13 @@ private:
     void ToggleFavorite(u64 program_id);
 
     void PopupContextMenu(const QPoint& menu_location);
-    void AddGamePopup(Spotlight::Menu& context_menu, u64 program_id, const std::string& path);
+    void AddGamePopup(Spotlight::Menu& context_menu, const QModelIndex& game, u64 program_id,
+                      const std::string& path);
+    /// Adds the Move menu, which moves the game among the shown games.
+    void AddMovePopup(Spotlight::Menu& context_menu, const QModelIndex& game);
+    /// Puts `game` just before or after `target`, both shown games, in the custom order and sorts
+    /// the library by it.
+    void MoveGame(const QModelIndex& game, const QModelIndex& target, bool after);
 
     void RetranslateUI();
 

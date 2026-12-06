@@ -1768,23 +1768,21 @@ std::vector<u8> PatchManager::PatchNSO(const std::vector<u8>& nso, const std::st
          selected_scale == Settings::OcarinaRenderScale::ScaleCustom);
     if (title_id == 0x0400486024DEC000ULL && name == "main" && max_resolution_applied &&
         (input_mode != Settings::OcarinaRenderInput::Legacy || custom_legacy_scale)) {
+        const Settings::OcarinaResolution base = Settings::IsDockedMode()
+            ? Settings::OcarinaResolution{2560, 1440}
+            : Settings::OcarinaResolution{1920, 1080};
         Settings::OcarinaResolution input{};
         if (input_mode != Settings::OcarinaRenderInput::Legacy) {
             input = Settings::OcarinaRenderInputResolution();
         } else {
-            switch (selected_scale) {
-            case Settings::OcarinaRenderScale::Scale625: input = {1600, 900}; break;
-            case Settings::OcarinaRenderScale::Scale375: input = {960, 540}; break;
-            case Settings::OcarinaRenderScale::ScaleCustom:
-                input = Settings::OcarinaCustomRenderInputResolution(
-                    Settings::values.ocarina_custom_input_width.GetValue());
-                break;
-            default: break;
-            }
+            input = Settings::OcarinaRenderScaleInputResolution(selected_scale);
         }
-        const f32 scale = std::clamp(static_cast<f32>(input.width) / 2560.0f, 0.25f, 1.0f);
+        const f32 scale = std::clamp(static_cast<f32>(input.width) /
+                                         static_cast<f32>(base.width),
+                                     0.25f, 1.0f);
         const u32 scale_bits = std::bit_cast<u32>(scale);
         const u32 top16 = scale_bits >> 16;
+        const f32 applied_scale = std::bit_cast<f32>(top16 << 16);
         const u32 instruction = 0x52800009U | (top16 << 5) | (1U << 21);
         std::array<u8, 4> bytes{
             static_cast<u8>(instruction & 0xffU),
@@ -1798,22 +1796,23 @@ std::vector<u8> PatchManager::PatchNSO(const std::vector<u8>& nso, const std::st
             std::equal(RENDER_SCALE_ONE.begin(), RENDER_SCALE_ONE.end(),
                        out.begin() + module_offset)) {
             std::memcpy(out.data() + module_offset, bytes.data(), bytes.size());
-            if (scale == 1.0f) {
+            if (applied_scale == 1.0f) {
                 Settings::SetAppliedOcarinaRenderScale(Settings::OcarinaRenderScale::Scale100);
-            } else if (std::abs(scale - 0.625f) < 0.001f) {
+            } else if (std::abs(applied_scale - 0.625f) < 0.001f) {
                 Settings::SetAppliedOcarinaRenderScale(Settings::OcarinaRenderScale::Scale625);
-            } else if (std::abs(scale - 0.375f) < 0.001f) {
+            } else if (std::abs(applied_scale - 0.375f) < 0.001f) {
                 Settings::SetAppliedOcarinaRenderScale(Settings::OcarinaRenderScale::Scale375);
-            } else if (std::abs(scale - 0.75f) < 0.001f) {
+            } else if (std::abs(applied_scale - 0.75f) < 0.001f) {
                 Settings::SetAppliedOcarinaRenderScale(Settings::OcarinaRenderScale::Scale75);
-            } else if (std::abs(scale - 0.5f) < 0.001f) {
+            } else if (std::abs(applied_scale - 0.5f) < 0.001f) {
                 Settings::SetAppliedOcarinaRenderScale(Settings::OcarinaRenderScale::Scale50);
             } else {
                 Settings::SetAppliedOcarinaRenderScale(Settings::OcarinaRenderScale::ScaleCustom);
             }
             LOG_INFO(Loader,
-                     "    - Applying independent Ocarina render input {}x{} (scale {:.3f})",
-                     input.width, input.height, scale);
+                     "    - Applying independent Ocarina render input {}x{} (scale {:.6f})",
+                     static_cast<u32>(base.width * applied_scale),
+                     static_cast<u32>(base.height * applied_scale), applied_scale);
         } else {
             LOG_WARNING(Loader,
                         "    - Could not apply independent Ocarina render input: scale instruction "

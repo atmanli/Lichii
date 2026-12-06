@@ -826,6 +826,7 @@ struct OcarinaUpscaler::Impl {
     vk::Image composite;
     vk::ImageView composite_view;
     VkExtent2D composite_extent{};
+    VkExtent2D composite_selected_extent{};
     VkExtent2D composite_failed_extent{};
     VkExtent2D composite_unsupported_extent{};
     std::unique_ptr<OcarinaColorPass> reference_pass;
@@ -1084,6 +1085,15 @@ bool OcarinaUpscaler::CompositeOutput(VkImageView native_composite, VkExtent2D o
     state.scheduler.InvalidateState();
     state.composited_frame = frame;
     return true;
+}
+
+void OcarinaUpscaler::TrackCompositeOutputExtent(VkExtent2D output_extent) {
+    auto& state = *impl;
+    if (state.composite_selected_extent.width != output_extent.width ||
+        state.composite_selected_extent.height != output_extent.height) {
+        state.composite_selected_extent = output_extent;
+        state.composite_failed_extent = {};
+    }
 }
 
 void OcarinaUpscaler::SaveEffectsBase(VkImageView scene, VkExtent2D extent, u64 frame) {

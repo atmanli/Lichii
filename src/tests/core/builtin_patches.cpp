@@ -1511,6 +1511,18 @@ TEST_CASE("Built-in Ocarina render scale follows its setting", "[patch_manager]"
     CHECK(scale() == 0x52A7E809);
     Settings::values.ocarina_render_input.SetValue(Settings::OcarinaRenderInput::P1440);
     CHECK(scale() == ScaleOne);
+    Settings::values.use_docked_mode.SetValue(Settings::ConsoleMode::Handheld);
+    Settings::values.ocarina_render_input.SetValue(Settings::OcarinaRenderInput::P720);
+    CHECK(scale() == 0x52A7E549);
+    const auto handheld_p720 = Settings::OcarinaRenderInputResolution();
+    CHECK(handheld_p720.width == 1280);
+    CHECK(handheld_p720.height == 720);
+    CHECK(Settings::AppliedOcarinaRenderScale() == Scale::ScaleCustom);
+    Settings::values.ocarina_render_input.SetValue(Settings::OcarinaRenderInput::P1080);
+    CHECK(scale() == ScaleOne);
+    CHECK(Settings::OcarinaRenderInputResolution().width == 1920);
+    CHECK(Settings::OcarinaRenderInputResolution().height == 1080);
+    Settings::values.use_docked_mode.SetValue(Settings::ConsoleMode::Docked);
     Settings::values.ocarina_render_input.SetValue(Settings::OcarinaRenderInput::Custom);
     Settings::values.ocarina_custom_input_width.SetValue(960);
     CHECK(scale() == 0x52A7D809);
@@ -1520,6 +1532,15 @@ TEST_CASE("Built-in Ocarina render scale follows its setting", "[patch_manager]"
 
     Settings::values.ocarina_render_input.SetValue(Settings::OcarinaRenderInput::Legacy);
     Settings::values.nvidia_dlss.SetValue(false);
+    Settings::values.use_docked_mode.SetValue(Settings::ConsoleMode::Handheld);
+    Settings::values.ocarina_render_scale.SetValue(Scale::Scale625);
+    const u32 handheld_legacy_625_instruction = scale();
+    const auto handheld_legacy_625 = Settings::OcarinaRenderInputResolution();
+    CHECK(handheld_legacy_625.width == 1200);
+    CHECK(handheld_legacy_625.height == 675);
+    CHECK(handheld_legacy_625_instruction != ScaleOne);
+    CHECK(Settings::AppliedOcarinaRenderScale() == Scale::Scale625);
+    Settings::values.use_docked_mode.SetValue(Settings::ConsoleMode::Docked);
     Settings::values.ocarina_render_scale.SetValue(Scale::Scale625);
     const u32 scale_625 = scale();
     CHECK(scale_625 != ScaleOne);

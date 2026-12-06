@@ -5676,6 +5676,9 @@ bool RasterizerVulkan::TryOcarinaUpscale(const ComputePipeline& pipeline, u64 na
         : window_sized_output ? window_extent
         : upscale_4k ? VkExtent2D{3840, 2160}
                      : target_extent;
+    if (oot_live_dlss) {
+        oot_live_dlss->TrackCompositeOutputExtent(output_extent);
+    }
     const u32 max_image_dimension =
         device.GetPhysical().GetProperties().limits.maxImageDimension2D;
     VkExtent2D fsr_output_extent = output_extent;

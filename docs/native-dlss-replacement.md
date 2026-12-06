@@ -42,9 +42,11 @@ end-of-frame upscale pass can be replaced with FSR 3.1 on Linux or Windows, on a
 Vulkan GPU, or NVIDIA DLSS on Windows. The **Use AMD FSR 3.1 upscaling in Ocarina of Time**
 setting (`ocarina_fsr`) is off by default. NVIDIA DLSS takes precedence when its setting is
 enabled and the runtime is available. Otherwise, supported FSR is selected when its setting is
-on, or as the fallback at an explicit 50% or 75% render scale when DLSS is unavailable; that
-scale-based fallback applies even when `ocarina_fsr` is off. XeSS can take precedence over FSR
-when selected as described below. If no replacement is selected, the game keeps its own pass.
+on, or as the fallback at an explicit 50%, 62.5%, 37.5%, Custom, or 75% render scale when DLSS
+is unavailable. With Legacy selection and Max Resolution enabled, supported FSR is the fallback
+whenever the applied scale is neither 100% nor 87%, even when `ocarina_fsr` is off. XeSS can take
+precedence over FSR when selected as described below. If no replacement is selected, the game
+keeps its own pass.
 `EDEN_NX2_DLSS_REPLACEMENT=fsr` explicitly enables FSR; `native` disables both replacements;
 `dlss` asks for DLSS as its setting does.
 
@@ -67,7 +69,7 @@ matched by shader hash, and stop matching when the lowering of their program cha
   temporal scene, then composited over the temporal output. The 4K image skips the presentation's
   post-processing and upscale filters.
 - Max Resolution add-on on, handheld: the FullSize pass (native program `da6df3e54c716df2`; also
-  shader `c033c3ddc9f0897b`) runs at 1920x1080 with the default render scale, or 1280x720 at an
+  shader `c033c3ddc9f0897b`) runs at 1920x1080 with the default render scale, or 960x540 at an
   explicitly selected 50%. The scene and pass extents match, and the game's final pass scales to
   its 2560x1440 output. FSR or XeSS replaces the pass at its target extent; DLSS leaves the game's
   pass in place (DLAA through it is untested).

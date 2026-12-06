@@ -15,6 +15,7 @@
 
 #include "common/fs/fs_paths.h"
 #include "common/fs/path_util.h"
+#include "common/memory_detect.h"
 #include "core/launch_params.h"
 #include "nx2_switches.h"
 #include "startup_checks.h"
@@ -227,6 +228,7 @@ int main(int argc, char* argv[]) {
     if (PrintInformationRequested(argc, argv)) {
         return 0;
     }
+    Common::LimitHeapArenas();
 #if defined(__unix__) && !defined(__APPLE__) && !defined(__ANDROID__)
     SetUpNvidiaShaderDiskCache();
 #endif

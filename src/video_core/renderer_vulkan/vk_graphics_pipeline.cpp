@@ -714,6 +714,18 @@ GraphicsPipeline::GraphicsPipeline(
         add(info->image_descriptors);
     }
     fragment_has_color0_output = stage_infos[NUM_STAGES - 1].stores_frag_color[0];
+    // Without a shader that picks the viewport, only the first one and its scissor apply; with one,
+    // every viewport the host binds. A mesh pipeline may pick it from host-made code (the
+    // emulation's vertex shader). The texture cache uses this only where it cuts attachment-less
+    // passes (CutsAttachmentlessRenderArea).
+    const bool picks_viewport =
+        IsMeshPipeline() || IsEmulatedMesh() ||
+        std::ranges::any_of(stage_infos, [](const Shader::Info& info) {
+            return info.stores[Shader::IR::Attribute::ViewportIndex] ||
+                   info.stores[Shader::IR::Attribute::ViewportMask];
+        });
+    bounding_scissors =
+        picks_viewport ? (std::min)(device.GetMaxViewports(), u32{Maxwell::NumViewports}) : 1;
     if (!IsMeshPipeline() && !mesh_emulation) {
         for (size_t index = 0; index < Maxwell::NumVertexAttributes; ++index) {
             if (!stage_infos[0].loads.Generic(index)) {
@@ -2002,7 +2014,7 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
     }
     {
         Profile::Scope scope{Profile::Zone::RenderTargets};
-        texture_cache.UpdateRenderTargets(false);
+        texture_cache.UpdateRenderTargets(false, 1, bounding_scissors);
         const std::span<const VideoCommon::ImageViewInOut> view_span{views.data(), views.size()};
         // Which images the draw samples, each array's views once: the same answers for the
         // checks below, which ask only that.
@@ -2270,7 +2282,7 @@ bool GraphicsPipeline::ConfigureDelta(bool is_indexed, std::optional<PreparedBin
     }
     {
         Profile::Scope scope{Profile::Zone::RenderTargets};
-        texture_cache.UpdateRenderTargets(false);
+        texture_cache.UpdateRenderTargets(false, 1, bounding_scissors);
         const std::span<const VideoCommon::ImageViewInOut> view_span{delta_views};
         texture_cache.CheckFeedbackLoop(view_span, bound_view_serial);
         const bool views_retired = bound_view_serial != texture_cache.ImageViewRemovalSerial();

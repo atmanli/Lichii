@@ -113,6 +113,9 @@ struct TestRuntime {
         return false;
     }
     // Reached by UpdateRenderTargets' paths; none of these tests copies or converts images.
+    bool CutsAttachmentlessRenderArea() const noexcept {
+        return false;
+    }
     void TransitionImageLayout(auto&) {}
     bool CanUploadMSAA() const noexcept {
         return false;

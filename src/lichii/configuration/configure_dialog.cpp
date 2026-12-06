@@ -1151,6 +1151,7 @@ void ConfigureDialog::BuildSettings() {
                             0,
                             {QStringLiteral("screenshot_path_edit"),
                              QStringLiteral("enable_screenshot_save_as"),
+                             QStringLiteral("screenshot_feedback"),
                              QStringLiteral("screenshot_height")}},
             AdvancedSection{
                 tr("Diagnostics"),
@@ -1230,6 +1231,12 @@ void ConfigureDialog::BuildSettings() {
                                           tr("Ask where to save"), tr("Windows"),
                                           SettingsPage::BindToggle(ask));
         }
+        if (auto* feedback = ui_tab->findChild<QCheckBox*>(QStringLiteral("screenshot_feedback"))) {
+            settings_page->AddAdvancedRow(general, QStringLiteral("screenshot_feedback"),
+                                          tr("Flash and confirm"),
+                                          tr("Shows whether each screenshot was saved"),
+                                          SettingsPage::BindToggle(feedback));
+        }
         if (auto* height = ui_tab->findChild<QComboBox*>(QStringLiteral("screenshot_height"))) {
             settings_page->AddAdvancedRow(general, QStringLiteral("screenshot_height"),
                                           tr("Height"), {}, SettingsPage::BindCombo(height));
@@ -1269,8 +1276,8 @@ void ConfigureDialog::BuildSettings() {
                  QStringLiteral("show_play_time|%1").arg(tr("Play time column"))}},
         },
         {QStringLiteral("theme_combobox"), QStringLiteral("enable_screenshot_save_as"),
-         QStringLiteral("screenshot_path_edit"), QStringLiteral("screenshot_path_button"),
-         QStringLiteral("screenshot_height")});
+         QStringLiteral("screenshot_feedback"), QStringLiteral("screenshot_path_edit"),
+         QStringLiteral("screenshot_path_button"), QStringLiteral("screenshot_height")});
     settings_page->SetAdvancedBuilder(library, [this, library] {
         if (auto* iidb = ui_tab->findChild<QAbstractButton*>(QStringLiteral("iidb_api_key"))) {
             settings_page->AddAdvancedRow(library, QStringLiteral("iidb_api_key"),

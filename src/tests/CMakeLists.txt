@@ -642,6 +642,7 @@ target_compile_definitions(shader_translation_tests PRIVATE
     SHADER_SWEEP_FIXTURES="${PROJECT_SOURCE_DIR}/tools/shader-sweep/fixtures")
 target_sources(shader_translation_tests PRIVATE video_core/isberd_unhandled_fields.cpp)
 add_test(NAME shader_translation_tests COMMAND shader_translation_tests)
+target_sources(shader_translation_tests PRIVATE video_core/shared_memory_outside_compute.cpp)
 
 target_sources(shader_translation_tests PRIVATE video_core/texture_handle_shift_bound.cpp)
 if (NOT ANDROID)

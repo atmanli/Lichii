@@ -10,6 +10,8 @@
 #pragma warning(disable : 4701) // Potentially uninitialized local variable 'result' used
 #endif
 
+#include <algorithm>
+
 #include <boost/crc.hpp>
 
 #ifdef _MSC_VER
@@ -1380,9 +1382,16 @@ NFP::AmiiboName NfcDevice::GetAmiiboName(const NFP::AmiiboSettings& settings) co
         settings_amiibo_name[i] = static_cast<u16>(settings.amiibo_name[i]);
     }
 
-    // Convert from utf16 to utf8
-    const auto amiibo_name_utf8 = Common::UTF16ToUTF8(settings_amiibo_name.data());
-    memcpy(amiibo_name.data(), amiibo_name_utf8.data(), amiibo_name_utf8.size());
+    // Convert from utf16 to utf8. A name of the field's full length has no NUL.
+    const auto name_end =
+        std::find(settings_amiibo_name.begin(), settings_amiibo_name.end(), u'\0');
+    const auto amiibo_name_utf8 = Common::UTF16ToUTF8(std::u16string_view(
+        settings_amiibo_name.data(),
+        static_cast<std::size_t>(name_end - settings_amiibo_name.begin())));
+    // At most 3 bytes per UTF-16 unit, so it fits and leaves the terminator: the bound only
+    // guards the copy.
+    memcpy(amiibo_name.data(), amiibo_name_utf8.data(),
+           (std::min)(amiibo_name_utf8.size(), amiibo_name.size() - 1));
 
     return amiibo_name;
 }
@@ -1391,10 +1400,18 @@ void NfcDevice::SetAmiiboName(NFP::AmiiboSettings& settings,
                               const NFP::AmiiboName& amiibo_name) const {
     std::array<char16_t, NFP::amiibo_name_length> settings_amiibo_name{};
 
-    // Convert from utf8 to utf16
-    const auto amiibo_name_utf16 = Common::UTF8ToUTF16(amiibo_name.data());
-    memcpy(settings_amiibo_name.data(), amiibo_name_utf16.data(),
-           amiibo_name_utf16.size() * sizeof(char16_t));
+    // Convert from utf8 to utf16. The name comes from the guest: it may fill its field with no
+    // NUL, and may hold more characters than the tag stores, which are cut.
+    const auto name_end = std::find(amiibo_name.begin(), amiibo_name.end(), '\0');
+    const auto amiibo_name_utf16 = Common::UTF8ToUTF16(std::string_view(
+        amiibo_name.data(), static_cast<std::size_t>(name_end - amiibo_name.begin())));
+    std::size_t units = (std::min)(amiibo_name_utf16.size(), settings_amiibo_name.size());
+    // A cut between the two halves of a surrogate pair would store half a character.
+    if (units < amiibo_name_utf16.size() && units != 0 && amiibo_name_utf16[units - 1] >= 0xD800 &&
+        amiibo_name_utf16[units - 1] <= 0xDBFF) {
+        --units;
+    }
+    memcpy(settings_amiibo_name.data(), amiibo_name_utf16.data(), units * sizeof(char16_t));
 
     // Convert from little endian to big endian
     for (std::size_t i = 0; i < NFP::amiibo_name_length; i++) {

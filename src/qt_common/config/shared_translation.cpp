@@ -563,7 +563,7 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
            tr("Hides the mouse after 2.5s of inactivity."));
     INSERT(UISettings, show_shader_toast, tr("Show shader compilation toast"),
            tr("Shows a corner popup in fullscreen while shaders are building. "
-              "Shader progress remains visible in the in-game bar."));
+              "When turned off, exit fullscreen to view shader progress in the in-game bar."));
     INSERT(UISettings, check_for_updates, tr("Check for updates"),
            tr("Whether or not to check for updates upon startup."));
     INSERT(UISettings, system_title_bar, tr("Use system title bar"),

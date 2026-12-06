@@ -231,6 +231,7 @@ static void KeepOnScreen(QWidget* window) {
 #endif
 
 // Core //
+#include "core/constants.h"
 #include "core/frontend/applets/general.h"
 #include "core/frontend/applets/mii_edit.h"
 #include "core/frontend/applets/software_keyboard.h"
@@ -721,6 +722,8 @@ MainWindow::MainWindow(bool has_broken_vulkan)
                         nextendo_profile_force = true;
                     }
                 }
+                // The pull can rename the profile or change its avatar.
+                UpdateProfileButton();
                 if (pending) {
                     SyncNextendoProfile(false);
                 }
@@ -759,6 +762,8 @@ MainWindow::MainWindow(bool has_broken_vulkan)
             Settings::SetGdbStubLaunchPort(*launch->override_gdb_port);
         }
     }
+    // -u may have picked another profile than the button shows.
+    UpdateProfileButton();
     const bool launch_home = launch && launch->filepath.empty() && !launch->launch_setup &&
                              launch->launch_qlaunch;
     const bool launching_content =
@@ -1335,6 +1340,8 @@ void MainWindow::InitializeWidgets() {
     game_list_placeholder = new GameListPlaceholder(this);
     ui->menu_View->removeAction(ui->action_Show_Filter_Bar);
     ui->action_Show_Filter_Bar->setCheckable(false);
+    // The profile button in the top bar switches the profile games start with.
+    profile_menu = new Spotlight::Menu(this);
     launcher = new Spotlight::Launcher(this, game_list, game_list_placeholder, running_title_bar,
                                        *play_time_manager,
                                        {.load_file = ui->action_Load_File,
@@ -1347,10 +1354,12 @@ void MainWindow::InitializeWidgets() {
                                         .artwork_size = ui->menuGame_Icon_Size,
                                         .tools = ui->menu_Tools,
                                         .multiplayer = ui->menu_Multiplayer,
-                                        .help = ui->menu_Help},
+                                        .help = ui->menu_Help,
+                                        .profiles = profile_menu},
                                        content);
     ui->horizontalLayout->addWidget(launcher);
     connect(launcher, &Spotlight::Launcher::RescanRequested, this, &MainWindow::OnGameListRefresh);
+    UpdateProfileButton();
     connect(game_list, &GameList::OpenGameModsRequested, this,
             [this](u64 title_id, const std::string& file_name) {
                 QSet<QString> store_toggled;
@@ -2861,6 +2870,8 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
     boot_timer.start();
     SCOPE_EXIT {
         boot_in_progress = false;
+        // The boot prompt can pick a profile before a failed boot returns.
+        UpdateProfileButton();
         LOG_INFO(Frontend, "Launch finished: elapsed_ms={} running={}", boot_timer.elapsed(),
                  emulation_running);
         if (!emulation_running && !close_pending) {
@@ -3232,6 +3243,7 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
     loading_screen->show();
 
     emulation_running = true;
+    UpdateProfileButton();
     fullscreen_hint_shown = false;
     update_input_timer.setInterval(default_input_update_timeout);
     if (ui->action_Fullscreen->isChecked()) {
@@ -3467,6 +3479,7 @@ void MainWindow::OnEmulationStopped() {
 
     emulation_running = false;
     update_input_timer.setInterval(idle_input_update_timeout);
+    UpdateProfileButton();
     nextendo_version_check.reset();
 
     nextendo_social_timer.stop();
@@ -5290,6 +5303,8 @@ void MainWindow::OnConfigure() {
     if (!multiplayer_state->IsHostingPublicRoom()) {
         multiplayer_state->UpdateCredentials();
     }
+    // Profiles may have been added, renamed or switched in the dialog.
+    UpdateProfileButton();
 
     emit UpdateThemedIcons();
 
@@ -7435,6 +7450,79 @@ void MainWindow::UpdateGPUAccuracyButton() {
     const auto gpu_accuracy_text = ConfigurationShared::TranslateMapText(
         translator, ConfigurationShared::gpu_accuracy_texts_map.find(gpu_accuracy)->second);
     gpu_accuracy_action->setText(tr("GPU accuracy: %1").arg(gpu_accuracy_text));
+}
+
+namespace {
+
+QPixmap ProfileAvatar(const Common::UUID& uuid, int size) {
+    const auto path =
+        Common::FS::GetEdenPath(Common::FS::EdenPath::NANDDir) /
+        fmt::format("system/save/8000000000000010/su/avators/{}.jpg", uuid.FormattedString());
+    QPixmap avatar{QString::fromStdString(Common::FS::PathToUTF8String(path))};
+    if (avatar.isNull()) {
+        avatar.loadFromData(Core::Constants::ACCOUNT_BACKUP_JPEG.data(),
+                            static_cast<u32>(Core::Constants::ACCOUNT_BACKUP_JPEG.size()));
+    }
+    return avatar.scaled(size, size, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+}
+
+QString ProfileName(const Service::Account::ProfileManager& manager, const Common::UUID& uuid) {
+    Service::Account::ProfileBase profile{};
+    if (!manager.GetProfileBase(uuid, profile)) {
+        return {};
+    }
+    return QString::fromStdString(Common::StringFromFixedZeroTerminatedBuffer(
+        reinterpret_cast<const char*>(profile.username.data()), profile.username.size()));
+}
+
+} // Anonymous namespace
+
+void MainWindow::UpdateProfileButton() {
+    if (launcher == nullptr) {
+        return;
+    }
+    const auto& manager = QtCommon::system->GetProfileManager();
+    const auto user =
+        manager.GetUser(static_cast<std::size_t>(Settings::values.current_user.GetValue()));
+    // Filled here, not when it opens: the button places the menu by its size.
+    FillProfileMenu();
+    if (!user || user->IsInvalid()) {
+        launcher->SetProfile({}, {}, false);
+        return;
+    }
+    launcher->SetProfile(ProfileAvatar(*user, 76), ProfileName(manager, *user), !emulation_running);
+}
+
+void MainWindow::FillProfileMenu() {
+    profile_menu->clear();
+    const auto& manager = QtCommon::system->GetProfileManager();
+    const auto current = static_cast<std::size_t>(Settings::values.current_user.GetValue());
+    for (std::size_t index = 0; index < manager.GetUserCount(); ++index) {
+        const auto user = manager.GetUser(index);
+        if (!user || user->IsInvalid()) {
+            continue;
+        }
+        QAction* action =
+            profile_menu->addAction(QIcon{ProfileAvatar(*user, 32)}, ProfileName(manager, *user));
+        action->setCheckable(true);
+        action->setChecked(index == current);
+        // Queued: refilling the menu deletes the action that is being triggered.
+        connect(
+            action, &QAction::triggered, this,
+            [this, index, current] {
+                if (index == current || emulation_running) {
+                    return;
+                }
+                Settings::values.current_user = static_cast<s32>(index);
+                OnSaveConfig();
+                UpdateProfileButton();
+                SyncNextendoProfile(true);
+                if (!multiplayer_state->IsHostingPublicRoom()) {
+                    multiplayer_state->UpdateCredentials();
+                }
+            },
+            Qt::QueuedConnection);
+    }
 }
 
 void MainWindow::UpdateDockedButton() {

@@ -1786,6 +1786,9 @@ void ConfigureDialog::BuildGeneral(int general, int controls) {
                  QStringLiteral("pauseWhenInBackground|%1|%2")
                      .arg(tr("Pause when Lichii is in the background"),
                           tr("The game waits while you use another window")),
+                 QStringLiteral("show_shader_toast|%1|%2")
+                     .arg(tr("Show the shader-building popup in fullscreen"),
+                          tr("Shader progress stays in the in-game bar when this is off")),
                  QStringLiteral("hideInactiveMouse|%1|%2")
                      .arg(tr("Hide the mouse when idle"),
                           tr("Over the game window, after a few seconds")),

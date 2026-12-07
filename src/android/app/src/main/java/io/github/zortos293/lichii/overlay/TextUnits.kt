@@ -4,17 +4,110 @@
 package io.github.zortos293.lichii.overlay
 
 import android.text.Selection
+import android.text.Spannable
+import android.view.inputmethod.BaseInputConnection
+
+/**
+ * Where BaseInputConnection deletes before and after in [text]: the selection, widened to the
+ * composing text when there is some. Without a selection, the end of the text.
+ */
+internal fun deleteBounds(text: CharSequence): Pair<Int, Int> {
+    val spannable = text as? Spannable
+    val composing = spannable?.let {
+        BaseInputConnection.getComposingSpanStart(it) to BaseInputConnection.getComposingSpanEnd(it)
+    }
+    return deleteBounds(
+        Selection.getSelectionStart(text),
+        Selection.getSelectionEnd(text),
+        composing?.first ?: -1,
+        composing?.second ?: -1,
+        text.length
+    )
+}
+
+/** [deleteBounds] from the selection's and the composing span's ends (-1 when absent). */
+internal fun deleteBounds(
+    selStart: Int,
+    selEnd: Int,
+    composingStart: Int,
+    composingEnd: Int,
+    length: Int
+): Pair<Int, Int> {
+    if (selStart < 0 || selEnd < 0) {
+        return length to length
+    }
+    var start = minOf(selStart, selEnd)
+    var end = maxOf(selStart, selEnd)
+    if (composingStart >= 0 && composingEnd >= 0) {
+        start = minOf(start, minOf(composingStart, composingEnd))
+        end = maxOf(end, maxOf(composingStart, composingEnd))
+    }
+    return start to end
+}
 
 /**
  * How many KEYCODE_DEL deleting the last [units] UTF-16 units before the cursor of [text] takes,
- * native removing one character (code point) per DEL. The cursor is the start of the selection,
- * or the end of the text when there is none.
+ * native removing one character (code point) per DEL. The cursor is where BaseInputConnection
+ * deletes from ([deleteBounds]).
  */
-internal fun delsForUnitsBeforeCursor(text: CharSequence, units: Int): Int {
-    val selStart = Selection.getSelectionStart(text)
-    val selEnd = Selection.getSelectionEnd(text)
-    val cursor = if (selStart < 0 || selEnd < 0) text.length else minOf(selStart, selEnd)
-    return delsForUnitsBefore(text, cursor, units)
+internal fun delsForUnitsBeforeCursor(text: CharSequence, units: Int): Int =
+    delsForUnitsBefore(text, deleteBounds(text).first, units)
+
+/**
+ * Whether BaseInputConnection.deleteSurroundingTextInCodePoints deletes anything: it deletes
+ * nothing when the [before] code points before [start], or the [after] code points after [end],
+ * hold an invalid surrogate pair (a high surrogate without its low half, or the reverse).
+ * Running out of text first is not invalid.
+ */
+internal fun codePointDeleteValid(
+    text: CharSequence,
+    start: Int,
+    before: Int,
+    end: Int,
+    after: Int
+): Boolean {
+    if (start < 0 || end > text.length || before < 0 || after < 0) {
+        return false
+    }
+    var index = start
+    var remaining = before
+    var waitingHigh = false
+    while (remaining > 0) {
+        if (--index < 0) {
+            return !waitingHigh
+        }
+        val c = text[index]
+        when {
+            waitingHigh -> {
+                if (!Character.isHighSurrogate(c)) return false
+                waitingHigh = false
+                --remaining
+            }
+            !Character.isSurrogate(c) -> --remaining
+            Character.isHighSurrogate(c) -> return false
+            else -> waitingHigh = true
+        }
+    }
+    index = end
+    remaining = after
+    var waitingLow = false
+    while (remaining > 0) {
+        if (index >= text.length) {
+            return !waitingLow
+        }
+        val c = text[index++]
+        when {
+            waitingLow -> {
+                if (!Character.isLowSurrogate(c)) return false
+                waitingLow = false
+                --remaining
+            }
+            !Character.isSurrogate(c) -> --remaining
+            Character.isLowSurrogate(c) -> return false
+            else -> waitingLow = true
+        }
+    }
+    return true
 }
 
 /**

@@ -4,6 +4,8 @@
 package io.github.zortos293.lichii.overlay
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TextUnitsTest {
@@ -39,6 +41,33 @@ class TextUnitsTest {
     @Test
     fun hugeCountDoesNotOverflow() =
         assertEquals(Int.MAX_VALUE - 1, delsForUnitsBefore("a$emoji", 3, Int.MAX_VALUE))
+
+    @Test
+    fun boundsWithoutSelectionAreTheEnd() = assertEquals(5 to 5, deleteBounds(-1, -1, -1, -1, 5))
+
+    @Test
+    fun boundsAreTheSelection() = assertEquals(2 to 4, deleteBounds(4, 2, -1, -1, 5))
+
+    @Test
+    fun boundsWidenToTheComposingText() = assertEquals(1 to 4, deleteBounds(4, 4, 1, 3, 5))
+
+    @Test
+    fun validCodePointDelete() = assertTrue(codePointDeleteValid("a$emoji", 3, 1, 3, 0))
+
+    @Test
+    fun codePointDeletePastTheStartIsValid() = assertTrue(codePointDeleteValid("a", 1, 5, 1, 0))
+
+    @Test
+    fun loneHighSurrogateBeforeIsInvalid() =
+        assertFalse(codePointDeleteValid("a\uD83D", 2, 1, 2, 0))
+
+    @Test
+    fun loneLowSurrogateAtTheStartIsInvalid() =
+        assertFalse(codePointDeleteValid("\uDE00", 1, 1, 1, 0))
+
+    @Test
+    fun loneLowSurrogateAfterIsInvalid() =
+        assertFalse(codePointDeleteValid("a\uDE00", 1, 0, 1, 1))
 
     @Test
     fun zwjSequence() {

@@ -120,9 +120,13 @@ class InputOverlay(context: Context, attrs: AttributeSet?) :
                 afterLength: Int
             ): Boolean {
                 // Already in characters: one DEL each, as for deleteSurroundingText. Not clamped
-                // to the field, which can hold less than native (see delsForUnitsBefore).
-                repeat(beforeLength.coerceAtLeast(0)) {
-                    NativeLibrary.submitInlineKeyboardInput(KeyEvent.KEYCODE_DEL)
+                // to the field, which can hold less than native (see delsForUnitsBefore). None
+                // when the field deletes nothing for an invalid surrogate pair in the range.
+                val (start, end) = deleteBounds(imeEditable)
+                if (codePointDeleteValid(imeEditable, start, beforeLength, end, afterLength)) {
+                    repeat(beforeLength.coerceAtLeast(0)) {
+                        NativeLibrary.submitInlineKeyboardInput(KeyEvent.KEYCODE_DEL)
+                    }
                 }
                 return super.deleteSurroundingTextInCodePoints(beforeLength, afterLength)
             }

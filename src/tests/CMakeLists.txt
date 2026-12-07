@@ -301,6 +301,7 @@ add_executable(tests
     common/fixed_string_buffer.cpp
     common/fs_iterate.cpp
     common/fs_utf8_path.cpp
+    frontend_common/data_manager.cpp
     frontend_common/install_keys.cpp
     frontend_common/play_time.cpp
     common/game_presets.cpp

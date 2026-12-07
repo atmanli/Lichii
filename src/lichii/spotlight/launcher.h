@@ -15,6 +15,7 @@ class GameListPlaceholder;
 class QMainWindow;
 class QMenu;
 class QModelIndex;
+class QPixmap;
 class QStackedLayout;
 
 namespace PlayTime {
@@ -26,6 +27,7 @@ namespace Spotlight {
 class Hero;
 class LibraryHeader;
 class RunningTitleBar;
+class TopBar;
 
 struct LauncherActions {
     QAction* load_file;
@@ -39,6 +41,7 @@ struct LauncherActions {
     QMenu* tools;
     QMenu* multiplayer;
     QMenu* help;
+    QMenu* profiles;
 };
 
 class Launcher final : public QWidget {
@@ -53,6 +56,7 @@ public:
     void SetLibraryAvailable(bool available);
     void SetInlineEmulation(bool running);
     void SetInlineFullscreen(bool fullscreen);
+    void SetProfile(const QPixmap& avatar, const QString& name, bool enabled);
 
 signals:
     void RescanRequested();
@@ -81,6 +85,7 @@ private:
     GameList* games;
     RunningTitleBar* running_title;
     const PlayTime::PlayTimeManager& playtime;
+    TopBar* top_bar = nullptr;
     Hero* hero;
     LibraryHeader* library;
     QStackedLayout* library_stack;

@@ -523,6 +523,8 @@ private:
                            std::string_view gpu_vendor = {});
     void OnApplicationChanged(u64 program_id);
     void UpdateDockedButton();
+    void UpdateProfileButton();
+    void FillProfileMenu();
     void UpdateAPIText();
     void UpdateFilterText();
     void UpdateAAText();
@@ -599,6 +601,7 @@ private:
     GRenderWindow* render_window = nullptr;
     GameList* game_list = nullptr;
     Spotlight::Launcher* launcher = nullptr;
+    QMenu* profile_menu = nullptr;
     Spotlight::RunningTitleBar* running_title_bar = nullptr;
     LoadingScreen* loading_screen = nullptr;
     QTimer shutdown_timer;

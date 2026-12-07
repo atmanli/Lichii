@@ -14,6 +14,7 @@
 #include <fmt/ranges.h>
 
 #include "common/display_hdr.h"
+#include "common/fs/path_util.h"
 #include "common/logging.h"
 #include <ranges>
 #include "common/scope_exit.h"
@@ -123,6 +124,10 @@ VkSurfaceFormatKHR ChooseOutputFormat(const vk::PhysicalDevice& physical, VkSurf
                                       void* window) {
     auto& monitor = Common::DisplayHdrMonitor::Instance();
     monitor.Watch(window);
+    monitor.AcquireAutoHdr(
+        window, Settings::values.hdr_mode.GetValue(),
+        Settings::values.hdr_auto_switch_windows.GetValue(),
+        Common::FS::GetEdenPath(Common::FS::EdenPath::ConfigDir) / "hdr_restore_state.txt");
     const auto output = Common::ResolveHdrOutput(
         monitor.Current(), Settings::values.hdr_mode.GetValue(),
         Settings::values.hdr_peak_luminance.GetValue(),
@@ -271,8 +276,12 @@ try
     };
     Report();
 } catch (const vk::Exception& exception) {
+    Common::DisplayHdrMonitor::Instance().ReleaseAutoHdr();
     LOG_ERROR(Render_Vulkan, "Vulkan initialization failed with error: {}", exception.what());
     throw std::runtime_error{fmt::format("Vulkan initialization error {}", exception.what())};
+} catch (...) {
+    Common::DisplayHdrMonitor::Instance().ReleaseAutoHdr();
+    throw;
 }
 
 RendererVulkan::~RendererVulkan() {
@@ -281,6 +290,7 @@ RendererVulkan::~RendererVulkan() {
     frame_gen.DrainFlyHighSubmissions();
 #endif
     void(device.GetLogical().WaitIdle());
+    Common::DisplayHdrMonitor::Instance().ReleaseAutoHdr();
 }
 
 void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebuffers) {
@@ -413,6 +423,7 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
 HdrPresent RendererVulkan::UpdateHdrPresent() {
     const auto& monitor = Common::DisplayHdrMonitor::Instance();
     const u64 key = (monitor.Generation() << 8) |
+                    (u64{Settings::values.hdr_auto_switch_windows.GetValue() ? 1U : 0U} << 6) |
                     (u64{static_cast<u8>(Settings::values.hdr_mode.GetValue())} << 4) |
                     static_cast<u8>(Settings::values.hdr_swapchain.GetValue());
     const u32 luminance_key = (u32{Settings::values.hdr_peak_luminance.GetValue()} << 16) |

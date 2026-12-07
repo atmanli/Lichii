@@ -20,6 +20,7 @@ add_executable(tests
     video_core/download_landing_sources.cpp
     video_core/astc_decompress_bounds.cpp
     video_core/aftermath_dump.cpp
+    video_core/host1x_stop_devices.cpp
     video_core/image_pool.cpp
     video_core/upload_size_guard.cpp
     video_core/cdma_pusher_teardown.cpp
@@ -67,6 +68,7 @@ add_executable(tests
     core/nx2_present_queue.cpp
     core/nx2_syncpoint_allocator.cpp
     core/nvdrv_syncpoint_complete.cpp
+    core/nvhost_ctrl_escalated_wait.cpp
     core/nx2_fence_action.cpp
     core/nx2_frame_interval.cpp
     core/ldn_lan_protocol.cpp

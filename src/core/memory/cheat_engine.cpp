@@ -104,7 +104,7 @@ void StandardVmCallbacks::MemoryWriteUnsafe(VAddr address, const void* data, u64
     auto& memory = process->GetMemory();
     if (size <= sizeof(u64)) {
         std::array<u8, sizeof(u64)> existing{};
-        if (memory.ReadBlockUnsafe(address, existing.data(), size) &&
+        if (memory.ReadBlock(address, existing.data(), size) &&
             std::memcmp(existing.data(), data, size) == 0) {
             return;
         }
@@ -144,6 +144,7 @@ void StandardVmCallbacks::PauseProcess() {
 }
 
 void StandardVmCallbacks::ResumeProcess() {
+    FlushInvalidations();
     auto* const process = this->GetProcess();
     if (process != nullptr && process->IsSuspended()) {
         process->SetActivity(system.Kernel(), Kernel::Svc::ProcessActivity::Runnable);

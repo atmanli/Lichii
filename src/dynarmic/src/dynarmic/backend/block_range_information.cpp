@@ -46,10 +46,14 @@ template<typename P>
         return erase_locations;
     }
 
+    std::vector<Range> cross_page_erased;
     const auto erase_from_bucket = [&](std::vector<Range>& bucket, P inv_first, P inv_last) {
         std::erase_if(bucket, [&](const Range& range) {
             if (range.first <= inv_last && inv_first <= range.last) {
                 erase_locations.insert(range.location);
+                if ((range.first >> PageBits) != (range.last >> PageBits)) {
+                    cross_page_erased.push_back(range);
+                }
                 return true;
             }
             return false;
@@ -87,6 +91,25 @@ template<typename P>
                 if (page == last_page) {
                     break;
                 }
+            }
+        }
+    }
+
+    for (const Range& retired : cross_page_erased) {
+        const P first_page = retired.first >> PageBits;
+        const P last_page = retired.last >> PageBits;
+        for (P page = first_page;; ++page) {
+            if (auto it = pages.find(page); it != pages.end()) {
+                std::erase_if(it->second, [&](const Range& range) {
+                    return range.first == retired.first && range.last == retired.last &&
+                           range.location == retired.location;
+                });
+                if (it->second.empty()) {
+                    pages.erase(it);
+                }
+            }
+            if (page == last_page) {
+                break;
             }
         }
     }

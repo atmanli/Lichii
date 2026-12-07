@@ -1774,34 +1774,10 @@ void QueryCacheRuntime::SyncValues(std::span<SyncValuesType> values, VkBuffer ba
     size_t total_size = 0;
     for (auto& sync_val : values) {
         total_size += sync_val.size;
-        bool found = false;
-        DAddr base = Common::AlignDown(sync_val.address, Core::DEVICE_PAGESIZE);
-        DAddr base_end = base + Core::DEVICE_PAGESIZE;
-        for (size_t i = 0; i < impl->little_cache.size(); i++) {
-            const auto set_found = [&] {
-                impl->redirect_cache.push_back(i);
-                found = true;
-            };
-            auto& loc = impl->little_cache[i];
-            if (base < loc.second && loc.first < base_end) {
-                set_found();
-                break;
-            }
-            if (loc.first == base_end) {
-                loc.first = base;
-                set_found();
-                break;
-            }
-            if (loc.second == base) {
-                loc.second = base_end;
-                set_found();
-                break;
-            }
-        }
-        if (!found) {
-            impl->redirect_cache.push_back(impl->little_cache.size());
-            impl->little_cache.emplace_back(base, base_end);
-        }
+        const DAddr base = Common::AlignDown(sync_val.address, Core::DEVICE_PAGESIZE);
+        const DAddr base_end = base + Core::DEVICE_PAGESIZE;
+        impl->redirect_cache.push_back(
+            FindOrExtendQueryPageGroup(impl->little_cache, base, base_end));
     }
 
     // Vulkan part.

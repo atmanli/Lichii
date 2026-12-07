@@ -4,13 +4,40 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
 #include <iterator>
 #include <map>
 #include <span>
+#include <utility>
 #include <vector>
 #include <vulkan/vulkan_core.h>
 
 namespace Vulkan {
+
+// Prefer a containing group over any adjacent group, even if it appears later.
+inline size_t FindOrExtendQueryPageGroup(
+    std::vector<std::pair<VkDeviceSize, VkDeviceSize>>& groups, VkDeviceSize base,
+    VkDeviceSize base_end) {
+    for (size_t i = 0; i < groups.size(); ++i) {
+        const auto& range = groups[i];
+        if (base < range.second && range.first < base_end) {
+            return i;
+        }
+    }
+    for (size_t i = 0; i < groups.size(); ++i) {
+        auto& range = groups[i];
+        if (range.first == base_end) {
+            range.first = base;
+            return i;
+        }
+        if (range.second == base) {
+            range.second = base_end;
+            return i;
+        }
+    }
+    groups.emplace_back(base, base_end);
+    return groups.size() - 1;
+}
 
 // Pending query writes are ordered. Keep the last writer of each byte, since a single
 // vkCmdCopyBuffer must not contain overlapping destination regions.

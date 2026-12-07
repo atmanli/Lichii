@@ -16,6 +16,7 @@ add_executable(tests
     video_core/buffer_cache_ports.cpp
     video_core/subrect_bounds.cpp
     video_core/unswizzle_workers.cpp
+    video_core/prefault_pages.cpp
     video_core/block_linear_swizzle.cpp
     video_core/download_landing_sources.cpp
     video_core/astc_decompress_bounds.cpp

@@ -9,9 +9,9 @@
 #include "dynarmic/interface/exclusive_monitor.h"
 
 #include <algorithm>
-#include <atomic>
 
 #include "common/assert.h"
+#include "common/atomic_ref_compat.h"
 
 namespace Dynarmic {
 

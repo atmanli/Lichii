@@ -3,12 +3,12 @@
 #pragma once
 
 #include <array>
-#include <atomic>
 #include <cstddef>
 #include <mutex>
 #include <optional>
 #include <unordered_map>
 
+#include "common/atomic_ref_compat.h"
 #include "common/common_types.h"
 #include "core/hle/kernel/k_auto_object.h"
 #include "core/hle/result.h"

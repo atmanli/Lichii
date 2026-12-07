@@ -184,8 +184,17 @@ LibraryHeader::LibraryHeader(QAction* grid, QAction* list, QMenu* artwork_size, 
     row->addWidget(new ViewButtons(grid, list, this));
 }
 
-void LibraryHeader::SetCount(int games) {
+void LibraryHeader::SetCount(int games, bool scanning) {
+    if (scanning) {
+        // A cold scan can run for minutes before the first row exists. Say so instead of
+        // showing a finished-looking "0 games" library.
+        count->setText(games == 0 ? tr("Scanning library…")
+                                  : tr("%1 games · scanning…").arg(games));
+        count->setToolTip(tr("Scanning the game folders. Games appear as the scan finishes."));
+        return;
+    }
     count->setText(games == 1 ? tr("1 game") : tr("%1 games").arg(games));
+    count->setToolTip(QString{});
 }
 
 void LibraryHeader::SetSortLabel(const QString& column_name) {

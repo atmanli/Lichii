@@ -646,6 +646,9 @@ void ConfigurePerGame::BuildSettings() {
                                                            Common::FS::PathToUTF8String(file_path)),
                                  title_id, 0)
             .has_value();
+    const int overview = settings_page->AddCategory(
+        tr("Overview"), tr("The settings you are most likely to change for this game."),
+        QStringLiteral("star"), Color::Accent());
     const QString global_subtitle = tr("Only what you change here differs from global.");
     const int info =
         settings_page->AddCategory(tr("Info"), tr("What Lichii knows about this game and its file"),
@@ -668,6 +671,13 @@ void ConfigurePerGame::BuildSettings() {
     const int graphics = settings_page->AddCategory(
         tr("Graphics"), tr("Rows use the global value until you change them."),
         QStringLiteral("monitor"), Tints::Green());
+    auto* fps_editor = is_switch_2 ? SettingsPage::Editor(graphics_tab.get(), Settings::values.fps_limit)
+                                   : nullptr;
+    const int frame_rate =
+        fps_editor == nullptr
+            ? -1
+            : settings_page->AddCategory(tr("Frame rate"), tr("Set a guest FPS cap for this game."),
+                                          QStringLiteral("lightning"), Tints::Gold());
     const int audio = settings_page->AddCategory(tr("Audio"), global_subtitle,
                                                  QStringLiteral("speaker-high"), Tints::Blue());
     const int controls = settings_page->AddCategory(
@@ -770,8 +780,8 @@ void ConfigurePerGame::BuildSettings() {
     const auto fps_text = [](u16 value) {
         return value == 0 ? tr("Auto") : tr("%1 FPS").arg(value);
     };
-    const auto add_fps = [add_setting, watch, is_custom, fps_text](QVBoxLayout* section,
-                                                                   bool overview_row) {
+    const auto add_fps = [this, add_setting, watch, is_custom, fps_text](QVBoxLayout* section,
+                                                                         bool overview_row) {
         auto* detail = add_setting(
             section, Settings::values.fps_limit,
             overview_row ? tr("Guest FPS cap") : tr("FPS limit"), {}, QStringLiteral("lightning"),
@@ -805,7 +815,7 @@ void ConfigurePerGame::BuildSettings() {
     const auto resolution_lock_badge = [] {
         return SmallBadge(tr("Locked to 1x"), Color::Control(), Color::Text());
     };
-    const auto add_resolution = [add_setting, watch, is_custom, scale, resolution_locked,
+    const auto add_resolution = [this, add_setting, watch, is_custom, scale, resolution_locked,
                                  resolution_lock_reason, resolution_lock_badge](
                                     QVBoxLayout* section, bool overview_row) {
         if (resolution_locked) {
@@ -817,7 +827,7 @@ void ConfigurePerGame::BuildSettings() {
         auto* detail =
             add_setting(section, Settings::values.resolution_setup, tr("Resolution"), {},
                         QStringLiteral("monitor"), Tints::Gold());
-          watch(Settings::values.resolution_setup, detail,
+        watch(Settings::values.resolution_setup, detail,
               [this, is_custom, scale, overview_row] {
             const auto& setup = Settings::values.resolution_setup;
             const QString global = tr("%1×").arg(scale(setup.GetValue(true)));
@@ -841,24 +851,20 @@ void ConfigurePerGame::BuildSettings() {
                 .arg(global);
         });
     };
-    const auto add_content = [this, mods, updates](QVBoxLayout* content, bool show_details) {
+    const auto add_content = [this, addons](QVBoxLayout* content, bool show_details) {
         auto* manage_mods = SettingsPage::Manage(tr("Manage"));
         connect(manage_mods, &QAbstractButton::clicked, this,
-                [this, mods] { settings_page->SetCategory(mods); });
-        auto* mods_detail = SettingsPage::AddRow(
+                [this, addons] { settings_page->SetCategory(addons); });
+        SettingsPage::AddRow(
             content, tr("Mods and cheats"),
             show_details ? tr("Manage installed mods and cheats") : QString{},
             QStringLiteral("puzzle-piece"), Tints::Blue(), manage_mods);
-        if (show_details) {
-            mods_summaries.append(mods_detail);
-        }
         auto* manage_updates = SettingsPage::Manage(tr("Manage"));
         connect(manage_updates, &QAbstractButton::clicked, this,
-                [this, updates] { settings_page->SetCategory(updates); });
+                [this, addons] { settings_page->SetCategory(addons); });
         SettingsPage::AddRow(content, tr("Updates and DLC"),
                              show_details ? tr("Review installed updates and DLC") : QString{},
                              QStringLiteral("cloud-arrow-down"), Color::Accent(), manage_updates);
-        UpdateModsSummary();
     };
     settings_page->SetBuilder(overview, [this, overview, frame_rate, add_fps, add_resolution,
                                          add_content] {
@@ -877,7 +883,6 @@ void ConfigurePerGame::BuildSettings() {
                                          add_resolution, add_content, watch, is_custom] {
         auto* picture = settings_page->AddSection(graphics, tr("Graphics"));
         picture->parentWidget()->setProperty("compactRows", true);
-        AddPresetRow(picture);
         add_resolution(picture, false);
         add_setting(picture, Settings::values.scaling_filter, tr("Scaling filter"), {},
                     QStringLiteral("sliders-horizontal"), Tints::Lavender());
@@ -952,7 +957,6 @@ void ConfigurePerGame::BuildSettings() {
             settings_page->AddSection(graphics, tr("Guest FPS cap · also shown in Frame rate"));
         cap->parentWidget()->setProperty("compactRows", true);
         add_fps(cap, false);
-        BuildNativeModes(graphics);
     });
     if (frame_rate != -1) {
         settings_page->SetBuilder(frame_rate, [this, frame_rate, add_setting] {
@@ -969,20 +973,16 @@ void ConfigurePerGame::BuildSettings() {
                 {});
         });
     }
-    for (const int category : {mods, updates}) {
-        settings_page->SetBuilder(category, [this, mods, updates] { BuildAddons(mods, updates); });
-    }
-    settings_page->SetBuilder(saves, [this, saves] {
     settings_page->SetBuilder(info, [this, info] {
         BuildInfoPage(info);
         auto* save = SettingsPage::Manage(tr("Open folder"));
         save->setEnabled(title_id != 0);
         connect(save, &QAbstractButton::clicked, this, &ConfigurePerGame::OpenSaveDataRequested);
-        SettingsPage::AddRow(settings_page->AddSection(info, tr("Save data")),
-                             tr("Save data folder"),
-                             title_id != 0 ? tr("Opens the saves for the applicable profile.")
-                                           : tr("Unavailable for files without a game title ID."),
-                             QStringLiteral("folder-open"), Tints::Green(), save);
+        SettingsPage::AddRow(
+            settings_page->AddSection(info, tr("Save data")), tr("Save data folder"),
+            title_id != 0 ? tr("Opens the saves for the applicable profile.")
+                          : tr("Unavailable for files without a game title ID."),
+            QStringLiteral("folder-open"), Tints::Green(), save);
     });
     settings_page->SetBuilder(artwork_category, [this] { BuildArtworkPage(artwork_category); });
 

@@ -165,15 +165,27 @@ static bool LoadNroImpl(Core::System& system, Kernel::KProcess& process,
         return {};
     }
 
-    // Build program image
-    std::vector<u8> program_image(PageAlignSize(nro_header.file_size));
-    std::memcpy(program_image.data(), data.data(), program_image.size());
-    if (program_image.size() != PageAlignSize(nro_header.file_size)) {
+    // Build program image. The sizes come from the header: the image has to lie inside the file,
+    // and its page aligned size has to fit the u32 sizes used below.
+    constexpr u64 MaxImageSize = 0xFFFF'F000;
+    if (nro_header.file_size < sizeof(NroHeader) || nro_header.file_size > data.size() ||
+        nro_header.file_size > MaxImageSize) {
+        LOG_ERROR(Loader, "NRO file size {:#x} does not fit the file ({:#x} bytes)",
+                  nro_header.file_size, data.size());
         return {};
     }
+    std::vector<u8> program_image(PageAlignSize(nro_header.file_size));
+    std::memcpy(program_image.data(), data.data(), nro_header.file_size);
 
     Kernel::CodeSet codeset;
     for (std::size_t i = 0; i < nro_header.segments.size(); ++i) {
+        const u64 segment_end = static_cast<u64>(nro_header.segments[i].offset) +
+                                PageAlignSize(nro_header.segments[i].size);
+        if (segment_end > program_image.size()) {
+            LOG_ERROR(Loader, "NRO segment {} ({:#x}+{:#x}) is outside the image", i,
+                      nro_header.segments[i].offset, nro_header.segments[i].size);
+            return {};
+        }
         codeset.segments[i].addr = nro_header.segments[i].offset;
         codeset.segments[i].offset = nro_header.segments[i].offset;
         codeset.segments[i].size = PageAlignSize(nro_header.segments[i].size);
@@ -182,15 +194,25 @@ static bool LoadNroImpl(Core::System& system, Kernel::KProcess& process,
     // Default .bss to NRO header bss size if MOD0 section doesn't exist
     u32 bss_size{PageAlignSize(nro_header.bss_size)};
 
-    // Read MOD header
+    // Read MOD header, if the header's offset leaves room for one in the image
     ModHeader mod_header{};
-    std::memcpy(&mod_header, program_image.data() + nro_header.module_header_offset,
-                sizeof(ModHeader));
+    if (static_cast<u64>(nro_header.module_header_offset) + sizeof(ModHeader) <=
+        program_image.size()) {
+        std::memcpy(&mod_header, program_image.data() + nro_header.module_header_offset,
+                    sizeof(ModHeader));
+    }
 
-    const bool has_mod_header{mod_header.magic == Common::MakeMagic('M', 'O', 'D', '0')};
+    const bool has_mod_header{mod_header.magic == Common::MakeMagic('M', 'O', 'D', '0') &&
+                              mod_header.bss_end_offset >= mod_header.bss_start_offset};
     if (has_mod_header) {
         // Resize program image to include .bss section and page align each section
         bss_size = PageAlignSize(mod_header.bss_end_offset - mod_header.bss_start_offset);
+    }
+
+    if (static_cast<u64>(program_image.size()) + bss_size > MaxImageSize) {
+        LOG_ERROR(Loader, "NRO image with .bss is too large ({:#x} + {:#x})", program_image.size(),
+                  bss_size);
+        return {};
     }
 
     codeset.DataSegment().size += bss_size;

@@ -92,14 +92,24 @@ bool SplitterContext::Initialize(const BehaviorInfo& behavior,
     return true;
 }
 
-bool SplitterContext::Update(const u8* input) {
+bool SplitterContext::Update(const u8* input, const u64 input_size) {
     auto in_params{reinterpret_cast<const InParameterHeader*>(input)};
 
     if (destinations_count == 0 || info_count == 0) {
         return true;
     }
 
+    // Everything below is read from the guest's blob, so keep it inside the blob.
+    if (input_size < sizeof(InParameterHeader)) {
+        return false;
+    }
+
     if (in_params->magic != GetSplitterInParamHeaderMagic()) {
+        return false;
+    }
+
+    if (in_params->info_count < 0 || in_params->info_count > info_count ||
+        in_params->destination_count < 0 || in_params->destination_count > destinations_count) {
         return false;
     }
 
@@ -107,26 +117,44 @@ bool SplitterContext::Update(const u8* input) {
         splitter_info.ClearNewConnectionFlag();
     }
 
+    update_size = input_size;
+    update_failed = false;
     u32 offset{sizeof(InParameterHeader)};
     offset = UpdateInfo(input, offset, in_params->info_count);
-    offset = UpdateData(input, offset, in_params->destination_count);
-    return true;
+    if (!update_failed) {
+        offset = UpdateData(input, offset, in_params->destination_count);
+    }
+    return !update_failed;
 }
 
 u32 SplitterContext::UpdateInfo(const u8* input, u32 offset, const u32 splitter_count) {
     for (u32 i = 0; i < splitter_count; i++) {
+        if (!InBlob(offset, sizeof(SplitterInfo::InParameter))) {
+            update_failed = true;
+            break;
+        }
         auto info_header{reinterpret_cast<const SplitterInfo::InParameter*>(input + offset)};
 
         if (info_header->magic != GetSplitterInfoMagic()) {
             continue;
         }
 
-        if (info_header->id < 0 || info_header->id > info_count) {
+        if (info_header->id < 0 || info_header->id >= info_count) {
+            break;
+        }
+
+        // The record is the header, 3 words of padding and one id per destination.
+        if (!InBlob(offset, sizeof(SplitterInfo::InParameter) + 3 * sizeof(s32) +
+                                u64{info_header->destination_count} * sizeof(s32))) {
+            update_failed = true;
             break;
         }
 
         auto& info{splitter_infos[info_header->id]};
-        RecomposeDestination(info, info_header);
+        if (!RecomposeDestination(info, info_header)) {
+            update_failed = true;
+            break;
+        }
 
         offset += info.Update(info_header);
     }
@@ -140,6 +168,16 @@ u32 SplitterContext::UpdateData(const u8* input, u32 offset, const u32 count) {
         // - REV12: integer biquad params (Version2a)
         // - REV15: float coeff/biquad v2b
         // - older: no biquad fields
+        const u64 record_size = !splitter_biquad_param_supported
+                                    ? sizeof(SplitterDestinationData::InParameter)
+                                : !splitter_float_coeff_supported
+                                    ? sizeof(SplitterDestinationData::InParameterVersion2a)
+                                    : sizeof(SplitterDestinationData::InParameterVersion2b);
+        if (!InBlob(offset, record_size)) {
+            update_failed = true;
+            break;
+        }
+
         if (!splitter_biquad_param_supported) {
             const auto* data_header =
                 reinterpret_cast<const SplitterDestinationData::InParameter*>(input + offset);
@@ -147,7 +185,7 @@ u32 SplitterContext::UpdateData(const u8* input, u32 offset, const u32 count) {
             if (data_header->magic != GetSplitterSendDataMagic()) {
                 continue;
             }
-            if (data_header->id < 0 || data_header->id > destinations_count) {
+            if (data_header->id < 0 || data_header->id >= destinations_count) {
                 continue;
             }
 
@@ -166,7 +204,7 @@ u32 SplitterContext::UpdateData(const u8* input, u32 offset, const u32 count) {
             if (data_header_v2a->magic != GetSplitterSendDataMagic()) {
                 continue;
             }
-            if (data_header_v2a->id < 0 || data_header_v2a->id > destinations_count) {
+            if (data_header_v2a->id < 0 || data_header_v2a->id >= destinations_count) {
                 continue;
             }
 
@@ -208,7 +246,7 @@ u32 SplitterContext::UpdateData(const u8* input, u32 offset, const u32 count) {
             if (data_header_v2b->magic != GetSplitterSendDataMagic()) {
                 continue;
             }
-            if (data_header_v2b->id < 0 || data_header_v2b->id > destinations_count) {
+            if (data_header_v2b->id < 0 || data_header_v2b->id >= destinations_count) {
                 continue;
             }
 
@@ -245,8 +283,26 @@ void SplitterContext::UpdateInternalState() {
     }
 }
 
-void SplitterContext::RecomposeDestination(SplitterInfo& out_info,
+bool SplitterContext::InBlob(const u64 offset, const u64 size) const {
+    return offset <= update_size && size <= update_size - offset;
+}
+
+bool SplitterContext::RecomposeDestination(SplitterInfo& out_info,
                                            const SplitterInfo::InParameter* info_header) {
+    // Validate the guest's destination ids before touching any state.
+    {
+        auto count{info_header->destination_count};
+        if (!splitter_bug_fixed) {
+            count = (std::min)(count, GetDestCountPerInfoForCompat());
+        }
+        const auto* ids{reinterpret_cast<const u32*>(&info_header[1])};
+        for (u32 i = 0; i < count; i++) {
+            if (ids[i] >= static_cast<u32>(destinations_count)) {
+                return false;
+            }
+        }
+    }
+
     auto destination{out_info.GetData(0)};
     while (destination != nullptr) {
         auto dest{destination->GetNext()};
@@ -261,7 +317,7 @@ void SplitterContext::RecomposeDestination(SplitterInfo& out_info,
     }
 
     if (dest_count == 0) {
-        return;
+        return true;
     }
 
     std::span<const u32> destination_ids{reinterpret_cast<const u32*>(&info_header[1]), dest_count};
@@ -276,6 +332,7 @@ void SplitterContext::RecomposeDestination(SplitterInfo& out_info,
 
     out_info.SetDestinations(head);
     out_info.SetDestinationCount(dest_count);
+    return true;
 }
 
 u32 SplitterContext::GetDestCountPerInfoForCompat() const {

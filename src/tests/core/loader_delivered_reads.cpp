@@ -331,6 +331,14 @@ TEST_CASE("NS hands a guest a package's control data, and only what a claimed ic
     REQUIRE(Kernel::KThread::InitializeDummyThread(system, &*thread, nullptr).IsSuccess());
     system.Kernel().SetCurrentEmuThread(&*thread);
     system.Kernel().Initialize();
+    // Runs also when a REQUIRE below fails, so the next test case starts from a clean kernel.
+    SCOPE_EXIT {
+        system.CoreTiming().ClearPendingEvents();
+        system.ShutdownMainProcess();
+        system.Kernel().SetCurrentEmuThread(nullptr);
+        system.Kernel().UnregisterKernelObject(&*thread);
+        thread.reset();
+    };
 
     const std::vector<u8> nacp = Nacp();
     const std::vector<u8> icon = Icon();
@@ -341,11 +349,15 @@ TEST_CASE("NS hands a guest a package's control data, and only what a claimed ic
                           MakeControlNca(claimed));
         system.SetContentProvider(std::make_unique<ContentProviderUnion>());
         system.RegisterContentProvider(ContentProviderUnionSlot::FrontendManual, &provider);
+        SCOPE_EXIT {
+            system.RegisterContentProvider(ContentProviderUnionSlot::FrontendManual, nullptr);
+        };
         Service::NS::IReadOnlyApplicationControlDataInterface ns{system};
 
         // What the guest gets: the NACP, then the icon's bytes, then zeros; and their size.
         const auto check = [&](const std::vector<u8>& buffer, u64 total) {
             REQUIRE(total >= nacp.size() + icon.size());
+            REQUIRE(total <= buffer.size());
             const size_t delivered = total - nacp.size();
             if (claimed) {
                 // The icon, then the rest of the NCA's last sector.
@@ -378,12 +390,5 @@ TEST_CASE("NS hands a guest a package's control data, and only what a claimed ic
                         .IsSuccess());
             check(buffer, actual);
         }
-        system.RegisterContentProvider(ContentProviderUnionSlot::FrontendManual, nullptr);
     }
-
-    system.CoreTiming().ClearPendingEvents();
-    system.ShutdownMainProcess();
-    system.Kernel().SetCurrentEmuThread(nullptr);
-    system.Kernel().UnregisterKernelObject(&*thread);
-    thread.reset();
 }

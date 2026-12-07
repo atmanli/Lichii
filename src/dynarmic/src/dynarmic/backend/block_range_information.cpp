@@ -18,28 +18,78 @@ namespace Dynarmic::Backend {
 
 template<typename P>
 void BlockRangeInformation<P>::AddRange(boost::icl::discrete_interval<P> range, IR::LocationDescriptor location) {
-    if (!boost::icl::is_empty(range)) {
-        ranges.push_back({boost::icl::first(range), boost::icl::last(range), location});
+    if (boost::icl::is_empty(range)) {
+        return;
+    }
+
+    const P first = boost::icl::first(range);
+    const P last = boost::icl::last(range);
+    const P first_page = first >> PageBits;
+    const P last_page = last >> PageBits;
+    for (P page = first_page;; ++page) {
+        pages[page].push_back({first, last, location});
+        if (page == last_page) {
+            break;
+        }
     }
 }
 
 template<typename P>
 void BlockRangeInformation<P>::ClearCache() {
-    ranges.clear();
+    pages.clear();
 }
 
 template<typename P>
 ::Common::unordered_set<IR::LocationDescriptor> BlockRangeInformation<P>::InvalidateRanges(const boost::icl::interval_set<P>& invalidated) {
     ::Common::unordered_set<IR::LocationDescriptor> erase_locations;
-    std::erase_if(ranges, [&](const Range& range) {
-        for (const auto& interval : invalidated) {
-            if (range.first <= boost::icl::last(interval) && boost::icl::first(interval) <= range.last) {
+    if (pages.empty() || invalidated.empty()) {
+        return erase_locations;
+    }
+
+    const auto erase_from_bucket = [&](std::vector<Range>& bucket, P inv_first, P inv_last) {
+        std::erase_if(bucket, [&](const Range& range) {
+            if (range.first <= inv_last && inv_first <= range.last) {
                 erase_locations.insert(range.location);
                 return true;
             }
+            return false;
+        });
+    };
+
+    for (const auto& interval : invalidated) {
+        if (boost::icl::is_empty(interval)) {
+            continue;
         }
-        return false;
-    });
+        const P inv_first = boost::icl::first(interval);
+        const P inv_last = boost::icl::last(interval);
+        const P first_page = inv_first >> PageBits;
+        const P last_page = inv_last >> PageBits;
+
+        if (static_cast<std::size_t>(last_page - first_page) >= pages.size()) {
+            for (auto it = pages.begin(); it != pages.end();) {
+                if (it->first >= first_page && it->first <= last_page) {
+                    erase_from_bucket(it->second, inv_first, inv_last);
+                    if (it->second.empty()) {
+                        it = pages.erase(it);
+                        continue;
+                    }
+                }
+                ++it;
+            }
+        } else {
+            for (P page = first_page;; ++page) {
+                if (auto it = pages.find(page); it != pages.end()) {
+                    erase_from_bucket(it->second, inv_first, inv_last);
+                    if (it->second.empty()) {
+                        pages.erase(it);
+                    }
+                }
+                if (page == last_page) {
+                    break;
+                }
+            }
+        }
+    }
     return erase_locations;
 }
 

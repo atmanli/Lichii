@@ -646,6 +646,9 @@ void ConfigurePerGame::BuildSettings() {
                                                            Common::FS::PathToUTF8String(file_path)),
                                  title_id, 0)
             .has_value();
+    const int overview = settings_page->AddCategory(
+        tr("Overview"), tr("The settings you are most likely to change for this game."),
+        QStringLiteral("star"), Color::Accent());
     const QString global_subtitle = tr("Only what you change here differs from global.");
     const int info =
         settings_page->AddCategory(tr("Info"), tr("What Lichii knows about this game and its file"),
@@ -668,6 +671,13 @@ void ConfigurePerGame::BuildSettings() {
     const int graphics = settings_page->AddCategory(
         tr("Graphics"), tr("Rows use the global value until you change them."),
         QStringLiteral("monitor"), Tints::Green());
+    auto* fps_editor = is_switch_2 ? SettingsPage::Editor(graphics_tab.get(), Settings::values.fps_limit)
+                                   : nullptr;
+    const int frame_rate =
+        fps_editor == nullptr
+            ? -1
+            : settings_page->AddCategory(tr("Frame rate"), tr("Set a guest FPS cap for this game."),
+                                          QStringLiteral("lightning"), Tints::Gold());
     const int audio = settings_page->AddCategory(tr("Audio"), global_subtitle,
                                                  QStringLiteral("speaker-high"), Tints::Blue());
     const int controls = settings_page->AddCategory(
@@ -727,16 +737,252 @@ void ConfigurePerGame::BuildSettings() {
     settings_page->SetBanner(banner, {graphics});
     connect(ui->display_name, &QLineEdit::textChanged, this, [this] { UpdateSpotlightIdentity(); });
 
+    const auto add_setting = [this](QVBoxLayout* section, const Settings::BasicSetting& setting,
+                                    const QString& name, const QString& description,
+                                    const QString& icon, const QColor& color) -> QLabel* {
+        auto* source = SettingsPage::Editor(this, setting);
+        auto* control = source != nullptr ? SettingsPage::BindSetting(source) : nullptr;
+        return control != nullptr
+                   ? SettingsPage::AddRow(section, name, description, icon, color, control)
+                   : nullptr;
+    };
+    const auto watch = [this](const Settings::BasicSetting& setting, QLabel* label,
+                              std::function<QString()> text) {
+        auto* source = SettingsPage::Editor(this, setting);
+        if (label == nullptr || source == nullptr) {
+            return;
+        }
+        const auto update = [label, text = std::move(text)] {
+            label->setText(text());
+            label->setVisible(!label->text().isEmpty());
+        };
+        SettingsPage::WatchOverride(source, label, update);
+        if (source->combobox != nullptr) {
+            connect(source->combobox, &QComboBox::currentIndexChanged, label, update);
+        }
+        if (source->spinbox != nullptr) {
+            connect(source->spinbox, &QSpinBox::valueChanged, label, update);
+        }
+        if (source->checkbox != nullptr) {
+            connect(source->checkbox, &QCheckBox::toggled, label, update);
+        }
+        update();
+    };
+    const auto is_custom = [this](const Settings::BasicSetting& setting) {
+        auto* source = SettingsPage::Editor(this, setting);
+        return source != nullptr && source->property("custom").toBool();
+    };
+    const auto scale = [](Settings::ResolutionSetup setup) {
+        Settings::ResolutionScalingInfo scaling_info{};
+        Settings::TranslateResolutionInfo(setup, scaling_info);
+        return scaling_info.up_factor;
+    };
+    const auto fps_text = [](u16 value) {
+        return value == 0 ? tr("Auto") : tr("%1 FPS").arg(value);
+    };
+    const auto add_fps = [this, add_setting, watch, is_custom, fps_text](QVBoxLayout* section,
+                                                                         bool overview_row) {
+        auto* detail = add_setting(
+            section, Settings::values.fps_limit,
+            overview_row ? tr("Guest FPS cap") : tr("FPS limit"), {}, QStringLiteral("lightning"),
+            Tints::Green());
+        if (detail == nullptr) {
+            return;
+        }
+        if (!overview_row) {
+            detail->setText(tr("0–480 FPS. Explicit Auto follows the game; Global inherits your "
+                               "Graphics setting."));
+            detail->show();
+            return;
+        }
+        watch(Settings::values.fps_limit, detail, [this, is_custom, fps_text] {
+            const auto& fps_limit = Settings::values.fps_limit;
+            const QString global = tr("global is %1").arg(fps_text(fps_limit.GetValue(true)));
+            if (!is_custom(fps_limit)) {
+                return tr("Follows global · %1").arg(global);
+            }
+            auto* source = SettingsPage::Editor(this, fps_limit);
+            const u16 value = source != nullptr && source->spinbox != nullptr
+                                  ? static_cast<u16>(source->spinbox->value())
+                                  : fps_limit.GetValue();
+            return value == 0 ? tr("Explicit Auto follows the game · %1").arg(global)
+                              : tr("Capped at %1 · %2").arg(fps_text(value), global);
+        });
+    };
+    const bool resolution_locked = Settings::ResolutionScaleLockedTo1X(title_id);
+    const QString resolution_lock_reason =
+        tr("Keeps turf points and special gauge gain accurate.");
+    const auto resolution_lock_badge = [] {
+        return SmallBadge(tr("Locked to 1x"), Color::Control(), Color::Text());
+    };
+    const auto add_resolution = [this, add_setting, watch, is_custom, scale, resolution_locked,
+                                 resolution_lock_reason, resolution_lock_badge](
+                                    QVBoxLayout* section, bool overview_row) {
+        if (resolution_locked) {
+            SettingsPage::AddRow(section, tr("Resolution"), resolution_lock_reason,
+                                 QStringLiteral("monitor"), Tints::Gold(),
+                                 resolution_lock_badge());
+            return;
+        }
+        auto* detail =
+            add_setting(section, Settings::values.resolution_setup, tr("Resolution"), {},
+                        QStringLiteral("monitor"), Tints::Gold());
+        watch(Settings::values.resolution_setup, detail,
+              [this, is_custom, scale, overview_row] {
+            const auto& setup = Settings::values.resolution_setup;
+            const QString global = tr("%1×").arg(scale(setup.GetValue(true)));
+            if (!overview_row) {
+                return tr("Global is %1").arg(global);
+            }
+            if (!is_custom(setup)) {
+                return tr("Follows global · global is %1").arg(global);
+            }
+            auto* source = SettingsPage::Editor(this, setup);
+            const auto staged = source != nullptr && source->combobox != nullptr
+                                    ? static_cast<Settings::ResolutionSetup>(
+                                          source->combobox->currentData().toUInt())
+                                    : setup.GetValue();
+            Settings::ResolutionScalingInfo scaling_info{};
+            Settings::TranslateResolutionInfo(staged, scaling_info);
+            return tr("%1× · %2p handheld / %3p docked · global is %4")
+                .arg(scaling_info.up_factor)
+                .arg(720 * scaling_info.up_factor)
+                .arg(1080 * scaling_info.up_factor)
+                .arg(global);
+        });
+    };
+    const auto add_content = [this, addons](QVBoxLayout* content, bool show_details) {
+        auto* manage_mods = SettingsPage::Manage(tr("Manage"));
+        connect(manage_mods, &QAbstractButton::clicked, this,
+                [this, addons] { settings_page->SetCategory(addons); });
+        SettingsPage::AddRow(
+            content, tr("Mods and cheats"),
+            show_details ? tr("Manage installed mods and cheats") : QString{},
+            QStringLiteral("puzzle-piece"), Tints::Blue(), manage_mods);
+        auto* manage_updates = SettingsPage::Manage(tr("Manage"));
+        connect(manage_updates, &QAbstractButton::clicked, this,
+                [this, addons] { settings_page->SetCategory(addons); });
+        SettingsPage::AddRow(content, tr("Updates and DLC"),
+                             show_details ? tr("Review installed updates and DLC") : QString{},
+                             QStringLiteral("cloud-arrow-down"), Color::Accent(), manage_updates);
+    };
+    settings_page->SetBuilder(overview, [this, overview, frame_rate, add_fps, add_resolution,
+                                         add_content] {
+        auto* common = settings_page->AddSection(overview, tr("This game"));
+        if (frame_rate != -1) {
+            add_fps(common, true);
+        }
+        add_resolution(common, true);
+        add_content(settings_page->AddSection(overview), true);
+        if (system.IsPoweredOn()) {
+            auto* text = new QLabel(tr("Reset all is unavailable while emulation runs."));
+            settings_page->AddBlock(overview, NoteStrip(text, NoteKind::Info), text->text());
+        }
+    });
+    settings_page->SetBuilder(graphics, [this, graphics, frame_rate, add_setting, add_fps,
+                                         add_resolution, add_content, watch, is_custom] {
+        auto* picture = settings_page->AddSection(graphics, tr("Graphics"));
+        picture->parentWidget()->setProperty("compactRows", true);
+        add_resolution(picture, false);
+        add_setting(picture, Settings::values.scaling_filter, tr("Scaling filter"), {},
+                    QStringLiteral("sliders-horizontal"), Tints::Lavender());
+        auto* upscaler_detail =
+            add_setting(picture, Settings::values.upscaler, tr("Upscaler"), {},
+                        QStringLiteral("sparkles"), Tints::Blue());
+#ifndef _WIN32
+        if (auto* editor = SettingsPage::Editor(this, Settings::values.upscaler);
+            editor != nullptr && editor->combobox != nullptr) {
+            const int index = editor->combobox->findData(
+                static_cast<u32>(Settings::Upscaler::Xess));
+            if (auto* model = qobject_cast<QStandardItemModel*>(editor->combobox->model());
+                model != nullptr && index >= 0 && model->item(index) != nullptr) {
+                model->item(index)->setEnabled(false);
+                model->item(index)->setToolTip(
+                    tr("XeSS-SR is unavailable on this platform; FSR 3.1 remains available."));
+            }
+        }
+#endif
+        watch(Settings::values.upscaler, upscaler_detail, [this] {
+            auto* source = SettingsPage::Editor(this, Settings::values.upscaler);
+            const auto selected = source != nullptr && source->combobox != nullptr
+                                      ? static_cast<Settings::Upscaler>(
+                                            source->combobox->currentData().toUInt())
+                                      : Settings::values.upscaler.GetValue();
+            if (selected == Settings::Upscaler::Off) {
+                return tr("Off. No temporal upscaler is requested.");
+            }
+#ifndef _WIN32
+            if (selected == Settings::Upscaler::Xess) {
+                if (title_id == 0x0400486024DEC000ULL) {
+                    return tr("XeSS is unavailable on this platform; OoT may fall back to FSR 3.1. "
+                              "Check the emulator log for the runtime result.");
+                }
+                return tr("XeSS is unavailable on this platform; the native path remains active.");
+            }
+#endif
+            if (title_id == 0x0400486024DEC000ULL) {
+                return tr("OoT profile retained; check the emulator log for the runtime result.");
+            }
+            return tr("Tier 3. No render profile; this selection is inactive and the game's native "
+                      "resolve plus scaling filter remain in use.");
+        });
+        add_setting(picture, Settings::values.render_input, tr("Render input"), {},
+                    QStringLiteral("scan-eye"), Tints::Gold());
+        add_setting(picture, Settings::values.upscale_output, tr("Upscale output"), {},
+                    QStringLiteral("monitor-up"), Tints::Gold());
+#ifdef _WIN32
+        add_setting(picture, Settings::values.xess_quality, tr("XeSS quality"), {},
+                    QStringLiteral("sliders"), Tints::Green());
+#endif
+        add_setting(picture, Settings::values.render_input_width, tr("Custom input width"), {},
+                    QStringLiteral("ruler"), Tints::Gold());
+        add_setting(picture, Settings::values.render_input_height, tr("Custom input height"), {},
+                    QStringLiteral("ruler"), Tints::Gold());
+        add_setting(picture, Settings::values.upscale_output_width, tr("Custom output width"), {},
+                    QStringLiteral("ruler"), Tints::Gold());
+        add_setting(picture, Settings::values.upscale_output_height, tr("Custom output height"), {},
+                    QStringLiteral("ruler"), Tints::Gold());
+        auto* frame_gen =
+            add_setting(picture, Settings::values.frame_gen, tr("Enable frame generation"), {},
+                        QStringLiteral("film-strip"), Tints::Gold());
+        watch(Settings::values.frame_gen, frame_gen, [is_custom] {
+            return is_custom(Settings::values.frame_gen) ? tr("Changed for this game")
+                                                         : tr("Inherits from Global");
+        });
+        add_content(picture, false);
+        if (frame_rate == -1) {
+            return;
+        }
+        auto* cap =
+            settings_page->AddSection(graphics, tr("Guest FPS cap · also shown in Frame rate"));
+        cap->parentWidget()->setProperty("compactRows", true);
+        add_fps(cap, false);
+    });
+    if (frame_rate != -1) {
+        settings_page->SetBuilder(frame_rate, [this, frame_rate, add_setting] {
+            auto* section = settings_page->AddSection(frame_rate, tr("Frame rate"));
+            section->parentWidget()->setProperty("compactRows", true);
+            add_setting(section, Settings::values.fps_limit, tr("Guest FPS cap"),
+                        tr("Auto follows the game; other values cap how often it presents."),
+                        QStringLiteral("lightning"), Tints::Gold());
+            settings_page->AddBlock(
+                frame_rate,
+                SettingsPage::Note(tr("The Frame rate page appears for Switch 2 games with an "
+                                      "available cap editor. The same setting is on Overview and "
+                                      "Graphics.")),
+                {});
+        });
+    }
     settings_page->SetBuilder(info, [this, info] {
         BuildInfoPage(info);
         auto* save = SettingsPage::Manage(tr("Open folder"));
         save->setEnabled(title_id != 0);
         connect(save, &QAbstractButton::clicked, this, &ConfigurePerGame::OpenSaveDataRequested);
-        SettingsPage::AddRow(settings_page->AddSection(info, tr("Save data")),
-                             tr("Save data folder"),
-                             title_id != 0 ? tr("Opens the saves for the applicable profile.")
-                                           : tr("Unavailable for files without a game title ID."),
-                             QStringLiteral("folder-open"), Tints::Green(), save);
+        SettingsPage::AddRow(
+            settings_page->AddSection(info, tr("Save data")), tr("Save data folder"),
+            title_id != 0 ? tr("Opens the saves for the applicable profile.")
+                          : tr("Unavailable for files without a game title ID."),
+            QStringLiteral("folder-open"), Tints::Green(), save);
     });
     settings_page->SetBuilder(artwork_category, [this] { BuildArtworkPage(artwork_category); });
 

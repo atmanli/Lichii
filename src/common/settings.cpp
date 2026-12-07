@@ -9,7 +9,10 @@
 #include <exception>
 #include <stdexcept>
 #endif
+#include <algorithm>
 #include <atomic>
+#include <bit>
+#include <cmath>
 #include <compare>
 #include <cstddef>
 #include <deque>
@@ -47,9 +50,14 @@ SETTING(std::string, false);
 SETTING(u16, false);
 SWITCHABLE(AnisotropyMode, true);
 SWITCHABLE(AntiAliasing, false);
+SWITCHABLE(RenderScale, false);
+SWITCHABLE(RenderInput, false);
+SWITCHABLE(UpscaleOutput, false);
+SWITCHABLE(Upscaler, false);
 SWITCHABLE(OotAntiAliasing, false);
 SWITCHABLE(NvidiaDlssQuality, false);
 SWITCHABLE(NvidiaDlssPreset, false);
+SWITCHABLE(XessQuality, false);
 SWITCHABLE(HdrMode, false);
 SWITCHABLE(HdrSwapchain, false);
 SWITCHABLE(AspectRatio, true);
@@ -111,17 +119,120 @@ std::optional<NvidiaDlssQuality> OcarinaDlssRenderScale() {
     return quality;
 }
 
-void SetAppliedOcarinaRenderScale(std::optional<NvidiaDlssQuality> quality) {
-    applied_ocarina_render_scale.store(quality ? static_cast<u32>(*quality) + 1 : 0,
+void SetAppliedOcarinaRenderScale(std::optional<RenderScale> scale) {
+    applied_ocarina_render_scale.store(scale ? static_cast<u32>(*scale) + 1 : 0,
                                        std::memory_order_relaxed);
 }
 
-std::optional<NvidiaDlssQuality> AppliedOcarinaRenderScale() {
+std::optional<RenderScale> AppliedOcarinaRenderScale() {
     const u32 value = applied_ocarina_render_scale.load(std::memory_order_relaxed);
     if (value == 0) {
         return std::nullopt;
     }
-    return static_cast<NvidiaDlssQuality>(value - 1);
+    return static_cast<RenderScale>(value - 1);
+}
+
+static OcarinaResolution OcarinaInputScaleResolution(u32 width, OcarinaResolution base);
+
+OcarinaResolution RenderInputResolution() {
+    const RenderInput input = values.render_input.GetValue() != RenderInput::Legacy
+                                         ? values.render_input.GetValue()
+                                         : values.ocarina_render_input.GetValue();
+    switch (input) {
+    case RenderInput::P540:
+        return {960, 540};
+    case RenderInput::P720: {
+        const OcarinaResolution base = IsDockedMode() ? OcarinaResolution{2560, 1440}
+                                                       : OcarinaResolution{1920, 1080};
+        return OcarinaInputScaleResolution(1280, base);
+    }
+    case RenderInput::P900:
+        return {1600, 900};
+    case RenderInput::P1080:
+        return {1920, 1080};
+    case RenderInput::P1440:
+        return {2560, 1440};
+    case RenderInput::Custom: {
+        if (values.render_input.GetValue() == RenderInput::Custom) {
+            const OcarinaResolution base = IsDockedMode() ? OcarinaResolution{2560, 1440}
+                                                           : OcarinaResolution{1920, 1080};
+            const u32 width = std::clamp(values.render_input_width.GetValue(), 640U, 7680U);
+            const u32 height = std::clamp(values.render_input_height.GetValue(), 360U, 4320U);
+            if (static_cast<u64>(width) * base.height !=
+                static_cast<u64>(height) * base.width) {
+                return base;
+            }
+            return OcarinaInputScaleResolution(width, base);
+        }
+        return CustomRenderInputResolution(values.ocarina_custom_input_width.GetValue());
+    }
+    case RenderInput::Legacy:
+    default:
+        return RenderScaleInputResolution(
+            AppliedOcarinaRenderScale().value_or(RenderScale::Scale100));
+    }
+}
+
+OcarinaResolution RenderScaleInputResolution(RenderScale scale) {
+    const bool docked = IsDockedMode();
+    switch (scale) {
+    case RenderScale::Scale87:
+        return docked ? OcarinaResolution{2230, 1254} : OcarinaResolution{1673, 941};
+    case RenderScale::Scale75:
+        return docked ? OcarinaResolution{1920, 1080} : OcarinaResolution{1440, 810};
+    case RenderScale::Scale625:
+        return docked ? OcarinaResolution{1600, 900} : OcarinaResolution{1200, 675};
+    case RenderScale::Scale50:
+        return docked ? OcarinaResolution{1280, 720} : OcarinaResolution{960, 540};
+    case RenderScale::Scale375:
+        return docked ? OcarinaResolution{960, 540} : OcarinaResolution{720, 405};
+    case RenderScale::ScaleCustom:
+        return CustomRenderInputResolution(values.ocarina_custom_input_width.GetValue());
+    case RenderScale::Scale100:
+    case RenderScale::Automatic:
+    default:
+        return docked ? OcarinaResolution{2560, 1440} : OcarinaResolution{1920, 1080};
+    }
+}
+
+OcarinaResolution CustomRenderInputResolution(u32 width) {
+    width = std::clamp(width, 640U, 3840U);
+    return OcarinaInputScaleResolution(width, {2560, 1440});
+}
+
+static OcarinaResolution OcarinaInputScaleResolution(u32 width, OcarinaResolution base) {
+    const f32 scale = std::clamp(static_cast<f32>(width) / static_cast<f32>(base.width),
+                                 0.25f, 1.0f);
+    const u32 effective_scale_bits = (std::bit_cast<u32>(scale) >> 16) << 16;
+    const f32 effective_scale = std::bit_cast<f32>(effective_scale_bits);
+    return {static_cast<u32>(base.width * effective_scale),
+            static_cast<u32>(base.height * effective_scale)};
+}
+
+OcarinaResolution UpscaleOutputResolution(u32 window_width, u32 window_height) {
+    const UpscaleOutput output =
+        values.upscale_output.GetValue() != UpscaleOutput::Legacy
+            ? values.upscale_output.GetValue()
+            : values.ocarina_upscale_output.GetValue();
+    switch (output) {
+    case UpscaleOutput::P1080:
+        return {1920, 1080};
+    case UpscaleOutput::P1440:
+        return {2560, 1440};
+    case UpscaleOutput::P2160:
+        return {3840, 2160};
+    case UpscaleOutput::Custom:
+        if (values.upscale_output.GetValue() == UpscaleOutput::Custom) {
+            return {std::clamp(values.upscale_output_width.GetValue(), 960U, 7680U),
+                    std::clamp(values.upscale_output_height.GetValue(), 540U, 4320U)};
+        }
+        return {std::clamp(values.ocarina_custom_output_width.GetValue(), 960U, 7680U),
+                std::clamp(values.ocarina_custom_output_height.GetValue(), 540U, 4320U)};
+    case UpscaleOutput::MatchWindow:
+    case UpscaleOutput::Legacy:
+    default:
+        return {window_width, window_height};
+    }
 }
 
 NvidiaDlssRuntimeSettings GetNvidiaDlssRuntimeSettings() {

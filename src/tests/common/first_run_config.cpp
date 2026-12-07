@@ -657,6 +657,52 @@ TEST_CASE("DLSS config round-trips choices and publishes per-game overrides",
     CHECK(Settings::GetNvidiaDlssRuntimeSettings().preset == Settings::NvidiaDlssPreset::K);
 }
 
+TEST_CASE("Ocarina upscaler settings migrate to generic settings", "[config][upscaler]") {
+    SECTION("global settings migrate and persist") {
+        ConfigDirectory directory;
+        directory.Write(
+            "qt-config.ini",
+            "[Renderer]\nocarina_upscaler=1\nocarina_upscaler\\default=false\n"
+            "ocarina_render_input=2\nocarina_render_input\\default=false\n"
+            "ocarina_upscale_output=1\nocarina_upscale_output\\default=false\n");
+
+        FileConfig config{std::string{"qt-config"}};
+
+        CHECK(Settings::values.upscaler.GetValue() == Settings::Upscaler::Xess);
+        CHECK(Settings::values.render_input.GetValue() == Settings::RenderInput::P720);
+        CHECK(Settings::values.upscale_output.GetValue() ==
+              Settings::UpscaleOutput::P1080);
+        CHECK(config.Exists("Renderer", "upscaler"));
+        CHECK(config.Exists("Renderer", "render_input"));
+        CHECK(config.Exists("Renderer", "upscale_output"));
+    }
+
+    SECTION("per-game legacy values stay per-game") {
+        ConfigDirectory directory;
+        FileConfig global{std::string{"qt-config"}};
+        directory.Write("custom/game.ini",
+                        "[Renderer]\nocarina_xess=true\nocarina_xess\\default=false\n"
+                        "ocarina_xess\\use_global=false\n");
+
+        FileConfig game{std::string{"game"}, Config::ConfigType::PerGameConfig};
+
+        CHECK(Settings::values.upscaler.GetValue() == Settings::Upscaler::Xess);
+        CHECK_FALSE(Settings::values.upscaler.UsingGlobal());
+    }
+
+    SECTION("explicit generic settings take precedence") {
+        ConfigDirectory directory;
+        directory.Write(
+            "qt-config.ini",
+            "[Renderer]\nupscaler=3\nupscaler\\default=false\n"
+            "ocarina_upscaler=1\nocarina_upscaler\\default=false\n");
+
+        FileConfig config{std::string{"qt-config"}};
+
+        CHECK(Settings::values.upscaler.GetValue() == Settings::Upscaler::Off);
+    }
+}
+
 TEST_CASE("A fresh config keeps the data paths without an error", "[config]") {
     // A new configuration has no path settings, and the readers passed the empty values on to
     // SetEdenPath: "Filesystem object at new_path= is not a directory" for the NAND, SD, load,

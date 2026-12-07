@@ -75,8 +75,21 @@ AppLoader::LoadResult AppLoader_KIP::Load(Kernel::KProcess& process,
                         kip->GetKernelCapabilities());
 
     Kernel::CodeSet codeset;
-    codeset.memory.resize(PageAlignSize(kip->GetBSSOffset()) + kip->GetBSSSize());
-    const auto load_segment = [&codeset](Kernel::CodeSet::Segment& segment, std::span<const u8> data, u32 offset) {
+    // Every size and offset here comes from the KIP header, and each section is copied to its
+    // offset in the image: the image has to hold them all, and its size has to fit in a u32.
+    const u64 image_size = u64{PageAlignSize(kip->GetBSSOffset())} + kip->GetBSSSize();
+    if (image_size > 0xFFFF'F000) {
+        LOG_ERROR(Loader, "KIP image size {:#x} is too large", image_size);
+        return {ResultStatus::ErrorBadKIPHeader, {}};
+    }
+    codeset.memory.resize(static_cast<size_t>(image_size));
+    bool sections_fit = true;
+    const auto load_segment = [&codeset, &sections_fit](Kernel::CodeSet::Segment& segment,
+                                                       std::span<const u8> data, u32 offset) {
+        if (u64{offset} + data.size() > codeset.memory.size()) {
+            sections_fit = false;
+            return;
+        }
         segment.addr = offset;
         segment.offset = offset;
         segment.size = PageAlignSize(u32(data.size()));
@@ -85,6 +98,10 @@ AppLoader::LoadResult AppLoader_KIP::Load(Kernel::KProcess& process,
     load_segment(codeset.CodeSegment(), kip->GetTextSection(), kip->GetTextOffset());
     load_segment(codeset.RODataSegment(), kip->GetRODataSection(), kip->GetRODataOffset());
     load_segment(codeset.DataSegment(), kip->GetDataSection(), kip->GetDataOffset());
+    if (!sections_fit) {
+        LOG_ERROR(Loader, "a KIP section lies outside the image");
+        return {ResultStatus::ErrorBadKIPHeader, {}};
+    }
     codeset.DataSegment().size += kip->GetBSSSize();
 
     // TODO: this is bad form of ASLR, it sucks

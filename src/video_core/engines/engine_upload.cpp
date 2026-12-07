@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <cstring>
+#include <limits>
 
 #include "common/algorithm.h"
 #include "common/assert.h"
@@ -53,14 +54,19 @@ void State::BindRasterizer(VideoCore::RasterizerInterface* rasterizer_) {
 void State::ProcessExec(const bool is_linear_) {
     write_offset = 0;
     flushed_offset = 0;
-    copy_size = regs.line_length_in * regs.line_count;
+    // Both registers are guest controlled u32 values, so the product can wrap. A wrapped size
+    // would leave inner_buffer far smaller than the line loop in ProcessData reads.
+    const u64 total_size = u64{regs.line_length_in} * regs.line_count;
+    copy_size = total_size > (std::numeric_limits<u32>::max)() ? 0 : static_cast<u32>(total_size);
     inner_buffer.resize_destructive(copy_size);
     is_linear = is_linear_;
 }
 
 void State::ProcessData(const u32 data, const bool is_last_call) {
     const u32 sub_copy_size = (std::min)(4U, copy_size - write_offset);
-    std::memcpy(&inner_buffer[write_offset], &data, sub_copy_size);
+    if (sub_copy_size != 0) {
+        std::memcpy(&inner_buffer[write_offset], &data, sub_copy_size);
+    }
     write_offset += sub_copy_size;
     if (!is_last_call) {
         return;
@@ -93,6 +99,10 @@ void State::ProcessData(const u32* data, size_t num_data) {
 }
 
 void State::ProcessData(std::span<const u8> read_buffer) {
+    // The line loop and the swizzle both read line_length_in * line_count bytes.
+    if (read_buffer.size() < u64{regs.line_length_in} * regs.line_count) {
+        return;
+    }
     const GPUVAddr address{regs.dest.Address()};
     if (is_linear) {
         for (size_t line = 0; line < regs.line_count; ++line) {

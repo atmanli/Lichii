@@ -21,6 +21,7 @@ add_executable(tests
     video_core/astc_decompress_bounds.cpp
     video_core/aftermath_dump.cpp
     video_core/image_pool.cpp
+    video_core/upload_size_guard.cpp
     video_core/cdma_pusher_teardown.cpp
     video_core/cdma_pusher_wait_stop.cpp
     video_core/clear_targets.cpp

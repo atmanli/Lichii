@@ -891,6 +891,57 @@ void ConfigurePerGame::BuildSettings() {
         add_resolution(picture, false);
         add_setting(picture, Settings::values.scaling_filter, tr("Scaling filter"), {},
                     QStringLiteral("sliders-horizontal"), Tints::Lavender());
+        auto* upscaler_detail =
+            add_setting(picture, Settings::values.upscaler, tr("Upscaler"), {},
+                        QStringLiteral("sparkles"), Tints::Blue());
+#ifndef _WIN32
+        if (auto* editor = SettingsPage::Editor(this, Settings::values.upscaler);
+            editor != nullptr && editor->combobox != nullptr) {
+            const int index = editor->combobox->findData(
+                static_cast<u32>(Settings::OcarinaUpscaler::Xess));
+            if (auto* model = qobject_cast<QStandardItemModel*>(editor->combobox->model());
+                model != nullptr && index >= 0 && model->item(index) != nullptr) {
+                model->item(index)->setEnabled(false);
+                model->item(index)->setToolTip(
+                    tr("XeSS-SR is unavailable on this platform; FSR 3.1 remains available."));
+            }
+        }
+#endif
+        watch(Settings::values.upscaler, upscaler_detail, [this] {
+            if (Settings::values.upscaler.GetValue() == Settings::OcarinaUpscaler::Off) {
+                return tr("Off. No temporal upscaler is requested.");
+            }
+#ifndef _WIN32
+            if (Settings::values.upscaler.GetValue() == Settings::OcarinaUpscaler::Xess) {
+                if (title_id == 0x0400486024DEC000ULL) {
+                    return tr("XeSS is unavailable on this platform; OoT may fall back to FSR 3.1. "
+                              "Check the emulator log for the runtime result.");
+                }
+                return tr("XeSS is unavailable on this platform; the native path remains active.");
+            }
+#endif
+            if (title_id == 0x0400486024DEC000ULL) {
+                return tr("OoT profile retained; check the emulator log for the runtime result.");
+            }
+            return tr("Tier 3. No render profile; this selection is inactive and the game's native "
+                      "resolve plus scaling filter remain in use.");
+        });
+        add_setting(picture, Settings::values.render_input, tr("Render input"), {},
+                    QStringLiteral("scan-eye"), Tints::Gold());
+        add_setting(picture, Settings::values.upscale_output, tr("Upscale output"), {},
+                    QStringLiteral("monitor-up"), Tints::Gold());
+#ifdef _WIN32
+        add_setting(picture, Settings::values.xess_quality, tr("XeSS quality"), {},
+                    QStringLiteral("sliders"), Tints::Green());
+#endif
+        add_setting(picture, Settings::values.render_input_width, tr("Custom input width"), {},
+                    QStringLiteral("ruler"), Tints::Gold());
+        add_setting(picture, Settings::values.render_input_height, tr("Custom input height"), {},
+                    QStringLiteral("ruler"), Tints::Gold());
+        add_setting(picture, Settings::values.upscale_output_width, tr("Custom output width"), {},
+                    QStringLiteral("ruler"), Tints::Gold());
+        add_setting(picture, Settings::values.upscale_output_height, tr("Custom output height"), {},
+                    QStringLiteral("ruler"), Tints::Gold());
         auto* frame_gen =
             add_setting(picture, Settings::values.frame_gen, tr("Enable frame generation"), {},
                         QStringLiteral("film-strip"), Tints::Gold());

@@ -1533,6 +1533,10 @@ std::vector<u8> PatchManager::PatchNSO(const std::vector<u8>& nso, const std::st
         }
         return *cheats;
     };
+    const auto render_input = Settings::values.render_input.GetValue() !=
+                                      Settings::OcarinaRenderInput::Legacy
+                                  ? Settings::values.render_input.GetValue()
+                                  : Settings::values.ocarina_render_input.GetValue();
     for (const auto& patch : BUILTIN_PATCHES) {
         if (patch.title_id != title_id || patch.module != name) {
             continue;
@@ -1564,8 +1568,7 @@ std::vector<u8> PatchManager::PatchNSO(const std::vector<u8>& nso, const std::st
                 std::ranges::find(BUILTIN_PATCHES, MAX_RESOLUTION_NAME, &BuiltinPatch::name);
             const bool wanted =
                 max_resolution_applied &&
-                Settings::values.ocarina_render_input.GetValue() ==
-                    Settings::OcarinaRenderInput::Legacy &&
+                render_input == Settings::OcarinaRenderInput::Legacy &&
                 Settings::values.ocarina_render_scale.GetValue() ==
                     Settings::OcarinaRenderScale::Automatic &&
                 Settings::OcarinaDlssRenderScale() == patch.dlss_quality &&
@@ -1578,8 +1581,7 @@ std::vector<u8> PatchManager::PatchNSO(const std::vector<u8>& nso, const std::st
             }
         }
         if (patch.ocarina_render_scale &&
-            (Settings::values.ocarina_render_input.GetValue() !=
-                 Settings::OcarinaRenderInput::Legacy ||
+            (render_input != Settings::OcarinaRenderInput::Legacy ||
              !max_resolution_applied ||
              Settings::values.ocarina_render_scale.GetValue() != *patch.ocarina_render_scale ||
              std::find(disabled.cbegin(), disabled.cend(), MAX_RESOLUTION_NAME) !=
@@ -1760,7 +1762,7 @@ std::vector<u8> PatchManager::PatchNSO(const std::vector<u8>& nso, const std::st
         }
     }
 
-    const auto input_mode = Settings::values.ocarina_render_input.GetValue();
+    const auto input_mode = render_input;
     const auto selected_scale = Settings::values.ocarina_render_scale.GetValue();
     const bool custom_legacy_scale = input_mode == Settings::OcarinaRenderInput::Legacy &&
         (selected_scale == Settings::OcarinaRenderScale::Scale625 ||

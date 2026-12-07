@@ -56,8 +56,12 @@ bool Resolve(HMODULE module, const char* name, Function& function) {
 
 bool IsRequested() {
     const char* const override = std::getenv("EDEN_NX2_DLSS_REPLACEMENT");
+    const auto selected = Settings::values.upscaler.GetValue();
     return VideoCommon::IsOcarinaXeSSRequested(
-        Settings::values.ocarina_upscaler.GetValue(), Settings::values.ocarina_xess.GetValue(),
+        selected == Settings::OcarinaUpscaler::Legacy
+            ? Settings::values.ocarina_upscaler.GetValue()
+            : selected,
+        Settings::values.ocarina_xess.GetValue(),
         override ? override : "");
 }
 

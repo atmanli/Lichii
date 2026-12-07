@@ -121,6 +121,7 @@ private:
     QComboBox* ocarina_render_input_combobox{};
     QComboBox* ocarina_upscale_output_combobox{};
     QComboBox* ocarina_upscaler_combobox{};
+    QComboBox* upscaler_combobox{};
     QWidget* ocarina_ratio_widget{};
     QWidget* ocarina_preset_widget{};
 };

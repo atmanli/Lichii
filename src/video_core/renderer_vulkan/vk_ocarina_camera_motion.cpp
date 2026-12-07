@@ -1410,6 +1410,23 @@ VideoCommon::OcarinaUpscaleBackend ResolveOcarinaUpscaler(const Device& device) 
         return Fsr3Upscaler::IsSupported(device) ? VideoCommon::OcarinaUpscaleBackend::Fsr
                                                  : VideoCommon::OcarinaUpscaleBackend::Native;
     }
+    switch (Settings::values.upscaler.GetValue()) {
+    case Settings::OcarinaUpscaler::Off:
+        return VideoCommon::OcarinaUpscaleBackend::Native;
+    case Settings::OcarinaUpscaler::Xess:
+        if (XessUpscaler::IsSupported(device) && Fsr3Upscaler::IsSupported(device)) {
+            return VideoCommon::OcarinaUpscaleBackend::Xess;
+        }
+        return Fsr3Upscaler::IsSupported(device)
+                   ? VideoCommon::OcarinaUpscaleBackend::Fsr
+                   : VideoCommon::OcarinaUpscaleBackend::Native;
+    case Settings::OcarinaUpscaler::Fsr:
+        return Fsr3Upscaler::IsSupported(device)
+                   ? VideoCommon::OcarinaUpscaleBackend::Fsr
+                   : VideoCommon::OcarinaUpscaleBackend::Native;
+    case Settings::OcarinaUpscaler::Legacy:
+        break;
+    }
     switch (Settings::values.ocarina_upscaler.GetValue()) {
     case Settings::OcarinaUpscaler::Off:
         return VideoCommon::OcarinaUpscaleBackend::Native;

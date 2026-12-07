@@ -18,6 +18,7 @@
 #include <QPushButton>
 #include <QSlider>
 #include <QSpinBox>
+#include <QStandardItemModel>
 #include <QString>
 #include <QStringLiteral>
 #include <QtCore/qobjectdefs.h>
@@ -311,6 +312,18 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder, bool 
             widget->deleteLater();
             continue;
         }
+#ifndef _WIN32
+        if (setting->Id() == Settings::values.upscaler.Id() && widget->combobox != nullptr) {
+            const int index = widget->combobox->findData(
+                static_cast<u32>(Settings::OcarinaUpscaler::Xess));
+            if (auto* model = qobject_cast<QStandardItemModel*>(widget->combobox->model());
+                model != nullptr && index >= 0 && model->item(index) != nullptr) {
+                model->item(index)->setEnabled(false);
+                model->item(index)->setToolTip(
+                    tr("XeSS-SR is unavailable on this platform; FSR 3.1 remains available."));
+            }
+        }
+#endif
         if (setting->Id() == Settings::values.nvidia_dlss_quality.Id()) {
             nvidia_dlss_quality_combobox = widget->combobox;
         }

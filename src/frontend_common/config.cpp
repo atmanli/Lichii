@@ -568,6 +568,54 @@ void Config::ReadRendererValues() {
     ReadCategory(Settings::Category::RendererExtensions);
     ReadCategory(Settings::Category::RendererDebug);
 
+    const std::string renderer = Settings::TranslateCategory(Settings::Category::Renderer);
+    const auto has_explicit_value = [this, &renderer](const Settings::BasicSetting& setting,
+                                                      const std::string& key) {
+        return global ? Exists(renderer, key) &&
+                            !ReadBooleanSetting(key + "\\default", true)
+                      : !setting.UsingGlobal();
+    };
+    auto& values = Settings::values;
+    const auto set_migrated_value = [this](auto& setting, const auto& value) {
+        if (!global) {
+            setting.SetGlobal(false);
+        }
+        setting.SetValue(value);
+    };
+    if (!has_explicit_value(values.upscaler, "upscaler")) {
+        auto legacy = values.ocarina_upscaler.GetValue();
+        if (legacy == Settings::OcarinaUpscaler::Legacy) {
+            if (values.ocarina_xess.GetValue()) {
+                legacy = Settings::OcarinaUpscaler::Xess;
+            } else if (values.ocarina_fsr.GetValue()) {
+                legacy = Settings::OcarinaUpscaler::Fsr;
+            }
+        }
+        if (legacy != Settings::OcarinaUpscaler::Legacy) {
+            set_migrated_value(values.upscaler, legacy);
+        }
+    }
+    if (!has_explicit_value(values.render_input, "render_input") &&
+        values.ocarina_render_input.GetValue() != Settings::OcarinaRenderInput::Legacy) {
+        set_migrated_value(values.render_input, values.ocarina_render_input.GetValue());
+        if (values.ocarina_render_input.GetValue() == Settings::OcarinaRenderInput::Custom) {
+            set_migrated_value(values.render_input_width,
+                               values.ocarina_custom_input_width.GetValue());
+            set_migrated_value(values.render_input_height,
+                               values.ocarina_custom_input_height.GetValue());
+        }
+    }
+    if (!has_explicit_value(values.upscale_output, "upscale_output") &&
+        values.ocarina_upscale_output.GetValue() != Settings::OcarinaUpscaleOutput::Legacy) {
+        set_migrated_value(values.upscale_output, values.ocarina_upscale_output.GetValue());
+        if (values.ocarina_upscale_output.GetValue() == Settings::OcarinaUpscaleOutput::Custom) {
+            set_migrated_value(values.upscale_output_width,
+                               values.ocarina_custom_output_width.GetValue());
+            set_migrated_value(values.upscale_output_height,
+                               values.ocarina_custom_output_height.GetValue());
+        }
+    }
+
     Settings::RefreshNvidiaDlssRuntimeSettings();
 
     EndGroup();

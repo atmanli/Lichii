@@ -453,6 +453,27 @@ struct Values {
     SwitchableSetting<OcarinaUpscaler> ocarina_upscaler{
         linkage, OcarinaUpscaler::Legacy, "ocarina_upscaler", Category::Renderer,
         Specialization::Default, true, true};
+    SwitchableSetting<OcarinaUpscaler> upscaler{
+        linkage, OcarinaUpscaler::Legacy, "upscaler", Category::Renderer,
+        Specialization::Default, true, true};
+    SwitchableSetting<OcarinaRenderInput> render_input{
+        linkage, OcarinaRenderInput::Legacy, "render_input", Category::Renderer,
+        Specialization::Default, true, true};
+    SwitchableSetting<OcarinaUpscaleOutput> upscale_output{
+        linkage, OcarinaUpscaleOutput::Legacy, "upscale_output", Category::Renderer,
+        Specialization::Default, true, true};
+    SwitchableSetting<u32, true> render_input_width{
+        linkage, 1280, 640, 3840, "render_input_width", Category::Renderer,
+        Specialization::Countable};
+    SwitchableSetting<u32, true> render_input_height{
+        linkage, 720, 360, 2160, "render_input_height", Category::Renderer,
+        Specialization::Countable};
+    SwitchableSetting<u32, true> upscale_output_width{
+        linkage, 1920, 960, 7680, "upscale_output_width", Category::Renderer,
+        Specialization::Countable};
+    SwitchableSetting<u32, true> upscale_output_height{
+        linkage, 1080, 540, 4320, "upscale_output_height", Category::Renderer,
+        Specialization::Countable};
     SwitchableSetting<u32, true> ocarina_custom_input_width{
         linkage, 1280, 640, 2560, "ocarina_custom_input_width", Category::Renderer,
         Specialization::Countable};

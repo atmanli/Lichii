@@ -5650,8 +5650,8 @@ bool RasterizerVulkan::TryOcarinaUpscale(const ComputePipeline& pipeline, u64 na
     const auto& screen = framebuffer_layout.screen;
     const VkExtent2D window_extent{screen.GetWidth(), screen.GetHeight()};
     const bool new_output_setting =
-        Settings::values.ocarina_upscale_output.GetValue() !=
-        Settings::OcarinaUpscaleOutput::Legacy;
+        Settings::values.upscale_output.GetValue() != Settings::OcarinaUpscaleOutput::Legacy ||
+        Settings::values.ocarina_upscale_output.GetValue() != Settings::OcarinaUpscaleOutput::Legacy;
     const bool window_sized_output =
         upscale_4k &&
         (oot_backend == VideoCommon::OcarinaUpscaleBackend::Fsr ||

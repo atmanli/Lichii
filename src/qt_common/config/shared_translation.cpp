@@ -199,6 +199,24 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
                               "Works on any supported Vulkan GPU. For the Legacy upscaler only, NVIDIA DLSS takes "
                               "precedence when enabled and available. RCAS Sharpness controls sharpening. Takes "
                               "effect when a game starts."));
+        INSERT(Settings, upscaler, tr("Upscaler:"),
+               tr("Select the temporal upscaler for games with a supported render profile. "
+                  "Unprofiled games keep their native resolve and use the selected scaling filter. "
+                  "XeSS is available on Windows only."));
+        INSERT(Settings, render_input, tr("Render input:"),
+               tr("Input resolution for a supported temporal upscaler. Legacy keeps the game's "
+                  "existing render scale. Custom uses the dimensions below."));
+        INSERT(Settings, upscale_output, tr("Upscale output:"),
+               tr("Output resolution produced by a supported temporal upscaler before final "
+                  "presentation."));
+        INSERT(Settings, render_input_width, tr("Custom render input width:"),
+               tr("Horizontal render resolution for the Custom render input preset."));
+        INSERT(Settings, render_input_height, tr("Custom render input height:"),
+               tr("Vertical render resolution for the Custom render input preset."));
+        INSERT(Settings, upscale_output_width, tr("Custom upscale output width:"),
+               tr("Horizontal upscale resolution for the Custom upscale output preset."));
+        INSERT(Settings, upscale_output_height, tr("Custom upscale output height:"),
+               tr("Vertical upscale resolution for the Custom upscale output preset."));
         INSERT(Settings, ocarina_xess, tr("Use Intel XeSS upscaling in Ocarina of Time"),
                   tr("Uses Intel XeSS-SR instead of the game's native network. Download Intel's official "
                       "XeSS SDK 3.0.2 (its libxess.dll reports runtime version 2.0.2) and place "

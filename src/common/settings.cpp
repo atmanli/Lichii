@@ -133,7 +133,10 @@ std::optional<OcarinaRenderScale> AppliedOcarinaRenderScale() {
 }
 
 OcarinaResolution OcarinaRenderInputResolution() {
-    switch (values.ocarina_render_input.GetValue()) {
+    const OcarinaRenderInput input = values.render_input.GetValue() != OcarinaRenderInput::Legacy
+                                         ? values.render_input.GetValue()
+                                         : values.ocarina_render_input.GetValue();
+    switch (input) {
     case OcarinaRenderInput::P540:
         return {960, 540};
     case OcarinaRenderInput::P720:
@@ -145,8 +148,11 @@ OcarinaResolution OcarinaRenderInputResolution() {
     case OcarinaRenderInput::P1440:
         return {2560, 1440};
     case OcarinaRenderInput::Custom: {
-        return OcarinaCustomRenderInputResolution(
-            values.ocarina_custom_input_width.GetValue());
+        if (values.render_input.GetValue() == OcarinaRenderInput::Custom) {
+            return {std::clamp(values.render_input_width.GetValue(), 640U, 7680U),
+                    std::clamp(values.render_input_height.GetValue(), 360U, 4320U)};
+        }
+        return OcarinaCustomRenderInputResolution(values.ocarina_custom_input_width.GetValue());
     }
     case OcarinaRenderInput::Legacy:
     default:
@@ -187,7 +193,11 @@ OcarinaResolution OcarinaCustomRenderInputResolution(u32 width) {
 }
 
 OcarinaResolution OcarinaUpscaleOutputResolution(u32 window_width, u32 window_height) {
-    switch (values.ocarina_upscale_output.GetValue()) {
+    const OcarinaUpscaleOutput output =
+        values.upscale_output.GetValue() != OcarinaUpscaleOutput::Legacy
+            ? values.upscale_output.GetValue()
+            : values.ocarina_upscale_output.GetValue();
+    switch (output) {
     case OcarinaUpscaleOutput::P1080:
         return {1920, 1080};
     case OcarinaUpscaleOutput::P1440:
@@ -195,6 +205,10 @@ OcarinaResolution OcarinaUpscaleOutputResolution(u32 window_width, u32 window_he
     case OcarinaUpscaleOutput::P2160:
         return {3840, 2160};
     case OcarinaUpscaleOutput::Custom:
+        if (values.upscale_output.GetValue() == OcarinaUpscaleOutput::Custom) {
+            return {std::clamp(values.upscale_output_width.GetValue(), 960U, 7680U),
+                    std::clamp(values.upscale_output_height.GetValue(), 540U, 4320U)};
+        }
         return {std::clamp(values.ocarina_custom_output_width.GetValue(), 960U, 7680U),
                 std::clamp(values.ocarina_custom_output_height.GetValue(), 540U, 4320U)};
     case OcarinaUpscaleOutput::MatchWindow:

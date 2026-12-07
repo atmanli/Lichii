@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <memory>
 #include <span>
 #include <vector>
@@ -35,7 +36,13 @@ public:
     template <typename T>
     void Read(T& val) {
         static_assert(std::is_trivially_copyable_v<T>, "T must be trivially copyable.");
-        ASSERT(read_index + sizeof(T) <= read_buffer.size());
+        // The parcel is the guest's. ASSERT only logs here, so a short parcel has to stop the copy
+        // itself, otherwise this reads past the end of the input buffer.
+        if (!HasBytes(sizeof(T))) {
+            val = T{};
+            read_index = read_buffer.size();
+            return;
+        }
 
         std::memcpy(&val, read_buffer.data() + read_index, sizeof(T));
         read_index += sizeof(T);
@@ -66,9 +73,12 @@ public:
     template <typename T>
     T ReadUnaligned() {
         static_assert(std::is_trivially_copyable_v<T>, "T must be trivially copyable.");
-        ASSERT(read_index + sizeof(T) <= read_buffer.size());
+        T val{};
+        if (!HasBytes(sizeof(T))) {
+            read_index = read_buffer.size();
+            return val;
+        }
 
-        T val;
         std::memcpy(&val, read_buffer.data() + read_index, sizeof(T));
         read_index += sizeof(T);
         return val;
@@ -93,10 +103,16 @@ public:
         [[maybe_unused]] const u32 unknown = Read<u32>();
         const u32 length = Read<u32>();
 
-        std::u16string token;
-        token.reserve(length + 1);
+        // length is the guest's, don't reserve or loop past what the parcel holds.
+        const u64 available{read_index <= read_buffer.size()
+                                ? (read_buffer.size() - read_index) / sizeof(u16)
+                                : 0};
+        const u32 count{static_cast<u32>((std::min<u64>)(u64{length} + 1, available))};
 
-        for (u32 ch = 0; ch < length + 1; ++ch) {
+        std::u16string token;
+        token.reserve(count);
+
+        for (u32 ch = 0; ch < count; ++ch) {
             token.push_back(ReadUnaligned<u16>());
         }
 
@@ -109,12 +125,22 @@ public:
         ASSERT(read_buffer.size() > sizeof(ParcelHeader));
 
         ParcelHeader header{};
+        if (read_buffer.size() < sizeof(ParcelHeader)) {
+            read_index = read_buffer.size();
+            return;
+        }
         std::memcpy(&header, read_buffer.data(), sizeof(ParcelHeader));
 
-        read_index = header.data_offset;
+        // data_offset is the guest's too. Past the end means every read returns zeros.
+        read_index = header.data_offset <= read_buffer.size() ? header.data_offset
+                                                              : read_buffer.size();
     }
 
 private:
+    bool HasBytes(std::size_t size) const {
+        return read_index <= read_buffer.size() && size <= read_buffer.size() - read_index;
+    }
+
     std::span<const u8> read_buffer;
     std::size_t read_index = 0;
 };

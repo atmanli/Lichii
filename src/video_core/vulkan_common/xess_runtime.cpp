@@ -58,7 +58,7 @@ bool IsRequested() {
     const char* const override = std::getenv("EDEN_NX2_DLSS_REPLACEMENT");
     const auto selected = Settings::values.upscaler.GetValue();
     return VideoCommon::IsOcarinaXeSSRequested(
-        selected == Settings::OcarinaUpscaler::Legacy
+        selected == Settings::Upscaler::Legacy
             ? Settings::values.ocarina_upscaler.GetValue()
             : selected,
         Settings::values.ocarina_xess.GetValue(),

@@ -660,10 +660,10 @@ TEST_CASE("Ocarina upscaler settings migrate to generic settings", "[config][ups
 
         FileConfig config{std::string{"qt-config"}};
 
-        CHECK(Settings::values.upscaler.GetValue() == Settings::OcarinaUpscaler::Xess);
-        CHECK(Settings::values.render_input.GetValue() == Settings::OcarinaRenderInput::P720);
+        CHECK(Settings::values.upscaler.GetValue() == Settings::Upscaler::Xess);
+        CHECK(Settings::values.render_input.GetValue() == Settings::RenderInput::P720);
         CHECK(Settings::values.upscale_output.GetValue() ==
-              Settings::OcarinaUpscaleOutput::P1080);
+              Settings::UpscaleOutput::P1080);
         CHECK(config.Exists("Renderer", "upscaler"));
         CHECK(config.Exists("Renderer", "render_input"));
         CHECK(config.Exists("Renderer", "upscale_output"));
@@ -678,7 +678,7 @@ TEST_CASE("Ocarina upscaler settings migrate to generic settings", "[config][ups
 
         FileConfig game{std::string{"game"}, Config::ConfigType::PerGameConfig};
 
-        CHECK(Settings::values.upscaler.GetValue() == Settings::OcarinaUpscaler::Xess);
+        CHECK(Settings::values.upscaler.GetValue() == Settings::Upscaler::Xess);
         CHECK_FALSE(Settings::values.upscaler.UsingGlobal());
     }
 
@@ -691,7 +691,7 @@ TEST_CASE("Ocarina upscaler settings migrate to generic settings", "[config][ups
 
         FileConfig config{std::string{"qt-config"}};
 
-        CHECK(Settings::values.upscaler.GetValue() == Settings::OcarinaUpscaler::Off);
+        CHECK(Settings::values.upscaler.GetValue() == Settings::Upscaler::Off);
     }
 }
 

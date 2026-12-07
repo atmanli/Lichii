@@ -33,12 +33,12 @@ struct OcarinaActorMesh {
     std::array<f32, 280 * 12> previous_bones;
 };
 
-class OcarinaUpscaler {
+class Upscaler {
 public:
-    OcarinaUpscaler(const Device& device, Scheduler& scheduler, DescriptorPool& pool,
+    Upscaler(const Device& device, Scheduler& scheduler, DescriptorPool& pool,
                    ComputePassDescriptorQueue& queue, MemoryAllocator& allocator,
                    StagingBufferPool& staging, VideoCommon::OcarinaUpscaleBackend backend);
-    ~OcarinaUpscaler();
+    ~Upscaler();
 
     [[nodiscard]] bool EvaluationFailed() const;
     [[nodiscard]] bool EvaluationFailedThisFrame() const;

@@ -410,7 +410,7 @@ public:
                       code) {}
 
     void Record(Scheduler& scheduler, const void* descriptors, VkImage input,
-                VkExtent2D extent, const OcarinaUpscaler* require_success = nullptr) {
+                VkExtent2D extent, const Upscaler* require_success = nullptr) {
         scheduler.Record([this, descriptors, input, extent, require_success](vk::CommandBuffer cmd) {
             if (require_success && require_success->EvaluationFailed()) {
                 return;
@@ -434,7 +434,7 @@ public:
         });
     }
     void RecordOutput(Scheduler& scheduler, const void* descriptors,
-                      const OcarinaUpscaler& upscaler, VkExtent2D extent, u64 frame,
+                      const Upscaler& upscaler, VkExtent2D extent, u64 frame,
                       bool reset, std::shared_ptr<std::atomic<bool>> execution_failed) {
         scheduler.Record([this, descriptors, &upscaler, extent, frame, reset,
                           execution_failed = std::move(execution_failed)](vk::CommandBuffer cmd) {
@@ -497,7 +497,7 @@ public:
                       OCARINA_DLSS_4K_COMPOSITE_COMP_SPV) {}
 
     void Record(Scheduler& scheduler, const void* descriptors, VkImage image, VkExtent2D extent,
-                const OcarinaUpscaler& upscaler, u64 frame,
+                const Upscaler& upscaler, u64 frame,
                 OcarinaOutputColorEncoding output_color_encoding,
                 std::shared_ptr<std::atomic<bool>> execution_failed) {
         scheduler.Record([this, descriptors, image, extent, &upscaler, frame,
@@ -701,7 +701,7 @@ struct OcarinaEffects {
 
 } // namespace
 
-struct OcarinaUpscaler::Impl {
+struct Upscaler::Impl {
     Impl(const Device& device_, Scheduler& scheduler_, DescriptorPool& pool_,
          ComputePassDescriptorQueue& queue_, MemoryAllocator& allocator_, StagingBufferPool& staging,
          VideoCommon::OcarinaUpscaleBackend backend)
@@ -855,23 +855,23 @@ struct OcarinaUpscaler::Impl {
     }
 };
 
-OcarinaUpscaler::OcarinaUpscaler(const Device& device, Scheduler& scheduler, DescriptorPool& pool,
+Upscaler::Upscaler(const Device& device, Scheduler& scheduler, DescriptorPool& pool,
                                ComputePassDescriptorQueue& queue, MemoryAllocator& allocator,
                                StagingBufferPool& staging, VideoCommon::OcarinaUpscaleBackend backend)
     : impl{std::make_unique<Impl>(device, scheduler, pool, queue, allocator, staging, backend)} {}
 
-OcarinaUpscaler::~OcarinaUpscaler() = default;
+Upscaler::~Upscaler() = default;
 
-bool OcarinaUpscaler::EvaluationFailed() const {
+bool Upscaler::EvaluationFailed() const {
     return impl->Failed();
 }
 
-bool OcarinaUpscaler::EvaluationFailedThisFrame() const {
+bool Upscaler::EvaluationFailedThisFrame() const {
     const auto flag = EvaluationFailureFlag();
     return flag && flag->load(std::memory_order_acquire);
 }
 
-bool OcarinaUpscaler::EvaluationSucceededThisFrame() const {
+bool Upscaler::EvaluationSucceededThisFrame() const {
     if (!impl->output_xess || !impl->last_frame) {
         return false;
     }
@@ -883,7 +883,7 @@ bool OcarinaUpscaler::EvaluationSucceededThisFrame() const {
     return false;
 }
 
-std::shared_ptr<std::atomic<bool>> OcarinaUpscaler::EvaluationFailureFlag() const {
+std::shared_ptr<std::atomic<bool>> Upscaler::EvaluationFailureFlag() const {
     if (!impl->last_frame) {
         return {};
     }
@@ -895,19 +895,19 @@ std::shared_ptr<std::atomic<bool>> OcarinaUpscaler::EvaluationFailureFlag() cons
     return {};
 }
 
-VkExtent2D OcarinaUpscaler::XessOutputExtent() const {
+VkExtent2D Upscaler::XessOutputExtent() const {
     return impl->xess ? impl->xess->OutputExtent() : VkExtent2D{};
 }
 
-bool OcarinaUpscaler::UsedXeSS() const {
+bool Upscaler::UsedXeSS() const {
     return impl->output_xess;
 }
 
-bool OcarinaUpscaler::UsedFsr4() const {
+bool Upscaler::UsedFsr4() const {
     return impl->output_fsr4;
 }
 
-VideoCommon::OcarinaUpscaleBackend OcarinaUpscaler::UsedBackend() const {
+VideoCommon::OcarinaUpscaleBackend Upscaler::UsedBackend() const {
     if (impl->output_xess) {
         return VideoCommon::OcarinaUpscaleBackend::Xess;
     }
@@ -920,23 +920,23 @@ VideoCommon::OcarinaUpscaleBackend OcarinaUpscaler::UsedBackend() const {
                      : VideoCommon::OcarinaUpscaleBackend::Native;
 }
 
-bool OcarinaUpscaler::XeSSFailed() const {
+bool Upscaler::XeSSFailed() const {
     return impl->xess && impl->xess->Failed();
 }
 
-bool OcarinaUpscaler::XeSSPending() const {
+bool Upscaler::XeSSPending() const {
     return impl->xess && impl->xess->InitializationPending();
 }
 
-void OcarinaUpscaler::CleanupFailedXeSS() {
+void Upscaler::CleanupFailedXeSS() {
     impl->CleanupFailedXeSS();
 }
 
-bool OcarinaUpscaler::RejectsInput(VkExtent2D input_size, VkExtent2D output_size) const {
+bool Upscaler::RejectsInput(VkExtent2D input_size, VkExtent2D output_size) const {
     return impl->xess && impl->xess->RejectsInput(input_size, output_size);
 }
 
-void OcarinaUpscaler::SaveSceneReference(VkImageView color) {
+void Upscaler::SaveSceneReference(VkImageView color) {
     auto& state = *impl;
     constexpr VkExtent2D extent{2560, 1440};
     if (!state.native_scene_view) {
@@ -955,7 +955,7 @@ void OcarinaUpscaler::SaveSceneReference(VkImageView color) {
     state.scheduler.InvalidateState();
 }
 
-bool OcarinaUpscaler::CompositeOutput(VkImageView native_composite, VkExtent2D output_extent,
+bool Upscaler::CompositeOutput(VkImageView native_composite, VkExtent2D output_extent,
                                       u64 frame) {
     auto& state = *impl;
     if (state.composited_frame == frame) {
@@ -1087,7 +1087,7 @@ bool OcarinaUpscaler::CompositeOutput(VkImageView native_composite, VkExtent2D o
     return true;
 }
 
-void OcarinaUpscaler::TrackCompositeOutputExtent(VkExtent2D output_extent) {
+void Upscaler::TrackCompositeOutputExtent(VkExtent2D output_extent) {
     auto& state = *impl;
     if (state.composite_selected_extent.width != output_extent.width ||
         state.composite_selected_extent.height != output_extent.height) {
@@ -1096,7 +1096,7 @@ void OcarinaUpscaler::TrackCompositeOutputExtent(VkExtent2D output_extent) {
     }
 }
 
-void OcarinaUpscaler::SaveEffectsBase(VkImageView scene, VkExtent2D extent, u64 frame) {
+void Upscaler::SaveEffectsBase(VkImageView scene, VkExtent2D extent, u64 frame) {
     auto& state = *impl;
     if (!state.effects_base_pass) {
         state.effects_base_pass = std::make_unique<OcarinaEffectsPass<1>>(
@@ -1124,7 +1124,7 @@ void OcarinaUpscaler::SaveEffectsBase(VkImageView scene, VkExtent2D extent, u64 
     effects.base_frame = frame;
 }
 
-void OcarinaUpscaler::MarkEffects(VkImageView scene, u64 frame) {
+void Upscaler::MarkEffects(VkImageView scene, u64 frame) {
     auto& state = *impl;
     if (!state.effects || state.effects->base_frame != frame) {
         return;
@@ -1143,15 +1143,15 @@ void OcarinaUpscaler::MarkEffects(VkImageView scene, u64 frame) {
     effects.marked_frame = frame;
 }
 
-VkImage OcarinaUpscaler::CompositedImage() const {
+VkImage Upscaler::CompositedImage() const {
     return *impl->composite;
 }
 
-VkImageView OcarinaUpscaler::CompositedView() const {
+VkImageView Upscaler::CompositedView() const {
     return *impl->composite_view;
 }
 
-bool OcarinaUpscaler::Record(VkImageView color, VkImageView depth, VkImageView target, VkExtent2D extent,
+bool Upscaler::Record(VkImageView color, VkImageView depth, VkImageView target, VkExtent2D extent,
                             VkExtent2D output_extent, VkExtent2D fsr_output_extent,
                             bool xess_eligible, VkExtent2D target_extent,
                             const Matrix& current, const Matrix& previous,
@@ -1410,38 +1410,49 @@ VideoCommon::OcarinaUpscaleBackend ResolveOcarinaUpscaler(const Device& device) 
         return Fsr3Upscaler::IsSupported(device) ? VideoCommon::OcarinaUpscaleBackend::Fsr
                                                  : VideoCommon::OcarinaUpscaleBackend::Native;
     }
+    if (value && std::string_view(value) == "dlss") {
+        bool dlss_available = false;
+#ifdef EGLANTINE_STREAMLINE
+        dlss_available = Settings::values.nvidia_dlss.GetValue() && Streamline::IsDlssAvailable();
+#endif
+        if (dlss_available) {
+            return VideoCommon::OcarinaUpscaleBackend::Dlss;
+        }
+        return Fsr3Upscaler::IsSupported(device) ? VideoCommon::OcarinaUpscaleBackend::Fsr
+                                                 : VideoCommon::OcarinaUpscaleBackend::Native;
+    }
     switch (Settings::values.upscaler.GetValue()) {
-    case Settings::OcarinaUpscaler::Off:
+    case Settings::Upscaler::Off:
         return VideoCommon::OcarinaUpscaleBackend::Native;
-    case Settings::OcarinaUpscaler::Xess:
+    case Settings::Upscaler::Xess:
         if (XessUpscaler::IsSupported(device) && Fsr3Upscaler::IsSupported(device)) {
             return VideoCommon::OcarinaUpscaleBackend::Xess;
         }
         return Fsr3Upscaler::IsSupported(device)
                    ? VideoCommon::OcarinaUpscaleBackend::Fsr
                    : VideoCommon::OcarinaUpscaleBackend::Native;
-    case Settings::OcarinaUpscaler::Fsr:
+    case Settings::Upscaler::Fsr:
         return Fsr3Upscaler::IsSupported(device)
                    ? VideoCommon::OcarinaUpscaleBackend::Fsr
                    : VideoCommon::OcarinaUpscaleBackend::Native;
-    case Settings::OcarinaUpscaler::Legacy:
+    case Settings::Upscaler::Legacy:
         break;
     }
     switch (Settings::values.ocarina_upscaler.GetValue()) {
-    case Settings::OcarinaUpscaler::Off:
+    case Settings::Upscaler::Off:
         return VideoCommon::OcarinaUpscaleBackend::Native;
-    case Settings::OcarinaUpscaler::Xess:
+    case Settings::Upscaler::Xess:
         if (XessUpscaler::IsSupported(device) && Fsr3Upscaler::IsSupported(device)) {
             return VideoCommon::OcarinaUpscaleBackend::Xess;
         }
         return Fsr3Upscaler::IsSupported(device)
                    ? VideoCommon::OcarinaUpscaleBackend::Fsr
                    : VideoCommon::OcarinaUpscaleBackend::Native;
-    case Settings::OcarinaUpscaler::Fsr:
+    case Settings::Upscaler::Fsr:
         return Fsr3Upscaler::IsSupported(device)
                    ? VideoCommon::OcarinaUpscaleBackend::Fsr
                    : VideoCommon::OcarinaUpscaleBackend::Native;
-    case Settings::OcarinaUpscaler::Legacy:
+    case Settings::Upscaler::Legacy:
     default:
         break;
     }
@@ -1452,8 +1463,8 @@ VideoCommon::OcarinaUpscaleBackend ResolveOcarinaUpscaler(const Device& device) 
     // Balanced's scene is padded, which only DLSS takes.
     const auto scale = Settings::AppliedOcarinaRenderScale();
     const bool render_scaled =
-        scale && *scale != Settings::OcarinaRenderScale::Scale100 &&
-        *scale != Settings::OcarinaRenderScale::Scale87;
+        scale && *scale != Settings::RenderScale::Scale100 &&
+        *scale != Settings::RenderScale::Scale87;
     const bool xess_available = XessUpscaler::IsSupported(device) &&
                                 Fsr3Upscaler::IsSupported(device);
     const auto backend = VideoCommon::SelectOcarinaUpscaler(

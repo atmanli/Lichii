@@ -194,11 +194,9 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
            tr("Strength of RCAS (AMD's contrast-adaptive sharpening) on the upscaler used in place "
               "of a game's DLSS (AMD FSR 3.1); 0% turns it off.\nAlso sets the sharpening "
               "of the AMD FSR 1 and SGSR window adapting filters."));
-    INSERT(Settings, ocarina_fsr, tr("Use AMD FSR 3.1 upscaling in Ocarina of Time"),
-                       tr("Replaces Ocarina of Time's native upscaler using scene depth and camera motion. "
-                              "Works on any supported Vulkan GPU. For the Legacy upscaler only, NVIDIA DLSS takes "
-                              "precedence when enabled and available. RCAS Sharpness controls sharpening. Takes "
-                              "effect when a game starts."));
+        INSERT(Settings, ocarina_fsr, tr("Legacy AMD FSR override"),
+               tr("Compatibility setting for older configurations. The shared Upscaler setting "
+                  "takes precedence when explicitly set."));
         INSERT(Settings, upscaler, tr("Upscaler:"),
                tr("Select the temporal upscaler for games with a supported render profile. "
                   "Unprofiled games keep their native resolve and use the selected scaling filter. "
@@ -217,37 +215,32 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
                tr("Horizontal upscale resolution for the Custom upscale output preset."));
         INSERT(Settings, upscale_output_height, tr("Custom upscale output height:"),
                tr("Vertical upscale resolution for the Custom upscale output preset."));
-        INSERT(Settings, ocarina_xess, tr("Use Intel XeSS upscaling in Ocarina of Time"),
-                  tr("Uses Intel XeSS-SR instead of the game's native network. Download Intel's official "
-                      "XeSS SDK 3.0.2 (its libxess.dll reports runtime version 2.0.2) and place "
-                      "libxess.dll in the xess directory under Lichii's user data folder or next "
-                      "to the executable. "
-                      "If XeSS is unavailable, FSR 3.1 is used "
-                      "when supported, otherwise the native game path remains active. With the Legacy "
-                      "upscaler, NVIDIA DLSS takes precedence when enabled and available. Takes effect when a game starts."));
-        INSERT(Settings, ocarina_render_scale, tr("Ocarina render scale:"),
-               tr("Legacy scale Ocarina of Time's internal render resolution. Keep this setting for "
-                                          "backward compatibility; the independent Render Input setting supersedes it."));
-        INSERT(Settings, ocarina_render_input, tr("Ocarina render input:"),
-               tr("Render resolution supplied to XeSS-SR or FSR 3.1. Legacy keeps the existing "
-                                          "Ocarina render scale patches. Requires the Max Resolution (built-in) patch. "
-                                          "Custom uses the width below. Takes "
+              INSERT(Settings, ocarina_xess, tr("Legacy Intel XeSS override"),
+                        tr("Compatibility setting for older configurations. The shared Upscaler setting "
+                              "takes precedence when explicitly set."));
+        INSERT(Settings, render_scale, tr("Render scale:"),
+               tr("Legacy render scale retained for compatibility with built-in render-scale "
+                  "patches. The independent Render input setting supersedes it."));
+        INSERT(Settings, ocarina_render_input, tr("Legacy render input:"),
+               tr("Compatibility setting for older configurations. The shared Render input setting "
+                                          "takes precedence when explicitly set. Custom uses the width below. Takes "
                   "effect when a game starts."));
-        INSERT(Settings, ocarina_upscale_output, tr("Ocarina upscale output:"),
-               tr("Resolution produced by XeSS-SR or FSR 3.1 before final window presentation. "
-                  "Can be changed while a game is running."));
-        INSERT(Settings, ocarina_upscaler, tr("Ocarina upscaler:"),
-               tr("Select XeSS-SR, FSR 3.1, or Off. Legacy preserves the existing XeSS/FSR setting "
-                  "precedence. Unsupported backends fall back gracefully. Takes effect when a game "
-                  "starts."));
-        INSERT(Settings, ocarina_custom_input_width, tr("Custom render input width:"),
-               tr("Horizontal render resolution for the Custom render input preset."));
-        INSERT(Settings, ocarina_custom_output_width, tr("Custom upscale output width:"),
-               tr("Horizontal upscale resolution for the Custom upscale output preset."));
-        INSERT(Settings, ocarina_custom_output_height, tr("Custom upscale output height:"),
-               tr("Vertical upscale resolution for the Custom upscale output preset."));
+        INSERT(Settings, ocarina_upscale_output, tr("Legacy upscale output:"),
+               tr("Compatibility setting for older configurations. The shared Upscale output "
+                  "setting takes precedence when explicitly set."));
+        INSERT(Settings, ocarina_upscaler, tr("Legacy upscaler:"),
+               tr("Compatibility setting for older configurations. The shared Upscaler setting "
+                  "takes precedence when explicitly set."));
+        INSERT(Settings, ocarina_custom_input_width, tr("Legacy custom render input width:"),
+               tr("Horizontal render resolution for the legacy Custom render input preset."));
+        INSERT(Settings, ocarina_custom_input_height, tr("Legacy custom render input height:"),
+               tr("Vertical render resolution for the legacy Custom render input preset."));
+        INSERT(Settings, ocarina_custom_output_width, tr("Legacy custom upscale output width:"),
+               tr("Horizontal upscale resolution for the legacy Custom upscale output preset."));
+        INSERT(Settings, ocarina_custom_output_height, tr("Legacy custom upscale output height:"),
+               tr("Vertical upscale resolution for the legacy Custom upscale output preset."));
         INSERT(Settings, xess_quality, tr("Intel XeSS quality:"),
-                tr("Quality preset used by XeSS-SR in Ocarina of Time."));
+              tr("Quality preset used by Intel XeSS-SR."));
 #if defined(__linux__) && !defined(__ANDROID__)
     INSERT(Settings, amd_fsr4, tr("Use FSR 4 (fsr4-vk community Vulkan port) in place of FSR 3.1"),
            tr("Uses fsr4-vk, a community Vulkan port of AMD's ML-based FSR 4.1.1 that Lichii's "
@@ -673,38 +666,38 @@ std::unique_ptr<ComboboxTranslationMap> ComboboxEnumeration(QObject* parent) {
                            PAIR(XessQuality, Performance, tr("Performance")),
                            PAIR(XessQuality, UltraPerformance, tr("Ultra Performance"))}});
     translations->insert(
-        {Settings::EnumMetadata<Settings::OcarinaRenderScale>::Index(),
-         {PAIR(OcarinaRenderScale, Automatic, tr("Automatic (NVIDIA DLSS setting)")),
-          PAIR(OcarinaRenderScale, Scale100, tr("100%")),
-          PAIR(OcarinaRenderScale, Scale87, tr("87%")),
-          PAIR(OcarinaRenderScale, Scale75, tr("75%")),
-          PAIR(OcarinaRenderScale, Scale625, tr("62.5%")),
-          PAIR(OcarinaRenderScale, Scale50, tr("50%")),
-          PAIR(OcarinaRenderScale, Scale375, tr("37.5%")),
-          PAIR(OcarinaRenderScale, ScaleCustom, tr("Custom"))}});
+        {Settings::EnumMetadata<Settings::RenderScale>::Index(),
+         {PAIR(RenderScale, Automatic, tr("Automatic (NVIDIA DLSS setting)")),
+          PAIR(RenderScale, Scale100, tr("100%")),
+          PAIR(RenderScale, Scale87, tr("87%")),
+          PAIR(RenderScale, Scale75, tr("75%")),
+          PAIR(RenderScale, Scale625, tr("62.5%")),
+          PAIR(RenderScale, Scale50, tr("50%")),
+          PAIR(RenderScale, Scale375, tr("37.5%")),
+          PAIR(RenderScale, ScaleCustom, tr("Custom"))}});
        translations->insert(
-              {Settings::EnumMetadata<Settings::OcarinaRenderInput>::Index(),
-               {PAIR(OcarinaRenderInput, Legacy, tr("Legacy (existing render scale)")),
-                PAIR(OcarinaRenderInput, P540, tr("960 x 540 (540p)")),
-                PAIR(OcarinaRenderInput, P720, tr("1280 x 720 (720p)")),
-                PAIR(OcarinaRenderInput, P900, tr("1600 x 900 (900p)")),
-                PAIR(OcarinaRenderInput, P1080, tr("1920 x 1080 (1080p)")),
-                PAIR(OcarinaRenderInput, P1440, tr("2560 x 1440 (1440p)")),
-                PAIR(OcarinaRenderInput, Custom, tr("Custom"))}});
+              {Settings::EnumMetadata<Settings::RenderInput>::Index(),
+               {PAIR(RenderInput, Legacy, tr("Legacy (existing render scale)")),
+                PAIR(RenderInput, P540, tr("960 x 540 (540p)")),
+                PAIR(RenderInput, P720, tr("1280 x 720 (720p)")),
+                PAIR(RenderInput, P900, tr("1600 x 900 (900p)")),
+                PAIR(RenderInput, P1080, tr("1920 x 1080 (1080p)")),
+                PAIR(RenderInput, P1440, tr("2560 x 1440 (1440p)")),
+                PAIR(RenderInput, Custom, tr("Custom"))}});
        translations->insert(
-              {Settings::EnumMetadata<Settings::OcarinaUpscaleOutput>::Index(),
-               {PAIR(OcarinaUpscaleOutput, Legacy, tr("Legacy (window size)")),
-                PAIR(OcarinaUpscaleOutput, P1080, tr("1920 x 1080 (1080p)")),
-                PAIR(OcarinaUpscaleOutput, P1440, tr("2560 x 1440 (1440p)")),
-                PAIR(OcarinaUpscaleOutput, P2160, tr("3840 x 2160 (2160p)")),
-                PAIR(OcarinaUpscaleOutput, MatchWindow, tr("Match window")),
-                PAIR(OcarinaUpscaleOutput, Custom, tr("Custom"))}});
+              {Settings::EnumMetadata<Settings::UpscaleOutput>::Index(),
+               {PAIR(UpscaleOutput, Legacy, tr("Legacy (window size)")),
+                PAIR(UpscaleOutput, P1080, tr("1920 x 1080 (1080p)")),
+                PAIR(UpscaleOutput, P1440, tr("2560 x 1440 (1440p)")),
+                PAIR(UpscaleOutput, P2160, tr("3840 x 2160 (2160p)")),
+                PAIR(UpscaleOutput, MatchWindow, tr("Match window")),
+                PAIR(UpscaleOutput, Custom, tr("Custom"))}});
        translations->insert(
-              {Settings::EnumMetadata<Settings::OcarinaUpscaler>::Index(),
-               {PAIR(OcarinaUpscaler, Legacy, tr("Legacy (existing XeSS/FSR settings)")),
-                PAIR(OcarinaUpscaler, Xess, tr("Intel XeSS-SR")),
-                PAIR(OcarinaUpscaler, Fsr, tr("AMD FSR 3.1")),
-                PAIR(OcarinaUpscaler, Off, tr("Off (native resolution)"))}});
+              {Settings::EnumMetadata<Settings::Upscaler>::Index(),
+               {PAIR(Upscaler, Legacy, tr("Legacy (existing XeSS/FSR settings)")),
+                PAIR(Upscaler, Xess, tr("Intel XeSS-SR")),
+                PAIR(Upscaler, Fsr, tr("AMD FSR 3.1")),
+                PAIR(Upscaler, Off, tr("Off (native resolution)"))}});
     translations->insert(
         {Settings::EnumMetadata<Settings::NvidiaDlssPreset>::Index(),
          {PAIR(NvidiaDlssPreset, M, tr("M (DLSS 4.5, default)")),

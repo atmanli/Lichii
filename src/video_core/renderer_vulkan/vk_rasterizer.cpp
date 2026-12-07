@@ -3568,13 +3568,10 @@ void RasterizerVulkan::DispatchCompute() {
     const auto indirect_address = kepler_compute->GetIndirectComputeAddress();
     const auto list_slot = kepler_compute->GetIndirectListSlot();
     const auto oot_pass = VideoCommon::FindOcarinaUpscalePass(native_key, pipeline->ShaderHash());
-    // The full-size 1080p pass is replaced by FSR/XeSS (native AA); DLAA through it is untested.
+    // The full-size native-size pass is restricted below; docked 1440p reconstruction may replace it.
     const bool can_replace = OcarinaTemporalEnabled() &&
                              oot_pass != VideoCommon::OcarinaUpscalePass::None &&
                              pipeline->CanReplaceOcarinaUpscale() &&
-                             (oot_pass != VideoCommon::OcarinaUpscalePass::OneToOne ||
-                              oot_backend == VideoCommon::OcarinaUpscaleBackend::Fsr ||
-                              oot_backend == VideoCommon::OcarinaUpscaleBackend::Xess) &&
                              !indirect_address && !list_slot && !frame_dump.Capturing();
     // Until a dispatch overwrites the scene, each direct one binds only after the effects are
     // marked. The indirect path records its bind at once.
@@ -5602,7 +5599,7 @@ bool RasterizerVulkan::TryOcarinaUpscale(const ComputePipeline& pipeline, u64 na
     // whatever quality is chosen since.
     const bool three_quarter_1440p =
         pass == ThreeQuarter &&
-        Settings::AppliedOcarinaRenderScale() == Settings::OcarinaRenderScale::Scale75 &&
+        Settings::AppliedOcarinaRenderScale() == Settings::RenderScale::Scale75 &&
         target.size.width == 2560 && target.size.height == 1440;
     const bool pass_1440p = target_1440p &&
                             (pass == OneToOne || pass == Scaled || three_quarter_1440p);
@@ -5650,8 +5647,8 @@ bool RasterizerVulkan::TryOcarinaUpscale(const ComputePipeline& pipeline, u64 na
     const auto& screen = framebuffer_layout.screen;
     const VkExtent2D window_extent{screen.GetWidth(), screen.GetHeight()};
     const bool new_output_setting =
-        Settings::values.upscale_output.GetValue() != Settings::OcarinaUpscaleOutput::Legacy ||
-        Settings::values.ocarina_upscale_output.GetValue() != Settings::OcarinaUpscaleOutput::Legacy;
+        Settings::values.upscale_output.GetValue() != Settings::UpscaleOutput::Legacy ||
+        Settings::values.ocarina_upscale_output.GetValue() != Settings::UpscaleOutput::Legacy;
     const bool window_sized_output =
         upscale_4k &&
         (oot_backend == VideoCommon::OcarinaUpscaleBackend::Fsr ||
@@ -5662,7 +5659,7 @@ bool RasterizerVulkan::TryOcarinaUpscale(const ComputePipeline& pipeline, u64 na
         jitter = oot_jitter_offset;
     }
     const auto resolved_output =
-        Settings::OcarinaUpscaleOutputResolution(window_extent.width, window_extent.height);
+        Settings::UpscaleOutputResolution(window_extent.width, window_extent.height);
     VkExtent2D independent_output{resolved_output.width, resolved_output.height};
     if (independent_output.width == 0 || independent_output.height == 0) {
         independent_output = {3840, 2160};
@@ -5730,7 +5727,7 @@ bool RasterizerVulkan::TryOcarinaUpscale(const ComputePipeline& pipeline, u64 na
             return fail("no upscale target view");
         }
         if (!oot_live_dlss) {
-            oot_live_dlss = std::make_unique<OcarinaUpscaler>(
+            oot_live_dlss = std::make_unique<Upscaler>(
                 device, scheduler, descriptor_pool, compute_pass_descriptor_queue, memory_allocator,
                 staging_pool, *oot_backend);
         }
@@ -6237,6 +6234,7 @@ std::optional<FramebufferTextureInfo> RasterizerVulkan::AccelerateDisplay(
     if (oot_live_dlss && (oot_live_dlss->UsedXeSS() || oot_live_dlss->XeSSFailed() ||
                           oot_live_dlss->XeSSPending())) {
         scheduler.WaitWorker();
+        scheduler.Finish();
         oot_live_dlss->CleanupFailedXeSS();
     }
     if (!framebuffer_addr) {

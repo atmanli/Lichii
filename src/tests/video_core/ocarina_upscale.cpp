@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <catch2/catch_test_macros.hpp>
+#include "video_core/ocarina_camera.h"
 #include "video_core/ocarina_upscale.h"
 #include "video_core/fsr.h"
 
@@ -22,6 +23,7 @@ TEST_CASE("OoT temporal backend selection is opt-in and vendor neutral", "[video
     CHECK(SelectOcarinaUpscaler(false, false, false, false, "dlss") == Native);
     CHECK(SelectOcarinaUpscaler(false, false, true, false, "dlss") == Dlss);
     CHECK(SelectOcarinaUpscaler(false, true, true, false, "dlss") == Dlss);
+    CHECK(SelectOcarinaUpscaler(false, true, true, false, "dlss", true, true) == Dlss);
     CHECK(SelectOcarinaUpscaler(false, false, false, false, "garbage") == Native);
     // The DLSS render scale shrank the scene: FSR 3.1 reconstructs it when DLSS can't run.
     CHECK(SelectOcarinaUpscaler(false, true, false, true, "") == Fsr);
@@ -36,7 +38,7 @@ TEST_CASE("OoT temporal backend selection is opt-in and vendor neutral", "[video
 }
 
 TEST_CASE("OoT XeSS runtime request follows backend selection and override", "[video_core][ocarina]") {
-    using Setting = Settings::OcarinaUpscaler;
+    using Setting = Settings::Upscaler;
     using VideoCommon::IsOcarinaXeSSRequested;
     CHECK(IsOcarinaXeSSRequested(Setting::Legacy, false, "xess"));
     CHECK(IsOcarinaXeSSRequested(Setting::Legacy, true, ""));
@@ -46,8 +48,19 @@ TEST_CASE("OoT XeSS runtime request follows backend selection and override", "[v
     CHECK_FALSE(IsOcarinaXeSSRequested(Setting::Xess, false, "dlss"));
     CHECK_FALSE(IsOcarinaXeSSRequested(Setting::Xess, false, "fsr"));
     CHECK_FALSE(IsOcarinaXeSSRequested(Setting::Xess, false, "native"));
+    CHECK(IsOcarinaXeSSRequested(Setting::Xess, false, ""));
     CHECK_FALSE(IsOcarinaXeSSRequested(Setting::Fsr, true, "xess"));
     CHECK_FALSE(IsOcarinaXeSSRequested(Setting::Off, true, "xess"));
+}
+
+TEST_CASE("OoT jitter stays within XeSS range on AMD", "[video_core][ocarina]") {
+    for (u32 phase = 1; phase <= 32; ++phase) {
+        const auto jitter = VideoCommon::OcarinaJitter(phase, true);
+        CHECK(jitter[0] >= 0.0f);
+        CHECK(jitter[0] <= 0.5f);
+        CHECK(jitter[1] >= 0.0f);
+        CHECK(jitter[1] <= 0.5f);
+    }
 }
 
 TEST_CASE("OoT FSR texture LOD bias follows the upscaler, the console mode and failure",

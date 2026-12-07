@@ -804,13 +804,16 @@ void ConfigurePerGame::BuildSettings() {
             detail->show();
             return;
         }
-        watch(Settings::values.fps_limit, detail, [is_custom, fps_text] {
+        watch(Settings::values.fps_limit, detail, [this, is_custom, fps_text] {
             const auto& fps_limit = Settings::values.fps_limit;
             const QString global = tr("global is %1").arg(fps_text(fps_limit.GetValue(true)));
             if (!is_custom(fps_limit)) {
                 return tr("Follows global · %1").arg(global);
             }
-            const u16 value = fps_limit.GetValue();
+            auto* source = SettingsPage::Editor(this, fps_limit);
+            const u16 value = source != nullptr && source->spinbox != nullptr
+                                  ? static_cast<u16>(source->spinbox->value())
+                                  : fps_limit.GetValue();
             return value == 0 ? tr("Explicit Auto follows the game · %1").arg(global)
                               : tr("Capped at %1 · %2").arg(fps_text(value), global);
         });
@@ -833,7 +836,8 @@ void ConfigurePerGame::BuildSettings() {
         auto* detail =
             add_setting(section, Settings::values.resolution_setup, tr("Resolution"), {},
                         QStringLiteral("monitor"), Tints::Gold());
-        watch(Settings::values.resolution_setup, detail, [is_custom, scale, overview_row] {
+          watch(Settings::values.resolution_setup, detail,
+              [this, is_custom, scale, overview_row] {
             const auto& setup = Settings::values.resolution_setup;
             const QString global = tr("%1×").arg(scale(setup.GetValue(true)));
             if (!overview_row) {
@@ -842,8 +846,13 @@ void ConfigurePerGame::BuildSettings() {
             if (!is_custom(setup)) {
                 return tr("Follows global · global is %1").arg(global);
             }
+            auto* source = SettingsPage::Editor(this, setup);
+            const auto staged = source != nullptr && source->combobox != nullptr
+                                    ? static_cast<Settings::ResolutionSetup>(
+                                          source->combobox->currentData().toUInt())
+                                    : setup.GetValue();
             Settings::ResolutionScalingInfo scaling_info{};
-            Settings::TranslateResolutionInfo(setup.GetValue(), scaling_info);
+            Settings::TranslateResolutionInfo(staged, scaling_info);
             return tr("%1× · %2p handheld / %3p docked · global is %4")
                 .arg(scaling_info.up_factor)
                 .arg(720 * scaling_info.up_factor)
@@ -898,7 +907,7 @@ void ConfigurePerGame::BuildSettings() {
         if (auto* editor = SettingsPage::Editor(this, Settings::values.upscaler);
             editor != nullptr && editor->combobox != nullptr) {
             const int index = editor->combobox->findData(
-                static_cast<u32>(Settings::OcarinaUpscaler::Xess));
+                static_cast<u32>(Settings::Upscaler::Xess));
             if (auto* model = qobject_cast<QStandardItemModel*>(editor->combobox->model());
                 model != nullptr && index >= 0 && model->item(index) != nullptr) {
                 model->item(index)->setEnabled(false);
@@ -908,11 +917,16 @@ void ConfigurePerGame::BuildSettings() {
         }
 #endif
         watch(Settings::values.upscaler, upscaler_detail, [this] {
-            if (Settings::values.upscaler.GetValue() == Settings::OcarinaUpscaler::Off) {
+            auto* source = SettingsPage::Editor(this, Settings::values.upscaler);
+            const auto selected = source != nullptr && source->combobox != nullptr
+                                      ? static_cast<Settings::Upscaler>(
+                                            source->combobox->currentData().toUInt())
+                                      : Settings::values.upscaler.GetValue();
+            if (selected == Settings::Upscaler::Off) {
                 return tr("Off. No temporal upscaler is requested.");
             }
 #ifndef _WIN32
-            if (Settings::values.upscaler.GetValue() == Settings::OcarinaUpscaler::Xess) {
+            if (selected == Settings::Upscaler::Xess) {
                 if (title_id == 0x0400486024DEC000ULL) {
                     return tr("XeSS is unavailable on this platform; OoT may fall back to FSR 3.1. "
                               "Check the emulator log for the runtime result.");

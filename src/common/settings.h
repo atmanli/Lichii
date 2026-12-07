@@ -63,7 +63,7 @@ SETTING(std::string, false);
 SETTING(u16, false);
 SWITCHABLE(AnisotropyMode, true);
 SWITCHABLE(AntiAliasing, false);
-SWITCHABLE(OcarinaRenderScale, false);
+SWITCHABLE(RenderScale, false);
 SWITCHABLE(OotAntiAliasing, false);
 SWITCHABLE(NvidiaDlssQuality, false);
 SWITCHABLE(NvidiaDlssPreset, false);
@@ -442,25 +442,25 @@ struct Values {
                                                            true};
     SwitchableSetting<bool> ocarina_fsr{linkage, false, "ocarina_fsr", Category::Renderer};
     SwitchableSetting<bool> ocarina_xess{linkage, false, "ocarina_xess", Category::Renderer};
-    SwitchableSetting<OcarinaRenderScale> ocarina_render_scale{
-        linkage, OcarinaRenderScale::Automatic, "ocarina_render_scale", Category::Renderer};
-    SwitchableSetting<OcarinaRenderInput> ocarina_render_input{
-        linkage, OcarinaRenderInput::Legacy, "ocarina_render_input", Category::Renderer,
+    SwitchableSetting<RenderScale> render_scale{
+        linkage, RenderScale::Automatic, "ocarina_render_scale", Category::Renderer};
+    SwitchableSetting<RenderInput> ocarina_render_input{
+        linkage, RenderInput::Legacy, "ocarina_render_input", Category::Renderer,
         Specialization::Default, true, true};
-    SwitchableSetting<OcarinaUpscaleOutput> ocarina_upscale_output{
-        linkage, OcarinaUpscaleOutput::Legacy, "ocarina_upscale_output", Category::Renderer,
+    SwitchableSetting<UpscaleOutput> ocarina_upscale_output{
+        linkage, UpscaleOutput::Legacy, "ocarina_upscale_output", Category::Renderer,
         Specialization::Default, true, true};
-    SwitchableSetting<OcarinaUpscaler> ocarina_upscaler{
-        linkage, OcarinaUpscaler::Legacy, "ocarina_upscaler", Category::Renderer,
+    SwitchableSetting<Upscaler> ocarina_upscaler{
+        linkage, Upscaler::Legacy, "ocarina_upscaler", Category::Renderer,
         Specialization::Default, true, true};
-    SwitchableSetting<OcarinaUpscaler> upscaler{
-        linkage, OcarinaUpscaler::Legacy, "upscaler", Category::Renderer,
-        Specialization::Default, true, true};
-    SwitchableSetting<OcarinaRenderInput> render_input{
-        linkage, OcarinaRenderInput::Legacy, "render_input", Category::Renderer,
-        Specialization::Default, true, true};
-    SwitchableSetting<OcarinaUpscaleOutput> upscale_output{
-        linkage, OcarinaUpscaleOutput::Legacy, "upscale_output", Category::Renderer,
+    SwitchableSetting<Upscaler> upscaler{
+        linkage, Upscaler::Legacy, "upscaler", Category::Renderer,
+        Specialization::Default, true, false};
+    SwitchableSetting<RenderInput> render_input{
+        linkage, RenderInput::Legacy, "render_input", Category::Renderer,
+        Specialization::Default, true, false};
+    SwitchableSetting<UpscaleOutput> upscale_output{
+        linkage, UpscaleOutput::Legacy, "upscale_output", Category::Renderer,
         Specialization::Default, true, true};
     SwitchableSetting<u32, true> render_input_width{
         linkage, 1280, 640, 3840, "render_input_width", Category::Renderer,
@@ -1233,18 +1233,18 @@ NvidiaDlssRuntimeSettings GetNvidiaDlssRuntimeSettings();
 /// game starts: Balanced, Performance or Ultra Performance with NVIDIA DLSS on, docked.
 std::optional<NvidiaDlssQuality> OcarinaDlssRenderScale();
 /// The render-scale patch the running game's main module got (none: unpatched).
-void SetAppliedOcarinaRenderScale(std::optional<OcarinaRenderScale> scale);
-std::optional<OcarinaRenderScale> AppliedOcarinaRenderScale();
+void SetAppliedOcarinaRenderScale(std::optional<RenderScale> scale);
+std::optional<RenderScale> AppliedOcarinaRenderScale();
 
 struct OcarinaResolution {
     u32 width;
     u32 height;
 };
 
-OcarinaResolution OcarinaRenderInputResolution();
-OcarinaResolution OcarinaRenderScaleInputResolution(OcarinaRenderScale scale);
-OcarinaResolution OcarinaCustomRenderInputResolution(u32 width);
-OcarinaResolution OcarinaUpscaleOutputResolution(u32 window_width, u32 window_height);
+OcarinaResolution RenderInputResolution();
+OcarinaResolution RenderScaleInputResolution(RenderScale scale);
+OcarinaResolution CustomRenderInputResolution(u32 width);
+OcarinaResolution UpscaleOutputResolution(u32 window_width, u32 window_height);
 
 constexpr u32 MIN_FRAME_GEN_MULTIPLIER = 2;
 constexpr u32 MAX_FRAME_GEN_MULTIPLIER = 4;

@@ -12,16 +12,16 @@ namespace VideoCommon {
 
 enum class OcarinaUpscaleBackend { Native, Fsr, Dlss, Xess };
 
-constexpr bool IsOcarinaXeSSRequested(Settings::OcarinaUpscaler selection,
+constexpr bool IsOcarinaXeSSRequested(Settings::Upscaler selection,
                                       bool legacy_xess_enabled,
                                       std::string_view replacement_override) {
     if (replacement_override == "native") {
         return false;
     }
     switch (selection) {
-    case Settings::OcarinaUpscaler::Xess:
+    case Settings::Upscaler::Xess:
         return replacement_override != "fsr" && replacement_override != "dlss";
-    case Settings::OcarinaUpscaler::Legacy:
+    case Settings::Upscaler::Legacy:
         if (replacement_override == "xess") {
             return true;
         }
@@ -29,8 +29,8 @@ constexpr bool IsOcarinaXeSSRequested(Settings::OcarinaUpscaler selection,
             return false;
         }
         return legacy_xess_enabled;
-    case Settings::OcarinaUpscaler::Fsr:
-    case Settings::OcarinaUpscaler::Off:
+    case Settings::Upscaler::Fsr:
+    case Settings::Upscaler::Off:
         return false;
     }
     return false;

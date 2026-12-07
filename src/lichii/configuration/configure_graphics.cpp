@@ -236,13 +236,21 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder, bool 
     QComboBox* frame_gen_type_combobox = nullptr;
     QCheckBox* nvidia_dlss_checkbox = nullptr;
     QComboBox* nvidia_dlss_quality_combobox = nullptr;
-    QComboBox* ocarina_render_scale_combobox = nullptr;
+    QComboBox* render_scale_combobox = nullptr;
+    QComboBox* render_input_combobox = nullptr;
+    QComboBox* upscale_output_combobox = nullptr;
     QWidget* xess_quality_widget = nullptr;
     QSpinBox* custom_input_width = nullptr;
     QSpinBox* custom_output_width = nullptr;
     QSpinBox* custom_output_height = nullptr;
+    QSpinBox* render_input_width = nullptr;
+    QSpinBox* render_input_height = nullptr;
+    QSpinBox* upscale_output_width = nullptr;
+    QSpinBox* upscale_output_height = nullptr;
     std::vector<QWidget*> ocarina_custom_input_widgets;
     std::vector<QWidget*> ocarina_custom_output_widgets;
+    std::vector<QWidget*> generic_custom_input_widgets;
+    std::vector<QWidget*> generic_custom_output_widgets;
 #ifdef EGLANTINE_STREAMLINE
     NvidiaDlssPanel* nvidia_dlss_panel = nullptr;
 #endif
@@ -314,8 +322,9 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder, bool 
         }
 #ifndef _WIN32
         if (setting->Id() == Settings::values.upscaler.Id() && widget->combobox != nullptr) {
+            upscaler_combobox = widget->combobox;
             const int index = widget->combobox->findData(
-                static_cast<u32>(Settings::OcarinaUpscaler::Xess));
+                static_cast<u32>(Settings::Upscaler::Xess));
             if (auto* model = qobject_cast<QStandardItemModel*>(widget->combobox->model());
                 model != nullptr && index >= 0 && model->item(index) != nullptr) {
                 model->item(index)->setEnabled(false);
@@ -445,8 +454,8 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder, bool 
             }
             options->addWidget(widget);
 #endif
-        } else if (setting->Id() == Settings::values.ocarina_render_scale.Id()) {
-            ocarina_render_scale_combobox = widget->combobox;
+        } else if (setting->Id() == Settings::values.render_scale.Id()) {
+            render_scale_combobox = widget->combobox;
             hold_graphics.emplace(setting->Id(), widget);
         } else if (setting->Id() == Settings::values.ocarina_render_input.Id()) {
             ocarina_render_input_combobox = widget->combobox;
@@ -468,6 +477,30 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder, bool 
                 custom_output_width = widget->spinbox;
             } else {
                 custom_output_height = widget->spinbox;
+            }
+            hold_graphics.emplace(setting->Id(), widget);
+        } else if (setting->Id() == Settings::values.render_input.Id()) {
+            render_input_combobox = widget->combobox;
+            hold_graphics.emplace(setting->Id(), widget);
+        } else if (setting->Id() == Settings::values.upscale_output.Id()) {
+            upscale_output_combobox = widget->combobox;
+            hold_graphics.emplace(setting->Id(), widget);
+        } else if (setting->Id() == Settings::values.render_input_width.Id() ||
+                   setting->Id() == Settings::values.render_input_height.Id()) {
+            generic_custom_input_widgets.push_back(widget);
+            if (setting->Id() == Settings::values.render_input_width.Id()) {
+                render_input_width = widget->spinbox;
+            } else {
+                render_input_height = widget->spinbox;
+            }
+            hold_graphics.emplace(setting->Id(), widget);
+        } else if (setting->Id() == Settings::values.upscale_output_width.Id() ||
+                   setting->Id() == Settings::values.upscale_output_height.Id()) {
+            generic_custom_output_widgets.push_back(widget);
+            if (setting->Id() == Settings::values.upscale_output_width.Id()) {
+                upscale_output_width = widget->spinbox;
+            } else {
+                upscale_output_height = widget->spinbox;
             }
             hold_graphics.emplace(setting->Id(), widget);
         } else if (setting->Id() == Settings::values.ocarina_xess.Id()) {
@@ -533,10 +566,15 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder, bool 
 
     const auto update_ocarina_details = [this, hold_graphics, ocarina_custom_input_widgets,
                                          ocarina_custom_output_widgets,
+                                         generic_custom_input_widgets,
+                                         generic_custom_output_widgets,
                                          xess_quality_widget,
                                          custom_input_width,
                                          custom_output_width, custom_output_height,
-                                         ocarina_render_scale_combobox, nvidia_dlss_checkbox,
+                                         render_input_combobox, upscale_output_combobox,
+                                         render_input_width, render_input_height,
+                                         upscale_output_width, upscale_output_height,
+                                         render_scale_combobox, nvidia_dlss_checkbox,
                                          nvidia_dlss_quality_combobox]() {
         constexpr u64 OcarinaTitleId = 0x0400486024DEC000ULL;
         constexpr char MaxResolutionPatch[] = "Max Resolution (built-in)";
@@ -545,47 +583,67 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder, bool 
             disabled_addons == Settings::values.disabled_addons.end() ||
             std::find(disabled_addons->second.begin(), disabled_addons->second.end(),
                       MaxResolutionPatch) == disabled_addons->second.end();
-        const auto input_mode = static_cast<Settings::OcarinaRenderInput>(
-            ocarina_render_input_combobox->currentData().toUInt());
+        const auto selected = [](QComboBox* combo, auto fallback) {
+            return combo != nullptr && combo->currentIndex() >= 0
+                       ? static_cast<decltype(fallback)>(combo->currentData().toUInt())
+                       : fallback;
+        };
+        const auto generic_input_mode = selected(render_input_combobox,
+                                                  Settings::values.render_input.GetValue());
+        const bool generic_input_selected =
+            generic_input_mode != Settings::RenderInput::Legacy;
+        const auto input_mode = generic_input_selected
+                                    ? generic_input_mode
+                                    : selected(ocarina_render_input_combobox,
+                                               Settings::values.ocarina_render_input.GetValue());
         const bool conditional_ratio = !max_resolution_enabled;
         Settings::OcarinaResolution input{};
         switch (input_mode) {
-        case Settings::OcarinaRenderInput::P540: input = {960, 540}; break;
-        case Settings::OcarinaRenderInput::P720: input = {1280, 720}; break;
-        case Settings::OcarinaRenderInput::P900: input = {1600, 900}; break;
-        case Settings::OcarinaRenderInput::P1080: input = {1920, 1080}; break;
-        case Settings::OcarinaRenderInput::P1440: input = {2560, 1440}; break;
-        case Settings::OcarinaRenderInput::Custom:
-            input = custom_input_width != nullptr
-                ? Settings::OcarinaCustomRenderInputResolution(
-                      static_cast<u32>(custom_input_width->value()))
-                : Settings::OcarinaRenderInputResolution();
+        case Settings::RenderInput::P540: input = {960, 540}; break;
+        case Settings::RenderInput::P720: input = {1280, 720}; break;
+        case Settings::RenderInput::P900: input = {1600, 900}; break;
+        case Settings::RenderInput::P1080: input = {1920, 1080}; break;
+        case Settings::RenderInput::P1440: input = {2560, 1440}; break;
+        case Settings::RenderInput::Custom:
+            if (generic_input_selected) {
+                input = {render_input_width != nullptr
+                             ? static_cast<u32>(render_input_width->value())
+                             : Settings::values.render_input_width.GetValue(),
+                         render_input_height != nullptr
+                             ? static_cast<u32>(render_input_height->value())
+                             : Settings::values.render_input_height.GetValue()};
+            } else {
+                input = custom_input_width != nullptr
+                            ? Settings::CustomRenderInputResolution(
+                                  static_cast<u32>(custom_input_width->value()))
+                            : Settings::RenderInputResolution();
+            }
             break;
-        case Settings::OcarinaRenderInput::Legacy:
+        case Settings::RenderInput::Legacy:
         default:
-            switch (ocarina_render_scale_combobox != nullptr
-                        ? static_cast<Settings::OcarinaRenderScale>(
-                              ocarina_render_scale_combobox->currentData().toUInt())
-                        : Settings::OcarinaRenderScale::Automatic) {
-            case Settings::OcarinaRenderScale::Scale87:
-                input = Settings::OcarinaRenderScaleInputResolution(
-                    Settings::OcarinaRenderScale::Scale87);
+            switch (render_scale_combobox != nullptr
+                    ? static_cast<Settings::RenderScale>(
+                        render_scale_combobox->currentData().toUInt())
+                        : Settings::RenderScale::Automatic) {
+            case Settings::RenderScale::Scale87:
+                input = Settings::RenderScaleInputResolution(
+                    Settings::RenderScale::Scale87);
                 break;
-            case Settings::OcarinaRenderScale::Scale75:
-                input = Settings::OcarinaRenderScaleInputResolution(
-                    Settings::OcarinaRenderScale::Scale75);
+            case Settings::RenderScale::Scale75:
+                input = Settings::RenderScaleInputResolution(
+                    Settings::RenderScale::Scale75);
                 break;
-            case Settings::OcarinaRenderScale::Scale625: input = {1600, 900}; break;
-            case Settings::OcarinaRenderScale::Scale50: input = {1280, 720}; break;
-            case Settings::OcarinaRenderScale::Scale375: input = {960, 540}; break;
-            case Settings::OcarinaRenderScale::ScaleCustom:
-                input = Settings::OcarinaCustomRenderInputResolution(
+            case Settings::RenderScale::Scale625: input = {1600, 900}; break;
+            case Settings::RenderScale::Scale50: input = {1280, 720}; break;
+            case Settings::RenderScale::Scale375: input = {960, 540}; break;
+            case Settings::RenderScale::ScaleCustom:
+                input = Settings::CustomRenderInputResolution(
                     static_cast<u32>(custom_input_width->value()));
                 break;
-            case Settings::OcarinaRenderScale::Scale100:
+            case Settings::RenderScale::Scale100:
                 input = {2560, 1440};
                 break;
-            case Settings::OcarinaRenderScale::Automatic:
+            case Settings::RenderScale::Automatic:
             default:
                 input = {2560, 1440};
                 if (Settings::IsDockedMode() && nvidia_dlss_checkbox != nullptr &&
@@ -594,8 +652,8 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder, bool 
                     switch (static_cast<Settings::NvidiaDlssQuality>(
                         nvidia_dlss_quality_combobox->currentData().toUInt())) {
                     case Settings::NvidiaDlssQuality::Balanced:
-                        input = Settings::OcarinaRenderScaleInputResolution(
-                            Settings::OcarinaRenderScale::Scale87);
+                        input = Settings::RenderScaleInputResolution(
+                            Settings::RenderScale::Scale87);
                         break;
                     case Settings::NvidiaDlssQuality::Performance:
                         input = max_resolution_enabled ? Settings::OcarinaResolution{1920, 1080}
@@ -609,32 +667,47 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder, bool 
             }
             break;
         }
-        const auto output_mode = static_cast<Settings::OcarinaUpscaleOutput>(
-            ocarina_upscale_output_combobox->currentData().toUInt());
-        if (output_mode == Settings::OcarinaUpscaleOutput::Legacy ||
-            output_mode == Settings::OcarinaUpscaleOutput::MatchWindow) {
+        const auto generic_output_mode = selected(upscale_output_combobox,
+                                                   Settings::values.upscale_output.GetValue());
+        const bool generic_output_selected =
+            generic_output_mode != Settings::UpscaleOutput::Legacy;
+        const auto output_mode = generic_output_selected
+                                     ? generic_output_mode
+                                     : selected(ocarina_upscale_output_combobox,
+                                                Settings::values.ocarina_upscale_output.GetValue());
+        if (output_mode == Settings::UpscaleOutput::Legacy ||
+            output_mode == Settings::UpscaleOutput::MatchWindow) {
             qobject_cast<QLabel*>(ocarina_ratio_widget)->setText(
                 conditional_ratio
-                    ? tr("Ocarina scale ratio: depends on game window and Max Resolution patch")
-                    : tr("Ocarina scale ratio: depends on game window"));
+                    ? tr("Upscaling ratio: depends on game window and Max Resolution patch")
+                    : tr("Upscaling ratio: depends on game window"));
             qobject_cast<QLabel*>(ocarina_preset_widget)->setText(
                 conditional_ratio
                     ? tr("Matching XeSS preset: depends on game window and Max Resolution patch")
                     : tr("Matching XeSS preset: depends on game window"));
         } else if (conditional_ratio) {
             qobject_cast<QLabel*>(ocarina_ratio_widget)->setText(
-                tr("Ocarina scale ratio: conditional on Max Resolution patch"));
+                tr("Upscaling ratio: conditional on Max Resolution patch"));
             qobject_cast<QLabel*>(ocarina_preset_widget)->setText(
                 tr("Matching XeSS preset: conditional on Max Resolution patch"));
         } else {
             Settings::OcarinaResolution output{};
             switch (output_mode) {
-            case Settings::OcarinaUpscaleOutput::P1080: output = {1920, 1080}; break;
-            case Settings::OcarinaUpscaleOutput::P1440: output = {2560, 1440}; break;
-            case Settings::OcarinaUpscaleOutput::P2160: output = {3840, 2160}; break;
-            case Settings::OcarinaUpscaleOutput::Custom:
-                output = {static_cast<u32>(custom_output_width->value()),
-                          static_cast<u32>(custom_output_height->value())};
+            case Settings::UpscaleOutput::P1080: output = {1920, 1080}; break;
+            case Settings::UpscaleOutput::P1440: output = {2560, 1440}; break;
+            case Settings::UpscaleOutput::P2160: output = {3840, 2160}; break;
+            case Settings::UpscaleOutput::Custom:
+                output = generic_output_selected
+                             ? Settings::OcarinaResolution{
+                                   upscale_output_width != nullptr
+                                       ? static_cast<u32>(upscale_output_width->value())
+                                       : Settings::values.upscale_output_width.GetValue(),
+                                   upscale_output_height != nullptr
+                                       ? static_cast<u32>(upscale_output_height->value())
+                                       : Settings::values.upscale_output_height.GetValue()}
+                             : Settings::OcarinaResolution{
+                                   static_cast<u32>(custom_output_width->value()),
+                                   static_cast<u32>(custom_output_height->value())};
                 break;
             default: break;
             }
@@ -650,36 +723,45 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder, bool 
                 else preset = "Ultra Performance";
             }
             qobject_cast<QLabel*>(ocarina_ratio_widget)->setText(
-                tr("Ocarina scale ratio: %1").arg(ratio, 0, 'f', 2));
+                tr("Upscaling ratio: %1").arg(ratio, 0, 'f', 2));
             qobject_cast<QLabel*>(ocarina_preset_widget)->setText(
                 tr("Matching XeSS preset: %1").arg(QString::fromLatin1(preset)));
         }
-        const bool custom_legacy_scale = input_mode == Settings::OcarinaRenderInput::Legacy &&
-            ocarina_render_scale_combobox != nullptr &&
-            ocarina_render_scale_combobox->currentData().toUInt() ==
-                static_cast<u32>(Settings::OcarinaRenderScale::ScaleCustom);
-        const bool custom_input =
-            (ocarina_render_input_combobox != nullptr &&
-             ocarina_render_input_combobox->currentData().toUInt() ==
-                 static_cast<u32>(Settings::OcarinaRenderInput::Custom)) ||
-            custom_legacy_scale;
-        const bool custom_output = ocarina_upscale_output_combobox != nullptr &&
-            ocarina_upscale_output_combobox->currentData().toUInt() ==
-                static_cast<u32>(Settings::OcarinaUpscaleOutput::Custom);
-        for (QWidget* widget : ocarina_custom_input_widgets) widget->setVisible(custom_input);
-        for (QWidget* widget : ocarina_custom_output_widgets) widget->setVisible(custom_output);
-        if (ocarina_upscaler_combobox != nullptr) {
-            const bool explicit_xess = ocarina_upscaler_combobox->currentData().toUInt() ==
-                                       static_cast<u32>(Settings::OcarinaUpscaler::Xess);
-            const bool legacy_xess =
-                ocarina_upscaler_combobox->currentData().toUInt() ==
-                    static_cast<u32>(Settings::OcarinaUpscaler::Legacy) &&
-                ocarina_xess_checkbox != nullptr && ocarina_xess_checkbox->isChecked();
-            const bool xess = explicit_xess || legacy_xess;
-            UpdateOcarinaPresetVisibility();
-            if (xess_quality_widget != nullptr) {
-                xess_quality_widget->setVisible(xess);
-            }
+        const bool custom_legacy_scale = input_mode == Settings::RenderInput::Legacy &&
+            render_scale_combobox != nullptr &&
+            render_scale_combobox->currentData().toUInt() ==
+                static_cast<u32>(Settings::RenderScale::ScaleCustom);
+        const bool legacy_custom_input = !generic_input_selected &&
+            (input_mode == Settings::RenderInput::Custom || custom_legacy_scale);
+        const bool generic_custom_input = generic_input_selected &&
+            input_mode == Settings::RenderInput::Custom;
+        const bool legacy_custom_output = !generic_output_selected &&
+            output_mode == Settings::UpscaleOutput::Custom;
+        const bool generic_custom_output = generic_output_selected &&
+            output_mode == Settings::UpscaleOutput::Custom;
+        for (QWidget* widget : ocarina_custom_input_widgets) {
+            widget->setVisible(legacy_custom_input);
+        }
+        for (QWidget* widget : generic_custom_input_widgets) {
+            widget->setVisible(generic_custom_input);
+        }
+        for (QWidget* widget : ocarina_custom_output_widgets) {
+            widget->setVisible(legacy_custom_output);
+        }
+        for (QWidget* widget : generic_custom_output_widgets) {
+            widget->setVisible(generic_custom_output);
+        }
+        const auto generic_upscaler = selected(upscaler_combobox,
+                                                Settings::values.upscaler.GetValue());
+        const auto effective_upscaler = generic_upscaler != Settings::Upscaler::Legacy
+            ? generic_upscaler
+            : selected(ocarina_upscaler_combobox, Settings::values.ocarina_upscaler.GetValue());
+        const bool xess = effective_upscaler == Settings::Upscaler::Xess ||
+                          (effective_upscaler == Settings::Upscaler::Legacy &&
+                           ocarina_xess_checkbox != nullptr && ocarina_xess_checkbox->isChecked());
+        UpdateOcarinaPresetVisibility();
+        if (xess_quality_widget != nullptr) {
+            xess_quality_widget->setVisible(xess);
         }
     };
     if (ocarina_xess_checkbox != nullptr) {
@@ -698,22 +780,36 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder, bool 
         connect(ocarina_render_input_combobox, &QComboBox::currentIndexChanged,
                 this, [update_ocarina_details](int) { update_ocarina_details(); });
     }
+    if (render_input_combobox != nullptr) {
+        connect(render_input_combobox, &QComboBox::currentIndexChanged,
+                this, [update_ocarina_details](int) { update_ocarina_details(); });
+    }
     if (ocarina_upscale_output_combobox != nullptr) {
         connect(ocarina_upscale_output_combobox, &QComboBox::currentIndexChanged,
+                this, [update_ocarina_details](int) { update_ocarina_details(); });
+    }
+    if (upscale_output_combobox != nullptr) {
+        connect(upscale_output_combobox, &QComboBox::currentIndexChanged,
                 this, [update_ocarina_details](int) { update_ocarina_details(); });
     }
     if (ocarina_upscaler_combobox != nullptr) {
         connect(ocarina_upscaler_combobox, &QComboBox::currentIndexChanged,
                 this, [update_ocarina_details](int) { update_ocarina_details(); });
     }
-    for (QComboBox* combobox : {ocarina_render_scale_combobox,
+    if (upscaler_combobox != nullptr) {
+        connect(upscaler_combobox, &QComboBox::currentIndexChanged,
+                this, [update_ocarina_details](int) { update_ocarina_details(); });
+    }
+    for (QComboBox* combobox : {render_scale_combobox,
                                 nvidia_dlss_quality_combobox}) {
         if (combobox != nullptr) {
             connect(combobox, qOverload<int>(&QComboBox::currentIndexChanged), this,
                     [update_ocarina_details](int) { update_ocarina_details(); });
         }
     }
-    for (QSpinBox* spinbox : {custom_input_width, custom_output_width, custom_output_height}) {
+    for (QSpinBox* spinbox : {custom_input_width, custom_output_width, custom_output_height,
+                              render_input_width, render_input_height, upscale_output_width,
+                              upscale_output_height}) {
         if (spinbox != nullptr) {
             connect(spinbox, qOverload<int>(&QSpinBox::valueChanged), this,
                     [update_ocarina_details](int) { update_ocarina_details(); });
@@ -948,19 +1044,25 @@ void ConfigureGraphics::UpdateAPILayout() {
 }
 
 void ConfigureGraphics::UpdateOcarinaPresetVisibility() {
-    if (ocarina_preset_widget == nullptr || ocarina_upscaler_combobox == nullptr) {
+    if (ocarina_preset_widget == nullptr) {
         return;
     }
-    const bool explicit_xess = ocarina_upscaler_combobox->currentData().toUInt() ==
-                               static_cast<u32>(Settings::OcarinaUpscaler::Xess);
-    const bool legacy_xess =
-        ocarina_upscaler_combobox->currentData().toUInt() ==
-            static_cast<u32>(Settings::OcarinaUpscaler::Legacy) &&
-        ocarina_xess_checkbox != nullptr && ocarina_xess_checkbox->isChecked();
+    const auto generic = upscaler_combobox != nullptr && upscaler_combobox->currentIndex() >= 0
+        ? static_cast<Settings::Upscaler>(upscaler_combobox->currentData().toUInt())
+        : Settings::values.upscaler.GetValue();
+    const auto effective = generic != Settings::Upscaler::Legacy
+        ? generic
+        : (ocarina_upscaler_combobox != nullptr && ocarina_upscaler_combobox->currentIndex() >= 0
+               ? static_cast<Settings::Upscaler>(
+                     ocarina_upscaler_combobox->currentData().toUInt())
+               : Settings::values.ocarina_upscaler.GetValue());
+    const bool xess = effective == Settings::Upscaler::Xess ||
+                      (effective == Settings::Upscaler::Legacy &&
+                       ocarina_xess_checkbox != nullptr && ocarina_xess_checkbox->isChecked());
     const bool is_vulkan = GetCurrentGraphicsBackend() == Settings::RendererBackend::Vulkan;
     const bool xess_available = !Vulkan::XeSS::IsRequested() || Vulkan::XeSS::IsAvailable();
     ocarina_preset_widget->setVisible(
-        is_vulkan && (explicit_xess || legacy_xess) && xess_available);
+        is_vulkan && xess && xess_available);
 }
 
 void ConfigureGraphics::UpdateAmdFsr4Visibility() {

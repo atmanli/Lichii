@@ -575,6 +575,9 @@ void Config::ReadRendererValues() {
                             !ReadBooleanSetting(key + "\\default", true)
                       : !setting.UsingGlobal();
     };
+    const auto has_explicit_legacy_value = [this](const Settings::BasicSetting& setting) {
+        return global || !setting.UsingGlobal();
+    };
     auto& values = Settings::values;
     const auto set_migrated_value = [this](auto& setting, const auto& value) {
         if (!global) {
@@ -584,35 +587,47 @@ void Config::ReadRendererValues() {
     };
     if (!has_explicit_value(values.upscaler, "upscaler")) {
         auto legacy = values.ocarina_upscaler.GetValue();
-        if (legacy == Settings::OcarinaUpscaler::Legacy) {
-            if (values.ocarina_xess.GetValue()) {
-                legacy = Settings::OcarinaUpscaler::Xess;
-            } else if (values.ocarina_fsr.GetValue()) {
-                legacy = Settings::OcarinaUpscaler::Fsr;
+        if (legacy == Settings::Upscaler::Legacy) {
+            if (!values.nvidia_dlss.GetValue()) {
+                if (values.ocarina_xess.GetValue()) {
+                    legacy = Settings::Upscaler::Xess;
+                } else if (values.ocarina_fsr.GetValue()) {
+                    legacy = Settings::Upscaler::Fsr;
+                }
             }
         }
-        if (legacy != Settings::OcarinaUpscaler::Legacy) {
+        if (legacy != Settings::Upscaler::Legacy) {
             set_migrated_value(values.upscaler, legacy);
         }
     }
     if (!has_explicit_value(values.render_input, "render_input") &&
-        values.ocarina_render_input.GetValue() != Settings::OcarinaRenderInput::Legacy) {
+        has_explicit_legacy_value(values.ocarina_render_input) &&
+        values.ocarina_render_input.GetValue() != Settings::RenderInput::Legacy) {
         set_migrated_value(values.render_input, values.ocarina_render_input.GetValue());
-        if (values.ocarina_render_input.GetValue() == Settings::OcarinaRenderInput::Custom) {
-            set_migrated_value(values.render_input_width,
-                               values.ocarina_custom_input_width.GetValue());
-            set_migrated_value(values.render_input_height,
-                               values.ocarina_custom_input_height.GetValue());
+        if (values.ocarina_render_input.GetValue() == Settings::RenderInput::Custom) {
+            if (has_explicit_legacy_value(values.ocarina_custom_input_width)) {
+                set_migrated_value(values.render_input_width,
+                                   values.ocarina_custom_input_width.GetValue());
+            }
+            if (has_explicit_legacy_value(values.ocarina_custom_input_height)) {
+                set_migrated_value(values.render_input_height,
+                                   values.ocarina_custom_input_height.GetValue());
+            }
         }
     }
     if (!has_explicit_value(values.upscale_output, "upscale_output") &&
-        values.ocarina_upscale_output.GetValue() != Settings::OcarinaUpscaleOutput::Legacy) {
+        has_explicit_legacy_value(values.ocarina_upscale_output) &&
+        values.ocarina_upscale_output.GetValue() != Settings::UpscaleOutput::Legacy) {
         set_migrated_value(values.upscale_output, values.ocarina_upscale_output.GetValue());
-        if (values.ocarina_upscale_output.GetValue() == Settings::OcarinaUpscaleOutput::Custom) {
-            set_migrated_value(values.upscale_output_width,
-                               values.ocarina_custom_output_width.GetValue());
-            set_migrated_value(values.upscale_output_height,
-                               values.ocarina_custom_output_height.GetValue());
+        if (values.ocarina_upscale_output.GetValue() == Settings::UpscaleOutput::Custom) {
+            if (has_explicit_legacy_value(values.ocarina_custom_output_width)) {
+                set_migrated_value(values.upscale_output_width,
+                                   values.ocarina_custom_output_width.GetValue());
+            }
+            if (has_explicit_legacy_value(values.ocarina_custom_output_height)) {
+                set_migrated_value(values.upscale_output_height,
+                                   values.ocarina_custom_output_height.GetValue());
+            }
         }
     }
 

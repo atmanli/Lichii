@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
@@ -1398,14 +1399,15 @@ TEST_CASE("Built-in Ocarina render scale follows its setting", "[patch_manager]"
                 it != Settings::values.disabled_addons.end()) {
                 disabled_addons = it->second;
             }
-            Settings::values.disabled_addons.erase(OcarinaTitleId);
+            Settings::values.disabled_addons[OcarinaTitleId] = {
+                FileSys::EnabledAddonKey(MaxResolution)};
         }
 
         ~SettingsGuard() {
             Settings::values.nvidia_dlss.SetValue(false);
             Settings::values.nvidia_dlss_quality.SetValue(Settings::NvidiaDlssQuality::Automatic);
-            Settings::values.ocarina_render_scale.SetValue(Settings::OcarinaRenderScale::Automatic);
-            Settings::values.ocarina_render_input.SetValue(Settings::OcarinaRenderInput::Legacy);
+            Settings::values.render_scale.SetValue(Settings::RenderScale::Automatic);
+            Settings::values.ocarina_render_input.SetValue(Settings::RenderInput::Legacy);
             Settings::values.ocarina_custom_input_width.SetValue(custom_input_width);
             Settings::values.use_docked_mode.SetValue(Settings::ConsoleMode::Handheld);
             if (disabled_addons) {
@@ -1421,11 +1423,11 @@ TEST_CASE("Built-in Ocarina render scale follows its setting", "[patch_manager]"
     std::memcpy(nso.data() + ScaleOffset, &ScaleOne, sizeof(ScaleOne));
     const auto scale = [&] { return WordAt(context.Manager().PatchNSO(nso, "main"), ScaleOffset); };
 
-    Settings::values.ocarina_render_scale.SetValue(Settings::OcarinaRenderScale::Automatic);
+    Settings::values.render_scale.SetValue(Settings::RenderScale::Automatic);
     Settings::values.nvidia_dlss.SetValue(true);
     Settings::values.use_docked_mode.SetValue(Settings::ConsoleMode::Docked);
     using Quality = Settings::NvidiaDlssQuality;
-    using Scale = Settings::OcarinaRenderScale;
+    using Scale = Settings::RenderScale;
     const auto scale_for_quality = [](Quality quality) -> std::optional<Scale> {
         switch (quality) {
         case Quality::Balanced:
@@ -1460,7 +1462,7 @@ TEST_CASE("Built-in Ocarina render scale follows its setting", "[patch_manager]"
         Settings::values.use_docked_mode.SetValue(mode);
         const bool docked = mode == Settings::ConsoleMode::Docked;
         const auto check_input = [](Scale selected, u32 width, u32 height) {
-            const auto input = Settings::OcarinaRenderScaleInputResolution(selected);
+            const auto input = Settings::RenderScaleInputResolution(selected);
             CHECK(input.width == width);
             CHECK(input.height == height);
         };
@@ -1477,111 +1479,116 @@ TEST_CASE("Built-in Ocarina render scale follows its setting", "[patch_manager]"
                  {Scale::Scale75, 0x52A7E809},
                  {Scale::Scale50, 0x52A7E009},
              }}) {
-            Settings::values.ocarina_render_scale.SetValue(selected);
+            Settings::values.render_scale.SetValue(selected);
             CHECK(scale() == word);
             CHECK(Settings::AppliedOcarinaRenderScale() == selected);
         }
     }
 
-    Settings::values.ocarina_render_scale.SetValue(Scale::Automatic);
+    Settings::values.render_scale.SetValue(Scale::Automatic);
     Settings::values.nvidia_dlss_quality.SetValue(Quality::Performance);
     Settings::values.nvidia_dlss.SetValue(true);
     Settings::values.use_docked_mode.SetValue(Settings::ConsoleMode::Docked);
-    Settings::values.ocarina_render_input.SetValue(Settings::OcarinaRenderInput::P720);
+    Settings::values.ocarina_render_input.SetValue(Settings::RenderInput::P720);
     CHECK(scale() == 0x52A7E009);
+    const auto docked_p720 = Settings::RenderInputResolution();
+    CHECK(docked_p720.width == 1280);
+    CHECK(docked_p720.height == 720);
     CHECK(Settings::AppliedOcarinaRenderScale() == Scale::Scale50);
-    Settings::values.ocarina_render_input.SetValue(Settings::OcarinaRenderInput::Legacy);
+    Settings::values.ocarina_render_input.SetValue(Settings::RenderInput::Legacy);
     CHECK(scale() == (DlssBuild ? 0x52A7E809 : ScaleOne));
     Settings::values.use_docked_mode.SetValue(Settings::ConsoleMode::Handheld);
     CHECK(scale() == ScaleOne);
     Settings::values.use_docked_mode.SetValue(Settings::ConsoleMode::Docked);
     CHECK(scale() == (DlssBuild ? 0x52A7E809 : ScaleOne));
     Settings::values.nvidia_dlss.SetValue(true);
-    Settings::values.ocarina_render_scale.SetValue(Scale::Scale75);
+    Settings::values.render_scale.SetValue(Scale::Scale75);
     CHECK(scale() == 0x52A7E809);
 
-    Settings::values.ocarina_render_input.SetValue(Settings::OcarinaRenderInput::P540);
+    Settings::values.ocarina_render_input.SetValue(Settings::RenderInput::P540);
     CHECK(scale() == 0x52A7D809);
-    Settings::values.ocarina_render_input.SetValue(Settings::OcarinaRenderInput::P720);
+    Settings::values.ocarina_render_input.SetValue(Settings::RenderInput::P720);
     CHECK(scale() == 0x52A7E009);
     CHECK(Settings::AppliedOcarinaRenderScale() == Scale::Scale50);
-    Settings::values.ocarina_render_input.SetValue(Settings::OcarinaRenderInput::P900);
+    Settings::values.ocarina_render_input.SetValue(Settings::RenderInput::P900);
     CHECK(scale() == 0x52A7E409);
-    Settings::values.ocarina_render_input.SetValue(Settings::OcarinaRenderInput::P1080);
+    Settings::values.ocarina_render_input.SetValue(Settings::RenderInput::P1080);
     CHECK(scale() == 0x52A7E809);
-    Settings::values.ocarina_render_input.SetValue(Settings::OcarinaRenderInput::P1440);
+    Settings::values.ocarina_render_input.SetValue(Settings::RenderInput::P1440);
     CHECK(scale() == ScaleOne);
     Settings::values.use_docked_mode.SetValue(Settings::ConsoleMode::Handheld);
-    Settings::values.ocarina_render_input.SetValue(Settings::OcarinaRenderInput::P720);
+    Settings::values.ocarina_render_input.SetValue(Settings::RenderInput::P720);
     CHECK(scale() == 0x52A7E549);
-    const auto handheld_p720 = Settings::OcarinaRenderInputResolution();
-    CHECK(handheld_p720.width == 1280);
-    CHECK(handheld_p720.height == 720);
+    const auto handheld_p720 = Settings::RenderInputResolution();
+    const f32 handheld_scale = std::bit_cast<f32>(
+        (std::bit_cast<u32>(1280.0f / 1920.0f) >> 16) << 16);
+    CHECK(handheld_p720.width == static_cast<u32>(1920 * handheld_scale));
+    CHECK(handheld_p720.height == static_cast<u32>(1080 * handheld_scale));
     CHECK(Settings::AppliedOcarinaRenderScale() == Scale::ScaleCustom);
-    Settings::values.ocarina_render_input.SetValue(Settings::OcarinaRenderInput::P1080);
+    Settings::values.ocarina_render_input.SetValue(Settings::RenderInput::P1080);
     CHECK(scale() == ScaleOne);
-    CHECK(Settings::OcarinaRenderInputResolution().width == 1920);
-    CHECK(Settings::OcarinaRenderInputResolution().height == 1080);
+    CHECK(Settings::RenderInputResolution().width == 1920);
+    CHECK(Settings::RenderInputResolution().height == 1080);
     Settings::values.use_docked_mode.SetValue(Settings::ConsoleMode::Docked);
-    Settings::values.ocarina_render_input.SetValue(Settings::OcarinaRenderInput::Custom);
+    Settings::values.ocarina_render_input.SetValue(Settings::RenderInput::Custom);
     Settings::values.ocarina_custom_input_width.SetValue(960);
     CHECK(scale() == 0x52A7D809);
-    const auto custom_input = Settings::OcarinaRenderInputResolution();
+    const auto custom_input = Settings::RenderInputResolution();
     CHECK(custom_input.width == 960);
     CHECK(custom_input.height == 540);
 
-    Settings::values.ocarina_render_input.SetValue(Settings::OcarinaRenderInput::Legacy);
+    Settings::values.ocarina_render_input.SetValue(Settings::RenderInput::Legacy);
     Settings::values.nvidia_dlss.SetValue(false);
     Settings::values.use_docked_mode.SetValue(Settings::ConsoleMode::Handheld);
-    Settings::values.ocarina_render_scale.SetValue(Scale::Scale625);
+    Settings::values.render_scale.SetValue(Scale::Scale625);
     const u32 handheld_legacy_625_instruction = scale();
-    const auto handheld_legacy_625 = Settings::OcarinaRenderInputResolution();
+    const auto handheld_legacy_625 = Settings::RenderInputResolution();
     CHECK(handheld_legacy_625.width == 1200);
     CHECK(handheld_legacy_625.height == 675);
     CHECK(handheld_legacy_625_instruction != ScaleOne);
     CHECK(Settings::AppliedOcarinaRenderScale() == Scale::Scale625);
     Settings::values.use_docked_mode.SetValue(Settings::ConsoleMode::Docked);
-    Settings::values.ocarina_render_scale.SetValue(Scale::Scale625);
+    Settings::values.render_scale.SetValue(Scale::Scale625);
     const u32 scale_625 = scale();
     CHECK(scale_625 != ScaleOne);
     CHECK(Settings::AppliedOcarinaRenderScale() == Scale::Scale625);
-    CHECK(Settings::OcarinaRenderInputResolution().width == 1600);
-    CHECK(Settings::OcarinaRenderInputResolution().height == 900);
-    Settings::values.ocarina_render_scale.SetValue(Scale::Scale375);
+    CHECK(Settings::RenderInputResolution().width == 1600);
+    CHECK(Settings::RenderInputResolution().height == 900);
+    Settings::values.render_scale.SetValue(Scale::Scale375);
     const u32 scale_375 = scale();
     CHECK(scale_375 != ScaleOne);
     CHECK(scale_375 != scale_625);
     CHECK(Settings::AppliedOcarinaRenderScale() == Scale::Scale375);
-    CHECK(Settings::OcarinaRenderInputResolution().width == 960);
-    CHECK(Settings::OcarinaRenderInputResolution().height == 540);
-    Settings::values.ocarina_render_scale.SetValue(Scale::ScaleCustom);
+    CHECK(Settings::RenderInputResolution().width == 960);
+    CHECK(Settings::RenderInputResolution().height == 540);
+    Settings::values.render_scale.SetValue(Scale::ScaleCustom);
     Settings::values.ocarina_custom_input_width.SetValue(1500);
     const u32 scale_custom = scale();
     CHECK(scale_custom != ScaleOne);
     CHECK(scale_custom != scale_625);
     CHECK(scale_custom != scale_375);
     CHECK(Settings::AppliedOcarinaRenderScale() == Scale::ScaleCustom);
-    const auto custom_legacy_input = Settings::OcarinaRenderInputResolution();
-    const auto expected_custom_legacy_input = Settings::OcarinaCustomRenderInputResolution(1500);
+    const auto custom_legacy_input = Settings::RenderInputResolution();
+    const auto expected_custom_legacy_input = Settings::CustomRenderInputResolution(1500);
     CHECK(custom_legacy_input.width == expected_custom_legacy_input.width);
     CHECK(custom_legacy_input.height == expected_custom_legacy_input.height);
 
     Settings::values.nvidia_dlss.SetValue(false);
     Settings::values.use_docked_mode.SetValue(Settings::ConsoleMode::Docked);
-    Settings::values.ocarina_render_input.SetValue(Settings::OcarinaRenderInput::Custom);
+    Settings::values.ocarina_render_input.SetValue(Settings::RenderInput::Custom);
     Settings::values.ocarina_custom_input_width.SetValue(2230);
     const u32 custom_87_instruction = scale();
-    const auto custom_87_input = Settings::OcarinaRenderInputResolution();
-    Settings::values.ocarina_render_input.SetValue(Settings::OcarinaRenderInput::Legacy);
-    Settings::values.ocarina_render_scale.SetValue(Scale::Scale87);
+    const auto custom_87_input = Settings::RenderInputResolution();
+    Settings::values.ocarina_render_input.SetValue(Settings::RenderInput::Legacy);
+    Settings::values.render_scale.SetValue(Scale::Scale87);
     const u32 legacy_87_instruction = scale();
-    const auto legacy_87_input = Settings::OcarinaRenderInputResolution();
+    const auto legacy_87_input = Settings::RenderInputResolution();
     CHECK(custom_87_instruction == 0x52A7EBE9);
     CHECK(legacy_87_instruction == custom_87_instruction);
     CHECK(legacy_87_input.width == custom_87_input.width);
     CHECK(legacy_87_input.height == custom_87_input.height);
 
-    Settings::values.ocarina_render_scale.SetValue(Scale::Automatic);
+    Settings::values.render_scale.SetValue(Scale::Automatic);
     Settings::values.disabled_addons[OcarinaTitleId] = {std::string{MaxResolution}};
     CHECK(scale() == ScaleOne);
     CHECK_FALSE(Settings::AppliedOcarinaRenderScale());

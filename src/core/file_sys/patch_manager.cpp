@@ -99,7 +99,7 @@ struct BuiltinPatch {
     // Add-Ons.
     std::optional<Settings::NvidiaDlssQuality> dlss_quality{};
     // Applies at the selected vendor-neutral Ocarina scale and is not listed in Add-Ons.
-    std::optional<Settings::OcarinaRenderScale> ocarina_render_scale{};
+    std::optional<Settings::RenderScale> render_scale{};
     // Lets the game run faster than its console frame rate (KProcess::IsFrameRateUnlocked).
     bool unlocks_frame_rate = false;
     // Off until checked in Add-Ons (stored as EnabledAddonKey(name)), for game options rather
@@ -148,16 +148,16 @@ constexpr std::array RENDER_NATIVE_RECORDS{
     BuiltinPatchRecord{0x806420, RENDER_SCALE_ONE, RENDER_SCALE_ONE},
 };
 
-constexpr Settings::OcarinaRenderScale OcarinaScaleForDlss(Settings::NvidiaDlssQuality quality) {
+constexpr Settings::RenderScale OcarinaScaleForDlss(Settings::NvidiaDlssQuality quality) {
     switch (quality) {
     case Settings::NvidiaDlssQuality::Balanced:
-        return Settings::OcarinaRenderScale::Scale87;
+        return Settings::RenderScale::Scale87;
     case Settings::NvidiaDlssQuality::Performance:
-        return Settings::OcarinaRenderScale::Scale75;
+        return Settings::RenderScale::Scale75;
     case Settings::NvidiaDlssQuality::UltraPerformance:
-        return Settings::OcarinaRenderScale::Scale50;
+        return Settings::RenderScale::Scale50;
     default:
-        return Settings::OcarinaRenderScale::Scale100;
+        return Settings::RenderScale::Scale100;
     }
 }
 
@@ -862,7 +862,7 @@ constexpr std::array BUILTIN_PATCHES{
         .module = "main",
         .build_id = "E0F3CCFAF50065AE4EA01EB5AEB13B1A45DA3348",
         .records = RENDER_NATIVE_RECORDS,
-        .ocarina_render_scale = Settings::OcarinaRenderScale::Scale100,
+        .render_scale = Settings::RenderScale::Scale100,
     },
     BuiltinPatch{
         .name = "Ocarina 87% render scale (built-in)",
@@ -870,7 +870,7 @@ constexpr std::array BUILTIN_PATCHES{
         .module = "main",
         .build_id = "E0F3CCFAF50065AE4EA01EB5AEB13B1A45DA3348",
         .records = RENDER_BALANCED_RECORDS,
-        .ocarina_render_scale = Settings::OcarinaRenderScale::Scale87,
+        .render_scale = Settings::RenderScale::Scale87,
     },
     BuiltinPatch{
         .name = "Ocarina 75% render scale (built-in)",
@@ -878,7 +878,7 @@ constexpr std::array BUILTIN_PATCHES{
         .module = "main",
         .build_id = "E0F3CCFAF50065AE4EA01EB5AEB13B1A45DA3348",
         .records = RENDER_PERFORMANCE_RECORDS,
-        .ocarina_render_scale = Settings::OcarinaRenderScale::Scale75,
+        .render_scale = Settings::RenderScale::Scale75,
     },
     BuiltinPatch{
         .name = "Ocarina 50% render scale (built-in)",
@@ -886,7 +886,7 @@ constexpr std::array BUILTIN_PATCHES{
         .module = "main",
         .build_id = "E0F3CCFAF50065AE4EA01EB5AEB13B1A45DA3348",
         .records = RENDER_ULTRA_RECORDS,
-        .ocarina_render_scale = Settings::OcarinaRenderScale::Scale50,
+        .render_scale = Settings::RenderScale::Scale50,
     },
     // Text speed: off until checked in Add-Ons; with more than one checked, the fastest wins.
     BuiltinPatch{
@@ -1534,7 +1534,7 @@ std::vector<u8> PatchManager::PatchNSO(const std::vector<u8>& nso, const std::st
         return *cheats;
     };
     const auto render_input = Settings::values.render_input.GetValue() !=
-                                      Settings::OcarinaRenderInput::Legacy
+                                      Settings::RenderInput::Legacy
                                   ? Settings::values.render_input.GetValue()
                                   : Settings::values.ocarina_render_input.GetValue();
     for (const auto& patch : BUILTIN_PATCHES) {
@@ -1568,9 +1568,9 @@ std::vector<u8> PatchManager::PatchNSO(const std::vector<u8>& nso, const std::st
                 std::ranges::find(BUILTIN_PATCHES, MAX_RESOLUTION_NAME, &BuiltinPatch::name);
             const bool wanted =
                 max_resolution_applied &&
-                render_input == Settings::OcarinaRenderInput::Legacy &&
-                Settings::values.ocarina_render_scale.GetValue() ==
-                    Settings::OcarinaRenderScale::Automatic &&
+                render_input == Settings::RenderInput::Legacy &&
+                Settings::values.render_scale.GetValue() ==
+                    Settings::RenderScale::Automatic &&
                 Settings::OcarinaDlssRenderScale() == patch.dlss_quality &&
                 IsBuiltinEnabled(*max_resolution, disabled);
 #else
@@ -1580,10 +1580,10 @@ std::vector<u8> PatchManager::PatchNSO(const std::vector<u8>& nso, const std::st
                 continue;
             }
         }
-        if (patch.ocarina_render_scale &&
-            (render_input != Settings::OcarinaRenderInput::Legacy ||
+        if (patch.render_scale &&
+            (render_input != Settings::RenderInput::Legacy ||
              !max_resolution_applied ||
-             Settings::values.ocarina_render_scale.GetValue() != *patch.ocarina_render_scale ||
+             Settings::values.render_scale.GetValue() != *patch.render_scale ||
              std::find(disabled.cbegin(), disabled.cend(), MAX_RESOLUTION_NAME) !=
                  disabled.cend())) {
             continue;
@@ -1754,8 +1754,8 @@ std::vector<u8> PatchManager::PatchNSO(const std::vector<u8>& nso, const std::st
         }
         if (patch.dlss_quality) {
             Settings::SetAppliedOcarinaRenderScale(OcarinaScaleForDlss(*patch.dlss_quality));
-        } else if (patch.ocarina_render_scale) {
-            Settings::SetAppliedOcarinaRenderScale(patch.ocarina_render_scale);
+        } else if (patch.render_scale) {
+            Settings::SetAppliedOcarinaRenderScale(patch.render_scale);
         }
         if (!patch.group.empty()) {
             applied_groups.push_back(patch.group);
@@ -1763,21 +1763,34 @@ std::vector<u8> PatchManager::PatchNSO(const std::vector<u8>& nso, const std::st
     }
 
     const auto input_mode = render_input;
-    const auto selected_scale = Settings::values.ocarina_render_scale.GetValue();
-    const bool custom_legacy_scale = input_mode == Settings::OcarinaRenderInput::Legacy &&
-        (selected_scale == Settings::OcarinaRenderScale::Scale625 ||
-         selected_scale == Settings::OcarinaRenderScale::Scale375 ||
-         selected_scale == Settings::OcarinaRenderScale::ScaleCustom);
+    const auto selected_scale = Settings::values.render_scale.GetValue();
+    const bool custom_legacy_scale = input_mode == Settings::RenderInput::Legacy &&
+        (selected_scale == Settings::RenderScale::Scale625 ||
+         selected_scale == Settings::RenderScale::Scale375 ||
+         selected_scale == Settings::RenderScale::ScaleCustom);
     if (title_id == 0x0400486024DEC000ULL && name == "main" && max_resolution_applied &&
-        (input_mode != Settings::OcarinaRenderInput::Legacy || custom_legacy_scale)) {
+        (input_mode != Settings::RenderInput::Legacy || custom_legacy_scale)) {
         const Settings::OcarinaResolution base = Settings::IsDockedMode()
             ? Settings::OcarinaResolution{2560, 1440}
             : Settings::OcarinaResolution{1920, 1080};
         Settings::OcarinaResolution input{};
-        if (input_mode != Settings::OcarinaRenderInput::Legacy) {
-            input = Settings::OcarinaRenderInputResolution();
+        if (input_mode != Settings::RenderInput::Legacy) {
+            input = Settings::RenderInputResolution();
+            if (input_mode == Settings::RenderInput::Custom &&
+                Settings::values.render_input.GetValue() == Settings::RenderInput::Custom) {
+                const u32 requested_width = Settings::values.render_input_width.GetValue();
+                const u32 requested_height = Settings::values.render_input_height.GetValue();
+                if (static_cast<u64>(requested_width) * base.height !=
+                    static_cast<u64>(requested_height) * base.width) {
+                    LOG_WARNING(Loader,
+                                "    - Ocarina custom input {}x{} is not proportional to the "
+                                "console-mode base; keeping the native input extent",
+                                requested_width, requested_height);
+                    input = base;
+                }
+            }
         } else {
-            input = Settings::OcarinaRenderScaleInputResolution(selected_scale);
+            input = Settings::RenderScaleInputResolution(selected_scale);
         }
         const f32 scale = std::clamp(static_cast<f32>(input.width) /
                                          static_cast<f32>(base.width),
@@ -1799,17 +1812,17 @@ std::vector<u8> PatchManager::PatchNSO(const std::vector<u8>& nso, const std::st
                        out.begin() + module_offset)) {
             std::memcpy(out.data() + module_offset, bytes.data(), bytes.size());
             if (applied_scale == 1.0f) {
-                Settings::SetAppliedOcarinaRenderScale(Settings::OcarinaRenderScale::Scale100);
+                Settings::SetAppliedOcarinaRenderScale(Settings::RenderScale::Scale100);
             } else if (std::abs(applied_scale - 0.625f) < 0.001f) {
-                Settings::SetAppliedOcarinaRenderScale(Settings::OcarinaRenderScale::Scale625);
+                Settings::SetAppliedOcarinaRenderScale(Settings::RenderScale::Scale625);
             } else if (std::abs(applied_scale - 0.375f) < 0.001f) {
-                Settings::SetAppliedOcarinaRenderScale(Settings::OcarinaRenderScale::Scale375);
+                Settings::SetAppliedOcarinaRenderScale(Settings::RenderScale::Scale375);
             } else if (std::abs(applied_scale - 0.75f) < 0.001f) {
-                Settings::SetAppliedOcarinaRenderScale(Settings::OcarinaRenderScale::Scale75);
+                Settings::SetAppliedOcarinaRenderScale(Settings::RenderScale::Scale75);
             } else if (std::abs(applied_scale - 0.5f) < 0.001f) {
-                Settings::SetAppliedOcarinaRenderScale(Settings::OcarinaRenderScale::Scale50);
+                Settings::SetAppliedOcarinaRenderScale(Settings::RenderScale::Scale50);
             } else {
-                Settings::SetAppliedOcarinaRenderScale(Settings::OcarinaRenderScale::ScaleCustom);
+                Settings::SetAppliedOcarinaRenderScale(Settings::RenderScale::ScaleCustom);
             }
             LOG_INFO(Loader,
                      "    - Applying independent Ocarina render input {}x{} (scale {:.6f})",
@@ -2395,7 +2408,7 @@ std::vector<Patch> PatchManager::GetPatches(VirtualFile update_raw) const {
     }
 
     for (const auto& patch : BUILTIN_PATCHES) {
-        if (patch.title_id != title_id || patch.dlss_quality || patch.ocarina_render_scale ||
+        if (patch.title_id != title_id || patch.dlss_quality || patch.render_scale ||
             !patch.requires_patch.empty()) {
             continue;
         }

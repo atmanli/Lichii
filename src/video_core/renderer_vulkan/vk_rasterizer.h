@@ -464,7 +464,7 @@ private:
                    (width == image_extent.width && height == image_extent.height);
         }
     } oot_motion;
-    std::unique_ptr<class OcarinaUpscaler> oot_live_dlss;
+    std::unique_ptr<class Upscaler> oot_live_dlss;
     bool oot_live_failed{};
     bool oot_allocation_failed{};
     VkExtent2D oot_failed_input_extent{};

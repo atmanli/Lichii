@@ -199,6 +199,11 @@ struct XessUpscaler::Impl {
     }
 
 #ifdef _WIN32
+    void ClearInitializationRequest() {
+        std::scoped_lock lock{initialization_mutex};
+        initialization_scheduled.store(false, std::memory_order_release);
+    }
+
     void CreateIntermediate(VkExtent2D extent) {
         intermediate_view = {};
         intermediate_image = {};
@@ -252,17 +257,26 @@ struct XessUpscaler::Impl {
         intermediate_image = {};
         intermediate_extent = {};
         intermediate_initialized.store(false, std::memory_order_relaxed);
-        allocation_pending.store(false, std::memory_order_release);
         intermediate_release_pending.store(false, std::memory_order_release);
-        allocation_intermediate_extent = {};
-        initialization_input_size = {};
-        initialization_output_size = {};
+        {
+            std::scoped_lock lock{initialization_mutex};
+            allocation_pending.store(false, std::memory_order_release);
+            allocation_intermediate_extent = {};
+            initialization_input_size = {};
+            initialization_output_size = {};
+            rejected_input_size = {};
+            rejected_output_size = {};
+            initialization_scheduled.store(false, std::memory_order_release);
+        }
         ready.store(false, std::memory_order_release);
-        initialization_scheduled.store(false, std::memory_order_release);
         first_execution = true;
-        rejected_input_size = {};
-        rejected_output_size = {};
-        xess_output_size = {};
+        {
+            std::scoped_lock lock{fallback_mutex};
+            xess_output_size = {};
+            optimal_input = {};
+            minimum_input = {};
+            maximum_input = {};
+        }
         configured_input_size = {};
         using_fallback_preset = false;
         preferred_fallback_quality.reset();
@@ -282,9 +296,29 @@ struct XessUpscaler::Impl {
         }
     }
 
+    struct InputRange {
+        VkExtent2D output;
+        xess_2d_t optimal;
+        xess_2d_t minimum;
+        xess_2d_t maximum;
+    };
+
+    void SetInputRange(VkExtent2D output, xess_2d_t optimal, xess_2d_t minimum,
+                       xess_2d_t maximum) {
+        std::scoped_lock lock{fallback_mutex};
+        xess_output_size = output;
+        optimal_input = optimal;
+        minimum_input = minimum;
+        maximum_input = maximum;
+    }
+
+    InputRange GetInputRange() const {
+        std::scoped_lock lock{fallback_mutex};
+        return {xess_output_size, optimal_input, minimum_input, maximum_input};
+    }
+
     void LogFallback(VkExtent2D input, VkExtent2D output, bool aa, bool intermediate,
-                     VkExtent2D xess_output, xess_2d_t optimal, xess_2d_t minimum,
-                     xess_2d_t maximum, std::string_view reason) {
+                     std::string_view reason) {
         std::scoped_lock lock{fallback_mutex};
         if (fallback_logged || fallback_input.width != input.width ||
             fallback_input.height != input.height || fallback_output.width != output.width ||
@@ -296,9 +330,9 @@ struct XessUpscaler::Impl {
         LOG_INFO(Render_Vulkan,
                  "XeSS-SR fallback for Ocarina input {}x{}, window output {}x{}, XeSS output "
                  "{}x{} (optimal {}x{}, min {}x{}, max {}x{}; {}); using the selected fallback",
-                 input.width, input.height, output.width, output.height, xess_output.width,
-                 xess_output.height, optimal.x, optimal.y, minimum.x, minimum.y, maximum.x,
-                 maximum.y, reason);
+                 input.width, input.height, output.width, output.height, xess_output_size.width,
+                 xess_output_size.height, optimal_input.x, optimal_input.y, minimum_input.x,
+                 minimum_input.y, maximum_input.x, maximum_input.y, reason);
     }
 
     void Initialize(VkExtent2D input_size, VkExtent2D output_extent, bool aa,
@@ -346,12 +380,12 @@ struct XessUpscaler::Impl {
                    XESS_RESULT_SUCCESS;
         };
         if (!query_configuration(sdk_quality)) {
-            LogFallback(input_size, output_extent, aa, use_intermediate, xess_extent, optimal,
-                        minimum, maximum,
+            SetInputRange(xess_extent, optimal, minimum, maximum);
+            LogFallback(input_size, output_extent, aa, use_intermediate,
                         "could not determine the selected quality mode's input range");
             rejected_input_size = input_size;
             rejected_output_size = output_extent;
-            initialization_scheduled.store(false, std::memory_order_release);
+            ClearInitializationRequest();
             return;
         }
         const auto input_fits = [&] {
@@ -388,21 +422,28 @@ struct XessUpscaler::Impl {
             }
         }
         const xess_2d_t output_resolution{xess_extent.width, xess_extent.height};
-        optimal_input = optimal;
-        minimum_input = minimum;
-        maximum_input = maximum;
-        xess_output_size = xess_extent;
+        SetInputRange(xess_extent, optimal, minimum, maximum);
         use_aa = aa;
         intermediate_output = use_intermediate;
+        const u32 max_image_dimension =
+            device.GetPhysical().GetProperties().limits.maxImageDimension2D;
+        if (use_intermediate &&
+            (xess_extent.width > max_image_dimension || xess_extent.height > max_image_dimension)) {
+            LogFallback(input_size, output_extent, aa, use_intermediate,
+                        "intermediate extent exceeds the device image limit");
+            rejected_input_size = input_size;
+            rejected_output_size = output_extent;
+            ClearInitializationRequest();
+            return;
+        }
         if (!SupportsInput(input_size)) {
-            LogFallback(input_size, output_extent, aa, use_intermediate, xess_extent, optimal,
-                        minimum, maximum,
+            LogFallback(input_size, output_extent, aa, use_intermediate,
                         InputMatchesAspect(input_size)
                             ? "input is outside XeSS's supported range"
                             : "input aspect ratio does not match the XeSS output");
             rejected_input_size = input_size;
             rejected_output_size = output_extent;
-            initialization_scheduled.store(false, std::memory_order_release);
+            ClearInitializationRequest();
             return;
         }
         if (use_intermediate &&
@@ -410,11 +451,11 @@ struct XessUpscaler::Impl {
                 VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT |
                     VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT,
                 FormatType::Optimal)) {
-            LogFallback(input_size, output_extent, aa, use_intermediate, xess_extent, optimal,
-                        minimum, maximum, "linear image blit is unsupported for the XeSS format");
+            LogFallback(input_size, output_extent, aa, use_intermediate,
+                        "linear image blit is unsupported for the XeSS format");
             rejected_input_size = input_size;
             rejected_output_size = output_extent;
-            initialization_scheduled.store(false, std::memory_order_release);
+            ClearInitializationRequest();
             return;
         }
         const bool output_mismatch =
@@ -424,6 +465,7 @@ struct XessUpscaler::Impl {
             (!intermediate_image || intermediate_extent.width != xess_extent.width ||
              intermediate_extent.height != xess_extent.height);
         if (output_mismatch || intermediate_mismatch) {
+            std::scoped_lock lock{initialization_mutex};
             allocation_input_size = input_size;
             allocation_output_size = output_extent;
             allocation_intermediate_extent = use_intermediate ? xess_extent : VkExtent2D{};
@@ -453,11 +495,11 @@ struct XessUpscaler::Impl {
             api->destroy_context(context);
             context = nullptr;
             intermediate_release_pending.store(true, std::memory_order_release);
-            LogFallback(input_size, output_extent, aa, use_intermediate, xess_extent, optimal,
-                        minimum, maximum, "device ran out of memory while initializing XeSS");
+            LogFallback(input_size, output_extent, aa, use_intermediate,
+                        "device ran out of memory while initializing XeSS");
             rejected_input_size = input_size;
             rejected_output_size = output_extent;
-            initialization_scheduled.store(false, std::memory_order_release);
+            ClearInitializationRequest();
             return;
         }
         if (init_result < 0) {
@@ -480,7 +522,7 @@ struct XessUpscaler::Impl {
         rejected_input_size = {};
         rejected_output_size = {};
         ready.store(true, std::memory_order_release);
-        initialization_scheduled.store(false, std::memory_order_release);
+        ClearInitializationRequest();
         LOG_INFO(Render_Vulkan,
              "XeSS-SR initialized for Ocarina input {}x{}, XeSS output {}x{}, window {}x{} "
              "quality={}", input_size.width, input_size.height, xess_extent.width,
@@ -495,12 +537,13 @@ struct XessUpscaler::Impl {
         }
         const bool reset_history =
             history_reset_pending.exchange(false, std::memory_order_acq_rel);
+        const VkExtent2D execution_extent = GetInputRange().output;
         const VkImage target_image = intermediate_output ? *intermediate_image : *output_image;
         const VkImageView target_view = intermediate_output ? *intermediate_view : *output_view;
         constexpr VkAccessFlags WRITES = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
                                          VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
                                          VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-        scheduler.Record([this, api, inputs, reset_history, target_image,
+        scheduler.Record([this, api, inputs, reset_history, execution_extent, target_image,
                           target_view](vk::CommandBuffer cmdbuf) {
             const bool target_initialized = intermediate_output
                 ? intermediate_initialized.load(std::memory_order_relaxed)
@@ -536,7 +579,7 @@ struct XessUpscaler::Impl {
                                             VK_FORMAT_D32_SFLOAT, inputs.depth_size,
                                             VK_IMAGE_ASPECT_DEPTH_BIT);
             params.outputTexture = ImageInfo(target_image, target_view, COLOR_FORMAT,
-                                             xess_output_size, VK_IMAGE_ASPECT_COLOR_BIT);
+                                             execution_extent, VK_IMAGE_ASPECT_COLOR_BIT);
             params.jitterOffsetX = inputs.jitter[0];
             params.jitterOffsetY = inputs.jitter[1];
             params.exposureScale = 1.0f;
@@ -564,7 +607,6 @@ struct XessUpscaler::Impl {
                     inputs.execution_failed->store(true, std::memory_order_release);
                 }
                 LogFallback(inputs.render_size, inputs.output_size, use_aa, intermediate_output,
-                            xess_output_size, optimal_input, minimum_input, maximum_input,
                             "XeSS frame evaluation failed");
                 failed.store(true, std::memory_order_release);
             } else {
@@ -622,8 +664,8 @@ struct XessUpscaler::Impl {
                 const VkImageBlit region{
                     .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
                     .srcOffsets = {{0, 0, 0},
-                                   {static_cast<s32>(xess_output_size.width),
-                                    static_cast<s32>(xess_output_size.height), 1}},
+                                   {static_cast<s32>(execution_extent.width),
+                                    static_cast<s32>(execution_extent.height), 1}},
                     .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
                     .dstOffsets = {{0, 0, 0},
                                    {static_cast<s32>(output_size.width),
@@ -650,14 +692,20 @@ struct XessUpscaler::Impl {
     }
 
     bool SupportsInput(VkExtent2D input_size) const {
-        return InputMatchesAspect(input_size) &&
-               input_size.width >= minimum_input.x && input_size.height >= minimum_input.y &&
-               input_size.width <= maximum_input.x && input_size.height <= maximum_input.y;
+        const InputRange range = GetInputRange();
+        const bool aspect_matches = InputMatchesAspect(input_size, range.output);
+        return aspect_matches && input_size.width >= range.minimum.x &&
+               input_size.height >= range.minimum.y && input_size.width <= range.maximum.x &&
+               input_size.height <= range.maximum.y;
     }
 
     bool InputMatchesAspect(VkExtent2D input_size) const {
-        const u64 input_cross = static_cast<u64>(input_size.width) * xess_output_size.height;
-        const u64 output_cross = static_cast<u64>(input_size.height) * xess_output_size.width;
+        return InputMatchesAspect(input_size, GetInputRange().output);
+    }
+
+    bool InputMatchesAspect(VkExtent2D input_size, VkExtent2D output_size) const {
+        const u64 input_cross = static_cast<u64>(input_size.width) * output_size.height;
+        const u64 output_cross = static_cast<u64>(input_size.height) * output_size.width;
         const u64 difference = input_cross > output_cross ? input_cross - output_cross
                                                           : output_cross - input_cross;
         if (!intermediate_output || use_aa) {
@@ -700,6 +748,7 @@ struct XessUpscaler::Impl {
 #ifdef _WIN32
     xess_context_handle_t context{};
     std::atomic<bool> allocation_pending{};
+    std::mutex initialization_mutex;
     std::atomic<bool> intermediate_release_pending{};
     VkExtent2D allocation_input_size{};
     VkExtent2D allocation_output_size{};
@@ -723,7 +772,7 @@ struct XessUpscaler::Impl {
     bool configured_aa{};
     bool configured_intermediate{};
     bool using_fallback_preset{};
-    std::mutex fallback_mutex;
+    mutable std::mutex fallback_mutex;
     VkExtent2D fallback_input{};
     VkExtent2D fallback_output{};
     bool fallback_aa{};
@@ -781,6 +830,7 @@ bool XessUpscaler::RejectsInput(VkExtent2D input_size, VkExtent2D output_size) c
 
 VkExtent2D XessUpscaler::OutputExtent() const noexcept {
 #ifdef _WIN32
+    std::scoped_lock lock{impl->fallback_mutex};
     return impl->xess_output_size;
 #else
     return {};
@@ -809,35 +859,40 @@ bool XessUpscaler::Upscale(const Inputs& inputs) {
     if (inputs.jitter[0] < -0.5f || inputs.jitter[0] > 0.5f ||
         inputs.jitter[1] < -0.5f || inputs.jitter[1] > 0.5f) {
         state.LogFallback(inputs.render_size, inputs.output_size, use_aa, use_intermediate,
-                          state.xess_output_size, state.optimal_input, state.minimum_input,
-                          state.maximum_input, "viewport jitter is outside XeSS's supported range");
+                          "viewport jitter is outside XeSS's supported range");
         return false;
     }
     const u32 max_image_dimension =
         state.device.GetPhysical().GetProperties().limits.maxImageDimension2D;
     if (inputs.output_size.width > max_image_dimension ||
         inputs.output_size.height > max_image_dimension) {
-        state.LogFallback(inputs.render_size, inputs.output_size, use_aa, use_intermediate, {},
-                          {}, {}, {}, "output extent exceeds the device image limit");
+        state.LogFallback(inputs.render_size, inputs.output_size, use_aa, use_intermediate,
+                  "output extent exceeds the device image limit");
         return false;
     }
     const bool output_changed = state.output_size.width != 0 &&
         (state.output_size.width != inputs.output_size.width ||
          state.output_size.height != inputs.output_size.height);
     const bool ready_before_resize = state.ready.load(std::memory_order_acquire);
-    const bool initialization_scheduled =
-        state.initialization_scheduled.load(std::memory_order_acquire);
-    const bool allocation_pending = state.allocation_pending.load(std::memory_order_acquire);
-    const bool scheduled_pair_changed = !ready_before_resize && initialization_scheduled &&
-        (state.initialization_input_size.width != inputs.render_size.width ||
-         state.initialization_input_size.height != inputs.render_size.height ||
-         state.initialization_output_size.width != inputs.output_size.width ||
-         state.initialization_output_size.height != inputs.output_size.height);
-    const bool allocation_pair_changed = allocation_pending &&
-        (state.allocation_input_size.width != inputs.render_size.width ||
-         state.allocation_input_size.height != inputs.render_size.height ||
-         state.allocation_output_size.width != inputs.output_size.width ||
-         state.allocation_output_size.height != inputs.output_size.height);
+    bool initialization_scheduled{};
+    bool scheduled_pair_changed{};
+    bool allocation_pair_changed{};
+    {
+        std::scoped_lock lock{state.initialization_mutex};
+        initialization_scheduled =
+            state.initialization_scheduled.load(std::memory_order_acquire);
+        const bool allocation_pending = state.allocation_pending.load(std::memory_order_acquire);
+        scheduled_pair_changed = !ready_before_resize && initialization_scheduled &&
+            (state.initialization_input_size.width != inputs.render_size.width ||
+             state.initialization_input_size.height != inputs.render_size.height ||
+             state.initialization_output_size.width != inputs.output_size.width ||
+             state.initialization_output_size.height != inputs.output_size.height);
+        allocation_pair_changed = allocation_pending &&
+            (state.allocation_input_size.width != inputs.render_size.width ||
+             state.allocation_input_size.height != inputs.render_size.height ||
+             state.allocation_output_size.width != inputs.output_size.width ||
+             state.allocation_output_size.height != inputs.output_size.height);
+    }
     if (output_changed || scheduled_pair_changed || allocation_pair_changed) {
         state.DestroyContext();
         if (output_changed) {
@@ -863,8 +918,6 @@ bool XessUpscaler::Upscale(const Inputs& inputs) {
     if (ready && !state.SupportsInput(inputs.render_size)) {
         state.history_reset_pending.store(true, std::memory_order_release);
         state.LogFallback(inputs.render_size, inputs.output_size, use_aa, use_intermediate,
-                          state.xess_output_size, state.optimal_input, state.minimum_input,
-                          state.maximum_input,
                           state.InputMatchesAspect(inputs.render_size)
                               ? "input is outside XeSS's supported range"
                               : "input aspect ratio does not match the XeSS output");
@@ -881,26 +934,38 @@ bool XessUpscaler::Upscale(const Inputs& inputs) {
         state.intermediate_initialized.store(false, std::memory_order_relaxed);
     }
     if (!ready) {
-        const bool same_rejected_dimensions =
-            !state.initialization_scheduled.load(std::memory_order_acquire) &&
-            state.rejected_input_size.width == inputs.render_size.width &&
-            state.rejected_input_size.height == inputs.render_size.height &&
-            state.rejected_output_size.width == inputs.output_size.width &&
-            state.rejected_output_size.height == inputs.output_size.height;
+        bool same_rejected_dimensions{};
+        {
+            std::scoped_lock lock{state.initialization_mutex};
+            same_rejected_dimensions =
+                !state.initialization_scheduled.load(std::memory_order_acquire) &&
+                state.rejected_input_size.width == inputs.render_size.width &&
+                state.rejected_input_size.height == inputs.render_size.height &&
+                state.rejected_output_size.width == inputs.output_size.width &&
+                state.rejected_output_size.height == inputs.output_size.height;
+        }
         if (same_rejected_dimensions) {
             return false;
         }
-        if (state.allocation_pending.exchange(false, std::memory_order_acq_rel)) {
+        VkExtent2D allocation_intermediate_extent{};
+        bool allocation_pending{};
+        {
+            std::scoped_lock lock{state.initialization_mutex};
+            allocation_pending =
+                state.allocation_pending.exchange(false, std::memory_order_acq_rel);
+            allocation_intermediate_extent = state.allocation_intermediate_extent;
+        }
+        if (allocation_pending) {
             try {
                 if (!state.output_image || state.output_size.width != inputs.output_size.width ||
                     state.output_size.height != inputs.output_size.height) {
                     state.CreateOutput(inputs.output_size);
                 }
-                if (state.allocation_intermediate_extent.width != 0 &&
+                if (allocation_intermediate_extent.width != 0 &&
                     (!state.intermediate_image ||
-                     state.intermediate_extent.width != state.allocation_intermediate_extent.width ||
-                     state.intermediate_extent.height != state.allocation_intermediate_extent.height)) {
-                    state.CreateIntermediate(state.allocation_intermediate_extent);
+                     state.intermediate_extent.width != allocation_intermediate_extent.width ||
+                     state.intermediate_extent.height != allocation_intermediate_extent.height)) {
+                    state.CreateIntermediate(allocation_intermediate_extent);
                 }
             } catch (const vk::Exception& error) {
                 if (error.GetResult() == VK_ERROR_DEVICE_LOST) {
@@ -912,20 +977,25 @@ bool XessUpscaler::Upscale(const Inputs& inputs) {
                 state.intermediate_view = {};
                 state.intermediate_image = {};
                 state.intermediate_extent = {};
-                state.rejected_input_size = inputs.render_size;
-                state.rejected_output_size = inputs.output_size;
+                {
+                    std::scoped_lock lock{state.initialization_mutex};
+                    state.rejected_input_size = inputs.render_size;
+                    state.rejected_output_size = inputs.output_size;
+                }
                 state.LogFallback(inputs.render_size, inputs.output_size, use_aa,
-                                  use_intermediate, state.xess_output_size, state.optimal_input,
-                                  state.minimum_input, state.maximum_input,
+                                  use_intermediate,
                                   error.GetResult() == VK_ERROR_OUT_OF_HOST_MEMORY ||
                                           error.GetResult() == VK_ERROR_OUT_OF_DEVICE_MEMORY
                                       ? "could not allocate XeSS output resources"
                                       : "could not create XeSS output resources");
                 return false;
             }
-            state.initialization_input_size = inputs.render_size;
-            state.initialization_output_size = inputs.output_size;
-            state.initialization_scheduled.store(true, std::memory_order_release);
+            {
+                std::scoped_lock lock{state.initialization_mutex};
+                state.initialization_input_size = inputs.render_size;
+                state.initialization_output_size = inputs.output_size;
+                state.initialization_scheduled.store(true, std::memory_order_release);
+            }
             state.scheduler.Record([&state, input_size = inputs.render_size,
                                     output_size = inputs.output_size, use_aa,
                                     use_intermediate](vk::CommandBuffer) {
@@ -933,21 +1003,33 @@ bool XessUpscaler::Upscale(const Inputs& inputs) {
             });
             return false;
         }
-        if (!state.initialization_scheduled.exchange(true, std::memory_order_acq_rel)) {
-            const bool worker_ready = state.ready.load(std::memory_order_acquire);
-            const bool worker_allocation_pending =
-                state.allocation_pending.load(std::memory_order_acquire);
-            const bool worker_rejected_dimensions =
-                state.rejected_input_size.width == inputs.render_size.width &&
-                state.rejected_input_size.height == inputs.render_size.height &&
-                state.rejected_output_size.width == inputs.output_size.width &&
-                state.rejected_output_size.height == inputs.output_size.height;
-            if (worker_ready || worker_allocation_pending || worker_rejected_dimensions) {
-                state.initialization_scheduled.store(false, std::memory_order_release);
-                return worker_ready ? state.Execute(inputs) : false;
+        bool schedule_initialization = false;
+        bool execute_ready = false;
+        {
+            std::scoped_lock lock{state.initialization_mutex};
+            if (!state.initialization_scheduled.exchange(true, std::memory_order_acq_rel)) {
+                const bool worker_ready = state.ready.load(std::memory_order_acquire);
+                const bool worker_allocation_pending =
+                    state.allocation_pending.load(std::memory_order_acquire);
+                const bool worker_rejected_dimensions =
+                    state.rejected_input_size.width == inputs.render_size.width &&
+                    state.rejected_input_size.height == inputs.render_size.height &&
+                    state.rejected_output_size.width == inputs.output_size.width &&
+                    state.rejected_output_size.height == inputs.output_size.height;
+                if (worker_ready || worker_allocation_pending || worker_rejected_dimensions) {
+                    state.initialization_scheduled.store(false, std::memory_order_release);
+                    execute_ready = worker_ready;
+                } else {
+                    state.initialization_input_size = inputs.render_size;
+                    state.initialization_output_size = inputs.output_size;
+                    schedule_initialization = true;
+                }
             }
-            state.initialization_input_size = inputs.render_size;
-            state.initialization_output_size = inputs.output_size;
+        }
+        if (execute_ready) {
+            return state.Execute(inputs);
+        }
+        if (schedule_initialization) {
             state.scheduler.Record([&state, input_size = inputs.render_size,
                                     output_size = inputs.output_size, use_aa,
                                     use_intermediate](vk::CommandBuffer) {

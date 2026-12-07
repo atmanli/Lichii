@@ -196,6 +196,17 @@ vk::Instance CreateInstance(const Common::DynamicLibrary& library, vk::InstanceD
         LOG_ERROR(Render_Vulkan, "Failed to load Vulkan function pointers");
         throw vk::Exception(VK_ERROR_INITIALIZATION_FAILED);
     }
+    const u32 available_version = vk::AvailableVersion(dld);
+    if (available_version < required_version && required_version > VK_API_VERSION_1_1) {
+        XeSS::Disable("the Vulkan loader does not support the runtime's required instance API version");
+        required_version = VK_API_VERSION_1_1;
+    }
+    if (available_version < required_version) {
+        LOG_ERROR(Render_Vulkan, "Vulkan {}.{} is not supported, {}.{} is required",
+                  VK_VERSION_MAJOR(available_version), VK_VERSION_MINOR(available_version),
+                  VK_VERSION_MAJOR(required_version), VK_VERSION_MINOR(required_version));
+        throw vk::Exception(VK_ERROR_INCOMPATIBLE_DRIVER);
+    }
     // Enumerate instance extensions once so optional-extension probes and final validation share
     // the same snapshot.
     auto const properties = vk::EnumerateInstanceExtensionProperties(dld);
@@ -211,13 +222,6 @@ vk::Instance CreateInstance(const Common::DynamicLibrary& library, vk::InstanceD
     std::vector<const char*> layers = Layers(enable_validation);
     RemoveUnavailableLayers(dld, layers);
 
-    const u32 available_version = vk::AvailableVersion(dld);
-    if (available_version < required_version) {
-        LOG_ERROR(Render_Vulkan, "Vulkan {}.{} is not supported, {}.{} is required",
-                  VK_VERSION_MAJOR(available_version), VK_VERSION_MINOR(available_version),
-                  VK_VERSION_MAJOR(required_version), VK_VERSION_MINOR(required_version));
-        throw vk::Exception(VK_ERROR_INCOMPATIBLE_DRIVER);
-    }
     vk::Instance instance =
         std::async([&] {
             return vk::Instance::Create(required_version, layers, extensions, dld);

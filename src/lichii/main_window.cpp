@@ -1229,6 +1229,9 @@ void MainWindow::SoftwareKeyboardExit() {
     software_keyboard->ExitKeyboard();
 
     software_keyboard = nullptr;
+    if (render_window) {
+        render_window->setFocus();
+    }
 }
 
 void MainWindow::WebBrowserOpenWebPage(const std::string& main_url,

@@ -2674,6 +2674,9 @@ void ConfigureDialog::BuildGeneral(int general, int controls) {
                  QStringLiteral("hideInactiveMouse|%1|%2")
                      .arg(tr("Hide the mouse when idle"),
                           tr("Over the game window, after a few seconds")),
+                 QStringLiteral("show_shader_toast|%1|%2")
+                     .arg(tr("Show shader building popup in fullscreen"),
+                          tr("When turned off, exit fullscreen to view shader progress in the in-game bar")),
                  QStringLiteral("check_for_updates|%1")
                      .arg(tr("Check for updates when Lichii starts")),
                  QStringLiteral("system_title_bar|%1|%2")

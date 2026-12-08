@@ -16,6 +16,7 @@
 #include <boost/container/static_vector.hpp>
 
 #include <dynarmic/common/spin_lock.h>
+#include "common/atomic_ref.h"
 
 namespace Dynarmic {
 
@@ -39,7 +40,7 @@ public:
         const VAddr masked_address = address & RESERVATION_GRANULE_MASK;
 
 #ifdef ARCHITECTURE_arm64
-        std::atomic_ref<VAddr>{reservations[processor_id].address}.store(masked_address, std::memory_order_release);
+        ::Common::AtomicRef<VAddr>{reservations[processor_id].address}.store(masked_address, std::memory_order_release);
         const T value = op();
         std::memcpy(reservations[processor_id].value.data(), &value, sizeof(T));
 #else

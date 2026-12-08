@@ -965,7 +965,8 @@ MainWindow::MainWindow(bool has_broken_vulkan)
         }
 
         if (!lp.filepath.empty()) {
-            BootGame(QString::fromStdString(lp.filepath), ApplicationAppletParameters());
+            BootGame(QString::fromStdString(lp.filepath), ApplicationAppletParameters(),
+                     StartGameType::Normal, BootScanWait::FullScan);
         } else if (lp.launch_setup) {
             LaunchFirmwareApplet(u64(Service::AM::AppletProgramId::Starter), std::nullopt);
         } else if (!launch_home && lp.launch_hlaunch) {
@@ -2954,7 +2955,7 @@ bool MainWindow::ConfirmLowRamBoot(const QString& filename,
 }
 
 void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletParameters params,
-                          StartGameType type) {
+                          StartGameType type, BootScanWait scan_wait) {
     if (shutdown_game_in_progress) {
         return;
     }
@@ -2965,9 +2966,15 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
     // A game launched by path (command line, desktop shortcut, Sunshine app) is booted before
     // the library scan finishes. Updates and DLC only reach the content provider through that
     // scan (GameListWorker::ScanManualContent), and booting now disables it below, so the game
-    // would start without its update and DLC. Wait for the scan, but never let a stuck scan
-    // block a launch forever: the failsafe boots anyway and cancels it as before.
-    if (game_list->IsPopulating()) {
+    // would start without its update and DLC. FullScan waits for the scan; VisibleRows keeps
+    // the old wait for library selections, whose rows become usable before the scan ends. The
+    // failsafe below boots even when the scan never finishes, and passes None so the wait gate
+    // is not entered again.
+    const bool wait_for_scan =
+        scan_wait == BootScanWait::FullScan
+            ? game_list->IsPopulating()
+            : scan_wait == BootScanWait::VisibleRows && game_list->IsVerifyingVisibleRows();
+    if (wait_for_scan) {
         disconnect(startup_qlaunch_connection);
         LOG_INFO(Frontend, "Waiting for the game list scan before booting {}",
                  filename.toStdString());
@@ -2984,7 +2991,7 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
                             "The game list scan is still running; booting without waiting for "
                             "its update and DLC entries");
             }
-            BootGame(filename, params, type);
+            BootGame(filename, params, type, BootScanWait::None);
         };
         library_launch_connection = connect(game_list, &GameList::PopulatingCompleted, this,
                                             boot_once, Qt::SingleShotConnection);
@@ -4566,7 +4573,8 @@ void MainWindow::OnMenuLoadFile() {
     }
 
     UISettings::values.roms_path = QFileInfo(filename).path().toStdString();
-    BootGame(filename, ApplicationAppletParameters());
+    BootGame(filename, ApplicationAppletParameters(), StartGameType::Normal,
+             BootScanWait::FullScan);
 }
 
 void MainWindow::OnMenuLoadFolder() {
@@ -4579,7 +4587,8 @@ void MainWindow::OnMenuLoadFolder() {
 
     const auto main = Core::GetGameFileFromPath(QtCommon::vfs, dir_path.toStdString());
     if (main) {
-        BootGame(QString::fromStdString(main->GetFullPath()), ApplicationAppletParameters());
+        BootGame(QString::fromStdString(main->GetFullPath()), ApplicationAppletParameters(),
+                 StartGameType::Normal, BootScanWait::FullScan);
     } else {
         QMessageBox::warning(this, tr("Invalid Directory Selected"),
                              tr("The directory you have selected does not contain a 'main' file."));
@@ -4848,7 +4857,8 @@ void MainWindow::OnMenuRecentFile() {
 
     const QString filename = action->data().toString();
     if (QFileInfo::exists(filename)) {
-        BootGame(filename, ApplicationAppletParameters());
+        BootGame(filename, ApplicationAppletParameters(), StartGameType::Normal,
+                 BootScanWait::FullScan);
     } else {
         // Display an error message and remove the file from the list.
         QMessageBox::information(this, tr("File not found"),
@@ -9311,7 +9321,8 @@ bool MainWindow::DropAction(QDropEvent* event) {
     } else {
         // Game
         if (ConfirmChangeGame()) {
-            BootGame(filename, ApplicationAppletParameters());
+            BootGame(filename, ApplicationAppletParameters(), StartGameType::Normal,
+                     BootScanWait::FullScan);
         }
     }
     return true;

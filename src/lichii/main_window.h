@@ -178,6 +178,16 @@ namespace VkDeviceInfo {
 class Record;
 }
 
+/// How BootGame waits for the game list scan before booting.
+/// Direct launches wait for the whole scan because updates and DLC only reach the content
+/// provider through it. Library selections keep their old visible-row behaviour, and a launch
+/// that already made the decision passes None so it is not gated again.
+enum class BootScanWait {
+    None,
+    VisibleRows,
+    FullScan,
+};
+
 class MainWindow : public QMainWindow {
     Q_OBJECT
 
@@ -301,7 +311,8 @@ private:
 
     bool LoadROM(const QString& filename, Service::AM::FrontendAppletParameters params);
     void BootGame(const QString& filename, Service::AM::FrontendAppletParameters params,
-                  StartGameType with_config = StartGameType::Normal);
+                  StartGameType with_config = StartGameType::Normal,
+                  BootScanWait scan_wait = BootScanWait::VisibleRows);
     void BootGameFromList(const QString& filename, StartGameType with_config);
     /// Ends the session and waits for it; next says on the stopping overlay what follows.
     void ShutdownGame(const QString& next = {});

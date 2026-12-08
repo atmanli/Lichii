@@ -5,6 +5,7 @@
 #include "data_manager.h"
 #include "common/assert.h"
 #include "common/fs/path_util.h"
+#include "common/logging.h"
 #include <fmt/format.h>
 
 namespace FrontendCommon::DataManager {
@@ -39,7 +40,12 @@ const fs::path GetDataDir(DataDir dir, const std::string &user_id)
 const std::string GetDataDirString(DataDir dir, const std::string &user_id)
 {
     auto dirString = GetDataDir(dir, user_id).string();
-    std::filesystem::create_directories(dirString);
+    // The throwing overload ends the dialog (and the session) when the directory can't be made.
+    std::error_code ec;
+    std::filesystem::create_directories(dirString, ec);
+    if (ec) {
+        LOG_WARNING(Frontend, "Couldn't create data directory {}: {}", dirString, ec.message());
+    }
     return dirString;
 }
 
@@ -58,21 +64,34 @@ std::string ReadableBytesSize(u64 size) noexcept {
     u64 const base = 1000;
     if (size == 0)
         return "0 B";
-    auto const digit_groups = std::min<u64>(u64(std::log10(size) / std::log10(base)), u64(units.size()));
+    // The clamp lands one past PB without the -1: units[units.size()] is out of bounds.
+    auto const digit_groups =
+        std::min<u64>(u64(std::log10(size) / std::log10(base)), u64(units.size() - 1));
     return fmt::format("{:.1f} {}", size / std::pow(base, digit_groups), units[digit_groups]);
 }
 
 u64 DataDirSize(DataDir dir)
 {
-    fs::path data_dir = GetDataDir(dir);
+    const fs::path data_dir = GetDataDir(dir);
     u64 size = 0;
 
-    if (!fs::exists(data_dir))
+    // Sizes run on a worker while games write and delete inside these folders: every query can
+    // race the file away, so each one takes an error_code and a failure just counts less.
+    std::error_code ec;
+    if (!fs::exists(data_dir, ec) || ec)
         return 0;
 
-    for (const auto &entry : fs::recursive_directory_iterator(data_dir)) {
-        if (!entry.is_directory()) {
-            size += entry.file_size();
+    fs::recursive_directory_iterator it(data_dir, fs::directory_options::skip_permission_denied,
+                                        ec);
+    const fs::recursive_directory_iterator end;
+    for (; !ec && it != end; it.increment(ec)) {
+        std::error_code entry_ec;
+        if (it->is_directory(entry_ec) || entry_ec) {
+            continue;
+        }
+        const auto file_size = it->file_size(entry_ec);
+        if (!entry_ec) {
+            size += file_size;
         }
     }
 

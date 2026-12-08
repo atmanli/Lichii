@@ -41,6 +41,7 @@ object DirectoryInitialization {
         try {
             userPath = LichiiApplication.appContext.getExternalFilesDir(null)!!.canonicalPath
             NativeLibrary.setAppDirectory(userPath!!)
+            NativeLibrary.reloadKeys()
         } catch (e: IOException) {
             e.printStackTrace()
         }

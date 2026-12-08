@@ -139,6 +139,7 @@ add_executable(tests
     core/vfs_vector.cpp
     core/vfs_bounds.cpp
     core/vfs_real.cpp
+    core/lm_log_reader.cpp
     core/vfs_file_flush.cpp
     core/kip_ini.cpp
     core/add_on_application_id.cpp

@@ -369,13 +369,23 @@ struct System::Impl {
 
     std::unique_lock<std::mutex> StallApplication() {
         std::unique_lock<std::mutex> lk(suspend_guard);
+        // Under the lock, as the un-stall decides: once shutdown has requested its stop, a stall
+        // neither suspends nor pauses. Shutdown has suspended the guest and resumed core timing
+        // already, or will once it gets the lock, and a pause made after that would never be
+        // undone (core timing would stay paused through the teardown).
+        if (stop_event.stop_requested()) {
+            return lk;
+        }
         kernel.SuspendEmulation(true);
         core_timing.SyncPause(true);
         return lk;
     }
 
     void UnstallApplication() {
-        if (!IsPaused()) {
+        // Under suspend_guard (the stall's lock, still held). Once shutdown has requested its
+        // stop, the guest stays suspended: shutdown suspends it itself and must find it so.
+        // IsShuttingDown would be too early: Qt sets it seconds before the teardown starts.
+        if (Core::ResumesAfterStall(IsPaused(), stop_event.stop_requested())) {
             core_timing.SyncPause(false);
             kernel.SuspendEmulation(false);
         }
@@ -712,9 +722,27 @@ struct System::Impl {
             gpu_core->NotifyShutdown();
 
         stop_event.request_stop();
+        // An escalated nvdrv wait (IocCtrlEventWait) holds suspend_guard while it waits with the
+        // guest stalled, and the stop just requested ends it. Taking the lock waits until its
+        // UnstallApplication has run: that one saw the stop and left the guest suspended, or
+        // resumed it before the stop, and SuspendEmulation below suspends it again. A stall
+        // starting from now on sees the stop and does not wait. So no un-stall resumes the guest
+        // after this point.
+        {
+            std::scoped_lock lk{suspend_guard};
+        }
         core_timing.SyncPause(false);
         Network::CancelPendingSocketOperations();
         kernel.SuspendEmulation(true);
+        // Host1x's devices run the lists nvdrv gave them on threads of their own, using what the
+        // services own (their sessions' memory mappings, which closing a session unmaps, and their
+        // syncpoint actions) and Host1x's memory managers, bound to the GPU's rasterizer. Stop
+        // them before CloseServices destroys the per-session nvdrv handlers (nvdrv:a's), and
+        // before the services and the GPU go away. The guest no longer runs; a request a service
+        // thread is still serving finds the devices stopped (StartDevice starts nothing now).
+        if (host1x_core) {
+            host1x_core->StopDevices();
+        }
         if (service_manager) {
             // Services on host threads that still wait for one on the guest cores give up (after
             // a close during the boot shader load, the guest cores never started).
@@ -934,6 +962,10 @@ std::unique_lock<std::mutex> System::StallApplication() {
 
 void System::UnstallApplication() {
     impl->UnstallApplication();
+}
+
+std::stop_token System::StopToken() const {
+    return impl->stop_event.get_token();
 }
 
 void System::SetNVDECActive(bool is_nvdec_active) {

@@ -607,7 +607,8 @@ Result ISystemSettingsServer::SetEulaVersions(
     InArray<EulaVersion, BufferAttr_HipcMapAlias> eula_versions) {
     LOG_INFO(Service_SET, "called, elements={}", eula_versions.size());
 
-    ASSERT(eula_versions.size() <= m_system_settings.eula_versions.size());
+    // The array is the guest's. ASSERT only logs here, so it can't guard the memcpy below.
+    R_UNLESS(eula_versions.size() <= m_system_settings.eula_versions.size(), ResultUnknown);
 
     m_system_settings.eula_version_count = static_cast<s32>(eula_versions.size());
     std::memcpy(m_system_settings.eula_versions.data(), eula_versions.data(),
@@ -676,8 +677,9 @@ Result ISystemSettingsServer::SetAccountNotificationSettings(
     InArray<AccountNotificationSettings, BufferAttr_HipcMapAlias> account_notification_settings) {
     LOG_INFO(Service_SET, "called, elements={}", account_notification_settings.size());
 
-    ASSERT(account_notification_settings.size() <=
-           m_system_settings.account_notification_settings.size());
+    R_UNLESS(account_notification_settings.size() <=
+                 m_system_settings.account_notification_settings.size(),
+             ResultUnknown);
 
     m_system_settings.account_notification_settings_count =
         static_cast<s32>(account_notification_settings.size());

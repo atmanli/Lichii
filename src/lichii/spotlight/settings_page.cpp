@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <cmath>
 #include <map>
 #include <optional>
 #include <utility>
@@ -15,7 +16,9 @@
 #include <QDoubleSpinBox>
 #include <QEvent>
 #include <QFocusEvent>
+#include <QFontMetricsF>
 #include <QFormLayout>
+#include <QBoxLayout>
 #include <QGridLayout>
 #include <QGroupBox>
 #include <QLabel>
@@ -32,6 +35,8 @@
 #include <QShortcut>
 #include <QSignalBlocker>
 #include <QSlider>
+#include <QSpacerItem>
+#include <QSizePolicy>
 #include <QSpinBox>
 #include <QTabWidget>
 #include <QTextDocumentFragment>
@@ -163,6 +168,10 @@ bool KeyboardFocusWithin(const QWidget* widget) {
 class SettingsRow final : public QWidget {
 public:
     SettingsRow() {
+        auto policy = sizePolicy();
+        policy.setVerticalPolicy(QSizePolicy::Minimum);
+        policy.setHeightForWidth(true);
+        setSizePolicy(policy);
         setAttribute(Qt::WA_Hover);
         connect(qApp, &QApplication::focusChanged, this, [this](QWidget* old, QWidget* current) {
             if ((old && isAncestorOf(old)) || (current && isAncestorOf(current))) {
@@ -171,7 +180,112 @@ public:
         });
     }
 
+    void SetRowSizing(bool compact, int minimum_height) {
+        compact_row = compact;
+        minimum_row_height = minimum_height;
+        setMinimumHeight(minimum_row_height);
+    }
+
+    void ConfigureResponsiveControl(QBoxLayout* row_layout, QHBoxLayout* text_row,
+                                    QVBoxLayout* copy_layout, QVBoxLayout* centered_copy,
+                                    QHBoxLayout* title_line, QLabel* title_label,
+                                    QLabel* detail_label,
+                                    QSpacerItem* text_top_stretch,
+                                    QSpacerItem* text_bottom_stretch, QWidget* control,
+                                    QVBoxLayout* control_layout, QHBoxLayout* control_row,
+                                    QSpacerItem* control_top_stretch,
+                                    QSpacerItem* control_bottom_stretch) {
+        responsive_layout = row_layout;
+        responsive_text_row = text_row;
+        responsive_copy = copy_layout;
+        responsive_centered_copy = centered_copy;
+        responsive_title_line = title_line;
+        responsive_title_label = title_label;
+        responsive_detail_label = detail_label;
+        responsive_text_top_stretch = text_top_stretch;
+        responsive_text_bottom_stretch = text_bottom_stretch;
+        responsive_control = control;
+        responsive_control_layout = control_layout;
+        responsive_control_row = control_row;
+        responsive_control_top_stretch = control_top_stretch;
+        responsive_control_bottom_stretch = control_bottom_stretch;
+        UpdateResponsiveLayout();
+    }
+
+    void AddNestMarker(QWidget* marker) {
+        const QMargins margins = responsive_layout->contentsMargins();
+        responsive_layout->setContentsMargins(46, margins.top(), margins.right(),
+                                              margins.bottom());
+        responsive_text_row->insertWidget(0, marker, 0, Qt::AlignVCenter);
+        if (responsive_copy != nullptr && responsive_control != nullptr) {
+            QSize marker_size = marker->sizeHint()
+                                    .expandedTo(marker->minimumSizeHint())
+                                    .expandedTo(marker->minimumSize());
+            marker_size.setWidth(std::min(marker_size.width(), marker->maximumWidth()));
+            responsive_leading_width += marker_size.width() + responsive_text_row->spacing();
+            UpdateResponsiveLayout();
+        }
+        UpdateHeightConstraint();
+        updateGeometry();
+    }
+
 protected:
+    bool event(QEvent* event) override {
+        const bool update_layout = event->type() == QEvent::LayoutRequest ||
+                                   event->type() == QEvent::Show;
+        const bool handled = QWidget::event(event);
+        if (update_layout) {
+            UpdateResponsiveLayout();
+            UpdateHeightConstraint();
+        }
+        return handled;
+    }
+
+    bool hasHeightForWidth() const override {
+        const auto* row_layout = layout();
+        return row_layout != nullptr && row_layout->hasHeightForWidth();
+    }
+
+    int heightForWidth(int width) const override {
+        const auto* row_layout = layout();
+        if (row_layout == nullptr) {
+            return minimum_row_height;
+        }
+        if (responsive_layout != nullptr && responsive_copy != nullptr &&
+            responsive_control != nullptr) {
+            const QMargins margins = responsive_layout->contentsMargins();
+            const int available_width =
+                std::max(1, width - margins.left() - margins.right());
+            const bool has_control = !responsive_control->isHidden();
+            const QSize control_size = has_control ? ControlSize() : QSize{};
+            const int spacing = has_control ? responsive_layout->spacing() : 0;
+            const int text_width = std::max(1, available_width - responsive_leading_width);
+            const int copy_width = ConstrainedCopyWidth(text_width);
+            const int inline_width =
+                ConstrainedCopyWidth(std::max(1, text_width - control_size.width() - spacing));
+            const bool stacked = has_control && ShouldStackControl(width);
+            const int copy_height = responsive_copy->totalHeightForWidth(
+                stacked || !has_control ? copy_width : inline_width);
+            const int control_height =
+                has_control ? ControlHeight(control_size.width()) : 0;
+            const int content_height =
+                stacked ? copy_height + spacing + control_height
+                        : std::max(copy_height, control_height);
+            return std::max(minimum_row_height,
+                            margins.top() + content_height + margins.bottom());
+        }
+        const int content_height =
+            row_layout->hasHeightForWidth() ? row_layout->totalHeightForWidth(width)
+                                            : row_layout->sizeHint().height();
+        return std::max(minimum_row_height, content_height);
+    }
+
+    void resizeEvent(QResizeEvent* event) override {
+        QWidget::resizeEvent(event);
+        UpdateResponsiveLayout();
+        UpdateHeightConstraint();
+    }
+
     void enterEvent(QEnterEvent*) override { update(); }
     void leaveEvent(QEvent*) override { update(); }
 
@@ -191,6 +305,163 @@ protected:
     }
 
 private:
+    void UpdateHeightConstraint() {
+        if (!compact_row || width() <= 0) {
+            return;
+        }
+        const auto* row_layout = layout();
+        if (row_layout == nullptr || !row_layout->hasHeightForWidth()) {
+            return;
+        }
+        const int required_height = heightForWidth(width());
+        if (minimumHeight() != required_height) {
+            setMinimumHeight(required_height);
+            updateGeometry();
+        }
+    }
+
+    QSize ControlSize() const {
+        QSize size = responsive_control->sizeHint()
+                         .expandedTo(responsive_control->minimumSizeHint())
+                         .expandedTo(responsive_control->minimumSize());
+        size.setWidth(std::min(size.width(), responsive_control->maximumWidth()));
+        size.setHeight(std::min(size.height(), responsive_control->maximumHeight()));
+        return size;
+    }
+
+    int ControlHeight(int width) const {
+        int height = ControlSize().height();
+        if (responsive_control->hasHeightForWidth()) {
+            height = std::max(height, responsive_control->heightForWidth(width));
+        }
+        return std::min(height, responsive_control->maximumHeight());
+    }
+
+    int CopyContentWidth(int copy_width) const {
+        const QMargins margins = responsive_copy->contentsMargins();
+        return std::max(1, copy_width - margins.left() - margins.right());
+    }
+
+    int TitleLineHeight(int copy_width) const {
+        return responsive_title_line->totalHeightForWidth(CopyContentWidth(copy_width));
+    }
+
+    static int WrappedLineHeight(const QLabel* label) {
+        const QFontMetricsF metrics(label->font(), label);
+        return std::max(1, static_cast<int>(std::ceil(metrics.lineSpacing())));
+    }
+
+    bool TitleNeedsThreeLines(int copy_width) const {
+        if (responsive_title_label == nullptr || responsive_title_label->text().isEmpty() ||
+            !responsive_title_label->wordWrap() ||
+            !responsive_title_label->hasHeightForWidth()) {
+            return false;
+        }
+        const QMargins line_margins = responsive_title_line->contentsMargins();
+        const QMargins label_margins = responsive_title_label->contentsMargins();
+        const int line_height = WrappedLineHeight(responsive_title_label);
+        const int vertical_chrome =
+            line_margins.top() + line_margins.bottom() + label_margins.top() +
+            label_margins.bottom() + 2 * responsive_title_label->frameWidth();
+        return TitleLineHeight(copy_width) > vertical_chrome + 2 * line_height;
+    }
+
+    static bool NeedsThreeLines(const QLabel* label, int width) {
+        if (label == nullptr || label->text().isEmpty() ||
+            !label->wordWrap() || !label->hasHeightForWidth()) {
+            return false;
+        }
+        const int label_width = std::max(1, std::min(width, label->maximumWidth()));
+        const int line_height = WrappedLineHeight(label);
+        const QMargins margins = label->contentsMargins();
+        const int vertical_chrome =
+            margins.top() + margins.bottom() + 2 * label->frameWidth();
+        return label->heightForWidth(label_width) > vertical_chrome + 2 * line_height;
+    }
+
+    bool ShouldStackControl(int width) const {
+        if (responsive_control->isHidden() || !responsive_copy->hasHeightForWidth()) {
+            return false;
+        }
+        const QMargins margins = responsive_layout->contentsMargins();
+        const int available_width =
+            std::max(1, width - margins.left() - margins.right());
+        const int text_width = std::max(1, available_width - responsive_leading_width);
+        const int copy_width = ConstrainedCopyWidth(text_width);
+        const int inline_width = ConstrainedCopyWidth(
+            std::max(1, text_width - ControlSize().width() - responsive_layout->spacing()));
+        const bool title_would_benefit_from_stacking =
+            responsive_title_label != nullptr &&
+            TitleNeedsThreeLines(inline_width) &&
+            TitleLineHeight(copy_width) < TitleLineHeight(inline_width);
+        const int full_detail_width =
+            responsive_detail_label == nullptr
+                ? 1
+                : std::max(1, std::min(CopyContentWidth(copy_width),
+                                       responsive_detail_label->maximumWidth()));
+        const int inline_detail_width =
+            responsive_detail_label == nullptr
+                ? 1
+                : std::max(1, std::min(CopyContentWidth(inline_width),
+                                       responsive_detail_label->maximumWidth()));
+        const bool detail_would_benefit_from_stacking =
+            responsive_detail_label != nullptr &&
+            NeedsThreeLines(responsive_detail_label, inline_detail_width) &&
+            responsive_detail_label->heightForWidth(full_detail_width) <
+                responsive_detail_label->heightForWidth(inline_detail_width);
+        return title_would_benefit_from_stacking || detail_would_benefit_from_stacking;
+    }
+
+    int ConstrainedCopyWidth(int width) const {
+        return std::max(1, std::min(width, responsive_copy->maximumSize().width()));
+    }
+
+    void UpdateResponsiveLayout() {
+        if (responsive_layout == nullptr || responsive_text_row == nullptr ||
+            responsive_copy == nullptr || responsive_centered_copy == nullptr ||
+            responsive_text_top_stretch == nullptr || responsive_text_bottom_stretch == nullptr ||
+            responsive_control == nullptr || responsive_control_layout == nullptr ||
+            responsive_control_row == nullptr || responsive_control_top_stretch == nullptr ||
+            responsive_control_bottom_stretch == nullptr) {
+            return;
+        }
+        const bool stacked = ShouldStackControl(width());
+        const bool direction_changed = stacked != control_stacked;
+        if (direction_changed) {
+            responsive_layout->setDirection(stacked ? QBoxLayout::TopToBottom
+                                                    : QBoxLayout::LeftToRight);
+            const auto text_stretch_policy =
+                stacked ? QSizePolicy::Minimum : QSizePolicy::Expanding;
+            responsive_text_top_stretch->changeSize(
+                0, 0, QSizePolicy::Minimum, text_stretch_policy);
+            responsive_text_bottom_stretch->changeSize(
+                0, 0, QSizePolicy::Minimum, text_stretch_policy);
+            responsive_control_top_stretch->changeSize(
+                0, 0, QSizePolicy::Minimum,
+                stacked ? QSizePolicy::Minimum : QSizePolicy::Expanding);
+            responsive_control_bottom_stretch->changeSize(
+                0, 0, QSizePolicy::Minimum, QSizePolicy::Expanding);
+            responsive_centered_copy->setStretch(0, stacked ? 0 : 1);
+            responsive_centered_copy->setStretch(2, stacked ? 0 : 1);
+            responsive_control_layout->setStretch(0, stacked ? 0 : 1);
+            responsive_control_layout->setStretch(2, 1);
+            responsive_control_row->setAlignment(
+                responsive_control, stacked ? Qt::AlignRight | Qt::AlignTop
+                                            : Qt::Alignment{});
+            responsive_layout->setStretchFactor(responsive_text_row, stacked ? 0 : 1);
+            responsive_layout->setStretchFactor(responsive_control_layout,
+                                                stacked ? 1 : 0);
+            responsive_layout->setAlignment(responsive_text_row,
+                                            stacked ? Qt::AlignTop : Qt::Alignment{});
+            responsive_layout->setAlignment(responsive_control_layout,
+                                            stacked ? Qt::Alignment{} : Qt::AlignVCenter);
+            control_stacked = stacked;
+            responsive_layout->invalidate();
+            responsive_layout->activate();
+            updateGeometry();
+        }
+    }
+
     const QWidget* PreviousRow() const {
         const auto* layout = parentWidget()->layout();
         for (int i = layout->indexOf(this) - 1; i >= 0; --i) {
@@ -201,10 +472,33 @@ private:
         }
         return nullptr;
     }
+
+    QBoxLayout* responsive_layout = nullptr;
+    QHBoxLayout* responsive_text_row = nullptr;
+    QVBoxLayout* responsive_copy = nullptr;
+    QVBoxLayout* responsive_centered_copy = nullptr;
+    QHBoxLayout* responsive_title_line = nullptr;
+    QLabel* responsive_title_label = nullptr;
+    QLabel* responsive_detail_label = nullptr;
+    QSpacerItem* responsive_text_top_stretch = nullptr;
+    QSpacerItem* responsive_text_bottom_stretch = nullptr;
+    QWidget* responsive_control = nullptr;
+    QVBoxLayout* responsive_control_layout = nullptr;
+    QHBoxLayout* responsive_control_row = nullptr;
+    QSpacerItem* responsive_control_top_stretch = nullptr;
+    QSpacerItem* responsive_control_bottom_stretch = nullptr;
+    int minimum_row_height = 60;
+    int responsive_leading_width = 0;
+    bool compact_row = false;
+    bool control_stacked = false;
 };
 
 class DescriptionLabel final : public QLabel {
 public:
+    bool hasHeightForWidth() const override {
+        return true;
+    }
+
     int heightForWidth(int width) const override {
         return QLabel::heightForWidth(std::min(width, maximumWidth()));
     }
@@ -2593,10 +2887,8 @@ QWidget* SettingsPage::RowOf(QLabel* detail) {
 }
 
 void SettingsPage::NestRow(QLabel* detail) {
-    auto* layout = static_cast<QHBoxLayout*>(RowOf(detail)->layout());
-    const auto margins = layout->contentsMargins();
-    layout->setContentsMargins(46, margins.top(), margins.right(), margins.bottom());
-    layout->insertWidget(0, new Elbow, 0, Qt::AlignVCenter);
+    auto* row = static_cast<SettingsRow*>(RowOf(detail));
+    row->AddNestMarker(new Elbow);
 }
 
 StatusBanner::StatusBanner() : icon{new QLabel}, text{new QLabel} {
@@ -2681,8 +2973,11 @@ QLabel* SettingsPage::AddRow(QVBoxLayout* group, const QString& title, const QSt
     }
     const bool dense = group->parentWidget()->property("denseRows").toBool();
     const bool compact = dense || group->parentWidget()->property("compactRows").toBool();
-    row->setMinimumHeight(dense ? 44 : compact ? 54 : 60);
-    auto* layout = new QHBoxLayout(row);
+    row->SetRowSizing(compact, dense ? 44 : compact ? 54 : 60);
+    auto row_policy = row->sizePolicy();
+    row_policy.setVerticalPolicy(QSizePolicy::Maximum);
+    row->setSizePolicy(row_policy);
+    auto* layout = new QBoxLayout(QBoxLayout::LeftToRight, row);
     layout->setContentsMargins(dense     ? 12
                                : compact ? 18
                                          : 14,
@@ -2696,15 +2991,18 @@ QLabel* SettingsPage::AddRow(QVBoxLayout* group, const QString& title, const QSt
                                : compact ? 10
                                          : 12);
     layout->setSpacing(dense ? 8 : 14);
+    auto* text_row = new QHBoxLayout;
+    text_row->setContentsMargins(0, 0, 0, 0);
+    text_row->setSpacing(dense ? 8 : 14);
     if (compact) {
     } else if (image.isNull()) {
-        layout->addWidget(new IconTile(icon, color), 0, Qt::AlignVCenter);
+        text_row->addWidget(new IconTile(icon, color), 0, Qt::AlignVCenter);
     } else {
         const QSize size = image.width() > image.height() ? QSize(96, 54) : QSize(40, 40);
         auto* picture = new QLabel;
         picture->setFixedSize(size);
         picture->setPixmap(WholeIcon(image, size, row->devicePixelRatioF()));
-        layout->addWidget(picture, 0, Qt::AlignVCenter);
+        text_row->addWidget(picture, 0, Qt::AlignVCenter);
     }
     auto* copy = new QVBoxLayout;
     copy->setSpacing(compact ? 2 : 3);
@@ -2730,7 +3028,23 @@ QLabel* SettingsPage::AddRow(QVBoxLayout* group, const QString& title, const QSt
     copy_box->setProperty("spotlightTransparent", true);
     copy_box->setLayout(copy);
     copy->setContentsMargins(0, 0, 0, 0);
-    layout->addWidget(copy_box, 1, Qt::AlignVCenter);
+    auto* centered_copy = new QVBoxLayout;
+    centered_copy->setContentsMargins(0, 0, 0, 0);
+    auto* text_top_stretch =
+        new QSpacerItem(0, 0, QSizePolicy::Minimum, QSizePolicy::Expanding);
+    centered_copy->addItem(text_top_stretch);
+    centered_copy->addWidget(copy_box);
+    auto* text_bottom_stretch =
+        new QSpacerItem(0, 0, QSizePolicy::Minimum, QSizePolicy::Expanding);
+    centered_copy->addItem(text_bottom_stretch);
+    centered_copy->setStretch(0, 1);
+    centered_copy->setStretch(2, 1);
+    text_row->addLayout(centered_copy, 1);
+    layout->addLayout(text_row, 1);
+    QVBoxLayout* control_layout = nullptr;
+    QHBoxLayout* control_row = nullptr;
+    QSpacerItem* control_top_stretch = nullptr;
+    QSpacerItem* control_bottom_stretch = nullptr;
     detail->setProperty("rowWidget", QVariant::fromValue<QObject*>(row));
     if (control != nullptr) {
         if (control->metaObject() == &QWidget::staticMetaObject) {
@@ -2746,13 +3060,39 @@ QLabel* SettingsPage::AddRow(QVBoxLayout* group, const QString& title, const QSt
             copy->addWidget(line);
         }
         control->setAccessibleName(title);
-        layout->addWidget(control);
+        if (compact) {
+            control_layout = new QVBoxLayout;
+            control_layout->setContentsMargins(0, 0, 0, 0);
+            control_layout->setSpacing(0);
+            control_top_stretch =
+                new QSpacerItem(0, 0, QSizePolicy::Minimum, QSizePolicy::Expanding);
+            control_layout->addItem(control_top_stretch);
+            control_row = new QHBoxLayout;
+            control_row->setContentsMargins(0, 0, 0, 0);
+            control_row->setSpacing(0);
+            control_row->addWidget(control);
+            control_layout->addLayout(control_row);
+            control_bottom_stretch =
+                new QSpacerItem(0, 0, QSizePolicy::Minimum, QSizePolicy::Expanding);
+            control_layout->addItem(control_bottom_stretch);
+            control_layout->setStretch(0, 1);
+            control_layout->setStretch(2, 1);
+            layout->addLayout(control_layout);
+        } else {
+            layout->addWidget(control);
+        }
     }
-    title_line->addStretch();
-    group->addWidget(row);
+    if (!compact) {
+        title_line->addStretch();
+    }
     detail->setVisible(!description.isEmpty());
     row->setProperty("detailLabel", QVariant::fromValue<QObject*>(detail));
     row->setProperty("titleLine", QVariant::fromValue<QObject*>(title_line));
+    row->ConfigureResponsiveControl(
+        layout, text_row, compact ? copy : nullptr, centered_copy, title_line, name, detail,
+        text_top_stretch, text_bottom_stretch, compact ? control : nullptr, control_layout,
+        control_row, control_top_stretch, control_bottom_stretch);
+    group->addWidget(row);
     return detail;
 }
 

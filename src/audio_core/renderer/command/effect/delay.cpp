@@ -43,6 +43,17 @@ static void InitializeDelayEffect(const DelayInfo::ParameterVersion1& params,
         delay_time *= params.sample_rate / 1000;
         Common::FixedPoint<32, 32> sample_count{delay_time};
 
+        // delay_time_max and the sample rate come from the guest and size a host vector below.
+        constexpr u32 MaxDelayLineSamples{0x800000};
+        // The multiplications above can wrap in fixed point, so also catch negative results.
+        if (sample_count_max < 0) {
+            sample_count_max = 0;
+        } else if (sample_count_max > MaxDelayLineSamples) {
+            sample_count_max = MaxDelayLineSamples;
+        }
+        if (sample_count < 0) {
+            sample_count = 0;
+        }
         if (sample_count > sample_count_max) {
             sample_count = sample_count_max;
         }

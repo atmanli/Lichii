@@ -509,6 +509,10 @@ bool GameList::IsVerifyingVisibleRows() const {
     return !m_populating && item_model->IsVerifying() && !item_model->IsContentReady();
 }
 
+bool GameList::IsAwaitingContent() const {
+    return item_model->IsVerifying() && !item_model->IsContentReady();
+}
+
 void GameList::OnPopulate() {
     m_populating = true;
     first_result = QModelIndex{};

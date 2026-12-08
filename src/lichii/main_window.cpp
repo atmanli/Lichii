@@ -2960,7 +2960,9 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
     }
 
     disconnect(library_launch_connection);
-    if (game_list->IsVerifyingVisibleRows()) {
+    // A first scan with no cache has not registered the sibling updates and DLC yet either, and
+    // starting the game stops it.
+    if (game_list->IsAwaitingContent()) {
         disconnect(startup_qlaunch_connection);
         library_launch_connection = connect(
             game_list, &GameList::PopulatingCompleted, this,

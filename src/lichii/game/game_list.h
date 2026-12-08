@@ -107,6 +107,9 @@ public:
     void ShowSelectedGameMenu(const QPoint& global_position);
     bool IsPopulating() const;
     bool IsVerifyingVisibleRows() const;
+    /// True while a scan is still registering the folders' update and DLC files with the content
+    /// provider, including a first scan with no cache that has nothing to show yet.
+    bool IsAwaitingContent() const;
 
     void PopulateAsync(QVector<UISettings::GameDir>& game_dirs);
     void SetScanEnabled(bool enabled, bool stop_worker = true);

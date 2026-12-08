@@ -3,6 +3,8 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+
 #include "core/hle/service/psc/time/time_zone.h"
 
 namespace Service::PSC::Time {
@@ -219,6 +221,11 @@ Result TimeZone::ToPosixTimeImpl(u32& out_count, std::span<s64> out_times,
                                  const Tz::Rule& rule, s32 is_dst) {
     R_TRY(ValidateRule(rule));
 
+    // out_times is the guest's output buffer and out_times[0] is written unconditionally below.
+    // Never write more entries than the span actually holds.
+    const size_t max_count{(std::min)(out_times_max_count, out_times.size())};
+    R_UNLESS(max_count >= 1, ResultInvalidArgument);
+
     CalendarTime local_calendar{calendar};
 
     local_calendar.month -= 1;
@@ -259,7 +266,7 @@ Result TimeZone::ToPosixTimeImpl(u32& out_count, std::span<s64> out_times,
     }
 
     out_times[0] = time;
-    if (out_times_max_count < 2) {
+    if (max_count < 2) {
         out_count = 1;
         R_SUCCEED();
     }

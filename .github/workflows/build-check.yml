@@ -334,6 +334,10 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Verify Windows NSIS installer script
+        shell: pwsh
+        run: python tools/windows/verify_installer_nsi.py -v
+
       - name: Set up MSVC
         uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
 

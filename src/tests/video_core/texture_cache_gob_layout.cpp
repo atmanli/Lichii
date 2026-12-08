@@ -1861,3 +1861,31 @@ TEST_CASE("The collector writes its victims back after one GPU wait",
         }
     }
 }
+
+TEST_CASE("A render target's guest bytes are all pixels only without tiling padding",
+          "[video_core][texture_cache][zero_clear]") {
+    using VideoCore::Surface::PixelFormat;
+    auto info = MakeInfo();
+    // XC3 S2E's DLSS scratch alias: 1536x1408 RGBA16F, block height 16 GOBs (128 rows). 12288-byte
+    // rows are 192 whole GOBs and 1408 rows 11 whole blocks: 17301504 bytes, every one a pixel.
+    info.format = PixelFormat::R16G16B16A16_FLOAT;
+    info.size = {1536, 1408, 1};
+    info.block = {0, 4, 0};
+    REQUIRE(VideoCommon::CalculateGuestSizeInBytes(info) == 17301504);
+    CHECK(VideoCommon::GuestBytesArePixels(info));
+
+    // 720 rows end inside a 128-row block: the last block's padding rows are no pixels.
+    info.format = PixelFormat::R8_UNORM;
+    info.size = {1280, 720, 1};
+    CHECK_FALSE(VideoCommon::GuestBytesArePixels(info));
+
+    // 100-byte rows end inside a 64-byte GOB.
+    info.size = {100, 128, 1};
+    CHECK_FALSE(VideoCommon::GuestBytesArePixels(info));
+
+    // A second layer or level is not covered by one surface's clear.
+    info.format = PixelFormat::R16G16B16A16_FLOAT;
+    info.size = {1536, 1408, 1};
+    info.resources.levels = 2;
+    CHECK_FALSE(VideoCommon::GuestBytesArePixels(info));
+}

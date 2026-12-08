@@ -806,6 +806,8 @@ private:
     bool mod_store_open = false;
     QMetaObject::Connection startup_qlaunch_connection;
     QMetaObject::Connection library_launch_connection;
+    // Failsafe for a library scan that never finishes while a launch waits for it.
+    QTimer boot_wait_timer;
     bool close_pending = false;
     // The "Close Lichii?" card while it is shown (ConfirmClose)
     QPointer<QDialog> close_confirmation;

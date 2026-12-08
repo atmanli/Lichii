@@ -2960,12 +2960,36 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
     }
 
     disconnect(library_launch_connection);
-    if (game_list->IsVerifyingVisibleRows()) {
+    boot_wait_timer.stop();
+    boot_wait_timer.disconnect(this);
+    // A game launched by path (command line, desktop shortcut, Sunshine app) is booted before
+    // the library scan finishes. Updates and DLC only reach the content provider through that
+    // scan (GameListWorker::ScanManualContent), and booting now disables it below, so the game
+    // would start without its update and DLC. Wait for the scan, but never let a stuck scan
+    // block a launch forever: the failsafe boots anyway and cancels it as before.
+    if (game_list->IsPopulating()) {
         disconnect(startup_qlaunch_connection);
-        library_launch_connection = connect(
-            game_list, &GameList::PopulatingCompleted, this,
-            [this, filename, params, type] { BootGame(filename, params, type); },
-            Qt::SingleShotConnection);
+        LOG_INFO(Frontend, "Waiting for the game list scan before booting {}",
+                 filename.toStdString());
+        const auto boot_token = std::make_shared<bool>(false);
+        const auto boot_once = [this, filename, params, type, boot_token] {
+            if (*boot_token) {
+                return;
+            }
+            *boot_token = true;
+            boot_wait_timer.stop();
+            disconnect(library_launch_connection);
+            if (game_list->IsPopulating()) {
+                LOG_WARNING(Frontend,
+                            "The game list scan is still running; booting without waiting for "
+                            "its update and DLC entries");
+            }
+            BootGame(filename, params, type);
+        };
+        library_launch_connection = connect(game_list, &GameList::PopulatingCompleted, this,
+                                            boot_once, Qt::SingleShotConnection);
+        connect(&boot_wait_timer, &QTimer::timeout, this, boot_once, Qt::SingleShotConnection);
+        boot_wait_timer.start(30000);
         return;
     }
 

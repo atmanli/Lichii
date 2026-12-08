@@ -2,12 +2,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <array>
-#include <atomic>
 #include <chrono>
 #include <thread>
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "common/atomic_ref_compat.h"
 #include "video_core/engines/puller.h"
 #include "video_core/nx2.h"
 

@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
@@ -14,6 +13,7 @@
 #include <thread>
 #include <unistd.h>
 
+#include "common/atomic_ref_compat.h"
 #include "common/cpu_features.h"
 #include "common/fs/fs_paths.h"
 #include "common/fs/path_util.h"

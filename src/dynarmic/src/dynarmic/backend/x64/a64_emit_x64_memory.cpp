@@ -7,13 +7,14 @@
  */
 
 #include <array>
-#include <atomic>
 #include <initializer_list>
 #include <tuple>
 #include <utility>
 
 #include <fmt/format.h>
 #include <fmt/ostream.h>
+
+#include "common/atomic_ref_compat.h"
 #include "dynarmic/mcl/integer_of_size.hpp"
 #include "dynarmic/backend/x64/xbyak.h"
 

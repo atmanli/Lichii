@@ -498,6 +498,10 @@ struct System::Impl {
         is_powered_on = true;
         exit_locked = false;
         exit_requested = false;
+        {
+            std::scoped_lock lk{exit_error_mutex};
+            exit_error.clear();
+        }
 
         if (Settings::values.enable_renderdoc_hotkey) {
             renderdoc_api.emplace();
@@ -844,6 +848,8 @@ struct System::Impl {
     ExecuteProgramCallback execute_program_callback;
     LaunchInNewSessionCallback launch_in_new_session_callback;
     ExitCallback exit_callback;
+    std::mutex exit_error_mutex;
+    std::string exit_error;
     ApplicationChangedCallback application_changed_callback;
 
     std::optional<Service::Services> services;
@@ -1416,6 +1422,19 @@ void System::Exit() {
     } else {
         LOG_CRITICAL(Core, "exit_callback must be initialized by the frontend");
     }
+}
+
+void System::ExitWithError(std::string error) {
+    {
+        std::scoped_lock lk{impl->exit_error_mutex};
+        impl->exit_error = std::move(error);
+    }
+    Exit();
+}
+
+std::string System::TakeExitError() {
+    std::scoped_lock lk{impl->exit_error_mutex};
+    return std::exchange(impl->exit_error, {});
 }
 
 void System::RegisterApplicationChangedCallback(ApplicationChangedCallback&& callback) {

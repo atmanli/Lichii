@@ -3731,13 +3731,14 @@ private:
         Log(ctx, "release output");
         {
             std::scoped_lock lk{m_mutex};
-            const auto acquired = m_acquired_image;
-            const auto is_acquired = [&](const Output& output) { return output.image == acquired; };
-            if (acquired && *acquired != w[2] && m_registered.contains(*acquired) &&
-                std::ranges::find(m_free, *acquired) == m_free.end() &&
-                std::ranges::none_of(m_outputs, is_acquired)) {
+            // The image given back may be that frame's own: Xenoblade Chronicles 3's movie player
+            // (nn::movie) has one image and holds each frame until its audio clock reaches it,
+            // which started ~0.4 s after the first acquire (a 2 fps movie while not followed).
+            if (const auto own_image = Nx2MovieClock::HeldRelease(
+                    m_acquired_image, w[2], m_registered, m_free, m_outputs)) {
                 m_clock.Released(HostTimeUs(),
-                                 Core::g_nx2_present_count.load(std::memory_order_relaxed));
+                                 Core::g_nx2_present_count.load(std::memory_order_relaxed),
+                                 *own_image, static_cast<s64>(m_frame_interval));
             }
         }
         const auto handle = HandOut(w[2], Fence{~w[4], w[6]});

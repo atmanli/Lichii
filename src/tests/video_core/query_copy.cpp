@@ -54,3 +54,20 @@ TEST_CASE("Query copies preserve ordered writes without destination overlap", "[
         CheckCopies(copies);
     }
 }
+
+TEST_CASE("Query page grouping keeps repeated destinations in the same list", "[query_copy]") {
+    constexpr VkDeviceSize page = 64;
+    std::vector<std::pair<VkDeviceSize, VkDeviceSize>> groups;
+    std::vector<size_t> redirects;
+    const std::array<VkDeviceSize, 4> pages{0, 2 * page, page, 2 * page};
+    for (const auto base : pages) {
+        redirects.push_back(Vulkan::FindOrExtendQueryPageGroup(groups, base, base + page));
+    }
+    REQUIRE(groups.size() == 2);
+    REQUIRE(groups[0].first == 0);
+    REQUIRE(groups[0].second == 2 * page);
+    REQUIRE(groups[1].first == 2 * page);
+    REQUIRE(groups[1].second == 3 * page);
+    REQUIRE(redirects[1] == redirects[3]);
+    REQUIRE(redirects[0] == redirects[2]);
+}

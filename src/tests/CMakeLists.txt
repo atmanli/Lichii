@@ -666,6 +666,7 @@ target_compile_definitions(shader_translation_tests PRIVATE
 add_test(NAME shader_translation_tests COMMAND shader_translation_tests)
 target_sources(shader_translation_tests PRIVATE video_core/shader_brx_track.cpp)
 
+target_sources(shader_translation_tests PRIVATE video_core/texture_handle_shift_bound.cpp)
 if (NOT ANDROID)
     target_sources(tests PRIVATE audio_core/sdl_sink_audio_ref.cpp
                                  input_common/dualsense_haptics.cpp

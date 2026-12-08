@@ -3,14 +3,21 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <span>
+#include <thread>
 #include <vector>
 
 #include "audio_core/common/common.h"
 #include "audio_core/sink/cubeb_sink.h"
 #include "audio_core/sink/sink_stream.h"
 #include "common/logging.h"
+#include "common/polyfill_thread.h"
 #include "common/scope_exit.h"
+#include "common/thread.h"
 #include "core/core.h"
 
 #ifdef _WIN32
@@ -21,6 +28,14 @@
 namespace AudioCore::Sink {
 /**
  * Cubeb sink stream, responsible for sinking samples to hardware.
+ *
+ * The host device can disappear under a running stream: a DisplayPort or HDMI monitor that goes
+ * to sleep takes its audio endpoint with it, and a USB or Bluetooth headset can be switched off.
+ * Cubeb then stops the stream and reports CUBEB_STATE_ERROR, and a stream that is never reopened
+ * stays silent until the game is restarted. So an error, or a stream that should be running but
+ * whose data callback has gone quiet, makes a recovery thread open a fresh cubeb stream with the
+ * same parameters (retrying until a device is there again) and swap it in. The stream object, its
+ * queued buffers and IsReady() stay the same for the audio systems that hold it.
  */
 class CubebSinkStream final : public SinkStream {
 public:
@@ -30,17 +45,17 @@ public:
      * @param ctx_             - Cubeb context to create this stream with.
      * @param device_channels_ - Number of channels supported by the hardware.
      * @param system_channels_ - Number of channels the audio systems expect.
-     * @param output_device    - Cubeb output device id.
-     * @param input_device     - Cubeb input device id.
+     * @param output_device_   - Cubeb output device id.
+     * @param input_device_    - Cubeb input device id.
      * @param name_            - Name of this stream.
      * @param type_            - Type of this stream.
      * @param system_          - Core system.
-     * @param event            - Event used only for audio renderer, signalled on buffer consume.
      */
     CubebSinkStream(cubeb* ctx_, u32 device_channels_, u32 system_channels_,
-                    cubeb_devid output_device, cubeb_devid input_device, const std::string& name_,
-                    StreamType type_, Core::System& system_)
-        : SinkStream(system_, type_), ctx{ctx_} {
+                    cubeb_devid output_device_, cubeb_devid input_device_,
+                    const std::string& name_, StreamType type_, Core::System& system_)
+        : SinkStream(system_, type_), ctx{ctx_}, output_device{output_device_},
+          input_device{input_device_} {
 #ifdef _WIN32
         com_init_result = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 #endif
@@ -52,7 +67,6 @@ public:
             return;
         }
 
-        cubeb_stream_params params{};
         params.rate = TargetSampleRate;
         params.channels = device_channels;
         params.format = CUBEB_SAMPLE_S16LE;
@@ -69,7 +83,6 @@ public:
             break;
         }
 
-        u32 minimum_latency{0};
         const auto latency_error = cubeb_get_min_latency(ctx, &params, &minimum_latency);
         if (latency_error != CUBEB_OK) {
             LOG_CRITICAL(Audio_Sink, "Error getting minimum latency, error: {}", latency_error);
@@ -83,23 +96,17 @@ public:
                  "latency {}",
                  name, type, params.rate, params.channels, system_channels, minimum_latency);
 
-        auto init_error{0};
-        if (type == StreamType::In) {
-            init_error = cubeb_stream_init(ctx, &stream_backend, name.c_str(), input_device,
-                                           &params, output_device, nullptr, minimum_latency,
-                                           &CubebSinkStream::DataCallback,
-                                           &CubebSinkStream::StateCallback, this);
-        } else {
-            init_error = cubeb_stream_init(ctx, &stream_backend, name.c_str(), input_device,
-                                           nullptr, output_device, &params, minimum_latency,
-                                           &CubebSinkStream::DataCallback,
-                                           &CubebSinkStream::StateCallback, this);
-        }
-
+        cubeb_stream* backend{};
+        const auto init_error = InitBackend(&backend, output_device, input_device);
         if (init_error != CUBEB_OK) {
             LOG_CRITICAL(Audio_Sink, "Error initializing cubeb stream, error: {}", init_error);
             return;
         }
+        stream_backend.store(backend);
+        last_callback_ns.store(NowNs());
+
+        recovery_thread =
+            std::jthread([this](std::stop_token stop_token) { RecoveryLoop(stop_token); });
     }
 
     /**
@@ -107,6 +114,13 @@ public:
      */
     ~CubebSinkStream() override {
         LOG_DEBUG(Service_Audio, "Destructing cubeb stream {}", name);
+
+        // The recovery thread swaps the backend, so it must be gone before the backend is.
+        if (recovery_thread.joinable()) {
+            recovery_thread.request_stop();
+            recovery_cv.notify_all();
+            recovery_thread.join();
+        }
 
         if (ctx) {
             Finalize();
@@ -123,16 +137,18 @@ public:
      * Finalize the sink stream.
      */
     void Finalize() override {
-        if (!stream_backend) {
+        std::scoped_lock lk{backend_mutex};
+        auto* backend = stream_backend.load();
+        if (!backend) {
             return;
         }
-        Stop();
-        cubeb_stream_destroy(stream_backend);
-        stream_backend = nullptr;
+        StopLocked();
+        cubeb_stream_destroy(backend);
+        stream_backend.store(nullptr);
     }
 
     bool IsReady() const override {
-        return stream_backend != nullptr && !failed;
+        return stream_backend.load() != nullptr && !failed;
     }
 
     /**
@@ -142,13 +158,18 @@ public:
      *                 Default false.
      */
     void Start(bool resume = false) override {
+        std::scoped_lock lk{backend_mutex};
         if (!IsReady() || !paused) {
             return;
         }
 
-        if (cubeb_stream_start(stream_backend) != CUBEB_OK) {
-            failed = true;
-            LOG_CRITICAL(Audio_Sink, "Error starting cubeb stream");
+        last_callback_ns.store(NowNs());
+        if (cubeb_stream_start(stream_backend.load()) != CUBEB_OK) {
+            // Usually the device went away while the stream was stopped. Count the stream as
+            // running and let the recovery thread open it on whatever device is there now.
+            LOG_WARNING(Audio_Sink, "Error starting cubeb stream {}, reopening it", name);
+            paused = false;
+            RequestReopen();
             return;
         }
         paused = false;
@@ -158,18 +179,177 @@ public:
      * Stop the sink stream.
      */
     void Stop() override {
-        if (!stream_backend || paused) {
+        std::scoped_lock lk{backend_mutex};
+        StopLocked();
+    }
+
+private:
+    static s64 NowNs() {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    }
+
+    int InitBackend(cubeb_stream** out, cubeb_devid out_device, cubeb_devid in_device) {
+        if (type == StreamType::In) {
+            return cubeb_stream_init(ctx, out, name.c_str(), in_device, &params, out_device,
+                                     nullptr, minimum_latency, &CubebSinkStream::DataCallback,
+                                     &CubebSinkStream::StateCallback, this);
+        }
+        return cubeb_stream_init(ctx, out, name.c_str(), in_device, nullptr, out_device, &params,
+                                 minimum_latency, &CubebSinkStream::DataCallback,
+                                 &CubebSinkStream::StateCallback, this);
+    }
+
+    /// Stop the backend. Caller holds backend_mutex.
+    void StopLocked() {
+        auto* backend = stream_backend.load();
+        if (!backend || paused) {
             return;
         }
 
         SignalPause();
-        if (cubeb_stream_stop(stream_backend) != CUBEB_OK) {
-            failed = true;
-            LOG_CRITICAL(Audio_Sink, "Error stopping cubeb stream");
+        if (cubeb_stream_stop(backend) != CUBEB_OK) {
+            // A backend whose device is gone may refuse to stop; it is not producing audio either
+            // way, and the next Start() reopens it if needed.
+            LOG_WARNING(Audio_Sink, "Error stopping cubeb stream {}", name);
         }
     }
 
-private:
+    void RequestReopen() {
+        {
+            std::scoped_lock lk{recovery_mutex};
+            reopen_requested = true;
+        }
+        recovery_cv.notify_all();
+    }
+
+    /**
+     * Open a fresh backend and swap it in for the dead one. A device chosen by name in the
+     * settings may have a new id once it returns, so after the first failures fall back to the
+     * default device, which cubeb follows by itself when Windows changes it.
+     */
+    bool Reopen(u32 attempt) {
+        std::scoped_lock lk{backend_mutex};
+        if (system.IsShuttingDown()) {
+            return true;
+        }
+
+        cubeb_stream* fresh{};
+        int result = CUBEB_ERROR;
+        const bool chosen_device = type == StreamType::In ? input_device != nullptr
+                                                          : output_device != nullptr;
+        if (chosen_device && attempt < 3) {
+            result = InitBackend(&fresh, output_device, input_device);
+        }
+        if (result != CUBEB_OK) {
+            fresh = nullptr;
+            result = InitBackend(&fresh, nullptr, nullptr);
+        }
+        if (result != CUBEB_OK) {
+            if (attempt == 0 || attempt % 30 == 0) {
+                LOG_WARNING(Audio_Sink,
+                            "Cubeb stream {}: no audio device to reopen on yet (error {}, try {})",
+                            name, result, attempt + 1);
+            }
+            return false;
+        }
+
+        const bool should_run = !paused;
+        last_callback_ns.store(NowNs());
+        if (should_run && cubeb_stream_start(fresh) != CUBEB_OK) {
+            cubeb_stream_destroy(fresh);
+            if (attempt == 0 || attempt % 30 == 0) {
+                LOG_WARNING(Audio_Sink, "Cubeb stream {}: reopened stream would not start (try {})",
+                            name, attempt + 1);
+            }
+            return false;
+        }
+
+        auto* old = stream_backend.exchange(fresh);
+        if (old) {
+            cubeb_stream_stop(old);
+            cubeb_stream_destroy(old);
+        }
+        ++reopen_count;
+        LOG_INFO(Audio_Sink, "Cubeb stream {} reopened after its device was lost (reopen #{}, {})",
+                 name, reopen_count, should_run ? "playing" : "stopped");
+        return true;
+    }
+
+    /**
+     * Reopens the backend after a cubeb error, and watches for a running backend whose data
+     * callback has gone quiet without one (seen as a device that vanished with no error).
+     */
+    void RecoveryLoop(std::stop_token stop_token) {
+        Common::SetCurrentThreadName("CubebRecovery");
+#ifdef _WIN32
+        const auto thread_com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+#endif
+        constexpr auto Tick = std::chrono::seconds{1};
+        constexpr s64 QuietLimitNs = 3'000'000'000;
+        s64 last_tick_ns = NowNs();
+
+        while (!stop_token.stop_requested()) {
+            bool reopen{};
+            {
+                std::unique_lock lk{recovery_mutex};
+                recovery_cv.wait_for(lk, stop_token, Tick, [this] { return reopen_requested; });
+                reopen = reopen_requested;
+                reopen_requested = false;
+            }
+            if (stop_token.stop_requested()) {
+                break;
+            }
+
+            const s64 now = NowNs();
+            if (now - last_tick_ns > 2 * QuietLimitNs / 3) {
+                // This thread itself was held up (the whole process suspended, or the machine
+                // asleep), so the callback's silence says nothing about the device yet.
+                last_callback_ns.store(now);
+            }
+            last_tick_ns = now;
+
+            if (!reopen && !paused && stream_backend.load() != nullptr &&
+                now - last_callback_ns.load() > QuietLimitNs && !system.IsShuttingDown()) {
+                LOG_WARNING(Audio_Sink,
+                            "Cubeb stream {}: no audio callback for {} ms while playing, "
+                            "reopening it",
+                            name, (now - last_callback_ns.load()) / 1'000'000);
+                reopen = true;
+            }
+            if (!reopen) {
+                continue;
+            }
+
+            // Give Windows a moment to settle the device change before the first try, then
+            // retry every two seconds for as long as it takes (a monitor can sleep all night).
+            for (u32 attempt = 0; !stop_token.stop_requested(); ++attempt) {
+                std::unique_lock lk{recovery_mutex};
+                recovery_cv.wait_for(lk, stop_token,
+                                     attempt == 0 ? std::chrono::milliseconds{500}
+                                                  : std::chrono::milliseconds{2000},
+                                     [] { return false; });
+                lk.unlock();
+                if (stop_token.stop_requested()) {
+                    break;
+                }
+                if (Reopen(attempt)) {
+                    // Errors raised while this loop ran were about the backend just replaced.
+                    std::scoped_lock done{recovery_mutex};
+                    reopen_requested = false;
+                    break;
+                }
+            }
+            last_tick_ns = NowNs();
+        }
+#ifdef _WIN32
+        if (SUCCEEDED(thread_com)) {
+            CoUninitialize();
+        }
+#endif
+    }
+
     /**
      * Main callback from Cubeb. Either expects samples from us (audio render/audio out), or will
      * provide samples to be copied (audio in).
@@ -187,6 +367,7 @@ private:
         if (!impl) {
             return -1;
         }
+        impl->last_callback_ns.store(NowNs(), std::memory_order_relaxed);
 
         const std::size_t num_channels = impl->GetDeviceChannels();
         const std::size_t frame_size = num_channels;
@@ -205,26 +386,46 @@ private:
     }
 
     /**
-     * Cubeb callback for if a device state changes. Unused currently.
+     * Cubeb callback for when the stream's state changes. An error means cubeb has stopped the
+     * stream, normally because its device disappeared; ask the recovery thread to reopen it.
      *
      * @param stream      - Cubeb-specific data about the stream.
      * @param user_data   - Custom data pointer passed along, points to a CubebSinkStream.
      * @param state       - New state of the device.
      */
-    static void StateCallback(cubeb_stream*, void* user_data, cubeb_state state) {
-        if (state == CUBEB_STATE_ERROR) {
-            static_cast<CubebSinkStream*>(user_data)->MarkFaulted();
+    static void StateCallback(cubeb_stream* stream, void* user_data, cubeb_state state) {
+        auto* impl = static_cast<CubebSinkStream*>(user_data);
+        if (state != CUBEB_STATE_ERROR || !impl || stream != impl->stream_backend.load()) {
+            return;
         }
+        LOG_WARNING(Audio_Sink, "Cubeb stream {} reported an error (device lost?), reopening it",
+                    impl->name);
+        impl->RequestReopen();
     }
 
     /// Main Cubeb context
     cubeb* ctx{};
-    /// Cubeb stream backend
-    cubeb_stream* stream_backend{};
+    /// Device ids chosen in the settings, null for the system default
+    cubeb_devid output_device{};
+    cubeb_devid input_device{};
+    /// Parameters the backend was opened with, reused when it is reopened
+    cubeb_stream_params params{};
+    u32 minimum_latency{};
+    /// Cubeb stream backend, replaced by the recovery thread after its device is lost
+    std::atomic<cubeb_stream*> stream_backend{};
+    /// Serializes Start, Stop, Finalize and the backend swap
+    std::mutex backend_mutex;
+    /// Steady clock time of the last data callback
+    std::atomic<s64> last_callback_ns{};
+    std::mutex recovery_mutex;
+    std::condition_variable_any recovery_cv;
+    bool reopen_requested{};
+    u32 reopen_count{};
 #ifdef _WIN32
     /// Result of this stream's COM initialization, balanced only when it succeeded
     HRESULT com_init_result{};
 #endif
+    std::jthread recovery_thread;
 };
 
 /// Resolve enabled input and output devices independently, using defaults when unspecified.

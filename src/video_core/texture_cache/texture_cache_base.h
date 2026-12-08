@@ -363,10 +363,10 @@ public:
     bool PublishComputeCollisionImage(u32 index);
 
     /// Mark an image as modified from the GPU
-    void MarkModification(ImageId id) noexcept;
+    void MarkModification(ImageId id);
 
     /// Mark the image behind a view a shader writes through as a storage image
-    void MarkStorageWrite(ImageViewId id) noexcept;
+    void MarkStorageWrite(ImageViewId id);
 
     /// Whether a view's image is absent or holds a shader's storage writes over every level it
     /// covers, with nothing newer (no clear, render pass, copy or CPU write since).
@@ -846,6 +846,9 @@ private:
 
     /// Mark an image as modified from the GPU
     void MarkModification(ImageBase& image) noexcept;
+
+    /// Queue an asynchronous download of an image the CPU reads back after GPU modifications
+    void QueuePreemptiveDownload(ImageId image_id);
 
     /// Synchronize image aliases, copying data if needed
     void SynchronizeAliases(ImageId image_id);

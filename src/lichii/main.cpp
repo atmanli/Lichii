@@ -14,6 +14,7 @@
 #include <QApplication>
 #include <QProcess>
 
+#include "common/display_hdr.h"
 #include "common/fs/fs_paths.h"
 #include "common/fs/path_util.h"
 #include "core/launch_params.h"
@@ -396,6 +397,10 @@ int main(int argc, char* argv[]) {
     setlocale(LC_ALL, "C");
 
     try {
+#ifdef _WIN32
+        Common::DisplayHdrMonitor::RecoverPendingHdrRestore(
+            Common::FS::GetEdenPath(Common::FS::EdenPath::ConfigDir) / "hdr_restore_state.txt");
+#endif
         int result = 0;
         {
             MainWindow main_window{has_broken_vulkan};

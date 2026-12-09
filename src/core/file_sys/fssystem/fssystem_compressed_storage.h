@@ -318,6 +318,11 @@ private:
                 // If there are no entries, we have nothing to do.
                 R_SUCCEED_IF(entry_count == 0);
 
+                // The pending size is built from the entry table, which comes from the file: a
+                // negative one would be allocated as a size_t past vector::max_size. Refused
+                // before allocating; a valid table's is never negative.
+                R_UNLESS(required_access_physical_size >= 0, ResultUnexpectedInCompressedStorageD);
+
                 // Get the remaining size in a convenient form.
                 const size_t total_required_size = size_t(required_access_physical_size);
 
@@ -513,6 +518,14 @@ private:
                         physical_offset = entry.phys_offset;
                         physical_size = entry.GetPhysicalSize();
                     }
+                    // The entry's physical size is a signed field of the file. A negative one
+                    // passes the block size check below and leaves the pending read's size
+                    // negative, which no flush then catches (a flush needs a positive size). Only
+                    // an entry whose data is read counts it.
+                    R_UNLESS(physical_size >= 0 ||
+                                 !CompressionTypeUtility::IsDataStorageAccessRequired(
+                                     entry.compression_type),
+                             ResultUnexpectedInCompressedStorageD);
 
                     // If we have a pending data storage operation, perform it if we have to.
                     const s64 required_access_physical_end =

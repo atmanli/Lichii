@@ -280,8 +280,9 @@ Result IReadOnlyApplicationControlDataInterface::GetApplicationControlData2(
     if (control.second != nullptr) {
         size_t full_size = control.second->GetSize();
         if (full_size > 0) {
-            // The icon entry can claim far more than its NCA holds: read what arrives, and tell
-            // the guest that size.
+            // The icon entry can claim far more than its NCA holds: read in steps that stop at the
+            // first short read (bounded where the storages report one; see ReadDeliveredBytes),
+            // and tell the guest that size.
             final_icon_data = FileSys::ReadDeliveredBytes(*control.second, full_size);
 
             if (flag1 == 1) {
@@ -416,8 +417,9 @@ Result IReadOnlyApplicationControlDataInterface::GetApplicationControlData3(OutB
     if (control.second != nullptr) {
         size_t full_size = control.second->GetSize();
         if (full_size > 0) {
-            // The icon entry can claim far more than its NCA holds: read what arrives, and tell
-            // the guest that size.
+            // The icon entry can claim far more than its NCA holds: read in steps that stop at the
+            // first short read (bounded where the storages report one; see ReadDeliveredBytes),
+            // and tell the guest that size.
             final_icon_data = FileSys::ReadDeliveredBytes(*control.second, full_size);
 
             if (flag1 == 1) {

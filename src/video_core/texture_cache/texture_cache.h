@@ -4054,12 +4054,21 @@ std::optional<VideoCore::RasterizerDownloadArea> TextureCache<P>::GetFlushArea(D
         area->end_address = (std::max)(area->end_address, download.cpu_addr + download.size);
     }
     if (area) {
+        // The flush covers the read's pages whole: the other images and buffer data on them too.
         ForgetReadTraps(area->start_address, area->end_address - area->start_address);
-    } else {
-        // The core already disarmed [page_begin, page_end) before calling GetFlushArea:
-        // forget it when every image on the page is clean so the next GPU write rearms it.
-        ForgetReadTraps(page_begin, page_end - page_begin);
+        return area;
     }
+    // The core consumed the read's traps before asking: forget them even when no image here holds
+    // GPU writes, or the next modification here would count them armed and not arm the core.
+    ForgetReadTraps(page_begin, page_end - page_begin);
+    // Nothing is flushed, so GPU-written images beside the read (over a page, as skipped above)
+    // need theirs again.
+    ForEachImageInRegion(page_begin, page_end - page_begin, [&](ImageId, ImageBase& image) {
+        if (True(image.flags & ImageFlagBits::GpuModified) &&
+            True(image.flags & ImageFlagBits::Tracked)) {
+            ArmReadTraps(image.cpu_addr, image.guest_size_bytes);
+        }
+    });
     return area;
 }
 

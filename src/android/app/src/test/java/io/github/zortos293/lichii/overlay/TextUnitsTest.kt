@@ -70,6 +70,14 @@ class TextUnitsTest {
         assertFalse(codePointDeleteValid("a\uDE00", 1, 0, 1, 1))
 
     @Test
+    fun runningOutBeforeStillChecksAfter() =
+        assertFalse(codePointDeleteValid("a\uDE00", 1, 2, 1, 1))
+
+    @Test
+    fun runningOutBeforeWithAValidAfterIsValid() =
+        assertTrue(codePointDeleteValid("ab", 1, 2, 1, 1))
+
+    @Test
     fun zwjSequence() {
         // Man, zero-width joiner, woman: three code points, five units.
         val family = "\uD83D\uDC68\u200D\uD83D\uDC69"

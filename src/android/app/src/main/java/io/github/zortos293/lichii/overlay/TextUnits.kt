@@ -74,7 +74,10 @@ internal fun codePointDeleteValid(
     var waitingHigh = false
     while (remaining > 0) {
         if (--index < 0) {
-            return !waitingHigh
+            // The start of the text: valid unless a low surrogate there lacks its high half. The
+            // range after is checked too.
+            if (waitingHigh) return false
+            break
         }
         val c = text[index]
         when {

@@ -7,6 +7,7 @@ add_executable(tests
     common/addon_config.cpp
     common/thread_worker.cpp
     lichii/vibration_strengths.cpp
+    core/guest_ns_to_host_ns.cpp
     lichii_cmd/display_target.cpp
     lichii_cmd/key_script.cpp
     video_core/vulkan_overlay_filter.cpp

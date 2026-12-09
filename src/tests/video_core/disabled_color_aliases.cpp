@@ -70,6 +70,43 @@ TEST_CASE("Only exact bound duplicate surfaces are removed", "[video_core]") {
     REQUIRE(Vulkan::DisabledColorAliases(regs) == 0);
 }
 
+TEST_CASE("Fast-delta pipeline keeps require unchanged effective color formats", "[video_core]") {
+    Regs regs{};
+    regs.rt_control.count.Assign(2);
+    regs.rt_control.target1.Assign(1);
+    regs.rt[0].address_low = 0x1000;
+    regs.rt[0].format = Tegra::RenderTargetFormat::A8B8G8R8_UNORM;
+    regs.rt[1] = regs.rt[0];
+
+    SECTION("only the write mask changes the retained slot") {
+        const auto cached = Vulkan::DrawColorFormats(regs);
+        REQUIRE(Vulkan::CanKeepDrawColorFormats(regs, cached));
+        regs.color_mask[1].R.Assign(1);
+        CHECK_FALSE(Vulkan::CanKeepDrawColorFormats(regs, cached));
+        const auto refreshed = Vulkan::DrawColorFormats(regs);
+        CHECK(refreshed[0] == static_cast<u8>(Tegra::RenderTargetFormat::NONE));
+        CHECK(refreshed[1] == static_cast<u8>(regs.rt[1].format));
+        CHECK(Vulkan::CanKeepDrawColorFormats(regs, refreshed));
+        regs.color_mask[1].G.Assign(1);
+        CHECK(Vulkan::CanKeepDrawColorFormats(regs, refreshed));
+    }
+    SECTION("only the address makes distinct surfaces aliases") {
+        regs.rt[1].address_low = 0x2000;
+        const auto cached = Vulkan::DrawColorFormats(regs);
+        REQUIRE(Vulkan::CanKeepDrawColorFormats(regs, cached));
+        regs.rt[1].address_low = 0x3000;
+        CHECK(Vulkan::CanKeepDrawColorFormats(regs, cached));
+        regs.rt[1].address_low = regs.rt[0].address_low;
+        CHECK_FALSE(Vulkan::CanKeepDrawColorFormats(regs, cached));
+        const auto refreshed = Vulkan::DrawColorFormats(regs);
+        CHECK(refreshed[0] == static_cast<u8>(regs.rt[0].format));
+        CHECK(refreshed[1] == static_cast<u8>(Tegra::RenderTargetFormat::NONE));
+        CHECK(Vulkan::CanKeepDrawColorFormats(regs, refreshed));
+        regs.rt[1].address_low = 0x2000;
+        CHECK_FALSE(Vulkan::CanKeepDrawColorFormats(regs, refreshed));
+    }
+}
+
 TEST_CASE("Draw framebuffer selection does not change the clear target", "[video_core]") {
     VideoCommon::RenderTargets guest{};
     guest.color_buffer_ids[1] = guest.color_buffer_ids[2] = VideoCommon::ImageViewId{17};

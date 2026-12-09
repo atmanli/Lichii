@@ -4,6 +4,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <bit>
 
 #include "video_core/engines/maxwell_3d.h"
@@ -52,6 +53,22 @@ inline u8 DisabledColorAliases(const Tegra::Engines::Maxwell3D::Regs& regs) {
         }
     }
     return unused;
+}
+
+inline auto DrawColorFormats(const Tegra::Engines::Maxwell3D::Regs& regs) {
+    std::array<u8, Tegra::Engines::Maxwell3D::Regs::NumRenderTargets> formats{};
+    const u8 unused = DisabledColorAliases(regs);
+    for (size_t i = 0; i < formats.size(); ++i) {
+        const auto format = (unused & (1U << i)) ? Tegra::RenderTargetFormat::NONE : regs.rt[i].format;
+        formats[i] = static_cast<u8>(format);
+    }
+    return formats;
+}
+
+inline bool CanKeepDrawColorFormats(
+    const Tegra::Engines::Maxwell3D::Regs& regs,
+    const std::array<u8, Tegra::Engines::Maxwell3D::Regs::NumRenderTargets>& cached) {
+    return DrawColorFormats(regs) == cached;
 }
 
 } // namespace Vulkan

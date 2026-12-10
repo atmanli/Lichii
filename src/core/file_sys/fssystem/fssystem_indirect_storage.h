@@ -268,7 +268,9 @@ Result IndirectStorage::OperatePerEntry(s64 offset, s64 size, F func, OperateOpt
                         0 <= cur_entry_phys_offset &&
                         cur_entry_phys_offset <= cur_data_storage_size &&
                         cur_entry_phys_offset + data_offset + cur_size <= cur_data_storage_size;
-                    if (!in_range && options.skip_missing_original && m_original_missing) {
+                    // A negative offset is refused as any bad entry is, base or not.
+                    if (!in_range && 0 <= cur_entry_phys_offset && options.skip_missing_original &&
+                        m_original_missing) {
                         if (cur_size <= options.missing_original_allowance - skipped_original) {
                             this->ReportMissingOriginal(cur_offset, cur_size);
                             skipped_original += cur_size;
@@ -357,8 +359,9 @@ Result IndirectStorage::OperatePerEntry(s64 offset, s64 size, F func, OperateOpt
                 const bool in_range =
                     0 <= cur_entry_phys_offset && cur_entry_phys_offset <= cur_data_storage_size &&
                     cur_entry_phys_offset + data_offset + cur_size <= cur_data_storage_size;
-                if (!in_range && options.skip_missing_original && cur_entry.storage_index == 0 &&
-                    m_original_missing) {
+                // A negative offset is refused as any bad entry is, base or not.
+                if (!in_range && 0 <= cur_entry_phys_offset && options.skip_missing_original &&
+                    cur_entry.storage_index == 0 && m_original_missing) {
                     // Reported above. Past the allowance, stop where it ends.
                     const s64 allowed = options.missing_original_allowance - skipped_original;
                     if (cur_size > allowed) {

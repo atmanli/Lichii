@@ -1652,6 +1652,54 @@ TEST_CASE("An indirect storage ends a short continuous read of base entries at i
         IndirectLayout::Entries{{0x0000, 0x1000, 0}, {0x3000, 0x0000, 1}, {0x3800, 0x4800, 0}}};
     std::vector<u8> buffer(IndirectLayout::End, 0xEE);
     CHECK(layout.storage->Read(buffer.data(), buffer.size(), 0) == 0);
+    // A reader that ignores the count (a guest's IStorage::Read) still gets what it got before:
+    // the base's bytes up to where they ran out, and the fragment's over them, not the base's.
+    CHECK(std::all_of(buffer.begin(), buffer.begin() + 0x3000, [](u8 b) { return b == 'b'; }));
+    CHECK(std::equal(patch.begin(), patch.end(), buffer.begin() + 0x3000));
+    CHECK(std::all_of(buffer.begin() + 0x3800, buffer.end(), [](u8 b) { return b == 0xEE; }));
+}
+
+TEST_CASE("An indirect storage stops at the end of a short continuous read's span",
+          "[core][file_sys]") {
+    // As above, with a patch entry longer than a fragment after the base entries: the continuous
+    // read ends where it starts. Its fragment is written, that entry is not.
+    const auto patch = Pattern(0x2800, 2);
+    const IndirectLayout::Entries entries{
+        {0x0000, 0x1000, 0}, {0x3000, 0x0000, 1}, {0x3800, 0x4800, 0}, {0x6000, 0x0800, 1}};
+    {
+        const auto base = Pattern(0x10000, 1);
+        IndirectLayout layout{MakeFile(base), MakeFile(patch), entries};
+        std::vector<u8> buffer(IndirectLayout::End, 0xEE);
+        REQUIRE(layout.storage->Read(buffer.data(), buffer.size(), 0) == buffer.size());
+        CHECK(std::equal(patch.begin() + 0x800, patch.end(), buffer.begin() + 0x6000));
+    }
+    IndirectLayout layout{MakeClaimedFill(0x1000 + 0x3600, 'b'), MakeFile(patch), entries};
+    std::vector<u8> buffer(IndirectLayout::End, 0xEE);
+    CHECK(layout.storage->Read(buffer.data(), buffer.size(), 0) == 0);
+    CHECK(std::all_of(buffer.begin(), buffer.begin() + 0x3000, [](u8 b) { return b == 'b'; }));
+    CHECK(std::equal(patch.begin(), patch.begin() + 0x800, buffer.begin() + 0x3000));
+    CHECK(std::all_of(buffer.begin() + 0x3800, buffer.end(), [](u8 b) { return b == 0xEE; }));
+}
+
+TEST_CASE("An indirect storage without its base refuses a base entry at a negative offset",
+          "[core][file_sys]") {
+    // A negative physical offset is a bad entry, not a base range that is missing: the read ends
+    // where that entry starts, as for any refused entry.
+    const auto patch = Pattern(0x1000, 2);
+    SECTION("read on its own") {
+        IndirectLayout layout{MakeFile({}), MakeFile(patch),
+                              IndirectLayout::Entries{{0x0000, 0x0000, 1}, {0x1000, -0x1000, 0}}};
+        std::vector<u8> buffer(IndirectLayout::End, 0xEE);
+        CHECK(layout.storage->Read(buffer.data(), buffer.size(), 0) == 0x1000);
+        CHECK(std::equal(patch.begin(), patch.end(), buffer.begin()));
+    }
+    SECTION("read together with another base entry around a short fragment") {
+        IndirectLayout layout{
+            MakeFile({}), MakeFile(patch),
+            IndirectLayout::Entries{{0x0000, -0x1000, 0}, {0x3000, 0x0000, 1}, {0x3800, 0x2800, 0}}};
+        std::vector<u8> buffer(IndirectLayout::End, 0xEE);
+        CHECK(layout.storage->Read(buffer.data(), buffer.size(), 0) == 0);
+    }
 }
 
 TEST_CASE("An indirect storage without its base skips base entries read together",

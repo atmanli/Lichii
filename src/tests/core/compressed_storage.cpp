@@ -1,13 +1,15 @@
 // SPDX-FileCopyrightText: Copyright 2026 Lichii contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// A compressed section's entry table comes from the file. An entry's physical size is a signed
-// field: a negative one passed the block size check and left the pending read's size negative,
-// which the pooled buffer's allocation then took as a size past vector::max_size and threw
-// std::length_error out of the read. The read now refuses such a table with a Result before
-// allocating, and reads valid tables as before, a pooled read longer than the continuous reading
-// size included. The tables are written by hand; the decompressor is a stand-in that fills the
-// block with its first compressed byte.
+// A compressed section's entry table comes from the file, and CompressedStorage now refuses
+// tables that made its reads go wrong, while reading valid tables as before:
+// - An entry's physical size is a signed field: a negative one passed the block size check and
+//   left the pending read's size negative, which the pooled buffer's allocation took as a size
+//   past vector::max_size and threw std::length_error out of the read.
+// - The core keeps an entry's virtual size in a u32: an entry longer than that gave the cache
+//   manager a smaller block than its range, and the copy from the block read past it.
+// The tables are written by hand; the decompressor is a stand-in that fills the block with its
+// first compressed byte.
 
 #include <cstring>
 #include <memory>
@@ -66,6 +68,12 @@ Section MakeSection(const std::vector<CompressedStorage::Entry>& entries, std::v
         std::make_shared<FileSys::VectorVfsFile>(std::move(table)), count, BlockSizeMax,
         ContinuousReadingSizeMax, &GetDecompressor, 0x4000, 0x4000, 32);
     return section;
+}
+
+// One LZ4 entry at virtual 0 whose compressed data is 0x100 bytes at 0 of a data storage starting
+// with 0x5A, in a section `end` bytes long: the entry is that long too.
+Section MakeOneBlockSection(s64 end) {
+    return MakeSection({{0, 0, CompressionType::Lz4, 0x100}}, std::vector<u8>(0x1000, 0x5A), end);
 }
 
 // LZ4 blocks of BlockSize bytes each: block i's compressed data is `phys_sizes[i]` bytes at
@@ -141,5 +149,28 @@ TEST_CASE("A compressed section's valid blocks still read after a refused one",
     std::vector<u8> second(BlockSize);
     size_t read = ~size_t{0};
     CHECK_NOTHROW(read = section.storage->Read(second.data(), second.size(), BlockSize));
+    CHECK(read == 0);
+}
+
+TEST_CASE("A compressed block read in part is copied from the whole block",
+          "[core][file_sys][compressed_storage]") {
+    // A read inside one block (not at its start) goes through the cache manager's pooled buffer.
+    const Section section = MakeOneBlockSection(0x800);
+    REQUIRE(section.initialized.IsSuccess());
+    std::vector<u8> out(0x100, 0xEE);
+    CHECK(section.storage->Read(out.data(), out.size(), 0x10) == out.size());
+    CHECK(out.front() == 0x5A);
+    CHECK(out.back() == 0x5A);
+}
+
+TEST_CASE("A compressed block longer than the core's u32 size is refused, not over-read",
+          "[core][file_sys][compressed_storage]") {
+    // The entry is 4 GiB + 0x800 long: the core kept 0x800 of it and sized the block so, while
+    // the range copied the 0x2000 bytes wanted from it, past the block.
+    const Section section = MakeOneBlockSection((s64{1} << 32) + 0x800);
+    REQUIRE(section.initialized.IsSuccess());
+    std::vector<u8> out(0x2000, 0xEE);
+    size_t read = ~size_t{0};
+    CHECK_NOTHROW(read = section.storage->Read(out.data(), out.size(), 0x10));
     CHECK(read == 0);
 }

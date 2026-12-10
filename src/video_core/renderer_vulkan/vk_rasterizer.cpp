@@ -3895,10 +3895,14 @@ void RasterizerVulkan::PlayUnlentDispatch(UnlentDispatch& dispatch) {
     bool configured;
     {
         Profile::Scope scope{Profile::Zone::Configure};
+        // With compute buffer copies, one can be recorded between the configure and the
+        // dispatch: the dispatch binds in its own command.
         configured = pipeline->ConfigureRender(dispatch.half, dispatch.pools, scheduler,
                                                texture_cache, buffer_cache_runtime,
                                                buffer_cache.DeviceMemory(),
-                                               marking_effects ? &deferred_bind : nullptr);
+                                               marking_effects || scheduler.BufferCopy()
+                                                   ? &deferred_bind
+                                                   : nullptr);
     }
     if (!configured) {
         split.NoteUnlentDispatchFailed();
@@ -3918,8 +3922,12 @@ void RasterizerVulkan::PlayUnlentDispatch(UnlentDispatch& dispatch) {
             return;
         }
         scheduler.TraceComputePipeline(pipeline->ShaderHash());
-        scheduler.Record([this, pipeline, buffer, offset](vk::CommandBuffer cmdbuf) {
+        scheduler.Record([this, pipeline, buffer, offset,
+                          bind = std::move(deferred_bind)](vk::CommandBuffer cmdbuf) {
             RecordDispatchBarrier(cmdbuf);
+            if (bind) {
+                bind(cmdbuf);
+            }
             if (!pipeline->IsBound()) {
                 return;
             }
@@ -4029,7 +4037,9 @@ void RasterizerVulkan::DispatchCompute() {
         pipeline->CanReplaceOcarinaUpscale() && !indirect_address && !list_slot &&
         !frame_dump.Capturing();
     // Until a dispatch overwrites the scene, each direct one binds only after the effects are
-    // marked. The indirect path records its bind at once.
+    // marked. With compute buffer copies, one can be recorded between the configure and the
+    // dispatch, so every dispatch binds in its own command. Else the indirect path records its
+    // bind at once.
     const bool marking_effects = oot_effects_frame == render_trace_frame &&
                                  OcarinaTemporalEnabled() && !indirect_address && !list_slot &&
                                  !frame_dump.Capturing();
@@ -4037,7 +4047,9 @@ void RasterizerVulkan::DispatchCompute() {
     switch (pipeline->Configure(*kepler_compute, *gpu_memory, scheduler, buffer_cache,
                                 texture_cache, texture_cache_runtime, pipeline_cache,
                                 byte_addressed_shadow,
-                                can_replace || marking_effects ? &deferred_bind : nullptr)) {
+                                can_replace || marking_effects || scheduler.BufferCopy()
+                                    ? &deferred_bind
+                                    : nullptr)) {
     case ComputePipeline::ConfigureResult::Ready:
         break;
     case ComputePipeline::ConfigureResult::Failed:
@@ -4115,8 +4127,12 @@ void RasterizerVulkan::DispatchCompute() {
         scheduler.NoteComputeWrites();
         scheduler.TraceComputePipeline(pipeline->ShaderHash());
         scheduler.Record([this, pipeline, byte_addressed_shadow, indirect_buffer = args_buffer,
-                          indirect_offset = args_offset](vk::CommandBuffer cmdbuf) {
+                          indirect_offset = args_offset,
+                          bind = std::move(deferred_bind)](vk::CommandBuffer cmdbuf) {
             RecordDispatchBarrier(cmdbuf);
+            if (bind) {
+                bind(cmdbuf);
+            }
             if (!pipeline->IsBound()) {
                 return;
             }
@@ -4151,8 +4167,12 @@ void RasterizerVulkan::DispatchCompute() {
         scheduler.NoteComputeWrites();
         scheduler.TraceComputePipeline(pipeline->ShaderHash());
         scheduler.Record([this, pipeline, indirect_buffer = buffer->Handle(),
-                          indirect_offset = offset](vk::CommandBuffer cmdbuf) {
+                          indirect_offset = offset,
+                          bind = std::move(deferred_bind)](vk::CommandBuffer cmdbuf) {
             RecordDispatchBarrier(cmdbuf);
+            if (bind) {
+                bind(cmdbuf);
+            }
             if (!pipeline->IsBound()) {
                 return;
             }
@@ -4303,6 +4323,37 @@ void RasterizerVulkan::RecordPayloadSyncs(std::span<const PayloadSync> syncs) {
         total_size += sync.size;
     }
     const auto staging = buffer_cache_runtime.UploadStagingBuffer(total_size);
+    if (scheduler.BufferCopy() != nullptr) {
+        // By compute (ComputeBufferCopy): one copy for each buffer, its values in order.
+        using BufferCopies = boost::container::small_vector<VkBufferCopy, 4>;
+        boost::container::small_vector<std::pair<VkBuffer, BufferCopies>, 4> by_buffer;
+        u64 offset_in_staging = 0;
+        for (size_t i = 0; i < syncs.size(); ++i) {
+            const auto [buffer, offset] = targets[i];
+            if (buffer == nullptr) {
+                continue;
+            }
+            std::memcpy(staging.mapped_span.data() + offset_in_staging, &syncs[i].value,
+                        syncs[i].size);
+            const VkBuffer handle = buffer->Handle();
+            auto it = std::ranges::find(by_buffer, handle, &std::pair<VkBuffer, BufferCopies>::first);
+            if (it == by_buffer.end()) {
+                by_buffer.emplace_back(handle, BufferCopies{});
+                it = std::prev(by_buffer.end());
+            }
+            it->second.push_back({staging.offset + offset_in_staging, offset, syncs[i].size});
+            offset_in_staging += syncs[i].size;
+        }
+        BufferArena& arena = buffer_cache_runtime.Arena();
+        for (const auto& [handle, copies] : by_buffer) {
+            arena.OutsideRenderPass();
+            arena.Copy(staging.buffer, handle, copies, BufferArena::CopyMode::ValueSync, true);
+        }
+        for (const PayloadSync& sync : syncs) {
+            buffer_cache.OutdateReadDownloads(sync.address, sync.size);
+        }
+        return;
+    }
     buffer_cache_runtime.PreCopyBarrier();
     u64 staged = 0;
     for (size_t i = 0; i < syncs.size(); ++i) {

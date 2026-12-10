@@ -22,7 +22,7 @@ def make_npdm():
     meta[0x0F] = 0
     struct.pack_into("<I", meta, 0x10, 0xDEADBEEF)  # reserved
     struct.pack_into("<I", meta, 0x14, 0x1FE00000)  # system_resource_size
-    struct.pack_into("<I", meta, 0x18, 0x12345678)  # version
+    struct.pack_into("<I", meta, 0x18, 0x12345678)  # process_category
     struct.pack_into("<I", meta, 0x1C, 0x100000)  # main_stack_size
     meta[0x20:0x24] = b"test"
     aci = bytearray(0x40)
@@ -42,7 +42,7 @@ class NpdmInfo(unittest.TestCase):
                                  capture_output=True, text=True, check=True).stdout
         header = out.splitlines()[0]
         self.assertIn("sys_res=0x1fe00000 ", header)
-        self.assertIn("version=0x12345678 ", header)
+        self.assertIn("process_category=0x12345678 ", header)
         self.assertIn("stack=0x100000 ", header)
         self.assertIn("name=test", header)
 

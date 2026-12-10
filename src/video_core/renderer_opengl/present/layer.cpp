@@ -59,9 +59,18 @@ GLuint Layer::ConfigureDraw(std::array<GLfloat, 3 * 2>& out_matrix,
             texture = std::get<FXAA>(anti_alias).Draw(program_manager, info.display_texture);
             break;
         case Settings::AntiAliasing::Smaa:
-        default:
             CreateSMAA();
             texture = std::get<SMAA>(anti_alias).Draw(program_manager, info.display_texture);
+            break;
+        case Settings::AntiAliasing::Cmaa2:
+            if (!std::holds_alternative<CMAA2>(anti_alias)) {
+                anti_alias.emplace<CMAA2>(
+                    Settings::values.resolution_info.ScaleUp(framebuffer_texture.width),
+                    Settings::values.resolution_info.ScaleUp(framebuffer_texture.height));
+            }
+            texture = std::get<CMAA2>(anti_alias).Draw(program_manager, info.display_texture);
+            break;
+        default:
             break;
         }
     }

@@ -49,6 +49,7 @@ static const std::map<Settings::AntiAliasing, QString> anti_aliasing_texts_map =
     {Settings::AntiAliasing::None, QStringLiteral(QT_TRANSLATE_NOOP("MainWindow", "None"))},
     {Settings::AntiAliasing::Fxaa, QStringLiteral(QT_TRANSLATE_NOOP("MainWindow", "FXAA"))},
     {Settings::AntiAliasing::Smaa, QStringLiteral(QT_TRANSLATE_NOOP("MainWindow", "SMAA"))},
+    {Settings::AntiAliasing::Cmaa2, QStringLiteral(QT_TRANSLATE_NOOP("MainWindow", "CMAA2"))},
 };
 
 static const std::map<Settings::NvidiaDlssQuality, QString> nvidia_dlss_quality_texts_map = {

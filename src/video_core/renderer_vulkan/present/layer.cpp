@@ -151,6 +151,8 @@ void Layer::ConfigureDraw(const Device& device, PresentPushConstants* out_push_c
             fxaa->Draw(device, scheduler, image_index, &source_image, &source_image_view);
         } else if (auto* smaa = std::get_if<SMAA>(&anti_alias)) {
             smaa->Draw(device, scheduler, image_index, &source_image, &source_image_view);
+        } else if (auto* cmaa2 = std::get_if<CMAA2>(&anti_alias)) {
+            cmaa2->Draw(device, scheduler, image_index, &source_image, &source_image_view);
         }
     }
 
@@ -244,16 +246,24 @@ void Layer::RefreshResources(const Device& device, const Tegra::FramebufferConfi
     raw_width = framebuffer.width;
     raw_height = framebuffer.height;
     pixel_format = framebuffer.pixel_format;
-    anti_alias.emplace<std::monostate>();
 
     ReleaseRawImages();
+    anti_alias.emplace<std::monostate>();
     CreateStagingBuffer(device, framebuffer);
     CreateRawImages(device, framebuffer);
 }
 
 void Layer::SetAntiAliasPass(const Device& device) {
-    if (!std::holds_alternative<std::monostate>(anti_alias) && anti_alias_setting == filters.get_anti_aliasing())
+    if (!std::holds_alternative<std::monostate>(anti_alias) &&
+        anti_alias_setting == filters.get_anti_aliasing()) {
         return;
+    }
+
+    if (!std::holds_alternative<std::monostate>(anti_alias)) {
+        for (const u64 tick : resource_ticks) {
+            scheduler.Wait(tick);
+        }
+    }
 
     anti_alias_setting = filters.get_anti_aliasing();
 
@@ -268,6 +278,9 @@ void Layer::SetAntiAliasPass(const Device& device) {
         break;
     case Settings::AntiAliasing::Smaa:
         anti_alias.emplace<SMAA>(device, memory_allocator, image_count, render_area);
+        break;
+    case Settings::AntiAliasing::Cmaa2:
+        anti_alias.emplace<CMAA2>(device, memory_allocator, image_count, render_area);
         break;
     default:
         anti_alias.emplace<std::monostate>();

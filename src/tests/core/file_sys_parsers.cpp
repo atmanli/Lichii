@@ -1681,6 +1681,30 @@ TEST_CASE("An indirect storage stops at the end of a short continuous read's spa
     CHECK(std::all_of(buffer.begin() + 0x3800, buffer.end(), [](u8 b) { return b == 0xEE; }));
 }
 
+TEST_CASE("An indirect storage writes every fragment of a short continuous read's span",
+          "[core][file_sys]") {
+    // Two fragments inside one continuous read whose base runs out: the first fragment's data
+    // runs out too, the second is whole. Both are written over the span as before, and the count
+    // ends where the span starts.
+    const auto patch = Pattern(0x600, 2);
+    const IndirectLayout::Entries entries{{0x0000, 0x1000, 0}, {0x3000, 0x0400, 1},
+                                          {0x3800, 0x4800, 0}, {0x5000, 0x0000, 1},
+                                          {0x5400, 0x6400, 0}};
+    // The patch data claims 1 GiB, so the first fragment passes the range check and reads short.
+    IndirectLayout layout{MakeClaimedFill(0x1000 + 0x3600, 'b'),
+                          std::make_shared<OffsetVfsFile>(MakeFile(patch), size_t{1} << 30, 0),
+                          entries};
+    std::vector<u8> buffer(IndirectLayout::End, 0xEE);
+    CHECK(layout.storage->Read(buffer.data(), buffer.size(), 0) == 0);
+    CHECK(std::all_of(buffer.begin(), buffer.begin() + 0x3000, [](u8 b) { return b == 'b'; }));
+    // The first fragment's 0x200 bytes that are there, then the base's up to where it ran out.
+    CHECK(std::equal(patch.begin() + 0x400, patch.end(), buffer.begin() + 0x3000));
+    CHECK(std::all_of(buffer.begin() + 0x3200, buffer.begin() + 0x3600,
+                      [](u8 b) { return b == 'b'; }));
+    // The whole second fragment.
+    CHECK(std::equal(patch.begin(), patch.begin() + 0x400, buffer.begin() + 0x5000));
+}
+
 TEST_CASE("An indirect storage without its base refuses a base entry at a negative offset",
           "[core][file_sys]") {
     // A negative physical offset is a bad entry, not a base range that is missing: the read ends

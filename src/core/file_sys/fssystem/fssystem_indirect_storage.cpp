@@ -162,8 +162,9 @@ size_t IndirectStorage::Read(u8* buffer, size_t size, size_t offset) const {
             const size_t read = storage->Read(reinterpret_cast<u8*>(buffer) + (cur_offset - offset),
                                               static_cast<size_t>(cur_size), data_offset);
             if (read < static_cast<size_t>(cur_size)) {
-                // A fragment inside a short span keeps the count at the span's start.
-                R_UNLESS(!delivered, ResultOutOfRange);
+                // A fragment inside a short span keeps the count at the span's start, and the
+                // walk goes on to the fragments after it.
+                R_SUCCEED_IF(delivered.has_value());
                 delivered =
                     static_cast<size_t>(cur_offset - offset) + (in_continuous_reading ? 0 : read);
                 if (in_continuous_reading) {

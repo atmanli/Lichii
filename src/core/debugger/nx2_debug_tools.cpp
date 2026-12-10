@@ -681,13 +681,11 @@ json ReadGpuMemory(ToolState& state, const json& params) {
     return result;
 }
 
-/// The HID resource manager that SyncNpad updates while frame-step input runs. RunInput holds the
-/// hid service for the call and clears manager under the mutex, so a running hook ends first.
-/// synced is the last present SyncNpad finished, so RunInput can wait for the release update of
-/// its last present.
+/// The HID resource manager that SyncNpad updates while frame-step input runs. synced is the last
+/// present SyncNpad finished, so RunInput can wait for the release update of its last present.
 struct NpadSync {
     std::mutex mutex;
-    ::Service::HID::ResourceManager* manager{};
+    std::shared_ptr<::Service::HID::ResourceManager> manager;
     std::atomic<u64> synced{};
 };
 
@@ -701,10 +699,17 @@ NpadSync& GetNpadSync() {
 /// this update the game can read the previous step for one more frame.
 void SyncNpad(u64 present) {
     NpadSync& sync = GetNpadSync();
-    std::scoped_lock lock{sync.mutex};
-    if (sync.manager) {
-        sync.manager->PublishNpad();
+    std::shared_ptr<::Service::HID::ResourceManager> manager;
+    {
+        std::scoped_lock lock{sync.mutex};
+        manager = sync.manager;
     }
+    // Outside the mutex: the update can signal a kernel event, which can switch the guest fiber
+    // that serves vi2. RunInput's cleanup must not wait for a fiber that a pause holds.
+    if (manager) {
+        manager->PublishNpad();
+    }
+    std::scoped_lock lock{sync.mutex};
     // Presents from two vi2 sessions can finish out of order.
     if (present > sync.synced.load(std::memory_order_relaxed)) {
         sync.synced.store(present, std::memory_order_release);
@@ -742,7 +747,7 @@ json RunInput(ToolState& state, const std::vector<InputStep>& steps, const json&
         state.system.ServiceManager().GetService<::Service::HID::IHidServer>("hid");
     {
         std::scoped_lock lock{sync.mutex};
-        sync.manager = hid_server ? hid_server->GetResourceManager().get() : nullptr;
+        sync.manager = hid_server ? hid_server->GetResourceManager() : nullptr;
         sync.synced.store(0, std::memory_order_relaxed);
     }
     g_nx2_present_hook.store(SyncNpad, std::memory_order_release);

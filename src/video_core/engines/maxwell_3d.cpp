@@ -2204,6 +2204,9 @@ Maxwell3D::FrontState& Maxwell3D::FrontSlow(Core::System& system, VideoCommon::G
             case MAXWELL3D_REG_INDEX(draw_inline_index):
             case MAXWELL3D_REG_INDEX(inline_index_2x16.even):
             case MAXWELL3D_REG_INDEX(inline_index_4x8.index0):
+            // They end an instance loop (FrontTrackInstanceLoop), so the front must see them
+            case MAXWELL3D_REG_INDEX(vertex_array_instance_first):
+            case MAXWELL3D_REG_INDEX(vertex_array_instance_subsequent):
                 f.loop_method = true;
                 break;
             default:

@@ -704,8 +704,7 @@ void SyncNpad(u64 present) {
         std::scoped_lock lock{sync.mutex};
         manager = sync.manager;
     }
-    // Outside the mutex: the update can signal a kernel event, which can switch the guest fiber
-    // that serves vi2. RunInput's cleanup must not wait for a fiber that a pause holds.
+    // Outside the mutex, so RunInput's cleanup never waits for an npad update on a guest fiber.
     if (manager) {
         manager->PublishNpad();
     }

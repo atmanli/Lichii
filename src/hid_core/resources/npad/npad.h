@@ -65,8 +65,10 @@ public:
 
     void FreeAppletResourceId(u64 aruid);
 
-    // When the controller is requesting an update for the shared memory. step_status false
-    // writes the current state without the turbo and forced-motion step (debug server npad sync).
+    // When the controller is requesting an update for the shared memory. step_status false (the
+    // debug server's npad sync on the present path) writes the current state without the turbo
+    // and forced-motion step, and leaves connection and style changes, which signal kernel
+    // events, to the timer's next update.
     void OnUpdate(Kernel::KernelCore& kernel, const Core::Timing::CoreTiming& core_timing,
                   bool step_status = true);
 

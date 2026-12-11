@@ -440,6 +440,11 @@ void NPad::RequestPadStateUpdate(Kernel::KernelCore& kernel, u64 aruid, Core::HI
     auto& controller = GetControllerFromNpadIdType(aruid, npad_id);
     const auto controller_type = controller.device->GetNpadStyleIndex();
 
+    // Without step_status (the present path), a connection change waits for the timer: it signals
+    // a kernel event, and the calling guest fiber must not be switched out while it holds the lock.
+    if (!step_status && controller.device->IsConnected() != controller.is_connected) {
+        return;
+    }
     if (!controller.device->IsConnected() && controller.is_connected) {
         DisconnectNpad(kernel, aruid, npad_id);
         return;
@@ -574,6 +579,11 @@ void NPad::OnUpdate(Kernel::KernelCore& kernel, const Core::Timing::CoreTiming& 
                 continue;
             }
 
+            // The timer connects it first (RequestPadStateUpdate).
+            if (!step_status && !controller.is_connected) {
+                continue;
+            }
+
             RequestPadStateUpdate(kernel, aruid, controller.device->GetNpadIdType(), step_status);
             auto& pad_state = controller.npad_pad_state;
             auto& libnx_state = controller.npad_libnx_state;
@@ -636,7 +646,8 @@ void NPad::OnUpdate(Kernel::KernelCore& kernel, const Core::Timing::CoreTiming& 
                     npad->joy_dual_lifo.ReadCurrentEntry().state.sampling_number + 1;
                 npad->joy_dual_lifo.WriteNextEntry(pad_state);
                 const auto style = controller.GetJoyDualStyleSet(supported_styles);
-                if (controller.is_connected && npad->style_tag.raw != style) {
+                // A style change signals a kernel event: the timer makes it (see step_status).
+                if (step_status && controller.is_connected && npad->style_tag.raw != style) {
                     npad->style_tag.raw = style;
                     npad_resource.SignalStyleSetUpdateEvent(kernel, aruid,
                                                             controller.device->GetNpadIdType());

@@ -440,20 +440,23 @@ void NPad::RequestPadStateUpdate(Kernel::KernelCore& kernel, u64 aruid, Core::HI
     auto& controller = GetControllerFromNpadIdType(aruid, npad_id);
     const auto controller_type = controller.device->GetNpadStyleIndex();
 
-    // Without step_status (the present path), a connection change waits for the timer: it signals
-    // a kernel event, and the calling guest fiber must not be switched out while it holds the lock.
-    if (!step_status && controller.device->IsConnected() != controller.is_connected) {
-        return;
-    }
-    if (!controller.device->IsConnected() && controller.is_connected) {
-        DisconnectNpad(kernel, aruid, npad_id);
-        return;
-    }
-    if (!controller.device->IsConnected()) {
-        return;
-    }
-    if (controller.device->IsConnected() && !controller.is_connected) {
-        InitNewlyAddedController(kernel, aruid, npad_id);
+    if (!step_status) {
+        // The present path leaves connection changes to the timer: they signal a kernel event, and
+        // the calling guest fiber must not be switched out while it holds the lock.
+        if (!controller.is_connected || !controller.device->IsConnected()) {
+            return;
+        }
+    } else {
+        if (!controller.device->IsConnected() && controller.is_connected) {
+            DisconnectNpad(kernel, aruid, npad_id);
+            return;
+        }
+        if (!controller.device->IsConnected()) {
+            return;
+        }
+        if (controller.device->IsConnected() && !controller.is_connected) {
+            InitNewlyAddedController(kernel, aruid, npad_id);
+        }
     }
 
     // This function is unique to Lichii for the turbo buttons and motion to work properly
@@ -535,7 +538,11 @@ void NPad::OnUpdate(Kernel::KernelCore& kernel, const Core::Timing::CoreTiming& 
 
         using Core::HID::NpadButton;
         NpadButton mouse_buttons = NpadButton::None;
-        if (nmouse || jcms) {
+        if (!step_status) {
+            // The present path keeps the timer's mouse buttons: the samplers keep their own
+            // schedule, and a sampler can release kernel objects while the lock is held.
+            mouse_buttons = timer_mouse_buttons[aruid_index];
+        } else if (nmouse || jcms) {
             const auto& p1 = controller_data[aruid_index][0];
             const auto& p1_state = data->shared_memory_format->npad.npad_entry[0].internal_state;
             const bool pair_active =
@@ -554,6 +561,9 @@ void NPad::OnUpdate(Kernel::KernelCore& kernel, const Core::Timing::CoreTiming& 
                     mouse_buttons |= *buttons;
                 }
             }
+        }
+        if (step_status) {
+            timer_mouse_buttons[aruid_index] = mouse_buttons;
         }
         for (std::size_t i = 0; i < controller_data[aruid_index].size(); ++i) {
             auto& controller = controller_data[aruid_index][i];
@@ -708,7 +718,9 @@ void NPad::OnUpdate(Kernel::KernelCore& kernel, const Core::Timing::CoreTiming& 
             press_state |= static_cast<u64>(pad_state.npad_buttons.raw);
         }
     }
-    hid_core.SetJoycon2GuestMouseActive(guest_mouse_active);
+    if (step_status) {
+        hid_core.SetJoycon2GuestMouseActive(guest_mouse_active);
+    }
 }
 
 Result NPad::SetSupportedNpadStyleSet(Kernel::KernelCore& kernel, u64 aruid, Core::HID::NpadStyleSet supported_style_set) {

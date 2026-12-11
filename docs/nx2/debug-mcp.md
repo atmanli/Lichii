@@ -358,9 +358,10 @@ previous step for one more frame. While a call runs, `Core::g_nx2_present_hook` 
 entry right after each count (`SyncNpad`, `ResourceManager::PublishNpad`, without the turbo and
 motion step). On Switch 2 the presenting thread waits in the vi2 call meanwhile, so its next read
 gets the new step. Switch 1 counts on the compositor thread, so a game read can still fall in the
-short gap between the count and that entry. The call returns once the present after its last step
-has its release entry too. A slow frame stretches a step in time but not in frames: each step still
-covers the same number of presents.
+short gap between the count and that entry. If two vi2 sessions present at the same time, both
+hooks can read the later count, so a one-frame step can be lost. The call returns once the present
+after its last step has its release entry too. A slow frame stretches a step in time but not in
+frames: each step still covers the same number of presents.
 
 Release: the injector returns nothing from the end of the last step on, so the input ends on its
 exact frame even before the handler removes it. The handler removes it on every exit path

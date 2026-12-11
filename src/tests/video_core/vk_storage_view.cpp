@@ -141,9 +141,16 @@ TEST_CASE("A refused access's typeless view is never the view it was refused",
         REQUIRE_FALSE(StorageViewAllowed(image, VK_FORMAT_R32_UINT, ImageFormat::R32_UINT, lists));
         CHECK(TypelessStorageViewFormat(image, VK_FORMAT_R32_UINT, lists) ==
               VK_FORMAT_R16G16B16A16_SFLOAT);
-        // A typeless access through that view gets the same.
-        CHECK(TypelessStorageViewFormat(image, VK_FORMAT_B10G11R11_UFLOAT_PACK32, lists) ==
-              VK_FORMAT_R16G16B16A16_SFLOAT);
+    }
+    // The other direction: an R32_UINT image whose B10G11R11 view is substituted as RGBA16F (as
+    // a typeless read of B10G11R11 asks for) keeps the image's own format.
+    constexpr std::array r32_list{VK_FORMAT_R32_UINT, VK_FORMAT_R16G16B16A16_SFLOAT};
+    const StorageViewImage r32{.created_format = VK_FORMAT_R32_UINT,
+                               .texel_bytes = 4,
+                               .view_formats = r32_list};
+    for (const bool lists : {WithLists, WithoutLists}) {
+        CHECK(TypelessStorageViewFormat(r32, VK_FORMAT_R16G16B16A16_SFLOAT, lists) ==
+              VK_FORMAT_R32_UINT);
     }
 }
 
@@ -162,17 +169,26 @@ TEST_CASE("A typeless view keeps the view's format where the image can be viewed
           VK_FORMAT_A2B10G10R10_UNORM_PACK32);
     CHECK(TypelessStorageViewFormat(image, VK_FORMAT_R16G16_UNORM, WithoutLists) ==
           VK_FORMAT_R16G16_UNORM);
-    // The ASTC overrides: a huge ASTC array is created and viewed as RGBA8.
+    // The ASTC overrides: a huge sRGB ASTC array is created as RGBA8 UNORM with its sRGB twin
+    // listed, and its views are made sRGB, of the same size.
+    constexpr std::array astc_list{VK_FORMAT_A8B8G8R8_UNORM_PACK32,
+                                   VK_FORMAT_A8B8G8R8_SRGB_PACK32};
     const StorageViewImage astc{.created_format = VK_FORMAT_A8B8G8R8_UNORM_PACK32,
-                                .texel_bytes = 4};
-    CHECK(TypelessStorageViewFormat(astc, VK_FORMAT_A8B8G8R8_UNORM_PACK32, WithLists) ==
-          VK_FORMAT_A8B8G8R8_UNORM_PACK32);
-    // Depth images and images of unknown format keep the view's format.
+                                .texel_bytes = 4,
+                                .view_formats = astc_list};
+    CHECK(TypelessStorageViewFormat(astc, VK_FORMAT_A8B8G8R8_SRGB_PACK32, WithLists) ==
+          VK_FORMAT_A8B8G8R8_SRGB_PACK32);
+    CHECK(TypelessStorageViewFormat(astc, VK_FORMAT_A8B8G8R8_SRGB_PACK32, WithoutLists) ==
+          VK_FORMAT_A8B8G8R8_SRGB_PACK32);
+    // Depth images keep the view's format, even one their single-entry list lacks: the only
+    // other would put the colour aspect on a depth format. And so do images of unknown format.
+    constexpr std::array depth_list{VK_FORMAT_D32_SFLOAT};
     const StorageViewImage depth{.created_format = VK_FORMAT_D32_SFLOAT,
                                  .texel_bytes = 4,
+                                 .view_formats = depth_list,
                                  .has_color = false};
-    CHECK(TypelessStorageViewFormat(depth, VK_FORMAT_D32_SFLOAT, WithLists) ==
-          VK_FORMAT_D32_SFLOAT);
+    CHECK(TypelessStorageViewFormat(depth, VK_FORMAT_R32_SFLOAT, WithLists) ==
+          VK_FORMAT_R32_SFLOAT);
     CHECK(TypelessStorageViewFormat(StorageViewImage{}, VK_FORMAT_R32_UINT, WithLists) ==
           VK_FORMAT_R32_UINT);
 }

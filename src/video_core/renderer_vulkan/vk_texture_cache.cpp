@@ -5736,6 +5736,24 @@ VkImageView ImageView::TypelessReadView(Shader::TextureType texture_type,
         }
         return VK_NULL_HANDLE;
     }
+    // The guest formats share a size class, but the host can substitute a format of another size
+    // for either (B10G11R11 as RGBA16F): a view in a format of another texel size than the
+    // image's, or one its view format list lacks, is one Vulkan forbids. The read then takes the
+    // typeless storage view, which is never such a format (TypelessStorageViewFormat).
+    if (TypelessStorageViewFormat(storage_image, vk_format,
+                                  device->IsKhrImageFormatListSupported()) != vk_format) {
+        static std::atomic_bool logged{};
+        if (!logged.exchange(true)) {
+            LOG_WARNING(Render_Vulkan,
+                        "Typeless image read declared format {} but the bound {} image at 0x{:x} "
+                        "was created as VkFormat {}, which can't be viewed as VkFormat {}; "
+                        "reading it through its typeless storage view",
+                        read_pixel_format, format, gpu_addr,
+                        static_cast<u32>(storage_image.created_format),
+                        static_cast<u32>(vk_format));
+        }
+        return VK_NULL_HANDLE;
+    }
     if (Shader::TypelessReadFormat(static_cast<Shader::TexturePixelFormat>(format), true) !=
         read_format) {
         static std::atomic_bool logged{};

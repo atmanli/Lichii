@@ -3719,7 +3719,13 @@ Image::Image(TextureCacheRuntime& runtime_, const ImageInfo& info_, GPUVAddr gpu
                               : IsOpaqueBc1Astc(device, info)
                                   ? std::span<const VkFormat>{OpaqueAstcViewFormats}
                                   : runtime_.ViewFormats(info.format);
+    created_view_formats = view_formats;
     const auto format_override = AstcHostFormat(device, info);
+    // The format MakeImageCreateInfo gives the image (what SurfaceFormat picks for the host,
+    // decoded or substituted formats included), and the size of its texel (or block).
+    created_format = format_override.value_or(
+        MaxwellToVK::SurfaceFormat(device, FormatType::Optimal, false, info.format).format);
+    created_texel_bytes = HostTexelBytes(created_format);
     const auto make = [&](const ImageInfo& host, bool sparse = false, bool aliased = false) {
         // Each call leaves pool_key describing the image it returns, or invalid for an unbacked
         // one, so the key always matches whichever of these ends up as original_image.
@@ -5316,6 +5322,12 @@ ImageView::ImageView(TextureCacheRuntime& runtime, const VideoCommon::ImageViewI
       device{&runtime.device}, image_handle{image.Handle()},
       samples(ConvertSampleCount(image.info.num_samples)) {
     using Shader::TextureType;
+    storage_image = {
+        .created_format = image.CreatedFormat(),
+        .texel_bytes = image.CreatedTexelBytes(),
+        .view_formats = image.ViewFormats(),
+        .has_color = (image.AspectMask() & VK_IMAGE_ASPECT_COLOR_BIT) != 0,
+    };
     if (image.host_level_offset == 0) {
         range = HostRange(image, range);
     } else if (True(image.flags & ImageFlagBits::CompactLayers)) {
@@ -5349,6 +5361,9 @@ ImageView::ImageView(TextureCacheRuntime& runtime, const VideoCommon::ImageViewI
                                  ? VK_FORMAT_BC1_RGBA_SRGB_BLOCK
                                  : VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
     }
+    // What a typeless storage access views this image in: the view's own format, with the
+    // image's ASTC overrides.
+    typeless_storage_format = format_info.format;
     const u8 view_caps = runtime.GetFormatViewCaps(format_info.format);
     supports_depth_comparison = (view_caps & 1u) != 0;
     supports_minmax_filter = (view_caps & 2u) != 0;
@@ -5519,6 +5534,10 @@ ImageView::ImageView(TextureCacheRuntime& runtime, const VideoCommon::NullImageV
 
     null_images = std::make_unique<NullImages>();
     null_images->one_dimensional = MakeImage(*device, runtime.memory_allocator, info, {});
+    // What StorageView checks a sized access against: the format MakeImage gave it, not mutable.
+    storage_image.created_format =
+        MaxwellToVK::SurfaceFormat(*device, FormatType::Optimal, false, info.format).format;
+    storage_image.texel_bytes = HostTexelBytes(storage_image.created_format);
     image_handle = *null_images->one_dimensional;
     for (u32 i = 0; i < Shader::NUM_TEXTURE_TYPES; i++) {
         image_views[i] = MakeView(VK_FORMAT_A8B8G8R8_UNORM_PACK32, VK_IMAGE_ASPECT_COLOR_BIT);
@@ -5619,24 +5638,68 @@ VkImageView ImageView::StorageView(Shader::TextureType texture_type,
                     return view;
                 }
             }
-            if (!storage_views)
-                storage_views.emplace();
-            auto& view{storage_views->typeless[size_t(texture_type)]};
-            if (!view) {
-                auto info = MaxwellToVK::SurfaceFormat(*device, FormatType::Optimal, true, format);
-                view = MakeView(info.format, VK_IMAGE_ASPECT_COLOR_BIT, texture_type);
-            }
-            return *view;
+            return TypelessStorageView(texture_type);
         }
         if (!storage_views)
             storage_views.emplace();
-        auto& views{storage_views->formats[static_cast<size_t>(image_format)]};
+        const size_t access_index{static_cast<size_t>(image_format)};
+        if (storage_views->refused[access_index][size_t(texture_type)]) {
+            return TypelessStorageView(texture_type);
+        }
+        auto& views{storage_views->formats[access_index]};
         auto& view{views[size_t(texture_type)]};
-        if (!view)
-            view = MakeView(Format(image_format), VK_IMAGE_ASPECT_COLOR_BIT, texture_type);
+        if (!view) {
+            // Decided once per access format and texture type, when the view is made. An access
+            // the image can't be viewed in (StorageViewAllowed) would make a view Vulkan forbids,
+            // which NVIDIA answers by losing the device. It gets the view a typeless access gets
+            // instead, as Eden's #4893 does. The shader still declares its sized SPIR-V image
+            // format, which that view's format is not compatible with, so what the access reads
+            // or writes stays undefined: this only avoids the forbidden view.
+            const VkFormat requested{Format(image_format)};
+            if (StorageViewAllowed(storage_image, requested, image_format,
+                                   device->IsKhrImageFormatListSupported())) {
+                view = MakeView(requested, VK_IMAGE_ASPECT_COLOR_BIT, texture_type);
+            } else {
+                const VkImageView typeless{TypelessStorageView(texture_type)};
+                constexpr size_t AccessFormats{
+                    static_cast<size_t>(Shader::ImageFormat::R32G32B32A32_UINT) + 1};
+                static std::array<std::atomic_bool,
+                                  VideoCore::Surface::MaxPixelFormat * AccessFormats>
+                    logged{};
+                const size_t view_format{(std::min)(static_cast<size_t>(format),
+                                                    VideoCore::Surface::MaxPixelFormat - 1)};
+                if (!logged[view_format * AccessFormats + access_index].exchange(true)) {
+                    LOG_WARNING(Render_Vulkan,
+                                "Storage access in format {} on an image created as VkFormat {} "
+                                "at 0x{:x}, which can't be viewed in it; using the typeless view "
+                                "in VkFormat {} (the access's values are undefined)",
+                                image_format, static_cast<u32>(storage_image.created_format),
+                                gpu_addr, static_cast<u32>(TypelessStorageFormat()));
+                }
+                storage_views->refused[access_index][size_t(texture_type)] = true;
+                return typeless;
+            }
+        }
         return *view;
     }
     return VK_NULL_HANDLE;
+}
+
+VkFormat ImageView::TypelessStorageFormat() const {
+    if (typeless_storage_format != VK_FORMAT_UNDEFINED) {
+        return typeless_storage_format;
+    }
+    return MaxwellToVK::SurfaceFormat(*device, FormatType::Optimal, true, format).format;
+}
+
+VkImageView ImageView::TypelessStorageView(Shader::TextureType texture_type) {
+    if (!storage_views)
+        storage_views.emplace();
+    auto& view{storage_views->typeless[size_t(texture_type)]};
+    if (!view) {
+        view = MakeView(TypelessStorageFormat(), VK_IMAGE_ASPECT_COLOR_BIT, texture_type);
+    }
+    return *view;
 }
 
 VkImageView ImageView::TypelessReadView(Shader::TextureType texture_type,

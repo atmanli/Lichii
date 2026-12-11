@@ -1,0 +1,155 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// The Vulkan rule for a sized storage access (ImageView::StorageView): the host texel sizes, and
+// which accesses the image can be viewed in.
+
+#include <array>
+
+#include <catch2/catch_test_macros.hpp>
+
+#include "common/settings.h"
+// Before the test device: it pulls in the platform headers, whose macros break nvdata.h.
+#include "video_core/renderer_vulkan/maxwell_to_vk.h"
+#include "tests/video_core/vulkan_test_device.h"
+#include "video_core/renderer_vulkan/vk_storage_view.h"
+#include "video_core/surface.h"
+
+namespace {
+
+using Shader::ImageFormat;
+using Vulkan::HostTexelBytes;
+using Vulkan::StorageViewAllowed;
+using Vulkan::StorageViewImage;
+using VideoCore::Surface::PixelFormat;
+
+constexpr bool WithLists = true;
+constexpr bool WithoutLists = false;
+
+} // Anonymous namespace
+
+TEST_CASE("Host texel sizes of decoded, substituted and native compressed formats",
+          "[video_core][texture_cache][storage_view]") {
+    // Decoded ASTC, BCn and ETC2, and the substitutes SurfaceFormat picks.
+    CHECK(HostTexelBytes(VK_FORMAT_A8B8G8R8_UNORM_PACK32) == 4);
+    CHECK(HostTexelBytes(VK_FORMAT_A8B8G8R8_SRGB_PACK32) == 4);
+    CHECK(HostTexelBytes(VK_FORMAT_R16G16B16A16_SFLOAT) == 8);
+    CHECK(HostTexelBytes(VK_FORMAT_R8G8_UNORM) == 2);
+    CHECK(HostTexelBytes(VK_FORMAT_R8_SNORM) == 1);
+    // Native blocks.
+    CHECK(HostTexelBytes(VK_FORMAT_ASTC_4x4_UNORM_BLOCK) == 16);
+    CHECK(HostTexelBytes(VK_FORMAT_ASTC_12x12_SRGB_BLOCK) == 16);
+    CHECK(HostTexelBytes(VK_FORMAT_BC1_RGBA_UNORM_BLOCK) == 8);
+    CHECK(HostTexelBytes(VK_FORMAT_BC3_UNORM_BLOCK) == 16);
+    CHECK(HostTexelBytes(VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK) == 8);
+    CHECK(HostTexelBytes(VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK) == 16);
+    CHECK(HostTexelBytes(VK_FORMAT_EAC_R11_UNORM_BLOCK) == 8);
+    CHECK(HostTexelBytes(VK_FORMAT_EAC_R11G11_SNORM_BLOCK) == 16);
+    CHECK(HostTexelBytes(VK_FORMAT_R4G4_UNORM_PACK8) == 1);
+    // No single size.
+    CHECK(HostTexelBytes(VK_FORMAT_D24_UNORM_S8_UINT) == 0);
+    CHECK(HostTexelBytes(VK_FORMAT_D32_SFLOAT_S8_UINT) == 0);
+}
+
+TEST_CASE("A storage access in the image's own format is allowed",
+          "[video_core][texture_cache][storage_view]") {
+    // Not mutable and not listed: the image's own format still needs neither.
+    const StorageViewImage image{.created_format = VK_FORMAT_R32G32_UINT, .texel_bytes = 8};
+    CHECK(StorageViewAllowed(image, VK_FORMAT_R32G32_UINT, ImageFormat::R32G32_UINT, WithLists));
+    CHECK(StorageViewAllowed(image, VK_FORMAT_R32G32_UINT, ImageFormat::R32G32_UINT,
+                             WithoutLists));
+}
+
+TEST_CASE("With view format lists, an access of another texel size is refused even if listed",
+          "[video_core][texture_cache][storage_view]") {
+    // B10G11R11 without storage support is created as RGBA16F (8 bytes), with the view format list
+    // of its guest class, which holds R32_UINT.
+    constexpr std::array list{VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_B10G11R11_UFLOAT_PACK32,
+                              VK_FORMAT_R32_UINT};
+    const StorageViewImage image{.created_format = VK_FORMAT_R16G16B16A16_SFLOAT,
+                                 .texel_bytes = 8,
+                                 .view_formats = list};
+    CHECK_FALSE(StorageViewAllowed(image, VK_FORMAT_R32_UINT, ImageFormat::R32_UINT, WithLists));
+    CHECK_FALSE(
+        StorageViewAllowed(image, VK_FORMAT_R32_UINT, ImageFormat::R32_UINT, WithoutLists));
+}
+
+TEST_CASE("With view format lists, a same-size access must be listed on a mutable image",
+          "[video_core][texture_cache][storage_view]") {
+    constexpr std::array list{VK_FORMAT_A8B8G8R8_UNORM_PACK32, VK_FORMAT_R32_UINT};
+    const StorageViewImage mutable_image{.created_format = VK_FORMAT_A8B8G8R8_UNORM_PACK32,
+                                         .texel_bytes = 4,
+                                         .view_formats = list};
+    CHECK(StorageViewAllowed(mutable_image, VK_FORMAT_R32_UINT, ImageFormat::R32_UINT, WithLists));
+    // R32_UINT has the same size but is not in this list.
+    constexpr std::array other{VK_FORMAT_A8B8G8R8_UNORM_PACK32, VK_FORMAT_R16G16_UNORM};
+    const StorageViewImage unlisted{.created_format = VK_FORMAT_A8B8G8R8_UNORM_PACK32,
+                                    .texel_bytes = 4,
+                                    .view_formats = other};
+    CHECK_FALSE(StorageViewAllowed(unlisted, VK_FORMAT_R32_UINT, ImageFormat::R32_UINT, WithLists));
+    // Not mutable: one entry.
+    constexpr std::array own{VK_FORMAT_A8B8G8R8_UNORM_PACK32};
+    const StorageViewImage single{.created_format = VK_FORMAT_A8B8G8R8_UNORM_PACK32,
+                                  .texel_bytes = 4,
+                                  .view_formats = own};
+    CHECK_FALSE(StorageViewAllowed(single, VK_FORMAT_R32_UINT, ImageFormat::R32_UINT, WithLists));
+    // Without lists, both same-size accesses keep their format, as before.
+    CHECK(StorageViewAllowed(unlisted, VK_FORMAT_R32_UINT, ImageFormat::R32_UINT, WithoutLists));
+    CHECK(StorageViewAllowed(single, VK_FORMAT_R32_UINT, ImageFormat::R32_UINT, WithoutLists));
+}
+
+TEST_CASE("The access of the device-loss report is refused with and without lists",
+          "[video_core][texture_cache][storage_view]") {
+    // A 64-bit access to a 32-bit A2B10G10R10 image, even with R32G32_UINT listed.
+    constexpr std::array list{VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_FORMAT_R32G32_UINT};
+    const StorageViewImage image{.created_format = VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+                                 .texel_bytes = 4,
+                                 .view_formats = list};
+    CHECK_FALSE(
+        StorageViewAllowed(image, VK_FORMAT_R32G32_UINT, ImageFormat::R32G32_UINT, WithLists));
+    CHECK_FALSE(
+        StorageViewAllowed(image, VK_FORMAT_R32G32_UINT, ImageFormat::R32G32_UINT, WithoutLists));
+}
+
+TEST_CASE("Depth images and images of unknown format keep the view made before",
+          "[video_core][texture_cache][storage_view]") {
+    // D32 has one entry and no colour aspect: a refused access could only get a colour-aspect
+    // view of a depth format, which is no better.
+    constexpr std::array depth_list{VK_FORMAT_D32_SFLOAT};
+    const StorageViewImage depth{.created_format = VK_FORMAT_D32_SFLOAT,
+                                 .texel_bytes = 4,
+                                 .view_formats = depth_list,
+                                 .has_color = false};
+    CHECK(StorageViewAllowed(depth, VK_FORMAT_R32_UINT, ImageFormat::R32_UINT, WithLists));
+    CHECK(StorageViewAllowed(depth, VK_FORMAT_R32G32_UINT, ImageFormat::R32G32_UINT, WithLists));
+    const StorageViewImage unknown{};
+    CHECK(StorageViewAllowed(unknown, VK_FORMAT_R32G32_UINT, ImageFormat::R32G32_UINT, WithLists));
+}
+
+TEST_CASE("Every host format SurfaceFormat creates an image in has a texel size",
+          "[video_core][texture_cache][storage_view][vulkan]") {
+    // The created format as Image's constructor takes it, on a real driver (lavapipe in CI),
+    // before any ASTC override: decoded and substituted formats included. Only the packed
+    // depth-stencil formats may have no size.
+    VideoCore::Tests::VulkanTestDevice vk;
+    Settings::SetAstcRecompressionOverride(Settings::AstcRecompression::Uncompressed);
+    for (u32 index = 0; index < VideoCore::Surface::MaxPixelFormat; ++index) {
+        const auto pixel_format = static_cast<PixelFormat>(index);
+        const VkFormat created =
+            Vulkan::MaxwellToVK::SurfaceFormat(*vk.device, Vulkan::FormatType::Optimal, false,
+                                               pixel_format)
+                .format;
+        INFO("pixel format " << index << ", VkFormat " << static_cast<u32>(created));
+        if (created == VK_FORMAT_D24_UNORM_S8_UINT || created == VK_FORMAT_D32_SFLOAT_S8_UINT ||
+            created == VK_FORMAT_D16_UNORM_S8_UINT) {
+            continue;
+        }
+        CHECK(HostTexelBytes(created) != 0);
+        if (VideoCore::Surface::IsPixelFormatASTC(pixel_format) &&
+            !vk.device->IsOptimalAstcSupported()) {
+            // Decoded to RGBA8.
+            CHECK(HostTexelBytes(created) == 4);
+        }
+    }
+    Settings::SetAstcRecompressionOverride(std::nullopt);
+}

@@ -129,7 +129,8 @@ TEST_CASE("Depth images and images of unknown format keep the view made before",
 
 TEST_CASE("A refused access's typeless view is never the view it was refused",
           "[video_core][texture_cache][storage_view]") {
-    // B10G11R11 without storage support is created as RGBA16F (8 bytes); an R32_UINT view of it,
+    // B10G11R11 is created as RGBA16F (8 bytes) where the device lacks a feature SurfaceFormat
+    // asks of it, such as storage; an R32_UINT view of it,
     // in the same guest size class, stays R32_UINT (4 bytes). An R32_UINT access is refused, and
     // the typeless view falls back to the image's own format instead of R32_UINT again.
     constexpr std::array list{VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_B10G11R11_UFLOAT_PACK32,
@@ -142,8 +143,8 @@ TEST_CASE("A refused access's typeless view is never the view it was refused",
         CHECK(TypelessStorageViewFormat(image, VK_FORMAT_R32_UINT, lists) ==
               VK_FORMAT_R16G16B16A16_SFLOAT);
     }
-    // The other direction: an R32_UINT image whose B10G11R11 view is substituted as RGBA16F (as
-    // a typeless read of B10G11R11 asks for) keeps the image's own format.
+    // The other direction: an R32_UINT image whose B10G11R11 view is substituted as RGBA16F keeps
+    // the image's own format.
     constexpr std::array r32_list{VK_FORMAT_R32_UINT, VK_FORMAT_R16G16B16A16_SFLOAT};
     const StorageViewImage r32{.created_format = VK_FORMAT_R32_UINT,
                                .texel_bytes = 4,
@@ -169,17 +170,17 @@ TEST_CASE("A typeless view keeps the view's format where the image can be viewed
           VK_FORMAT_A2B10G10R10_UNORM_PACK32);
     CHECK(TypelessStorageViewFormat(image, VK_FORMAT_R16G16_UNORM, WithoutLists) ==
           VK_FORMAT_R16G16_UNORM);
-    // The ASTC overrides: a huge sRGB ASTC array is created as RGBA8 UNORM with its sRGB twin
-    // listed, and its views are made sRGB, of the same size.
+    // The ASTC overrides: a huge sRGB ASTC array is created as A8B8G8R8_SRGB, with the UNORM
+    // and sRGB formats listed, and a UNORM view of it is made A8B8G8R8_UNORM, of the same size.
     constexpr std::array astc_list{VK_FORMAT_A8B8G8R8_UNORM_PACK32,
                                    VK_FORMAT_A8B8G8R8_SRGB_PACK32};
-    const StorageViewImage astc{.created_format = VK_FORMAT_A8B8G8R8_UNORM_PACK32,
+    const StorageViewImage astc{.created_format = VK_FORMAT_A8B8G8R8_SRGB_PACK32,
                                 .texel_bytes = 4,
                                 .view_formats = astc_list};
-    CHECK(TypelessStorageViewFormat(astc, VK_FORMAT_A8B8G8R8_SRGB_PACK32, WithLists) ==
-          VK_FORMAT_A8B8G8R8_SRGB_PACK32);
-    CHECK(TypelessStorageViewFormat(astc, VK_FORMAT_A8B8G8R8_SRGB_PACK32, WithoutLists) ==
-          VK_FORMAT_A8B8G8R8_SRGB_PACK32);
+    CHECK(TypelessStorageViewFormat(astc, VK_FORMAT_A8B8G8R8_UNORM_PACK32, WithLists) ==
+          VK_FORMAT_A8B8G8R8_UNORM_PACK32);
+    CHECK(TypelessStorageViewFormat(astc, VK_FORMAT_A8B8G8R8_UNORM_PACK32, WithoutLists) ==
+          VK_FORMAT_A8B8G8R8_UNORM_PACK32);
     // Depth images keep the view's format, even one their single-entry list lacks: the only
     // other would put the colour aspect on a depth format. And so do images of unknown format.
     constexpr std::array depth_list{VK_FORMAT_D32_SFLOAT};
@@ -191,6 +192,42 @@ TEST_CASE("A typeless view keeps the view's format where the image can be viewed
           VK_FORMAT_R32_SFLOAT);
     CHECK(TypelessStorageViewFormat(StorageViewImage{}, VK_FORMAT_R32_UINT, WithLists) ==
           VK_FORMAT_R32_UINT);
+}
+
+TEST_CASE("A typeless read is viewed in its declared format only where the image allows it",
+          "[video_core][texture_cache][storage_view]") {
+    using Vulkan::TypelessReadViewAllowed;
+    // A read declared as R32_UINT of a B10G11R11 image created as RGBA16F, and a read declared as
+    // B10G11R11 (whose host format is RGBA16F) of an R32_UINT image: both take the typeless
+    // storage view instead.
+    constexpr std::array rgba16f_list{VK_FORMAT_R16G16B16A16_SFLOAT,
+                                      VK_FORMAT_B10G11R11_UFLOAT_PACK32, VK_FORMAT_R32_UINT};
+    const StorageViewImage rgba16f{.created_format = VK_FORMAT_R16G16B16A16_SFLOAT,
+                                   .texel_bytes = 8,
+                                   .view_formats = rgba16f_list};
+    constexpr std::array r32_list{VK_FORMAT_R32_UINT, VK_FORMAT_R16G16B16A16_SFLOAT};
+    const StorageViewImage r32{.created_format = VK_FORMAT_R32_UINT,
+                               .texel_bytes = 4,
+                               .view_formats = r32_list};
+    for (const bool lists : {WithLists, WithoutLists}) {
+        CHECK_FALSE(TypelessReadViewAllowed(rgba16f, VK_FORMAT_R32_UINT, lists));
+        CHECK_FALSE(TypelessReadViewAllowed(r32, VK_FORMAT_R16G16B16A16_SFLOAT, lists));
+    }
+    // The null image view, used without nullDescriptor: an A8B8G8R8_UNORM image with no view
+    // format list, so with lists an R8G8B8A8_UNORM read of it is refused, and without lists kept.
+    const StorageViewImage null_image{.created_format = VK_FORMAT_A8B8G8R8_UNORM_PACK32,
+                                      .texel_bytes = 4};
+    CHECK_FALSE(TypelessReadViewAllowed(null_image, VK_FORMAT_R8G8B8A8_UNORM, WithLists));
+    CHECK(TypelessReadViewAllowed(null_image, VK_FORMAT_R8G8B8A8_UNORM, WithoutLists));
+    CHECK(TypelessReadViewAllowed(null_image, VK_FORMAT_A8B8G8R8_UNORM_PACK32, WithLists));
+    // A same-size read listed on a mutable image is viewed in its own format.
+    constexpr std::array rgba8_list{VK_FORMAT_A8B8G8R8_UNORM_PACK32, VK_FORMAT_R8G8B8A8_UNORM,
+                                    VK_FORMAT_R32_UINT};
+    const StorageViewImage rgba8{.created_format = VK_FORMAT_A8B8G8R8_UNORM_PACK32,
+                                 .texel_bytes = 4,
+                                 .view_formats = rgba8_list};
+    CHECK(TypelessReadViewAllowed(rgba8, VK_FORMAT_R8G8B8A8_UNORM, WithLists));
+    CHECK(TypelessReadViewAllowed(rgba8, VK_FORMAT_R32_UINT, WithLists));
 }
 
 TEST_CASE("Every host format SurfaceFormat creates an image in has a texel size",

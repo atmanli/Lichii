@@ -5739,11 +5739,20 @@ VkImageView ImageView::TypelessReadView(Shader::TextureType texture_type,
     // The guest formats share a size class, but the host can substitute a format of another size
     // for either (B10G11R11 as RGBA16F): a view in a format of another texel size than the
     // image's, or one its view format list lacks, is one Vulkan forbids. The read then takes the
-    // typeless storage view, which is never such a format (TypelessStorageViewFormat).
-    if (TypelessStorageViewFormat(storage_image, vk_format,
-                                  device->IsKhrImageFormatListSupported()) != vk_format) {
-        static std::atomic_bool logged{};
-        if (!logged.exchange(true)) {
+    // typeless storage view, which is never such a format (TypelessReadViewAllowed).
+    if (!TypelessReadViewAllowed(storage_image, vk_format,
+                                 device->IsKhrImageFormatListSupported())) {
+        // Once per pair of view and read formats: the null image view (not mutable, so with
+        // format lists every RGBA8 read of it lands here) does not hide the others.
+        static std::array<std::atomic_bool,
+                          VideoCore::Surface::MaxPixelFormat * VideoCore::Surface::MaxPixelFormat>
+            logged{};
+        const size_t view_index{(std::min)(static_cast<size_t>(format),
+                                           VideoCore::Surface::MaxPixelFormat - 1)};
+        const size_t read_index{(std::min)(static_cast<size_t>(read_pixel_format),
+                                           VideoCore::Surface::MaxPixelFormat - 1)};
+        if (!logged[view_index * VideoCore::Surface::MaxPixelFormat + read_index].exchange(
+                true)) {
             LOG_WARNING(Render_Vulkan,
                         "Typeless image read declared format {} but the bound {} image at 0x{:x} "
                         "was created as VkFormat {}, which can't be viewed as VkFormat {}; "

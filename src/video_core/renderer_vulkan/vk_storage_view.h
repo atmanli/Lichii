@@ -165,9 +165,9 @@ struct StorageViewImage {
 /// The format a typeless storage access, or a refused sized one, views `image` in: `view_format`
 /// (the view's own host format, with the image's ASTC overrides) where the image can be viewed in
 /// it, otherwise the image's own format. A view's guest format is in its image's size class, but
-/// the host can substitute a format of another size for one of the two (B10G11R11 created as
-/// RGBA16F where the device can't store it, while an R32_UINT view of it stays R32_UINT), and a
-/// view in a format of another size, or one the image's view format list lacks, is one Vulkan
+/// the host can substitute a format of another size for one of the two (B10G11R11 becomes
+/// RGBA16F where the device lacks a feature SurfaceFormat asks of it, while R32_UINT stays), and
+/// a view in a format of another size, or one the image's view format list lacks, is one Vulkan
 /// forbids: for a refused access, the very view it was refused.
 [[nodiscard]] constexpr VkFormat TypelessStorageViewFormat(const StorageViewImage& image,
                                                            VkFormat view_format,
@@ -186,6 +186,14 @@ struct StorageViewImage {
         return image.created_format;
     }
     return view_format;
+}
+
+/// Whether a typeless read may view `image` in `read_format`, the host format of the format the
+/// read was declared with (ImageView::TypelessReadView): only where TypelessStorageViewFormat
+/// keeps it. Otherwise the read takes the typeless storage view.
+[[nodiscard]] constexpr bool TypelessReadViewAllowed(const StorageViewImage& image,
+                                                     VkFormat read_format, bool format_lists) {
+    return TypelessStorageViewFormat(image, read_format, format_lists) == read_format;
 }
 
 } // namespace Vulkan

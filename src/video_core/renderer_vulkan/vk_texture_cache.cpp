@@ -5362,7 +5362,7 @@ ImageView::ImageView(TextureCacheRuntime& runtime, const VideoCommon::ImageViewI
                                  : VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
     }
     // What a typeless storage access views this image in: the view's own format, with the
-    // image's ASTC overrides.
+    // image's ASTC overrides, where the image can be viewed in it (TypelessStorageFormat).
     typeless_storage_format = format_info.format;
     const u8 view_caps = runtime.GetFormatViewCaps(format_info.format);
     supports_depth_comparison = (view_caps & 1u) != 0;
@@ -5686,10 +5686,14 @@ VkImageView ImageView::StorageView(Shader::TextureType texture_type,
 }
 
 VkFormat ImageView::TypelessStorageFormat() const {
-    if (typeless_storage_format != VK_FORMAT_UNDEFINED) {
-        return typeless_storage_format;
-    }
-    return MaxwellToVK::SurfaceFormat(*device, FormatType::Optimal, true, format).format;
+    const VkFormat view_format =
+        typeless_storage_format != VK_FORMAT_UNDEFINED
+            ? typeless_storage_format
+            : MaxwellToVK::SurfaceFormat(*device, FormatType::Optimal, true, format).format;
+    // Never a format the image can't be viewed in: that would be the view a refused access was
+    // refused (TypelessStorageViewFormat).
+    return TypelessStorageViewFormat(storage_image, view_format,
+                                     device->IsKhrImageFormatListSupported());
 }
 
 VkImageView ImageView::TypelessStorageView(Shader::TextureType texture_type) {

@@ -5319,11 +5319,14 @@ typename BufferCache<P>::OverlapResult BufferCache<P>::ResolveOverlaps(DAddr dev
             // When this memory region has been joined a bunch of times, we assume it's being used
             // as a stream buffer. Increase the size to skip constantly recreating buffers.
             has_stream_leap = true;
+            // Headroom belongs on the side that just grew: a forward stream appends again
+            // past the end, so slack at the begin does nothing and the next append joins
+            // and recreates the buffer all over (eden-emulator/Issue-Reports#763).
             if (expands_right) {
-                expand_begin(CACHING_PAGESIZE * 128);
+                expand_end(CACHING_PAGESIZE * 128);
             }
             if (expands_left) {
-                expand_end(CACHING_PAGESIZE * 128);
+                expand_begin(CACHING_PAGESIZE * 128);
             }
         }
     }

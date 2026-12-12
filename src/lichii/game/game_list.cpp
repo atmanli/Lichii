@@ -453,6 +453,10 @@ void GameList::SetScanEnabled(bool enabled, bool stop_worker) {
     item_model->SetScanEnabled(enabled, stop_worker);
 }
 
+void GameList::StopScanThen(QObject* context, std::function<void()> stopped) {
+    item_model->StopWorkerThen(context, std::move(stopped));
+}
+
 void GameList::SaveInterfaceLayout() {
     tree_view->SaveInterfaceLayout();
 }

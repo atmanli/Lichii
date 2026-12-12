@@ -609,13 +609,21 @@ GameListWorker::~GameListWorker() {
     Stop();
 }
 
+bool GameListWorker::RequestStop() {
+    return !stop_requested.exchange(true);
+}
+
+void GameListWorker::WaitForFinished() {
+    processing_completed.Wait();
+}
+
 void GameListWorker::Stop() {
-    if (stop_requested.exchange(true)) {
+    if (!RequestStop()) {
         return;
     }
     // Reads in progress see the request too, so the worker leaves the file it is reading.
     const auto requested = std::chrono::steady_clock::now();
-    processing_completed.Wait();
+    WaitForFinished();
     const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - requested);
     if (waited.count() > 100) {
@@ -757,6 +765,9 @@ void GameListWorker::ScanManualContent(const QString& path, Scan::File& cached) 
 
     using Loader::FileType;
     const auto type = loader->GetFileType();
+    if (stop_requested) {
+        return;
+    }
     if (type == FileType::NCA) {
         u64 id{};
         if (loader->ReadProgramId(id) == Loader::ResultStatus::Success &&
@@ -766,7 +777,8 @@ void GameListWorker::ScanManualContent(const QString& path, Scan::File& cached) 
             capture(TitleType::Application, record_type, id, 0, {}, file);
         }
     } else if (type == FileType::NX) {
-        cached.rebuild_manual = static_cast<Loader::AppLoader_NX&>(*loader).RegisterContent(*provider);
+        cached.rebuild_manual = static_cast<Loader::AppLoader_NX&>(*loader).RegisterContent(
+            *provider, [this] { return stop_requested.load(); });
         if (cached.rebuild_manual) {
             std::vector<u64> ids;
             loader->ReadProgramIds(ids);
@@ -791,13 +803,17 @@ void GameListWorker::ScanManualContent(const QString& path, Scan::File& cached) 
                 },
                 .entry = capture,
             };
-            provider->AddEntriesFromContainer(file, false, std::nullopt, &observer);
+            provider->AddEntriesFromContainer(file, false, std::nullopt, &observer,
+                                              [this] { return stop_requested.load(); });
         }
     }
 }
 
 bool GameListWorker::RestoreManualContent(const QString& path, const Scan::File& cached) {
     using namespace FileSys;
+    if (stop_requested) {
+        return false;
+    }
     if (cached.rebuild_manual) {
         return false;
     }
@@ -1119,7 +1135,10 @@ void GameListWorker::run() {
     std::size_t parsed{};
     std::size_t reused{};
     std::size_t manual_parsed{};
-    provider->ClearAllEntries();
+    // A scan stopped after the frontend started a game must not clear the content that game reads.
+    if (!stopped()) {
+        provider->ClearAllEntries();
+    }
     QList<const Scan::Source*> previous_sources;
     QList<QSet<QString>> dirty_files;
     for (auto& source : current.sources) {

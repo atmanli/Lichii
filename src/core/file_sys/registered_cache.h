@@ -9,6 +9,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -292,9 +293,12 @@ public:
                   VirtualFile file);
     void AddEntryWithVersion(TitleType title_type, ContentRecordType content_type, u64 title_id,
                              u32 version, const std::string& version_string, VirtualFile file);
+    /// Adds every entry of a container file. `cancelled`, when set, is checked before each entry
+    /// and stops the rest of the container from being added.
     bool AddEntriesFromContainer(VirtualFile file, bool only_content = false,
                                  std::optional<u64> base_program_id = std::nullopt,
-                                 const ScanObserver* observer = nullptr);
+                                 const ScanObserver* observer = nullptr,
+                                 const std::function<bool()>& cancelled = {});
     void ClearAllEntries();
 
     /// Publish the paths from the last completed game-list scan, independently of NCA entries.
@@ -319,6 +323,9 @@ public:
     VirtualFile GetEntryForVersion(u64 title_id, ContentRecordType type, u32 version) const;
 
 private:
+    /// The game list worker adds entries from its own thread while the library and a booting game
+    /// read them, so every access to the entries and paths below goes through this lock.
+    mutable std::recursive_mutex entries_mutex;
     std::map<std::tuple<TitleType, ContentRecordType, u64>, VirtualFile> entries;
     std::vector<ExternalUpdateEntry> multi_version_entries;
     GameListApplicationPaths application_paths;

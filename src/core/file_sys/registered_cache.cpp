@@ -1281,12 +1281,14 @@ ManualContentProvider::ManualContentProvider(
 ManualContentProvider::~ManualContentProvider() = default;
 
 void ManualContentProvider::AddEntry(TitleType title_type, ContentRecordType content_type, u64 title_id, VirtualFile file) {
+    std::lock_guard lock{entries_mutex};
     entries.insert_or_assign({title_type, content_type, title_id}, file);
 }
 
 void ManualContentProvider::AddEntryWithVersion(TitleType title_type, ContentRecordType content_type,
                                                 u64 title_id, u32 version,
                                                 const std::string& version_string, VirtualFile file) {
+    std::lock_guard lock{entries_mutex};
     if (title_type == TitleType::Update) {
         auto it = std::find_if(multi_version_entries.begin(), multi_version_entries.end(), [title_id, version](const ExternalUpdateEntry& entry) {
             return entry.title_id == title_id && entry.version == version;
@@ -1327,7 +1329,8 @@ void ManualContentProvider::AddEntryWithVersion(TitleType title_type, ContentRec
 
 bool ManualContentProvider::AddEntriesFromContainer(VirtualFile file, bool only_content,
                                                     std::optional<u64> base_program_id,
-                                                    const ScanObserver* observer) {
+                                                    const ScanObserver* observer,
+                                                    const std::function<bool()>& cancelled) {
     if (NupContainer::IsNupFile(file)) {
         // A NUP holds loose trees: its add-ons are served as decrypted add-on NCAs, newest
         // version per title (as in Eglantine-Community/Eglantine#724). Its updates are left to
@@ -1354,6 +1357,9 @@ bool ManualContentProvider::AddEntriesFromContainer(VirtualFile file, bool only_
         }
         bool added = false;
         for (const auto& [title_id, index] : newest) {
+            if (cancelled && cancelled()) {
+                return added;
+            }
             const auto romfs_dir = nup.GetRomFSDir(index);
             const auto romfs = romfs_dir != nullptr ? CreateRomFS(romfs_dir) : nullptr;
             if (romfs == nullptr) {
@@ -1386,9 +1392,12 @@ bool ManualContentProvider::AddEntriesFromContainer(VirtualFile file, bool only_
 
     return ForEachContainerEntry(
         nsp, only_content, base_program_id,
-        [this, observer](TitleType title_type, ContentRecordType content_type, u64 title_id,
-                         const VirtualFile& entry_file, u32 version,
-                         const std::string& version_string) {
+        [this, observer, cancelled](TitleType title_type, ContentRecordType content_type,
+                                    u64 title_id, const VirtualFile& entry_file, u32 version,
+                                    const std::string& version_string) {
+            if (cancelled && cancelled()) {
+                return;
+            }
             if (title_type == TitleType::Update) {
                 AddEntryWithVersion(title_type, content_type, title_id, version, version_string,
                                     entry_file);
@@ -1403,21 +1412,25 @@ bool ManualContentProvider::AddEntriesFromContainer(VirtualFile file, bool only_
 }
 
 void ManualContentProvider::ClearAllEntries() {
+    std::lock_guard lock{entries_mutex};
     entries.clear();
     multi_version_entries.clear();
 }
 
 void ManualContentProvider::ReplaceApplicationPaths(GameListApplicationPaths paths) {
+    std::lock_guard lock{entries_mutex};
     application_paths = std::move(paths);
 }
 
 void ManualContentProvider::AddApplicationPaths(const GameListApplicationPaths& paths) {
+    std::lock_guard lock{entries_mutex};
     for (const auto& [program_id, path] : paths) {
         application_paths.try_emplace(program_id, path);
     }
 }
 
 std::optional<std::string> ManualContentProvider::GetApplicationPath(u64 program_id) const {
+    std::lock_guard lock{entries_mutex};
     const auto it = application_paths.find(program_id);
     return it != application_paths.end() ? std::optional{it->second} : std::nullopt;
 }
@@ -1427,6 +1440,7 @@ std::vector<u8> ManualContentProvider::ReadApplicationIcon(u64 program_id) const
 }
 
 std::vector<u64> ManualContentProvider::ListApplicationFiles() const {
+    std::lock_guard lock{entries_mutex};
     std::vector<u64> program_ids;
     program_ids.reserve(application_paths.size());
     for (const auto& [program_id, path] : application_paths) {
@@ -1450,6 +1464,7 @@ VirtualFile ManualContentProvider::GetEntryUnparsed(u64 title_id, ContentRecordT
 }
 
 VirtualFile ManualContentProvider::GetEntryRaw(u64 title_id, ContentRecordType type) const {
+    std::lock_guard lock{entries_mutex};
     const auto iter =
         std::find_if(entries.begin(), entries.end(), [title_id, type](const auto& entry) {
             const auto content_type = std::get<1>(entry.first);
@@ -1471,6 +1486,7 @@ std::unique_ptr<NCA> ManualContentProvider::GetEntry(u64 title_id, ContentRecord
 std::vector<ContentProviderEntry> ManualContentProvider::ListEntriesFilter(
     std::optional<TitleType> title_type, std::optional<ContentRecordType> record_type,
     std::optional<u64> title_id) const {
+    std::lock_guard lock{entries_mutex};
     std::vector<ContentProviderEntry> out;
 
     for (const auto& entry : entries) {
@@ -1488,6 +1504,7 @@ std::vector<ContentProviderEntry> ManualContentProvider::ListEntriesFilter(
 }
 
 std::vector<ExternalUpdateEntry> ManualContentProvider::ListUpdateVersions(u64 title_id) const {
+    std::lock_guard lock{entries_mutex};
     std::vector<ExternalUpdateEntry> out;
 
     for (const auto& entry : multi_version_entries) {
@@ -1504,6 +1521,7 @@ std::vector<ExternalUpdateEntry> ManualContentProvider::ListUpdateVersions(u64 t
 }
 
 VirtualFile ManualContentProvider::GetEntryForVersion(u64 title_id, ContentRecordType type, u32 version) const {
+    std::lock_guard lock{entries_mutex};
     for (const auto& entry : multi_version_entries) {
         if (entry.title_id == title_id && entry.version == version) {
             if (auto const p = entry.files[size_t(type)])

@@ -20,6 +20,7 @@
 #include <QObject>
 #include <QPainter>
 #include <QStandardItem>
+#include <QStandardItemModel>
 #include <QString>
 
 #include "common/common_types.h"
@@ -432,3 +433,27 @@ public:
         return false;
     }
 };
+
+/**
+ * Every name-column index showing a game with this program id: top-level games in the flat
+ * list, plus folder and favorites children in the tree. Favorite badges paint straight from
+ * UISettings::values.favorited_ids, so every copy needs a repaint when the state changes.
+ */
+inline QList<QModelIndex> FavoriteGameRows(const QStandardItemModel& library, u64 program_id) {
+    QList<QModelIndex> rows;
+    const auto collect = [&](const auto& visit, const QModelIndex& parent) -> void {
+        for (int i = 0; i < library.rowCount(parent); ++i) {
+            const QModelIndex item = library.index(i, 0, parent);
+            if (item.data(GameListItem::TypeRole).value<GameListItemType>() ==
+                GameListItemType::Game) {
+                if (item.data(GameListItemPath::ProgramIdRole).toULongLong() == program_id) {
+                    rows.append(item);
+                }
+            } else {
+                visit(visit, item);
+            }
+        }
+    };
+    collect(collect, {});
+    return rows;
+}

@@ -570,6 +570,10 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
               "it bypasses such prompts and directly exits the emulation."));
     INSERT(UISettings, hide_mouse, tr("Hide mouse on inactivity"),
            tr("Hides the mouse after 2.5s of inactivity."));
+    INSERT(UISettings, show_shader_toast, tr("Show shader compilation toast"),
+           tr("Shows a corner popup in fullscreen while shaders are building. "
+              "When turned off, exit fullscreen and expand the in-game bar if collapsed to view "
+              "shader progress."));
     INSERT(UISettings, check_for_updates, tr("Check for updates"),
            tr("Whether or not to check for updates upon startup."));
     INSERT(UISettings, update_channel, tr("Update channel"),

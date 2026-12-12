@@ -3,9 +3,11 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <string>
 #include <utility>
@@ -165,12 +167,26 @@ static bool LoadNroImpl(Core::System& system, Kernel::KProcess& process,
         return {};
     }
 
-    // Build program image
-    std::vector<u8> program_image(PageAlignSize(nro_header.file_size));
-    std::memcpy(program_image.data(), data.data(), program_image.size());
-    if (program_image.size() != PageAlignSize(nro_header.file_size)) {
+    // The image holds the whole NRO: its size comes from the file, so size it in 64 bits and
+    // refuse a header that wraps the page alignment or asks for more bytes than were read.
+    const u64 aligned_image_size =
+        (u64{nro_header.file_size} + Core::Memory::LICHII_PAGEMASK) &
+        ~u64{Core::Memory::LICHII_PAGEMASK};
+    if (aligned_image_size > std::numeric_limits<u32>::max()) {
+        LOG_ERROR(Loader, "NRO is too large: header file size {:#x}", u32{nro_header.file_size});
         return {};
     }
+    if (data.size() < nro_header.file_size) {
+        LOG_ERROR(Loader, "NRO is truncated: header file size {:#x}, {} bytes read",
+                  u32{nro_header.file_size}, data.size());
+        return {};
+    }
+
+    // Build program image. A file with an unaligned tail delivers fewer bytes than the aligned
+    // image; the rest stays zeroed.
+    std::vector<u8> program_image(static_cast<size_t>(aligned_image_size));
+    std::memcpy(program_image.data(), data.data(),
+                (std::min)(data.size(), program_image.size()));
 
     Kernel::CodeSet codeset;
     for (std::size_t i = 0; i < nro_header.segments.size(); ++i) {
@@ -182,17 +198,34 @@ static bool LoadNroImpl(Core::System& system, Kernel::KProcess& process,
     // Default .bss to NRO header bss size if MOD0 section doesn't exist
     u32 bss_size{PageAlignSize(nro_header.bss_size)};
 
-    // Read MOD header
+    // Read MOD header. The offset comes from the file: one outside the image read whatever the
+    // allocation happened to border. A corrupt NRO has no usable MOD0 section.
     ModHeader mod_header{};
+    if (nro_header.module_header_offset > program_image.size() ||
+        program_image.size() - nro_header.module_header_offset < sizeof(ModHeader)) {
+        LOG_ERROR(Loader, "NRO module header offset {:#x} is outside the image of {:#x} bytes",
+                  u32{nro_header.module_header_offset}, program_image.size());
+        return {};
+    }
     std::memcpy(&mod_header, program_image.data() + nro_header.module_header_offset,
                 sizeof(ModHeader));
 
     const bool has_mod_header{mod_header.magic == Common::MakeMagic('M', 'O', 'D', '0')};
     if (has_mod_header) {
         // Resize program image to include .bss section and page align each section
+        if (mod_header.bss_end_offset < mod_header.bss_start_offset) {
+            LOG_ERROR(Loader, "NRO MOD0 .bss ends at {:#x}, before its start {:#x}",
+                      u32{mod_header.bss_end_offset}, u32{mod_header.bss_start_offset});
+            return {};
+        }
         bss_size = PageAlignSize(mod_header.bss_end_offset - mod_header.bss_start_offset);
     }
 
+    if (u64{program_image.size()} + bss_size > std::numeric_limits<u32>::max()) {
+        LOG_ERROR(Loader, "NRO image of {:#x} bytes plus .bss {:#x} exceeds a 32-bit image",
+                  program_image.size(), bss_size);
+        return {};
+    }
     codeset.DataSegment().size += bss_size;
     program_image.resize(static_cast<u32>(program_image.size()) + bss_size);
     struct ConfigEntry {

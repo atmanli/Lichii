@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "common/fs/fs.h"
 #include "common/fs/path_util.h"
 #include "common/logging.h"
 #include "fmt/format.h"
@@ -281,11 +282,20 @@ std::unique_ptr<PipelineBinaries> PipelineBinaries::Open(const Device& device,
         return nullptr;
     }
     const ShaderCacheV2::DriverBlobCounts counts = binaries->store.Counts();
+    const auto driver_file = directory / ShaderCacheV2::DriverFileName;
+    // As for the log: a store read as nothing is new, gone, or unreadable, and the file on disk
+    // says which
+    std::error_code size_error;
+    const auto on_disk = std::filesystem::file_size(driver_file, size_error);
+    const char* const file_state = counts.loaded_bytes != 0 ? ""
+                                   : size_error             ? " (no file)"
+                                   : on_disk != 0           ? " (unreadable)"
+                                                            : " (empty file)";
     LOG_INFO(Render_Vulkan,
              "Driver blobs (VK_KHR_pipeline_binary): {} pipelines stored for this driver ({} "
-             "bytes) in {}",
-             counts.loaded, counts.loaded_bytes,
-             Common::FS::PathToUTF8String(directory / ShaderCacheV2::DriverFileName));
+             "bytes){} in {}",
+             counts.loaded, counts.loaded_bytes, file_state,
+             Common::FS::PathToUTF8String(driver_file));
     return binaries;
 }
 

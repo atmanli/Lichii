@@ -5909,7 +5909,8 @@ bool RasterizerVulkan::OcarinaTemporalEnabled() const {
 
 void RasterizerVulkan::TrackOcarinaDraw(u64 shader_hash, bool is_indexed, bool is_indirect) {
     if (const auto* color = OcarinaCameraTarget()) {
-        if (const auto camera = CaptureOcarinaCamera()) {
+        if (auto camera = CaptureOcarinaCamera()) {
+            camera->viewport = OcarinaDrawViewport(color->size.width, color->size.height);
             ApplyOcarinaCamera(*color, *camera, gpu_memory);
         }
     }
@@ -5958,9 +5959,10 @@ void RasterizerVulkan::ApplyOcarinaCamera(const ImageView& color, const OcarinaC
         return;
     }
     const auto& values = facts.values;
-    const auto camera = VideoCommon::DecodeOcarinaCamera(
-        values, color.size.width, color.size.height,
-        oot_backend == VideoCommon::OcarinaUpscaleBackend::Dlss);
+    const bool dlss = oot_backend == VideoCommon::OcarinaUpscaleBackend::Dlss;
+    bool unwritten = false;
+    const auto camera =
+        OcarinaCameraAtDraw(facts, color.size.width, color.size.height, dlss, &unwritten);
     if (camera.issue != VideoCommon::OcarinaCameraIssue::None) {
         refuse(camera.issue == VideoCommon::OcarinaCameraIssue::Extent
                    ? "no scene camera: its size does not match the scene target"
@@ -5968,9 +5970,39 @@ void RasterizerVulkan::ApplyOcarinaCamera(const ImageView& color, const OcarinaC
                values[0x120 / sizeof(f32)], values[0x124 / sizeof(f32)]);
         return;
     }
+    // A camera taken at its draw's rect is weaker evidence than one that names the target, so it
+    // does not displace a camera this frame already took at a larger target.
+    if (unwritten && oot_camera_sample_frame == render_trace_frame &&
+        u64{color.size.width} * color.size.height <
+            u64{oot_motion.image_extent.width} * oot_motion.image_extent.height) {
+        return;
+    }
+    // FSR renders at the target's size and takes the camera's rect out of it, which is all of it
+    // unless the game drew a smaller scene into a padded target (OoT's smallest dynamic
+    // resolution step is 427x240 drawn into 864x480). DLSS keeps taking the camera's size.
+    VkExtent2D extent{color.size.width, color.size.height};
+    VkExtent2D scene_rect{camera.width, camera.height};
+    if (!dlss) {
+        switch (VideoCommon::MatchOcarinaCameraDraw(camera.width, camera.height,
+                                                     color.size.width, color.size.height,
+                                                     facts.viewport)) {
+        case VideoCommon::OcarinaCameraMatch::Camera:
+            break;
+        case VideoCommon::OcarinaCameraMatch::Target:
+            scene_rect = {color.size.width, color.size.height};
+            break;
+        case VideoCommon::OcarinaCameraMatch::None:
+            refuse("no scene camera: its draw fills neither its size nor the scene target",
+                   values[0x120 / sizeof(f32)], values[0x124 / sizeof(f32)]);
+            return;
+        }
+    } else {
+        extent = {camera.width, camera.height};
+    }
     oot_camera_sample_frame = render_trace_frame;
     oot_motion.camera_channel = channel;
-    oot_motion.extent = {camera.width, camera.height};
+    oot_motion.extent = extent;
+    oot_motion.camera_extent = scene_rect;
     oot_motion.image_extent = {color.size.width, color.size.height};
     oot_motion.current = camera.current;
     oot_motion.previous = camera.previous;
@@ -6025,8 +6057,20 @@ void RasterizerVulkan::UpdateOcarinaJitter() {
             }
         }
     }
-    if (want != oot_jitter_applied) {
-        oot_jitter_applied = want;
+    // The draw's offset is the shift the upscaler sees when it evaluates at the scene's rect, and
+    // the stretch by target over rect magnifies it when it evaluates at a padded target instead.
+    // That choice is the last frame's, which holds while the scene and its pass do.
+    std::array<f32, 2> viewport = want;
+    if (!oot_upscale_at_scene && want != std::array<f32, 2>{} &&
+        oot_motion.camera_extent.width != 0 && oot_motion.extent.width != 0 &&
+        oot_motion.extent.height != 0) {
+        viewport = {want[0] * static_cast<f32>(oot_motion.camera_extent.width) /
+                        static_cast<f32>(oot_motion.extent.width),
+                    want[1] * static_cast<f32>(oot_motion.camera_extent.height) /
+                        static_cast<f32>(oot_motion.extent.height)};
+    }
+    if (viewport != oot_jitter_applied) {
+        oot_jitter_applied = viewport;
         DrawEngine().dirty.flags[Dirty::Viewports] = true;
     }
 }
@@ -6050,12 +6094,22 @@ std::unique_ptr<RasterizerVulkan::OcarinaDrawFacts> RasterizerVulkan::CaptureOca
         const u64 area = u64{regs.rt[0].width} * regs.rt[0].height;
         if (area > oot_back_camera_area) {
             if (auto camera = CaptureOcarinaCamera()) {
-                if (!camera->gpu_written &&
-                    VideoCommon::DecodeOcarinaCamera(
-                        camera->values, regs.rt[0].width, regs.rt[0].height,
-                        ResolveOcarinaUpscaler(device) ==
-                            VideoCommon::OcarinaUpscaleBackend::Dlss)
-                            .issue == VideoCommon::OcarinaCameraIssue::None) {
+                camera->viewport = OcarinaDrawViewport(regs.rt[0].width, regs.rt[0].height);
+                const bool dlss = ResolveOcarinaUpscaler(device) ==
+                                  VideoCommon::OcarinaUpscaleBackend::Dlss;
+                const auto decoded = VideoCommon::DecodeOcarinaCamera(
+                    camera->values, regs.rt[0].width, regs.rt[0].height,
+                    dlss ? VideoCommon::OcarinaCameraPadding::Bounded
+                         : VideoCommon::OcarinaCameraPadding::Inside);
+                // Only a camera this draw would be taken for keeps the area: one that is refused
+                // later must leave the capture open to the next scene draw at this size.
+                const bool matched =
+                    decoded.issue == VideoCommon::OcarinaCameraIssue::None &&
+                    (dlss || VideoCommon::MatchOcarinaCameraDraw(
+                                 decoded.width, decoded.height, regs.rt[0].width,
+                                 regs.rt[0].height, camera->viewport) !=
+                                 VideoCommon::OcarinaCameraMatch::None);
+                if (!camera->gpu_written && matched) {
                     oot_back_camera_area = area;
                 }
                 take().camera = std::move(*camera);
@@ -6070,6 +6124,51 @@ std::unique_ptr<RasterizerVulkan::OcarinaDrawFacts> RasterizerVulkan::CaptureOca
         }
     }
     return facts;
+}
+
+std::array<f32, 4> RasterizerVulkan::OcarinaDrawViewport(u32 target_width,
+                                                       u32 target_height) const {
+    const auto& regs = maxwell3d->regs;
+    if (!regs.viewport_scale_offset_enabled) {
+        // UpdateViewportsState falls back to the surface clip, then to the target.
+        if (regs.surface_clip.width == 0 || regs.surface_clip.height == 0) {
+            return {0.0f, 0.0f, static_cast<f32>(target_width), static_cast<f32>(target_height)};
+        }
+        return {static_cast<f32>(regs.surface_clip.x), static_cast<f32>(regs.surface_clip.y),
+                static_cast<f32>(regs.surface_clip.width),
+                static_cast<f32>(regs.surface_clip.height)};
+    }
+    const auto& viewport = regs.viewport_transform[0];
+    const f32 width = std::abs(viewport.scale_x) * 2.0f;
+    const f32 height = std::abs(viewport.scale_y) * 2.0f;
+    return {viewport.translate_x - width / 2.0f, viewport.translate_y - height / 2.0f, width,
+            height};
+}
+
+VideoCommon::OcarinaCamera RasterizerVulkan::OcarinaCameraAtDraw(const OcarinaCameraFacts& facts,
+                                                                 u32 target_width,
+                                                                 u32 target_height, bool dlss,
+                                                                 bool* unwritten) {
+    auto camera = VideoCommon::DecodeOcarinaCamera(
+        facts.values, target_width, target_height,
+        dlss ? VideoCommon::OcarinaCameraPadding::Bounded
+             : VideoCommon::OcarinaCameraPadding::Inside);
+    // OoT writes its camera buffer's size after some of the frame's draws have read it, which
+    // reads as 0x0. The draw's viewport is the rect it drew, and the projection is already there.
+    if (!dlss && camera.issue == VideoCommon::OcarinaCameraIssue::Extent &&
+        (facts.values[0x120 / sizeof(f32)] <= 0.0f ||
+         facts.values[0x124 / sizeof(f32)] <= 0.0f)) {
+        const auto from_viewport = VideoCommon::CameraAtViewport(
+            facts.values, static_cast<u32>(std::lround(std::abs(facts.viewport[2]))),
+            static_cast<u32>(std::lround(std::abs(facts.viewport[3]))));
+        if (from_viewport.issue == VideoCommon::OcarinaCameraIssue::None) {
+            if (unwritten) {
+                *unwritten = true;
+            }
+            return from_viewport;
+        }
+    }
+    return camera;
 }
 
 std::optional<RasterizerVulkan::OcarinaCameraFacts> RasterizerVulkan::CaptureOcarinaCamera() {
@@ -6219,6 +6318,10 @@ bool RasterizerVulkan::TryOcarinaUpscale(const ComputePipeline& pipeline, u64 na
         const bool scene_size = oot_camera_sample_frame != render_trace_frame ||
                                 (tic && oot_motion.SceneSized(tic->Width(), tic->Height()));
         if (tic && tic->Address() && scene_size) {
+            if (oot_motion.depth_tic != index || oot_motion.depth_address != tic->Address()) {
+                LOG_INFO(Render_Vulkan, "Ocarina temporal: scene depth tic {} address {:#x}", index,
+                         tic->Address());
+            }
             oot_motion.depth_channel = gpu_memory;
             oot_motion.depth_frame = render_trace_frame;
             oot_motion.depth_tic = index;
@@ -6257,8 +6360,28 @@ bool RasterizerVulkan::TryOcarinaUpscale(const ComputePipeline& pipeline, u64 na
                                                 refusal.camera_width, refusal.camera_height,
                                                 refusal.target_width, refusal.target_height));
     }
-    if (oot_motion.depth_frame != render_trace_frame) {
+    // The depth reader's dispatch is skipped while its pipeline builds, and the view it records is
+    // the scene depth itself, so the last one stands in for a frame that skipped it. The address
+    // and size checks below still refuse a frame whose scene depth moved.
+    constexpr u64 MaxDepthReuseFrames = 120;
+    const bool depth_reused = oot_motion.depth_frame != render_trace_frame &&
+                              oot_motion.depth_frame != 0 &&
+                              render_trace_frame - oot_motion.depth_frame <= MaxDepthReuseFrames;
+    if (oot_motion.depth_frame != render_trace_frame && !depth_reused) {
         return fail("no scene depth this frame");
+    }
+    if (depth_reused) {
+        if (const u64 window = render_trace_frame / 600; window != oot_depth_reuse_window) {
+            oot_depth_reuse_window = window;
+            if (oot_depth_reuse_count != 0) {
+                LOG_INFO(Render_Vulkan,
+                         "Ocarina temporal: {} frames in the last 600 reused scene depth tic {} "
+                         "address {:#x}",
+                         oot_depth_reuse_count, oot_motion.depth_tic, oot_motion.depth_address);
+                oot_depth_reuse_count = 0;
+            }
+        }
+        ++oot_depth_reuse_count;
     }
     if (oot_motion.camera_channel != gpu_memory || oot_motion.depth_channel != gpu_memory) {
         return fail("camera and depth from another channel");
@@ -6306,11 +6429,22 @@ bool RasterizerVulkan::TryOcarinaUpscale(const ComputePipeline& pipeline, u64 na
     }
     const bool upscale_4k = pass_1440p && !native_resolution;
     // The 1440p and scaled passes take any 16:9 scene up to their target: the DLSS render scales
-    // shrink it docked, and the game's dynamic resolution handheld (854x480 at its floor).
-    const bool scaled_scene = extent.width <= target.size.width &&
-                              extent.height <= target.size.height &&
-                              std::abs(static_cast<int>(extent.width * 9) -
-                                       static_cast<int>(extent.height * 16)) <= 32;
+    // shrink it docked, and the game's dynamic resolution handheld (854x480 at its floor). The
+    // scene is the camera's rect; the extent it is evaluated at may be a padded target past it.
+    const VkExtent2D scene =
+        oot_motion.camera_extent.width != 0 ? oot_motion.camera_extent : extent;
+    const bool scaled_scene = scene.width <= target.size.width &&
+                              scene.height <= target.size.height &&
+                              std::abs(static_cast<int>(scene.width * 9) -
+                                       static_cast<int>(scene.height * 16)) <= 32;
+    // The scaled pass is evaluated at the scene's own size: a padded target holds the scene in a
+    // smaller rect, and the game's upscaler stretches that rect over the target. Evaluating the
+    // rect is the upscale FSR reconstructs from; evaluating the padded target handed it a
+    // stretched image to run 1:1 on, which left the stretch's stair steps and a grid in its
+    // history. The 4k path and native AA keep evaluating at the target.
+    const VkExtent2D render_extent =
+        pass == Scaled && !upscale_4k && !native_resolution ? scene : extent;
+    oot_upscale_at_scene = render_extent.width == scene.width && render_extent.height == scene.height;
     const bool valid_extents =
         pass_1440p || pass == Scaled ? scaled_scene
         : native_size ? target.size.width == extent.width && target.size.height == extent.height
@@ -6356,14 +6490,16 @@ bool RasterizerVulkan::TryOcarinaUpscale(const ComputePipeline& pipeline, u64 na
         if (oot_jitter_frame == render_trace_frame) {
             jitter = oot_jitter_offset;
         }
-        const VkExtent2D output_extent = native_resolution ? extent
+        const VkExtent2D output_extent = native_resolution ? render_extent
                                          : upscale_4k      ? VkExtent2D{3840, 2160}
                                                            : target_extent;
         const bool recorded = oot_live_dlss->Record(color_view, depth.DepthView(), target_view,
-                                                   extent, output_extent, target_extent, oot_motion.current,
+                                                   render_extent, output_extent, target_extent, oot_motion.current,
                                                    oot_motion.previous, mesh, depth.ImageHandle(),
                                                    render_trace_frame, jitter,
-                                                   {depth.size.width, depth.size.height});
+                                                   {depth.size.width, depth.size.height},
+                                                   {color.size.width, color.size.height},
+                                                   oot_motion.camera_extent);
         if (!recorded) {
             return fail("temporal upscaler declined the frame");
         }
@@ -6375,7 +6511,8 @@ bool RasterizerVulkan::TryOcarinaUpscale(const ComputePipeline& pipeline, u64 na
         oot_dlss_frame = render_trace_frame;
         // AMD's jitter phase count for FSR: 8 * (output / render width)^2, so 18 for 1440p -> 4K
         // and 8 for native AA.
-        const f32 ratio = static_cast<f32>(output_extent.width) / static_cast<f32>(extent.width);
+        const f32 ratio =
+            static_cast<f32>(output_extent.width) / static_cast<f32>(render_extent.width);
         oot_jitter_phases = std::max(1U, static_cast<u32>(8.0f * ratio * ratio));
         oot_fallback_reason = nullptr;
         return true;

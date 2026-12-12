@@ -19,6 +19,15 @@ inline constexpr size_t OcarinaCameraBytes = 0x1c0;
 using OcarinaCameraBuffer = std::array<f32, OcarinaCameraBytes / sizeof(f32)>;
 
 enum class OcarinaCameraIssue { None, ShortBuffer, Extent, Projection };
+/// What the caller accepts besides a camera that names its color target exactly.
+enum class OcarinaCameraPadding {
+    /// Up to 15 pixels of padding per dimension: DLSS Balanced's 2276x1280 in 2288x1280.
+    Bounded,
+    /// Any smaller size, where the draw's viewport says which rect it rasterized.
+    Inside,
+};
+/// Where a scene draw put the camera it names inside its color target.
+enum class OcarinaCameraMatch { None, Camera, Target };
 
 struct OcarinaCamera {
     OcarinaCameraIssue issue{OcarinaCameraIssue::ShortBuffer};
@@ -27,7 +36,7 @@ struct OcarinaCamera {
 };
 
 inline OcarinaCamera DecodeOcarinaCamera(std::span<const f32> values, u32 target_width,
-                                        u32 target_height, bool allow_padding) {
+                                        u32 target_height, OcarinaCameraPadding padding) {
     OcarinaCamera camera;
     if (values.size_bytes() < OcarinaCameraBytes) {
         return camera;
@@ -35,17 +44,23 @@ inline OcarinaCamera DecodeOcarinaCamera(std::span<const f32> values, u32 target
     const f32 width = values[0x120 / sizeof(f32)];
     const f32 height = values[0x124 / sizeof(f32)];
     camera.issue = OcarinaCameraIssue::Extent;
-    if (!std::isfinite(width) || !std::isfinite(height) || width < 640.0f || height < 360.0f ||
-        static_cast<f64>(width) > target_width || static_cast<f64>(height) > target_height) {
+    // DLSS needs a camera close to its target: a smaller one would change its render scale.
+    // FSR also takes the rect OoT's smallest dynamic resolution step draws (427x240 inside its
+    // 864x480 target), which the draw's viewport confirms.
+    const f32 min_width = padding == OcarinaCameraPadding::Bounded ? 640.0f : 160.0f;
+    const f32 min_height = padding == OcarinaCameraPadding::Bounded ? 360.0f : 90.0f;
+    if (!std::isfinite(width) || !std::isfinite(height) || width < min_width ||
+        height < min_height || static_cast<f64>(width) > target_width ||
+        static_cast<f64>(height) > target_height) {
         return camera;
     }
     camera.width = static_cast<u32>(width);
     camera.height = static_cast<u32>(height);
-    // DLSS Balanced draws 2276x1280 into 2288x1280 (QuincyForbes' f7d0938b5b).
-    // Only DLSS accepts that padding, with the existing limit of 15 pixels per dimension.
+    // DLSS Balanced draws 2276x1280 into 2288x1280 (QuincyForbes' f7d0938b5b), with the existing
+    // limit of 15 pixels per dimension.
     if (static_cast<f32>(camera.width) != width || static_cast<f32>(camera.height) != height ||
-        target_width - camera.width >= 16 || target_height - camera.height >= 16 ||
-        (!allow_padding && (camera.width != target_width || camera.height != target_height))) {
+        (padding == OcarinaCameraPadding::Bounded &&
+         (target_width - camera.width >= 16 || target_height - camera.height >= 16))) {
         return camera;
     }
     camera.issue = OcarinaCameraIssue::Projection;
@@ -56,6 +71,52 @@ inline OcarinaCamera DecodeOcarinaCamera(std::span<const f32> values, u32 target
     std::copy_n(values.begin() + 0x180 / sizeof(f32), 16, camera.previous.begin());
     camera.issue = OcarinaCameraIssue::None;
     return camera;
+}
+
+/// The camera's matrices at the extent the draw's viewport gives it, for a buffer whose size
+/// fields are not written yet: OoT fills them after some of the frame's draws have read it, which
+/// reads as 0x0. The projection fields still have to be the perspective ones.
+inline OcarinaCamera CameraAtViewport(std::span<const f32> values, u32 width, u32 height) {
+    OcarinaCamera camera;
+    if (values.size_bytes() < OcarinaCameraBytes) {
+        return camera;
+    }
+    camera.issue = OcarinaCameraIssue::Extent;
+    if (width < 160 || height < 90) {
+        return camera;
+    }
+    camera.issue = OcarinaCameraIssue::Projection;
+    if (values[0xa8 / sizeof(f32)] != -1.0f || values[0xac / sizeof(f32)] != 0.0f) {
+        return camera;
+    }
+    camera.width = width;
+    camera.height = height;
+    std::copy_n(values.begin() + 0x30 / sizeof(f32), 16, camera.current.begin());
+    std::copy_n(values.begin() + 0x180 / sizeof(f32), 16, camera.previous.begin());
+    camera.issue = OcarinaCameraIssue::None;
+    return camera;
+}
+
+/// Which rect the draw that carried the camera rasterized, from its viewport in target pixels
+/// (x, y, width, height): the camera's own, the whole target, or neither, in which case the camera
+/// describes content this draw did not put at the target's origin.
+inline OcarinaCameraMatch MatchOcarinaCameraDraw(u32 camera_width, u32 camera_height,
+                                                 u32 target_width, u32 target_height,
+                                                 const std::array<f32, 4>& viewport) {
+    // Not "near": that is a macro in the Windows SDK.
+    const auto matches = [](f32 value, u32 expected) {
+        return std::abs(value - static_cast<f32>(expected)) <= 1.0f;
+    };
+    if (std::abs(viewport[0]) > 1.0f || std::abs(viewport[1]) > 1.0f) {
+        return OcarinaCameraMatch::None;
+    }
+    if (matches(viewport[2], camera_width) && matches(viewport[3], camera_height)) {
+        return OcarinaCameraMatch::Camera;
+    }
+    if (matches(viewport[2], target_width) && matches(viewport[3], target_height)) {
+        return OcarinaCameraMatch::Target;
+    }
+    return OcarinaCameraMatch::None;
 }
 
 /// Reproject the current frame's clip space into the previous camera's clip space. Row-major, as the

@@ -87,6 +87,9 @@ struct Pointer {
     void SetRange(s32 width, s32 height);
     void SetPosition(s32 x, s32 y);
     void MoveRelative(s32 dx, s32 dy);
+    void ResetHostPosition() {
+        host_position.reset();
+    }
 
     s32 width{1920};
     s32 height{1080};

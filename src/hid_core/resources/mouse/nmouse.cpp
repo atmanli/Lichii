@@ -84,7 +84,10 @@ void NmouseWire::Pointer::SetPosition(s32 x, s32 y) {
 void NmouseWire::Pointer::MoveRelative(s32 dx, s32 dy) {
     const auto position = guest_position.value_or(
         last.attributes ? std::array{last.x, last.y} : std::array{width / 2, height / 2});
-    SetPosition(position[0] + dx, position[1] + dy);
+    const auto advance = [](s32 origin, s32 delta, s32 extent) {
+        return static_cast<s32>(std::clamp<s64>(static_cast<s64>(origin) + delta, 0, extent));
+    };
+    SetPosition(advance(position[0], dx, width), advance(position[1], dy, height));
 }
 
 NmouseWire::DeviceState NmouseWire::Pointer::Sample(f32 x, f32 y, bool primary, bool secondary,
@@ -270,7 +273,9 @@ std::optional<Core::HID::NpadButton> Nmouse::Update(u64 aruid, bool pair_active)
             }
             session.pointer.MoveRelative(dx, dy);
             session.optical_position = position;
-        } else {
+        } else if (session.optical_position) {
+            // Anchor the first desktop sample without moving the guest pointer.
+            session.pointer.ResetHostPosition();
             session.optical_position.reset();
         }
         const auto position = devices->GetMousePosition();

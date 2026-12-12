@@ -52,6 +52,9 @@ public:
                                            Common::Input::MifareRequest& out_data) override;
     Common::Input::NfcState WriteMifareData(const PadIdentifier& identifier_,
                                             const Common::Input::MifareRequest& data) override;
+    Common::Input::NfcState WriteMifareData(
+        const PadIdentifier& identifier_,
+        std::span<const Common::Input::MifareData> commands) override;
 
     State GetCurrentState() const;
 
@@ -63,6 +66,8 @@ public:
     std::string GetLastFilePath() const;
 
 private:
+    Info LoadAmiiboData(std::span<u8> data, const std::string& next_file_path);
+
     static constexpr std::size_t AmiiboSize = 0x21C;
     static constexpr std::size_t AmiiboSizeWithoutPassword = AmiiboSize - 0x8;
     static constexpr std::size_t AmiiboSizeWithSignature = AmiiboSize + 0x20;

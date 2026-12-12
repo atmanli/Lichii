@@ -26,7 +26,8 @@ class NfcDevice;
 
 class DeviceManager {
 public:
-    explicit DeviceManager(Core::System& system_, KernelHelpers::ServiceContext& service_context_);
+    explicit DeviceManager(Core::System& system_, KernelHelpers::ServiceContext& service_context_,
+                           std::shared_ptr<Service::Set::ISystemSettingsServer> set_sys_ = nullptr);
     ~DeviceManager();
 
     // Nfc device manager
@@ -102,7 +103,7 @@ private:
     std::array<std::shared_ptr<NfcDevice>, 10> devices{};
 
     Core::System& system;
-    KernelHelpers::ServiceContext service_context;
+    KernelHelpers::ServiceContext& service_context;
     Kernel::KEvent* availability_change_event;
     std::shared_ptr<Service::Set::ISystemSettingsServer> m_set_sys;
 };

@@ -756,9 +756,10 @@ void Puller::ProcessSemaphoreExecute(DmaPusher& dma_pusher, u32 argument) {
         NoteRelease(dma_pusher, address, payload, false, VideoCommon::GpuSplit::Landing::Fenced);
         return;
     }
-    // Acquires: check once after draining; flush pending fences only if not yet met.
     DrainBack();
     VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::Fence);
+    const auto device = dma_pusher.memory_manager.GpuToCpuAddress(address);
+    const bool waited_for_release = device && dma_pusher.rasterizer->WaitForSemaphoreRelease(*device);
     const auto check_word = [&] {
         const u32 w = ReadSemaphoreWord(dma_pusher, address);
         const bool ok = operation == 0   ? w == payload
@@ -770,7 +771,7 @@ void Puller::ProcessSemaphoreExecute(DmaPusher& dma_pusher, u32 argument) {
         return std::pair{w, ok};
     };
     auto [word, ready] = check_word();
-    if (!ready) {
+    if (!ready && !waited_for_release) {
         ReleaseFences(dma_pusher);
         std::tie(word, ready) = check_word();
     }

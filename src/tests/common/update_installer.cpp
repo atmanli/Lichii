@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <random>
 #include <set>
 #ifndef _WIN32
 #include <unistd.h>
@@ -19,17 +20,17 @@ namespace {
 
 struct TempDir {
     TempDir() {
-        path = fs::temp_directory_path() /
-               ("lichii-update-installer-" + std::to_string(std::rand()) + "-" +
-                std::to_string(counter++));
-        fs::create_directories(path);
+        std::random_device random;
+        do {
+            path = fs::temp_directory_path() /
+                   ("lichii-update-installer-" + std::to_string(random()));
+        } while (!fs::create_directory(path));
     }
     ~TempDir() {
         std::error_code ec;
         fs::remove_all(path, ec);
     }
     fs::path path;
-    static inline int counter = 0;
 };
 
 void Write(const fs::path& file, const std::string& content) {
@@ -143,7 +144,7 @@ TEST_CASE("Only one holder at a time gets the lock", "[updater]") {
 
 namespace {
 
-void Put(const fs::path& root, const std::string& relative, const std::string& content) {
+void Put(const fs::path& root, const fs::path& relative, const std::string& content) {
     fs::create_directories((root / relative).parent_path());
     Write(root / relative, content);
 }
@@ -437,3 +438,48 @@ TEST_CASE("A release tar.gz installs over the unpacked package it runs from", "[
     fs::permissions(root / "usr/bin/user/nand/private", fs::perms::owner_all);
 }
 #endif
+
+TEST_CASE("NSIS install manifest interoperates with in-app update and preserves user data",
+          "[updater]") {
+    TempDir dir;
+    const auto install = dir.path / "app";
+    const auto staging = install / ".update-staging";
+
+    // Simulate a fresh NSIS install with the shared UTF-8 newline-separated install-manifest.txt,
+    // including a non-ASCII path to verify UTF-8 decoding independent of Windows ACP.
+    const fs::path old_utf8{u8"resources/caf\u00e9.dat"};
+    const fs::path new_utf8{u8"resources/na\u00efve.dat"};
+    Put(install, "lichii.exe", "v1");
+    Put(install, "old.dll", "v1-only");
+    Put(install, "platforms/qwindows.dll", "plat-v1");
+    Put(install, old_utf8, "cafe-v1");
+    Put(install, "uninst.exe", "nsis-uninstaller");
+    Put(install, "install-manifest.txt",
+        "lichii.exe\nold.dll\nplatforms/qwindows.dll\nresources/caf\xC3\xA9.dat\n");
+    Put(install, "user/config/qt-config.ini", "keep-my-settings");
+
+    // In-app update drops old.dll & caf\u00e9.dat, updates lichii.exe, and adds styles/qmodern.dll & na\u00efve.dat.
+    Put(staging, "lichii.exe", "v2");
+    Put(staging, "platforms/qwindows.dll", "plat-v2");
+    Put(staging, "styles/qmodern.dll", "style-v2");
+    Put(staging, new_utf8, "naive-v2");
+
+    std::error_code ec;
+    REQUIRE(UpdateInstaller::Install(staging, install, ec));
+    CHECK_FALSE(ec);
+
+    // Obsolete files (including non-ASCII UTF-8 path) from the NSIS install were recognized and moved to backup.
+    CHECK_FALSE(fs::exists(install / "old.dll"));
+    CHECK_FALSE(fs::exists(install / old_utf8));
+    CHECK(Read(install / ".update-backup/old.dll") == "v1-only");
+    CHECK(Read(install / ".update-backup" / old_utf8) == "cafe-v1");
+    CHECK(Read(install / "lichii.exe") == "v2");
+    CHECK(Read(install / "styles/qmodern.dll") == "style-v2");
+    CHECK(Read(install / new_utf8) == "naive-v2");
+    CHECK(Read(install / "uninst.exe") == "nsis-uninstaller");
+    CHECK(Read(install / "user/config/qt-config.ini") == "keep-my-settings");
+
+    // Rewritten manifest stays in the exact UTF-8 plain-text contract NSIS uninstaller reads.
+    CHECK(Read(install / "install-manifest.txt") ==
+          "lichii.exe\nplatforms/qwindows.dll\nresources/na\xC3\xAFve.dat\nstyles/qmodern.dll\n");
+}

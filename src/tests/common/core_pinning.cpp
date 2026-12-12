@@ -190,12 +190,41 @@ TEST_CASE("Core pinning: E-cores enumerated first leave the P-cores to the pinne
     CheckCoresAreDedicated(processors, plan);
 }
 
-TEST_CASE("Core pinning: hybrid 4 P-cores and 8 E-cores is skipped", "[common][core_pinning]") {
+TEST_CASE("Core pinning: hybrid 4 P-cores and 8 E-cores reserves one P-core for the back",
+          "[common][core_pinning]") {
     std::vector<LogicalProcessor> processors;
     AddCores(processors, 4, 2, 1);
     AddCores(processors, 8, 1, 0);
     const auto plan = Common::PlanGpuThreadPinning(processors);
     CHECK(plan.performance_cores == 4);
+    CHECK(plan.back_core_reserved);
+    CHECK(plan.back == Ids(2, 2));
+    CHECK(plan.front == Concat(Ids(0, 2), Ids(4, 12)));
+    CHECK(plan.guest == plan.front);
+}
+
+TEST_CASE("Core pinning: hybrid 4 P-cores without SMT and 12 E-cores reserves one P-core for the back",
+          "[common][core_pinning]") {
+    std::vector<LogicalProcessor> processors;
+    AddCores(processors, 4, 1, 128);
+    AddCores(processors, 8, 1, 87);
+    AddCores(processors, 4, 1, 78);
+    const auto plan = Common::PlanGpuThreadPinning(processors);
+    CHECK(plan.performance_cores == 4);
+    CHECK(plan.back_core_reserved);
+    CHECK(plan.back == Ids(1, 1));
+    CHECK(plan.front == Concat(Ids(0, 1), Ids(2, 14)));
+    CHECK(plan.guest == plan.front);
+}
+
+TEST_CASE("Core pinning: hybrid 4 P-cores without SMT and 2 E-cores is skipped",
+          "[common][core_pinning]") {
+    std::vector<LogicalProcessor> processors;
+    AddCores(processors, 4, 1, 128);
+    AddCores(processors, 2, 1, 87);
+    const auto plan = Common::PlanGpuThreadPinning(processors);
+    CHECK(plan.performance_cores == 4);
+    CHECK(!plan.back_core_reserved);
     CheckSkipped(plan);
 }
 

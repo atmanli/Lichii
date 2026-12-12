@@ -205,6 +205,47 @@ void ConfigureInput::Initialize(InputCommon::InputSubsystem* input_subsystem,
         CallConfigureDialog<ConfigureMotionTouch>(*this, input_subsystem);
     });
 
+    const bool can_join = player_controllers[0]->CanSelectDirectJoyCon(2);
+    const bool can_split = max_players >= 2 && player_controllers[0]->CanSelectDirectJoyCon(0) &&
+                           player_controllers[1]->CanSelectDirectJoyCon(1);
+    if (can_join || can_split) {
+        direct_joycon_actions = new QWidget(this);
+        direct_joycon_actions->setProperty("spotlightTransparent", true);
+    }
+    auto* direct_controls = direct_joycon_actions ? new QHBoxLayout(direct_joycon_actions) : nullptr;
+    if (direct_controls) {
+        direct_controls->setContentsMargins(0, 0, 0, 0);
+        ui->verticalLayout_5->insertWidget(0, direct_joycon_actions);
+    }
+    if (can_join) {
+        auto* join = new Spotlight::PillButton(tr("Join Joy-Cons on P1"), {});
+        direct_controls->addWidget(join);
+        connect(join, &QAbstractButton::clicked, this, [this] {
+            if (!player_controllers[0]->CanSelectDirectJoyCon(2)) {
+                return;
+            }
+            player_controllers[0]->SelectDirectJoyCon(2);
+            connected_controller_checkboxes[0]->setChecked(true);
+            if (player_controllers[1]->UsesDirectJoyCon()) {
+                connected_controller_checkboxes[1]->setChecked(false);
+            }
+        });
+    }
+    if (can_split) {
+        auto* split = new Spotlight::PillButton(tr("Split Joy-Cons across P1 and P2"), {});
+        direct_controls->addWidget(split);
+        connect(split, &QAbstractButton::clicked, this, [this] {
+            if (!player_controllers[0]->CanSelectDirectJoyCon(0) ||
+                !player_controllers[1]->CanSelectDirectJoyCon(1)) {
+                return;
+            }
+            player_controllers[0]->SelectDirectJoyCon(0);
+            player_controllers[1]->SelectDirectJoyCon(1);
+            connected_controller_checkboxes[0]->setChecked(true);
+            connected_controller_checkboxes[1]->setChecked(true);
+        });
+    }
+
     connect(ui->buttonClearAll, &QPushButton::clicked, [this] { ClearAll(); });
     connect(ui->buttonRestoreDefaults, &QPushButton::clicked, [this] { RestoreDefaults(); });
 
@@ -250,6 +291,10 @@ QCheckBox* ConfigureInput::PlayerConnected(std::size_t player) const {
 
 ConfigureInputPlayer* ConfigureInput::Player(std::size_t player) const {
     return player_controllers[player];
+}
+
+QWidget* ConfigureInput::DirectJoyConActions() const {
+    return direct_joycon_actions;
 }
 
 QWidget* ConfigureInput::MappingPage() {

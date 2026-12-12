@@ -86,6 +86,10 @@ public:
     /// Update the input devices combobox.
     void UpdateInputDeviceCombobox();
 
+    bool CanSelectDirectJoyCon(int pad) const;
+    void SelectDirectJoyCon(int pad);
+    bool UsesDirectJoyCon() const;
+
     /// Updates the list of controller profiles.
     void UpdateInputProfiles();
 
@@ -155,6 +159,7 @@ private:
 
     /// Update UI to reflect current configuration.
     void UpdateUI();
+    int DirectJoyConDeviceIndex(int pad) const;
 
     /// Puts the right column beside the controller, or under the left one when the page is narrow.
     void ArrangeColumns();

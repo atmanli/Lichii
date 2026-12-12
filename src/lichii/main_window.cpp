@@ -1902,6 +1902,77 @@ void MainWindow::InitializeHotkeys() {
     });
     connect_shortcut(QStringLiteral("Change Adapting Filter"), &MainWindow::OnToggleAdaptingFilter);
     connect_shortcut(QStringLiteral("Change Docked Mode"), &MainWindow::OnToggleDockedMode);
+    connect_shortcut(QStringLiteral("Toggle JoyCon2Link Join/Split"), [this] {
+        auto& hid = QtCommon::system->HIDCore();
+        auto* p1 = hid.GetEmulatedController(Core::HID::NpadIdType::Player1);
+        auto* p2 = hid.GetEmulatedController(Core::HID::NpadIdType::Player2);
+        if (p1->IsConfiguring() || p2->IsConfiguring() || !p1->IsConnected()) {
+            return;
+        }
+        const auto is_direct = [](const auto& devices) {
+            return !devices.empty() && std::all_of(devices.begin(), devices.end(), [](const auto& d) {
+                return d.Get("engine", "") == "joycon2link";
+            });
+        };
+        const auto p1_devices = p1->GetMappedDevices();
+        if (!is_direct(p1_devices) || (p2->IsConnected() && !is_direct(p2->GetMappedDevices()))) {
+            return;
+        }
+        const bool split = p1_devices.size() == 2;
+        const auto supported = hid.GetSupportedStyleTag();
+        if (split ? !(supported.joycon_left && supported.joycon_right)
+                  : !supported.SupportsJoyDual()) {
+            statusBar()->showMessage(tr("This game does not support the requested Joy-Con layout."),
+                                     4000);
+            return;
+        }
+        std::array<Common::ParamPackage, 3> direct_devices;
+        for (auto& device : input_subsystem->GetInputDevices()) {
+            const int pad = device.Get("pad", -1);
+            if (device.Get("engine", "") == "joycon2link" && pad >= 0 && pad < 3) {
+                direct_devices[pad] = std::move(device);
+            }
+        }
+        if (direct_devices[split ? 0 : 2].Get("engine", "").empty() ||
+            (split && direct_devices[1].Get("engine", "").empty())) {
+            return;
+        }
+        const auto bind = [this](auto* controller, const auto& device, auto style) {
+            const auto buttons = input_subsystem->GetButtonMappingForDevice(device);
+            const auto sticks = input_subsystem->GetAnalogMappingForDevice(device);
+            const auto motion = input_subsystem->GetMotionMappingForDevice(device);
+            const auto apply = [](const auto& mapping, int count, auto setter) {
+                using Key = typename std::decay_t<decltype(mapping)>::key_type;
+                for (int i = 0; i < count; ++i) {
+                    const auto entry = mapping.find(static_cast<Key>(i));
+                    setter(i, entry == mapping.end() ? Common::ParamPackage{} : entry->second);
+                }
+            };
+            controller->Disconnect();
+            controller->SetNpadStyleIndex(style);
+            apply(buttons, Settings::NativeButton::NumButtons,
+                  [controller](auto i, auto param) { controller->SetButtonParam(i, std::move(param)); });
+            apply(sticks, Settings::NativeAnalog::NumAnalogs,
+                  [controller](auto i, auto param) { controller->SetStickParam(i, std::move(param)); });
+            apply(motion, Settings::NativeMotion::NumMotions,
+                  [controller](auto i, auto param) { controller->SetMotionParam(i, std::move(param)); });
+            controller->Connect();
+            controller->SaveCurrentConfig();
+        };
+        using Style = Core::HID::NpadStyleIndex;
+        if (split) {
+            bind(p1, direct_devices[0], Style::JoyconLeft);
+            bind(p2, direct_devices[1], Style::JoyconRight);
+        } else {
+            if (p2->IsConnected()) {
+                p2->Disconnect();
+                p2->SaveCurrentConfig();
+            }
+            bind(p1, direct_devices[2], Style::JoyconDual);
+        }
+        statusBar()->showMessage(split ? tr("Joy-Cons split across P1 and P2")
+                                       : tr("Joy-Cons joined on P1"), 3000);
+    });
     connect_shortcut(QStringLiteral("HOME Button"), [this] {
         if (emulation_running) {
             QtCommon::system->GetAppletManager().PressHomeButton();

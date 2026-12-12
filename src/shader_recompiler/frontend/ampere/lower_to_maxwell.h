@@ -3882,9 +3882,10 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
                 // bit 73 sign-extends Ra (Rc is RZ) and .X (bit 74) adds the carry predicate in bits 87-90.
                 const bool extended = insn.Bits(74, 1) != 0;
                 const u32 high = insn.Bits(64, 8);
-                if (insn.Bits(72, 1) || insn.Bits(81, 3) != 7 ||
+                const u32 carry_out = insn.Bits(81, 3);
+                if ((guarded_uniform && (extended || carry_out != 7)) || insn.Bits(72, 1) ||
                     (high != 255 && insn.Bits(73, 1)) ||
-                    (opcode == 0x211 && (insn.Bits(62, 1) || (insn.Bits(63, 1) && extended))) ||
+                    (opcode == 0x211 && (insn.Bits(62, 1) || (insn.Bits(63, 1) && (extended || carry_out != 7)))) ||
                     (opcode == 0xa11 && insn.Bits(62, 2)) ||
                     (opcode == 0xc11 && (insn.words[1] & ~0x3fU)))
                     return fail(index, "native high effective address mode");
@@ -3895,25 +3896,63 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
                     b = insn.words[1] ? 251U : 255U;
                     if (b == 251) mov_imm(251, insn.words[1]);
                 }
-                const u64 shift = (u64{32 - insn.Bits(75, 5)} << 20) | (u64{insn.Bits(73, 1)} << 48);
+                const u32 imm_shift = insn.Bits(75, 5);
+                const bool signed_ext = insn.Bits(73, 1) != 0;
+                // Signed shift=0 with Rc=RZ extracts the sign bit; emit SHR.S32 by 31 when carry_out != 7
+                // so SSA constant folding never evaluates a host signed shift by 32 (INT32_MIN >> 32 UB).
+                const u32 maxwell_shift =
+                    (signed_ext && imm_shift == 0 && carry_out != 7) ? 31U : 32U - imm_shift;
+                const u64 shift = (u64{maxwell_shift} << 20) | (u64{signed_ext} << 48);
                 // The high word is a right shift of Ra, or with Rc a left funnel shift (SHF.L).
                 const auto high_word = [&](u64 target) {
                     if (high == 255) emit(target | 0x3828000000000000ULL | (u64{insn.Bits(24, 8)} << 8) | shift);
                     else emit(target | 0x36f8000000000000ULL | (u64{insn.Bits(24, 8)} << 8) | (u64{high} << 39) |
                               (u64{insn.Bits(75, 5)} << 20));
                 };
-                if (b == 255 && !extended) {
+                if (b == 255 && !extended && carry_out == 7) {
                     high_word(base(0));
-                } else {
-                    high_word(predicate | 250);
+                    break;
+                }
+                high_word(predicate | 250);
+                if (extended) {
+                    const u32 condition = insn.Bits(87, 3);
+                    const u32 source = rewritten_uniform && condition != 7 ? 6 - condition : condition;
+                    const u32 mask = 1U << source;
+                    mov_imm(252, 1);
+                    if (rewritten_uniform && condition != 7) {
+                        save_predicate(mask);
+                        emit(0x38f0000000070000ULL | (u64{239} << 8) | (u64{mask} << 20));
+                    }
+                    emit(0x5ca0000000000000ULL | predicate | 252 | (u64{252} << 8) | (u64{255} << 20) |
+                         (u64{source} << 39) | (u64{insn.Bits(90, 1)} << 42));
+                    if (rewritten_uniform && condition != 7) restore_predicate(mask);
+                }
+                if (carry_out == 7) {
                     if (extended) {
-                        mov_imm(252, 1);
-                        emit(0x5ca0000000000000ULL | predicate | 252 | (u64{252} << 8) | (u64{255} << 20) |
-                             (u64{insn.Bits(87, 3)} << 39) | (u64{insn.Bits(90, 1)} << 42));
                         emit(0x5c10000000000000ULL | predicate | 250 | (u64{250} << 8) | (u64{252} << 20));
                     }
                     emit(base(0x5c10000000000000ULL) | (u64{250} << 8) | (u64{b} << 20) |
                          (u64{opcode == 0x211 ? insn.Bits(63, 1) : 0U} << 48));
+                    break;
+                }
+                emit(0x5c10000000000000ULL | predicate | 250 | (u64{250} << 8) | (u64{b} << 20) | (u64{1} << 47));
+                emit(0x5c10000000000000ULL | predicate | 251 | (u64{255} << 8) | (u64{255} << 20) | (u64{1} << 43));
+                if (extended) {
+                    emit(0x5c10000000000000ULL | predicate | 250 | (u64{250} << 8) | (u64{252} << 20) | (u64{1} << 47));
+                    emit(0x5c10000000000000ULL | predicate | 251 | (u64{251} << 8) | (u64{255} << 20) | (u64{1} << 43));
+                }
+                // Write Rd before carry_out so guard-predicate aliasing keeps the guard intact.
+                if (dest != 255) {
+                    emit(base(0x5c98000000000000ULL) | (u64{15} << 39) | (u64{250} << 20));
+                }
+                const u32 target = rewritten_uniform ? 6 - carry_out : carry_out;
+                const u32 mask = 1U << target;
+                if (rewritten_uniform) save_predicate(mask);
+                emit(0x5b60000000000000ULL | predicate | 7 | (u64{target} << 3) | (u64{251} << 8) |
+                     (u64{255} << 20) | (u64{7} << 39) | (u64{5} << 49));
+                if (rewritten_uniform) {
+                    emit(0x38e8000000070000ULL | 239 | (u64{239} << 8) | (u64{mask} << 20));
+                    restore_predicate(mask);
                 }
                 break;
             }

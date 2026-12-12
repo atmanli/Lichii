@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <string_view>
 #include <boost/asio.hpp>
+#include "common/joycon2link_optical.h"
 #include "common/logging.h"
 #include "common/settings.h"
 #include "input_common/drivers/joycon2link.h"
@@ -197,7 +198,11 @@ void JoyCon2Link::Run(std::stop_token stop) {
         bool connected{};
     };
     std::array<State, 2> hands{};
+    udp::endpoint client;
+    Clock::time_point next_request{};
+    std::uint8_t last_request{};
     const auto neutral = [&](int side) {
+        Common::JoyCon2LinkOptical::Clear(static_cast<std::size_t>(side));
         ResetControllerInput(Identifier(side));
     };
     while (!stop.stop_requested()) {
@@ -209,7 +214,11 @@ void JoyCon2Link::Run(std::stop_token stop) {
             if (error) {
                 break;
             }
-            const auto report = JoyCon2LinkWire::Decode(std::span{bytes}.first(size));
+            const auto packet = std::span{bytes}.first(size);
+            if (Common::JoyCon2LinkOptical::Receive(packet)) {
+                continue;
+            }
+            const auto report = JoyCon2LinkWire::Decode(packet);
             if (!report) {
                 continue;
             }
@@ -223,6 +232,7 @@ void JoyCon2Link::Run(std::stop_token stop) {
                 neutral(report->side);
                 continue;
             }
+            client = sender;
             const auto id = Identifier(report->side);
             for (const auto& binding : Buttons(report->side)) {
                 SetButton(id, static_cast<int>(binding.button),
@@ -248,7 +258,17 @@ void JoyCon2Link::Run(std::stop_token stop) {
                 neutral(side);
             }
         }
-        std::this_thread::sleep_for(2ms);
+        // Reply on the sender's ephemeral loopback port. This works with older
+        // senders too, and needs no additional listening port in JoyCon2Link.
+        const auto mask = Common::JoyCon2LinkOptical::Requested();
+        if (client.address().is_loopback() && (hands[0].connected || hands[1].connected) &&
+            (mask != last_request || (mask && now >= next_request))) {
+            const std::array<std::uint8_t, 6> request{'J', '2', 'L', 'Q', 1, mask};
+            socket.send_to(boost::asio::buffer(request), client, 0, error);
+            next_request = now + 50ms;
+            last_request = mask;
+        }
+        std::this_thread::sleep_for(1ms);
     }
     available.store(false);
 }

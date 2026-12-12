@@ -8,6 +8,7 @@
 #include <cstring>
 #include <vector>
 
+#include "common/joycon2link_optical.h"
 #include "common/logging.h"
 #include "common/settings.h"
 #include "core/core.h"
@@ -80,6 +81,12 @@ void NmouseWire::Pointer::SetPosition(s32 x, s32 y) {
     host_position.reset();
 }
 
+void NmouseWire::Pointer::MoveRelative(s32 dx, s32 dy) {
+    const auto position = guest_position.value_or(
+        last.attributes ? std::array{last.x, last.y} : std::array{width / 2, height / 2});
+    SetPosition(position[0] + dx, position[1] + dy);
+}
+
 NmouseWire::DeviceState NmouseWire::Pointer::Sample(f32 x, f32 y, bool primary, bool secondary,
                                                    bool enabled) {
     DeviceState state{};
@@ -115,6 +122,7 @@ struct Nmouse::Session {
     std::array<NmouseWire::DeviceLifo, 2> lifos{};
     bool use_left;
     s64 last_update_ns{};
+    std::optional<std::array<u16, 2>> optical_position;
     bool logged_position_request{};
     bool logged_active{};
     bool logged_movement{};
@@ -228,7 +236,13 @@ std::optional<Core::HID::NpadButton> Nmouse::Update(u64 aruid, bool pair_active)
     auto& session = *it->second;
     const auto now_ns = hid_core.kernel.System().CoreTiming().GetGlobalTimeNs().count();
     const bool host_active = hid_core.IsNmouseHostActive();
-    const bool enabled = pair_active && host_active;
+    if (pair_active && host_active) {
+        Common::JoyCon2LinkOptical::Request(session.use_left ? 0 : 1);
+    }
+    const auto optical = pair_active && host_active
+                             ? Common::JoyCon2LinkOptical::Read(session.use_left ? 0 : 1)
+                             : std::nullopt;
+    const bool enabled = pair_active && host_active && (!optical || optical->on_surface);
     const auto* devices = hid_core.GetEmulatedDevices();
     const auto buttons = devices->GetMouseButtons();
     const bool right_click =
@@ -237,7 +251,7 @@ std::optional<Core::HID::NpadButton> Nmouse::Update(u64 aruid, bool pair_active)
         NmouseWire::GetNpadButtons(buttons.left != 0, right_click, session.use_left);
     const auto physical_buttons =
         enabled ? hid_core.GetEmulatedControllerByIndex(0)->GetNpadButtons().raw : NpadButton::None;
-    const auto pad_buttons = mouse_pad_buttons | physical_buttons;
+    const auto pad_buttons = optical ? physical_buttons : mouse_pad_buttons | physical_buttons;
     const bool primary = True(pad_buttons & NmouseWire::GetNpadButtons(true, false, session.use_left));
     const bool secondary =
         True(pad_buttons & NmouseWire::GetNpadButtons(false, true, session.use_left));
@@ -245,10 +259,24 @@ std::optional<Core::HID::NpadButton> Nmouse::Update(u64 aruid, bool pair_active)
     if (now_ns - session.last_update_ns >= 8'000'000 ||
         enabled != (session.pointer.last.attributes != 0) ||
         (enabled && pointer_buttons != session.pointer.last.buttons)) {
-        const auto position = devices->GetMousePosition();
         const auto previous = session.pointer.last;
-        const auto sample =
-            session.pointer.Sample(position.x, position.y, primary, secondary, enabled);
+        if (optical && enabled) {
+            const std::array position{optical->x, optical->y};
+            s32 dx = 0;
+            s32 dy = 0;
+            if (session.optical_position) {
+                dx = Common::JoyCon2LinkOptical::Delta((*session.optical_position)[0], position[0]);
+                dy = Common::JoyCon2LinkOptical::Delta((*session.optical_position)[1], position[1]);
+            }
+            session.pointer.MoveRelative(dx, dy);
+            session.optical_position = position;
+        } else {
+            session.optical_position.reset();
+        }
+        const auto position = devices->GetMousePosition();
+        const auto sample = session.pointer.Sample(optical ? 0.0f : position.x,
+                                                   optical ? 0.0f : position.y,
+                                                   primary, secondary, enabled);
         session.last_update_ns = now_ns;
         for (std::size_t index = 0; index < session.lifos.size(); ++index) {
             auto& lifo = session.lifos[index];

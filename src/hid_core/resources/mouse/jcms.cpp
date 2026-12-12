@@ -6,6 +6,7 @@
 #include <cmath>
 #include <limits>
 
+#include "common/joycon2link_optical.h"
 #include "common/logging.h"
 #include "common/settings.h"
 #include "core/core.h"
@@ -224,6 +225,9 @@ std::optional<Core::HID::NpadButton> Jcms::Update(u64 aruid, bool pair_active, s
     const auto both_hands_button = GetJcmsBothHandsButton();
     const bool both_hands = active && IsJcmsBothHandsHeld(buttons, both_hands_button);
     const bool other_contact = active && buttons.middle != 0;
+    if (active && p1_started[static_cast<std::size_t>(session.hand)]) {
+        Common::JoyCon2LinkOptical::Request(static_cast<std::size_t>(session.hand));
+    }
     const bool relative = active && (width <= 0 || height <= 0);
     const bool relative_changed = relative != session.relative;
     const auto motion_total = hid_core.GetJoycon2MotionTotal();
@@ -260,9 +264,37 @@ std::optional<Core::HID::NpadButton> Jcms::Update(u64 aruid, bool pair_active, s
         auto inputs = session.desktop.Sample(devices->GetMousePosition(), pair_active, active,
                                              other_contact, session.hand, width > 0 ? width : 1920,
                                              height > 0 ? height : 1080, both_hands, motion);
+        std::array<bool, JcmsHandCount> physical_optical{};
         for (std::size_t hand = 0; hand < JcmsHandCount; ++hand) {
-            if (lifted[hand]) {
-                inputs[0][hand].on_surface = false;
+            auto& input = inputs[0][hand];
+            auto& previous = session.optical_position[hand];
+            const auto optical = active && p1_started[hand]
+                                     ? Common::JoyCon2LinkOptical::Read(hand, &session.optical_cursor[hand])
+                                     : std::nullopt;
+            if (optical) {
+                physical_optical[hand] = true;
+                if (!previous && optical->on_surface && !session.logged_optical[hand]) {
+                    LOG_INFO(Service_HID, "JCMS physical optical input active for hand={}", hand);
+                    session.logged_optical[hand] = true;
+                }
+                input = {.connected = pair_active, .on_surface = optical->on_surface};
+                if (optical->on_surface && previous) {
+                    input.dx = Common::JoyCon2LinkOptical::Delta((*previous)[0], optical->x);
+                    input.dy = Common::JoyCon2LinkOptical::Delta((*previous)[1], optical->y);
+                }
+                if (optical->on_surface != previous.has_value()) {
+                    LOG_DEBUG(Service_HID, "JCMS hand={} surface={} sequence={}", hand,
+                              optical->on_surface, optical->sequence);
+                }
+                previous = optical->on_surface
+                               ? std::optional{std::array{optical->x, optical->y}}
+                               : std::nullopt;
+            } else {
+                session.optical_cursor[hand] = 0;
+                previous.reset();
+                if (lifted[hand]) {
+                    input.on_surface = false;
+                }
             }
         }
         if (lift_changed && (lifted[0] || lifted[1]) && !session.logged_lift) {
@@ -280,7 +312,8 @@ std::optional<Core::HID::NpadButton> Jcms::Update(u64 aruid, bool pair_active, s
         }
         session.placed = 0;
         for (std::size_t hand = 0; hand < JcmsHandCount; ++hand) {
-            if (p1_started[hand] && inputs[0][hand].on_surface) {
+            // Only the desktop fallback needs a synthetic placed pose.
+            if (p1_started[hand] && inputs[0][hand].on_surface && !physical_optical[hand]) {
                 session.placed |= static_cast<u8>(1u << hand);
             }
         }

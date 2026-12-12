@@ -86,6 +86,7 @@ struct Pointer {
     DeviceState Sample(f32 x, f32 y, bool primary, bool secondary, bool enabled);
     void SetRange(s32 width, s32 height);
     void SetPosition(s32 x, s32 y);
+    void MoveRelative(s32 dx, s32 dy);
 
     s32 width{1920};
     s32 height{1080};

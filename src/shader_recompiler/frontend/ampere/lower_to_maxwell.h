@@ -3083,11 +3083,11 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
                 const u32 handle_slot = opcode == 0x361 ? 1 : 0;
                 const u32 count = coordinates + handle_slot + (has_lod ? 1 : 0) + (offsets ? 1 : 0) +
                                   (depth_compare ? 1 : 0);
-                // Unpacked 0x361 (bit 60 clear): Ra holds the coordinates, Rb the handle and the rest.
+                // Unpacked TEX (bit 60 clear): Ra holds the coordinates, Rb the meta operands.
                 // Packed as four and the rest, TotK's sun shadow compares, TEX.LL.DC.ARRAY_2D
                 // (layer, x, y | LOD, reference), read the register after y as the LOD and the LOD
                 // as the reference, and every compare passed.
-                const u32 in_a = opcode == 0x361 && !insn.Bits(60, 1) ? coordinates
+                const u32 in_a = !insn.Bits(60, 1) ? coordinates
                                : count <= 4 ? (count + 1) / 2 : coordinates;
                 const auto value = [&](u32 i) -> u32 {
                     if (i < in_a) return source_a == 255 ? 255U : source_a + i;

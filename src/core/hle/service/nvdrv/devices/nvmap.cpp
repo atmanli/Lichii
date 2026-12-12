@@ -133,11 +133,22 @@ NvResult nvmap::IocAlloc(IocAllocParams& params, DeviceFD fd) {
     }
     bool is_out_io{};
     auto process = container.GetSession(sessions[fd])->process;
-    ASSERT(process->GetPageTable()
-               .LockForMapDeviceAddressSpace(&is_out_io, handle_description->address,
-                                             handle_description->size,
-                                             Kernel::KMemoryPermission::None, true, false)
-               .IsSuccess());
+    const Result lock_result = process->GetPageTable().LockForMapDeviceAddressSpace(
+        &is_out_io, handle_description->address, handle_description->size,
+        Kernel::KMemoryPermission::None, true, false);
+    if (lock_result.IsError()) {
+        // Falling through here left the handle "allocated" with nothing mapped behind it;
+        // the guest then read its own buffer through unmapped memory until its CPU died.
+        // Refuse the alloc and hand the handle back unallocated so the guest sees the
+        // ioctl fail (and can retry with a shareable range).
+        LOG_ERROR(Service_NVDRV,
+                  "Address space lock failed for handle={:08X} addr={:X} size={:#X}, "
+                  "result={:#X}",
+                  params.handle, handle_description->address, handle_description->size,
+                  lock_result.GetInnerValue());
+        handle_description->Unalloc();
+        return NvResult::InvalidState;
+    }
     return result;
 }
 

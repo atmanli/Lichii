@@ -53,6 +53,12 @@ NvResult NvMap::Handle::Alloc(Flags pFlags, u32 pAlign, u8 pKind, u64 pAddress,
     return NvResult::Success;
 }
 
+void NvMap::Handle::Unalloc() {
+    std::scoped_lock lock(mutex);
+    allocated = false;
+    address = 0;
+}
+
 NvResult NvMap::Handle::Duplicate(bool internal_session) {
     std::scoped_lock lock(mutex);
     // Unallocated handles cannot be duplicated as duplication requires memory accounting (in HOS)
@@ -309,7 +315,9 @@ std::optional<NvMap::FreeInfo> NvMap::FreeHandle(Handle::Id handle, bool interna
             .address = handle_description->address,
             .size = handle_description->size,
             .was_uncached = handle_description->flags.map_uncached.Value() != 0,
-            .can_unlock = true,
+            // Only an allocated handle was ever locked into the device address space
+            // (IocAlloc now fails instead of falling through), so only it is unlocked.
+            .can_unlock = handle_description->allocated,
         };
     } else {
         return std::nullopt;

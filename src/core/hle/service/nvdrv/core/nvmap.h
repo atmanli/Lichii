@@ -89,6 +89,12 @@ public:
                                      NvCore::SessionId pSessionId);
 
         /**
+         * @brief Reverts a failed Alloc, leaving the handle created but unallocated so the
+         * guest can retry the alloc or free the handle
+         */
+        void Unalloc();
+
+        /**
          * @brief Increases the dupe counter of the handle for the given session
          */
         [[nodiscard]] NvResult Duplicate(bool internal_session);

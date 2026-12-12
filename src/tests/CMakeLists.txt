@@ -46,6 +46,7 @@ add_executable(tests
     core/mii_model.cpp
     core/news_msgpack.cpp
     core/address_space.cpp
+    core/nvmap_alloc_lock.cpp
     core/nx2_streamplay.cpp
     core/nx2_gpu_only_regions.cpp
     core/nx2_hdr_notifications.cpp

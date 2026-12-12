@@ -93,6 +93,7 @@ add_executable(tests
     audio_core/splitter_size_bounds.cpp
     audio_core/nx2_input_service.cpp
     audio_core/audio_in.cpp
+    audio_core/mix_buffer_index.cpp
     audio_core/sysmix_sink.cpp
     audio_core/splitter_update_bounds.cpp
     audio_core/sysmix_test_context.h

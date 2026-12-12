@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdlib>
 #include <limits>
 #include <mutex>
 #include <string_view>
@@ -233,6 +234,13 @@ Swapchain::Swapchain(
 }
 
 Swapchain::~Swapchain() {
+    const VkResult result = WaitForPendingPresentFences(present_fences);
+    if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) {
+        LOG_CRITICAL(Render_Vulkan, "Closing Lichii: unable to retire swapchain at shutdown ({})",
+                     string_VkResult(result));
+        Common::Log::Flush();
+        std::_Exit(EXIT_FAILURE);
+    }
     Common::DisplayHdrMonitor::Instance().SetPresentingHdr(false);
 }
 
@@ -285,10 +293,19 @@ bool Swapchain::Create(
     {
         // The present wait thread may be waiting on the old swapchain (WaitForPresent).
         const auto use_lock = LockForUse();
+        if (!present_fences.empty()) {
+            const WaitScope waiting{*this, "present fences before recreating the swapchain", 0,
+                                    scheduler.CurrentTick()};
+            const VkResult result = WaitForPendingPresentFences(present_fences);
+            if (result == VK_ERROR_DEVICE_LOST) {
+                device.ReportLoss();
+            }
+            vk::Check(result);
+        }
         Destroy();
         CreateSwapchain(capabilities);
     }
-    CreateSemaphores();
+    CreateSyncObjects();
     is_suboptimal = false;
 
     resource_ticks.clear();
@@ -377,6 +394,28 @@ bool Swapchain::Present(VkSemaphore render_semaphore, u64 present_id) {
         id_info = present_ids2 ? static_cast<const void*>(&present_id2_info)
                                : static_cast<const void*>(&present_id_info);
     }
+    PresentFence* fence = present_fences.empty() ? nullptr : &present_fences[image_index];
+    VkSwapchainPresentFenceInfoEXT fence_info{};
+    if (fence) {
+        if (fence->pending) {
+            const WaitScope waiting{*this, "present fence before reuse", image_index,
+                                    scheduler.CurrentTick()};
+            const VkResult result = fence->fence.Wait();
+            if (result == VK_ERROR_DEVICE_LOST) {
+                device.ReportLoss();
+            }
+            vk::Check(result);
+            fence->fence.Reset();
+            fence->pending = false;
+        }
+        fence_info = {
+            .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT,
+            .pNext = id_info,
+            .swapchainCount = 1,
+            .pFences = fence->fence.address(),
+        };
+        id_info = &fence_info;
+    }
     const VkPresentInfoKHR present_info{
         .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
         .pNext = id_info,
@@ -394,6 +433,9 @@ bool Swapchain::Present(VkSemaphore render_semaphore, u64 present_id) {
     const auto began = std::chrono::steady_clock::now();
     const VkResult result = present_queue.Present(present_info);
     const PresentResult outcome = ClassifyPresent(result);
+    if (fence) {
+        fence->pending = PresentNeedsReleaseWait(outcome);
+    }
     is_outdated |= RecreateAfterPresent(outcome);
     switch (outcome) {
     case PresentResult::Shown:
@@ -683,13 +725,23 @@ void Swapchain::CreateSwapchain(const VkSurfaceCapabilitiesKHR& capabilities) {
     }
 }
 
-void Swapchain::CreateSemaphores() {
+void Swapchain::CreateSyncObjects() {
     present_semaphores.resize(image_count);
     std::ranges::generate(present_semaphores,
                           [this] { return device.GetLogical().CreateSemaphore(); });
     render_semaphores.resize(image_count);
     std::ranges::generate(render_semaphores,
                           [this] { return device.GetLogical().CreateSemaphore(); });
+    if (device.HasSwapchainPresentFences()) {
+        present_fences.resize(image_count);
+        for (auto& fence : present_fences) {
+            fence.fence = device.GetLogical().CreateFence({
+                .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+                .pNext = nullptr,
+                .flags = 0,
+            });
+        }
+    }
 }
 
 void Swapchain::Destroy() {
@@ -697,6 +749,7 @@ void Swapchain::Destroy() {
     frame_index = 0;
     present_semaphores.clear();
     render_semaphores.clear();
+    present_fences.clear();
     swapchain.reset();
 }
 

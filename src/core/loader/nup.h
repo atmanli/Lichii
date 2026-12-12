@@ -74,7 +74,7 @@ private:
     std::optional<std::size_t> boot_base_package;
     std::string_view embedded_program_path;
     u64 base_title_id{};
-    u64 upgrade_program_id{};
+    std::optional<u64> native_program_id;
     std::string display_title;
     std::string display_publisher;
     std::string display_version;

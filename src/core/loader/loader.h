@@ -172,9 +172,16 @@ enum class ResultStatus : u16 {
     ErrorNUPBadFormat,
     ErrorNUPNoBasePackage,
     ErrorNativeHomeProgramMismatch,
+    ErrorNUPNoProgramRomFS,
 };
 
-std::string GetResultStatusString(ResultStatus status);
+struct ProgramLoadStatus {
+    ResultStatus status;
+    std::optional<u8> missing_key_generation{};
+};
+
+std::string GetResultStatusString(ResultStatus status,
+                                  std::optional<u8> missing_key_generation = std::nullopt);
 std::ostream& operator<<(std::ostream& os, ResultStatus status);
 
 /// Returns whether a status means that decryption keys are missing or too old for the content.
@@ -218,6 +225,10 @@ public:
      * @return The status result of the operation.
      */
     virtual LoadResult Load(Kernel::KProcess& process, Core::System& system) = 0;
+
+    std::optional<u8> GetMissingKeyGeneration() const {
+        return missing_key_generation;
+    }
 
     /**
      * Try to verify the integrity of the file.
@@ -419,6 +430,7 @@ protected:
         return ReadDisplayVersion(version);
     }
     FileSys::VirtualFile file;
+    std::optional<u8> missing_key_generation;
     bool is_loaded = false;
 };
 

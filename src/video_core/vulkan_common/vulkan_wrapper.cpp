@@ -4,8 +4,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <cstdlib>
 #include <memory>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -20,6 +22,60 @@
 namespace Vulkan::vk {
 
 namespace {
+
+/// Runs a Vulkan "count, then fetch" enumeration. The count can change between the two calls
+/// (a surface or swapchain being resized, for one): the driver then returns VK_INCOMPLETE, which
+/// is a success code, and the query has to be repeated. A zero count ends the query: a fetch with
+/// no room is a count query again, and its answer would be mistaken for fetched entries. Entries
+/// an incomplete fetch did write stay in values, for callers that can use a partial list.
+template <typename T, typename Query>
+VkResult Enumerate(std::vector<T>& values, Query&& query) {
+    static constexpr int MAX_ATTEMPTS = 8;
+    std::vector<T> out;
+    VkResult result = VK_INCOMPLETE;
+    for (int attempt = 1; attempt <= MAX_ATTEMPTS && result == VK_INCOMPLETE; ++attempt) {
+        u32 num{};
+        result = query(&num, nullptr);
+        if (result == VK_INCOMPLETE && num > 0) {
+            // A layer can answer the count query this way; the count still names the room the
+            // fetch needs.
+            result = VK_SUCCESS;
+        } else if (result != VK_SUCCESS) {
+            LOG_INFO(Render_Vulkan, "Enumeration attempt {} of {}: count query returned {}",
+                     attempt, MAX_ATTEMPTS, string_VkResult(result));
+            continue;
+        }
+        const u32 room = num;
+        out.resize(room);
+        if (room == 0) {
+            break;
+        }
+        result = query(&num, out.data());
+        if (result == VK_INCOMPLETE) {
+            out.resize(std::min(num, room));
+            LOG_INFO(Render_Vulkan,
+                     "Enumeration attempt {} of {}: wrote {} of {} entries, then VK_INCOMPLETE",
+                     attempt, MAX_ATTEMPTS, num, room);
+        } else if (result == VK_SUCCESS && num <= room) {
+            out.resize(num);
+        } else if (result == VK_SUCCESS) {
+            // The driver wrote more than it counted; ask again with the larger count.
+            result = VK_INCOMPLETE;
+        }
+    }
+    if (result == VK_SUCCESS || (result == VK_INCOMPLETE && !out.empty())) {
+        values = std::move(out);
+    }
+    return result;
+}
+
+/// As above, for callers that cannot continue without the values.
+template <typename T, typename Query>
+std::vector<T> Enumerate(Query&& query) {
+    std::vector<T> values;
+    Check(Enumerate(values, std::forward<Query>(query)));
+    return values;
+}
 
 template <typename Func>
 void SortPhysicalDevices(std::vector<VkPhysicalDevice>& devices, const InstanceDispatch& dld,
@@ -477,6 +533,30 @@ VkResult Free(VkDevice device, VkCommandPool handle, Span<VkCommandBuffer> buffe
 
 Instance Instance::Create(u32 version, Span<const char*> layers, Span<const char*> extensions,
                           InstanceDispatch& dispatch) {
+    // Layers can wrap instance and device creation without being requested, and a layer whose
+    // device enumeration never settles is one shape of a persistent VK_INCOMPLETE at boot. Name
+    // what was asked for, what the loader reports, and what the environment disables.
+    std::string requested_layers;
+    for (const char* layer : layers) {
+        if (!requested_layers.empty()) {
+            requested_layers += ", ";
+        }
+        requested_layers += layer;
+    }
+    std::string available_layers;
+    if (const auto properties = EnumerateInstanceLayerProperties(dispatch)) {
+        for (const VkLayerProperties& layer : *properties) {
+            if (!available_layers.empty()) {
+                available_layers += ", ";
+            }
+            available_layers += layer.layerName;
+        }
+    }
+    const char* layers_disabled = std::getenv("VK_LOADER_LAYERS_DISABLE");
+    LOG_INFO(Render_Vulkan, "Vulkan layers requested: [{}]", requested_layers);
+    LOG_INFO(Render_Vulkan, "Vulkan layers the loader reports: [{}]", available_layers);
+    LOG_INFO(Render_Vulkan, "VK_LOADER_LAYERS_DISABLE: {}",
+             layers_disabled ? layers_disabled : "(unset)");
 #ifdef __APPLE__
     constexpr VkFlags ci_flags{VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR};
 #else
@@ -514,10 +594,29 @@ Instance Instance::Create(u32 version, Span<const char*> layers, Span<const char
 }
 
 std::vector<VkPhysicalDevice> Instance::EnumeratePhysicalDevices() const {
-    u32 num;
-    Check(dld->vkEnumeratePhysicalDevices(handle, &num, nullptr));
-    std::vector<VkPhysicalDevice> physical_devices(num);
-    Check(dld->vkEnumeratePhysicalDevices(handle, &num, physical_devices.data()));
+    std::vector<VkPhysicalDevice> physical_devices;
+    const VkResult result =
+        Enumerate(physical_devices, [this](u32* num, VkPhysicalDevice* devices) {
+            return dld->vkEnumeratePhysicalDevices(handle, num, devices);
+        });
+    if (result == VK_INCOMPLETE) {
+        if (!physical_devices.empty()) {
+            // A driver or layer whose enumeration never converges still wrote these devices. Use
+            // them instead of failing the boot; the devices it did write are valid.
+            LOG_WARNING(Render_Vulkan,
+                        "Physical device enumeration stayed incomplete, using the {} device(s) it "
+                        "returned",
+                        physical_devices.size());
+        } else {
+            LOG_ERROR(Render_Vulkan,
+                      "Physical device enumeration returned no devices after repeated attempts; an "
+                      "implicit Vulkan layer can cause this. Start Lichii with "
+                      "VK_LOADER_LAYERS_DISABLE=~implicit~ in the environment to test it");
+            Check(result);
+        }
+    } else {
+        Check(result);
+    }
     SortPhysicalDevices(physical_devices, *dld);
     return physical_devices;
 }
@@ -680,11 +779,9 @@ void CommandPool::SetObjectNameEXT(const char* name) const {
 }
 
 std::vector<VkImage> SwapchainKHR::GetImages() const {
-    u32 num;
-    Check(dld->vkGetSwapchainImagesKHR(owner, handle, &num, nullptr));
-    std::vector<VkImage> images(num);
-    Check(dld->vkGetSwapchainImagesKHR(owner, handle, &num, images.data()));
-    return images;
+    return Enumerate<VkImage>([this](u32* num, VkImage* images) {
+        return dld->vkGetSwapchainImagesKHR(owner, handle, num, images);
+    });
 }
 
 void Event::SetObjectNameEXT(const char* name) const {
@@ -1007,11 +1104,9 @@ VkFormatProperties3 PhysicalDevice::GetFormatProperties3(VkFormat format) const 
 }
 
 std::vector<VkExtensionProperties> PhysicalDevice::EnumerateDeviceExtensionProperties() const {
-    u32 num;
-    dld->vkEnumerateDeviceExtensionProperties(physical_device, nullptr, &num, nullptr);
-    std::vector<VkExtensionProperties> properties(num);
-    dld->vkEnumerateDeviceExtensionProperties(physical_device, nullptr, &num, properties.data());
-    return properties;
+    return Enumerate<VkExtensionProperties>([this](u32* num, VkExtensionProperties* properties) {
+        return dld->vkEnumerateDeviceExtensionProperties(physical_device, nullptr, num, properties);
+    });
 }
 
 std::vector<VkQueueFamilyProperties> PhysicalDevice::GetQueueFamilyProperties() const {
@@ -1085,22 +1180,17 @@ bool PhysicalDevice::GetSurfaceCapabilities2KHR(VkSurfaceKHR surface,
 }
 
 std::vector<VkSurfaceFormatKHR> PhysicalDevice::GetSurfaceFormatsKHR(VkSurfaceKHR surface) const {
-    u32 num;
-    Check(dld->vkGetPhysicalDeviceSurfaceFormatsKHR(physical_device, surface, &num, nullptr));
-    std::vector<VkSurfaceFormatKHR> formats(num);
-    Check(
-        dld->vkGetPhysicalDeviceSurfaceFormatsKHR(physical_device, surface, &num, formats.data()));
-    return formats;
+    return Enumerate<VkSurfaceFormatKHR>([&](u32* num, VkSurfaceFormatKHR* formats) {
+        return dld->vkGetPhysicalDeviceSurfaceFormatsKHR(physical_device, surface, num, formats);
+    });
 }
 
 std::vector<VkPresentModeKHR> PhysicalDevice::GetSurfacePresentModesKHR(
     VkSurfaceKHR surface) const {
-    u32 num;
-    Check(dld->vkGetPhysicalDeviceSurfacePresentModesKHR(physical_device, surface, &num, nullptr));
-    std::vector<VkPresentModeKHR> modes(num);
-    Check(dld->vkGetPhysicalDeviceSurfacePresentModesKHR(physical_device, surface, &num,
-                                                         modes.data()));
-    return modes;
+    return Enumerate<VkPresentModeKHR>([&](u32* num, VkPresentModeKHR* modes) {
+        return dld->vkGetPhysicalDeviceSurfacePresentModesKHR(physical_device, surface, num,
+                                                              modes);
+    });
 }
 
 VkPhysicalDeviceMemoryProperties2 PhysicalDevice::GetMemoryProperties(
@@ -1129,13 +1219,10 @@ u32 AvailableVersion(const InstanceDispatch& dld) noexcept {
 
 std::optional<std::vector<VkExtensionProperties>> EnumerateInstanceExtensionProperties(
     const InstanceDispatch& dld) {
-    u32 num;
-    if (dld.vkEnumerateInstanceExtensionProperties(nullptr, &num, nullptr) != VK_SUCCESS) {
-        return std::nullopt;
-    }
-    std::vector<VkExtensionProperties> properties(num);
-    if (dld.vkEnumerateInstanceExtensionProperties(nullptr, &num, properties.data()) !=
-        VK_SUCCESS) {
+    std::vector<VkExtensionProperties> properties;
+    if (Enumerate(properties, [&dld](u32* num, VkExtensionProperties* values) {
+            return dld.vkEnumerateInstanceExtensionProperties(nullptr, num, values);
+        }) != VK_SUCCESS) {
         return std::nullopt;
     }
     return properties;
@@ -1143,12 +1230,10 @@ std::optional<std::vector<VkExtensionProperties>> EnumerateInstanceExtensionProp
 
 std::optional<std::vector<VkLayerProperties>> EnumerateInstanceLayerProperties(
     const InstanceDispatch& dld) {
-    u32 num;
-    if (dld.vkEnumerateInstanceLayerProperties(&num, nullptr) != VK_SUCCESS) {
-        return std::nullopt;
-    }
-    std::vector<VkLayerProperties> properties(num);
-    if (dld.vkEnumerateInstanceLayerProperties(&num, properties.data()) != VK_SUCCESS) {
+    std::vector<VkLayerProperties> properties;
+    if (Enumerate(properties, [&dld](u32* num, VkLayerProperties* values) {
+            return dld.vkEnumerateInstanceLayerProperties(num, values);
+        }) != VK_SUCCESS) {
         return std::nullopt;
     }
     return properties;

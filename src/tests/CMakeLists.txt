@@ -85,6 +85,7 @@ add_executable(tests
     common/dkb_cpu_trace.cpp
     common/dkb_frame_trace.cpp
     audio_core/nx2_sysmix.cpp
+    audio_core/splitter_size_bounds.cpp
     audio_core/nx2_input_service.cpp
     audio_core/audio_in.cpp
     audio_core/sysmix_sink.cpp

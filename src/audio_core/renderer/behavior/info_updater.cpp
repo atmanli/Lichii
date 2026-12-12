@@ -632,6 +632,15 @@ Result InfoUpdater::UpdateSplitterInfo(SplitterContext& splitter_context) {
         return Service::Audio::ResultInvalidUpdateInfo;
     }
 
+    // The splitter section advances the input cursor by the guest-supplied header
+    // size rather than a computed one; reject a size past the end of the buffer
+    // instead of parsing the remaining sections out of bounds.
+    const auto consumed{static_cast<u64>(input - input_origin.data())};
+    if (in_header->splitter_size > expected_input_size - consumed) {
+        LOG_ERROR(Service_Audio, "Invalid splitter size {:X}", in_header->splitter_size);
+        return Service::Audio::ResultInvalidUpdateInfo;
+    }
+
     input += in_header->splitter_size;
 
     return ResultSuccess;

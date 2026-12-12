@@ -748,20 +748,38 @@ private:
             last_haptics_open_attempt = now;
         }
 
-        // The haptics audio device is only available over USB. SDL doesn't tell which audio device
-        // belongs to which gamepad, so with more than one wired DualSense use standard rumble.
-        // Gamepads are counted since a second controller's audio device can show up late.
-        // These calls stay outside haptics_mutex: SDL can hold its joystick lock while it sends
-        // the removal event that closes the haptics in SetSDLJoystick.
+        // USB haptics use the controller's 4-channel audio device (limited to one wired
+        // DualSense because SDL does not associate audio endpoints with gamepads). Bluetooth
+        // DualSense controllers use HID output report 0x32 on their own HID path.
+        // SDL gamepad/joystick queries stay outside haptics_mutex: SDL can hold its joystick
+        // lock while it sends the removal event that closes the haptics in SetSDLJoystick.
         SDL_Gamepad* const gamepad = sdl_controller.get();
-        if (gamepad == nullptr || !IsWiredDualSense(gamepad) || CountWiredDualSenses() != 1) {
+        SDL_Joystick* const joystick = sdl_joystick.get();
+        if (gamepad == nullptr || SDL_GetGamepadType(gamepad) != SDL_GAMEPAD_TYPE_PS5) {
             return false;
         }
-        {
+
+        const SDL_JoystickConnectionState connection = SDL_GetGamepadConnectionState(gamepad);
+        if (connection == SDL_JOYSTICK_CONNECTION_WIRED) {
+            if (CountWiredDualSenses() != 1) {
+                return false;
+            }
             std::scoped_lock lock{haptics_mutex};
             if (!haptics.Open()) {
                 return false;
             }
+        } else if (connection == SDL_JOYSTICK_CONNECTION_WIRELESS) {
+            const char* const path = joystick != nullptr ? SDL_GetJoystickPath(joystick) : nullptr;
+            if (path == nullptr || *path == '\0') {
+                return false;
+            }
+            const std::string hid_path{path};
+            std::scoped_lock lock{haptics_mutex};
+            if (!haptics.OpenBluetooth(hid_path)) {
+                return false;
+            }
+        } else {
+            return false;
         }
 
         // Stop any rumble emulation so it doesn't play on top of the haptics stream

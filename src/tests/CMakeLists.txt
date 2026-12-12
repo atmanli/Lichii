@@ -24,6 +24,7 @@ add_executable(tests
     video_core/cdma_pusher_teardown.cpp
     video_core/cdma_pusher_wait_stop.cpp
     video_core/clear_targets.cpp
+    video_core/disabled_color_aliases.cpp
     video_core/host1x_test_process.h
     video_core/engine_upload_bounds.cpp
     video_core/vic_geometry.cpp

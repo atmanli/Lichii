@@ -59,6 +59,7 @@
 #include "video_core/nx2_stutter_trace.h"
 #include "video_core/pipeline_cache_files.h"
 #include "video_core/renderer_vulkan/async_draw_policy.h"
+#include "video_core/renderer_vulkan/disabled_color_aliases.h"
 #include "video_core/renderer_vulkan/fixed_pipeline_state.h"
 #include "video_core/renderer_vulkan/maxwell_to_vk.h"
 #include "video_core/renderer_vulkan/mesh_fallback_limits.h"
@@ -1226,9 +1227,11 @@ GraphicsPipeline* PipelineCache::CurrentGraphicsPipeline(bool key_unchanged) {
     const bool mesh_draw =
         maxwell3d->GetNativeMacroEngine().native_turing && maxwell3d->regs.IsMeshEnabled();
     // Refresh would rebuild the key current_pipeline was found with: same registers, programs and
-    // topology (its parts kept behind dirty flags come from the same registers).
+    // topology (its parts kept behind dirty flags come from the same registers). Color aliases
+    // also depend on dynamic masks and RT addresses not tracked by the register key mask.
     if (key_unchanged && current_pipeline != nullptr && !mesh_draw && !vertex_input_lent &&
-        hashes == graphics_key.unique_hashes) {
+        hashes == graphics_key.unique_hashes &&
+        CanKeepDrawColorFormats(maxwell3d->regs, graphics_key.state.color_formats)) {
         last_lookup_kept = true;
         current_pipeline->MarkUsed(frame_count);
         if (current_pipeline->IsBuilt()) [[likely]] {

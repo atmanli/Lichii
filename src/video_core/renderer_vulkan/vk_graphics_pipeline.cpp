@@ -676,6 +676,11 @@ GraphicsPipeline::GraphicsPipeline(
       descriptor_buffer_ring{descriptor_buffer_ring_}, spirv{std::move(stages)},
       worker_only_build{build_queue.jobs && static_cast<bool>(emit_stages)},
       mesh_emulation{std::move(mesh_emulation_)} {
+    for (size_t i = 0; i < key.state.color_formats.size(); ++i) {
+        if (key.state.color_formats[i] != static_cast<u8>(Tegra::RenderTargetFormat::NONE)) {
+            color_slots |= 1U << i;
+        }
+    }
     if (shader_notify) {
         shader_notify->MarkShaderBuilding();
     }
@@ -3399,6 +3404,10 @@ bool GraphicsPipeline::CheckColorFeedbackLoop(
     return true;
 }
 
+const Framebuffer* GraphicsPipeline::DrawFramebuffer() const {
+    return texture_cache.GetFramebuffer(color_slots);
+}
+
 /// Writes the descriptors the stages queued and the push constants, then records the draw's state
 /// and bindings. Returns false, and the draw is skipped, when the queued descriptor count does not
 /// match the pipeline or no descriptor memory can be reserved.
@@ -3409,8 +3418,8 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
     if (guest_descriptor_queue.HasRejectedTexelBuffer()) {
         return false;
     }
-    if (const Framebuffer* const framebuffer = texture_cache.GetFramebuffer();
-        framebuffer && framebuffer->MissesAttachment()) {
+    const Framebuffer* const framebuffer = DrawFramebuffer();
+    if (framebuffer && framebuffer->MissesAttachment()) {
         return false;
     }
     if (guest_descriptor_queue.UpdateCount() != num_descriptor_entries) {
@@ -3613,7 +3622,7 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
         // place: an earlier draw of the pass could read them.
         const bool hoists{HoistsMeshDispatches() && !writes_storage};
         if (hoists && IsBuilt() && !mesh_reads_target &&
-            scheduler.CanHoist(texture_cache.GetFramebuffer())) {
+            scheduler.CanHoist(framebuffer)) {
             scheduler.Hoist(std::move(dispatch));
         } else {
             scheduler.RequestOutsideRenderPassOperationContext();
@@ -3632,7 +3641,7 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
         pending_mesh_draws = std::move(draws_cell);
     }
     const u64 render_pass = deferred != nullptr ? scheduler.RenderPassSerial() : 0;
-    scheduler.RequestRenderpass(texture_cache.GetFramebuffer());
+    scheduler.RequestRenderpass(framebuffer);
     // The render target update above can finish a tick, so the views this draw binds are stamped
     // for the tick it records in.
     guest_descriptor_queue.RestampTexelViews(buffer_cache.runtime.Arena().Now());

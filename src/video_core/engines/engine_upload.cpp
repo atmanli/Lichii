@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <cstring>
+#include <limits>
 
 #include "common/algorithm.h"
 #include "common/assert.h"
@@ -53,15 +54,30 @@ void State::BindRasterizer(VideoCore::RasterizerInterface* rasterizer_) {
 void State::ProcessExec(const bool is_linear_) {
     write_offset = 0;
     flushed_offset = 0;
-    copy_size = regs.line_length_in * regs.line_count;
+    // line_length_in and line_count are full guest-controlled u32 registers. Reject a
+    // transfer whose byte count no longer fits copy_size instead of wrapping the
+    // staging buffer to a size smaller than the copy loop walks.
+    const u64 total_size = u64{regs.line_length_in} * u64{regs.line_count};
+    if (total_size > std::numeric_limits<u32>::max()) {
+        LOG_ERROR(HW_GPU,
+                  "Discarding inline upload of {} bytes (line_length_in={}, line_count={})",
+                  total_size, regs.line_length_in, regs.line_count);
+        copy_size = 0;
+        inner_buffer.resize_destructive(0);
+        is_linear = is_linear_;
+        return;
+    }
+    copy_size = static_cast<u32>(total_size);
     inner_buffer.resize_destructive(copy_size);
     is_linear = is_linear_;
 }
 
 void State::ProcessData(const u32 data, const bool is_last_call) {
     const u32 sub_copy_size = (std::min)(4U, copy_size - write_offset);
-    std::memcpy(&inner_buffer[write_offset], &data, sub_copy_size);
-    write_offset += sub_copy_size;
+    if (sub_copy_size != 0) {
+        std::memcpy(&inner_buffer[write_offset], &data, sub_copy_size);
+        write_offset += sub_copy_size;
+    }
     if (!is_last_call) {
         return;
     }
@@ -95,11 +111,18 @@ void State::ProcessData(const u32* data, size_t num_data) {
 void State::ProcessData(std::span<const u8> read_buffer) {
     const GPUVAddr address{regs.dest.Address()};
     if (is_linear) {
+        // The pushed words may cover fewer lines than line_count declares; never read
+        // past the data actually staged.
         for (size_t line = 0; line < regs.line_count; ++line) {
+            const size_t offset = line * static_cast<size_t>(regs.line_length_in);
+            if (offset >= read_buffer.size()) {
+                break;
+            }
+            const size_t line_size = (std::min)(static_cast<size_t>(regs.line_length_in),
+                                                read_buffer.size() - offset);
             const GPUVAddr dest_line = address + line * regs.dest.pitch;
-            std::span<const u8> buffer(read_buffer.data() + line * regs.line_length_in,
-                                       regs.line_length_in);
-            rasterizer->AccelerateInlineToMemory(dest_line, regs.line_length_in, buffer);
+            const std::span<const u8> buffer(read_buffer.data() + offset, line_size);
+            rasterizer->AccelerateInlineToMemory(dest_line, line_size, buffer);
         }
     } else {
         // As UploadedRange places it.
@@ -111,6 +134,11 @@ void State::ProcessData(std::span<const u8> read_buffer) {
         const std::size_t dst_size = Tegra::Texture::CalculateSize(
             true, bytes_per_pixel, width, regs.dest.height, regs.dest.depth,
             regs.dest.BlockHeight(), regs.dest.BlockDepth());
+        if (dst_size > std::numeric_limits<u32>::max()) {
+            LOG_ERROR(HW_GPU, "Discarding swizzled upload of {} bytes ({}x{}x{} dest)", dst_size,
+                      width, regs.dest.height, regs.dest.depth);
+            return;
+        }
 
         Tegra::Memory::GpuGuestMemoryScoped<u8,
                                             Tegra::Memory::GuestMemoryFlags::SafeReadCachedWrite>

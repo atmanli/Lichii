@@ -359,12 +359,18 @@ void UnswizzleSubrect(std::span<u8> output, std::span<const u8> input, u32 bytes
 std::size_t CalculateSize(bool tiled, u32 bytes_per_pixel, u32 width, u32 height, u32 depth,
                           u32 block_height, u32 block_depth) {
     if (tiled) {
-        const u32 aligned_width = Common::AlignUpLog2(width * bytes_per_pixel, GOB_SIZE_X_SHIFT);
-        const u32 aligned_height = Common::AlignUpLog2(height, GOB_SIZE_Y_SHIFT + block_height);
-        const u32 aligned_depth = Common::AlignUpLog2(depth, GOB_SIZE_Z_SHIFT + block_depth);
+        // Dimensions come from guest registers; keep every product in size_t so a
+        // large surface cannot wrap the result below the allocation's real needs.
+        const std::size_t aligned_width =
+            Common::AlignUpLog2(static_cast<std::size_t>(width) * bytes_per_pixel,
+                                GOB_SIZE_X_SHIFT);
+        const std::size_t aligned_height =
+            Common::AlignUpLog2(static_cast<std::size_t>(height), GOB_SIZE_Y_SHIFT + block_height);
+        const std::size_t aligned_depth =
+            Common::AlignUpLog2(static_cast<std::size_t>(depth), GOB_SIZE_Z_SHIFT + block_depth);
         return aligned_width * aligned_height * aligned_depth;
     } else {
-        return width * height * depth * bytes_per_pixel;
+        return static_cast<std::size_t>(width) * height * depth * bytes_per_pixel;
     }
 }
 

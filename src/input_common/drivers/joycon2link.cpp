@@ -1,0 +1,224 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include <chrono>
+#include <cstdlib>
+#include <string_view>
+#include <boost/asio.hpp>
+#include "common/logging.h"
+#include "common/settings.h"
+#include "input_common/drivers/joycon2link.h"
+#include "input_common/helpers/joycon2link_wire.h"
+
+namespace InputCommon {
+namespace {
+
+using namespace std::chrono_literals;
+using Settings::NativeButton::Values;
+struct ButtonBinding {
+    Values button;
+    unsigned bit;
+};
+
+constexpr std::array left_buttons{
+    ButtonBinding{Values::Minus, 8}, ButtonBinding{Values::LStick, 11},
+    ButtonBinding{Values::Screenshot, 13}, ButtonBinding{Values::DDown, 16},
+    ButtonBinding{Values::DUp, 17}, ButtonBinding{Values::DRight, 18},
+    ButtonBinding{Values::DLeft, 19}, ButtonBinding{Values::SRLeft, 20},
+    ButtonBinding{Values::SLLeft, 21}, ButtonBinding{Values::L, 22}, ButtonBinding{Values::ZL, 23},
+};
+constexpr std::array right_buttons{
+    ButtonBinding{Values::Y, 0}, ButtonBinding{Values::X, 1}, ButtonBinding{Values::B, 2},
+    ButtonBinding{Values::A, 3}, ButtonBinding{Values::SRRight, 4}, ButtonBinding{Values::SLRight, 5},
+    ButtonBinding{Values::R, 6}, ButtonBinding{Values::ZR, 7}, ButtonBinding{Values::Plus, 9},
+    ButtonBinding{Values::RStick, 10}, ButtonBinding{Values::Home, 12},
+};
+
+std::span<const ButtonBinding> Buttons(int side) {
+    return side == 0 ? std::span<const ButtonBinding>{left_buttons}
+                     : std::span<const ButtonBinding>{right_buttons};
+}
+
+PadIdentifier Identifier(int side) {
+    const auto guid = side == 0 ? Common::UUID{"4a324c4b-0000-0000-0000-000000000001"}
+                                : Common::UUID{"4a324c4b-0000-0000-0000-000000000002"};
+    return {.guid = guid, .port = 0, .pad = static_cast<std::size_t>(side)};
+}
+
+} // namespace
+
+JoyCon2Link::JoyCon2Link(std::string engine) : InputEngine(std::move(engine)) {
+    for (int side = 0; side < 2; ++side) {
+        const auto id = Identifier(side);
+        PreSetController(id);
+        for (const auto& binding : Buttons(side)) {
+            PreSetButton(id, static_cast<int>(binding.button));
+        }
+        PreSetAxis(id, 0);
+        PreSetAxis(id, 1);
+        PreSetMotion(id, 0);
+    }
+    const char* enabled = std::getenv("LICHII_JOYCON2LINK");
+    if (Settings::values.enable_joycon2link_direct.GetValue() ||
+        (enabled != nullptr && std::string_view{enabled} == "1")) {
+        reader = std::jthread([this](std::stop_token stop) { Run(stop); });
+    }
+}
+
+Common::ParamPackage JoyCon2Link::Binding(int side) const {
+    return {{"engine", GetEngineName()}, {"guid", Identifier(side).guid.RawString()},
+            {"port", "0"}, {"pad", std::to_string(side)}};
+}
+
+std::vector<Common::ParamPackage> JoyCon2Link::GetInputDevices() const {
+    if (!available.load()) {
+        return {};
+    }
+    auto left = Binding(0);
+    auto right = Binding(1);
+    left.Set("display", "JoyCon2Link Direct (Left)");
+    right.Set("display", "JoyCon2Link Direct (Right)");
+    auto pair = left;
+    pair.Set("pad", 2);
+    pair.Set("guid2", right.Get("guid", ""));
+    pair.Set("display", "JoyCon2Link Direct (Dual)");
+    return {std::move(left), std::move(right), std::move(pair)};
+}
+
+ButtonMapping JoyCon2Link::GetButtonMappingForDevice(const Common::ParamPackage& params) {
+    const int side = params.Get("pad", -1);
+    if (side < 0 || side > 2) {
+        return {};
+    }
+    ButtonMapping mapping;
+    for (int hand = 0; hand < 2; ++hand) {
+        if (side != 2 && side != hand) {
+            continue;
+        }
+        for (const auto& binding : Buttons(hand)) {
+            auto param = Binding(hand);
+            param.Set("button", static_cast<int>(binding.button));
+            mapping.emplace(binding.button, std::move(param));
+        }
+    }
+    return mapping;
+}
+
+AnalogMapping JoyCon2Link::GetAnalogMappingForDevice(const Common::ParamPackage& params) {
+    const int side = params.Get("pad", -1);
+    if (side < 0 || side > 2) {
+        return {};
+    }
+    AnalogMapping mapping;
+    for (int hand = 0; hand < 2; ++hand) {
+        if (side == 2 || side == hand) {
+            auto param = Binding(hand);
+            param.Set("axis_x", 0);
+            param.Set("axis_y", 1);
+            mapping.emplace(hand == 0 ? Settings::NativeAnalog::LStick :
+                                          Settings::NativeAnalog::RStick, std::move(param));
+        }
+    }
+    return mapping;
+}
+
+MotionMapping JoyCon2Link::GetMotionMappingForDevice(const Common::ParamPackage& params) {
+    const int side = params.Get("pad", -1);
+    if (side < 0 || side > 2) {
+        return {};
+    }
+    MotionMapping mapping;
+    for (int hand = 0; hand < 2; ++hand) {
+        if (side == 2 || side == hand) {
+            auto param = Binding(hand);
+            param.Set("motion", 0);
+            mapping.emplace(hand == 0 ? Settings::NativeMotion::MotionLeft :
+                                          Settings::NativeMotion::MotionRight, std::move(param));
+        }
+    }
+    return mapping;
+}
+
+void JoyCon2Link::Run(std::stop_token stop) {
+    using boost::asio::ip::udp;
+    using Clock = std::chrono::steady_clock;
+    boost::asio::io_context context;
+    udp::socket socket{context};
+    boost::system::error_code error;
+    socket.open(udp::v4(), error);
+    if (!error) {
+        socket.bind({boost::asio::ip::address_v4::loopback(), 26771}, error);
+    }
+    if (!error) {
+        socket.non_blocking(true, error);
+    }
+    if (error) {
+        LOG_ERROR(Input, "JoyCon2Link Direct socket setup failed: {}", error.message());
+        return;
+    }
+    available.store(true);
+    struct State {
+        Clock::time_point received{};
+        std::uint64_t timestamp{};
+        bool connected{};
+    };
+    std::array<State, 2> hands{};
+    const auto neutral = [&](int side) {
+        const auto id = Identifier(side);
+        for (const auto& binding : Buttons(side)) {
+            SetButton(id, static_cast<int>(binding.button), false);
+        }
+        SetAxis(id, 0, 0.0f);
+        SetAxis(id, 1, 0.0f);
+        SetMotion(id, 0, {});
+    };
+    while (!stop.stop_requested()) {
+        // Bound the drain so disconnect timeouts and shutdown can run under load.
+        for (int i = 0; i < 64; ++i) {
+            std::array<std::uint8_t, 53> bytes{};
+            udp::endpoint sender;
+            const auto size = socket.receive_from(boost::asio::buffer(bytes), sender, 0, error);
+            if (error) {
+                break;
+            }
+            const auto report = JoyCon2LinkWire::Decode(std::span{bytes}.first(size));
+            if (!report) {
+                continue;
+            }
+            auto& hand = hands[report->side];
+            if (hand.connected && report->timestamp <= hand.timestamp) {
+                continue;
+            }
+            const auto delta = hand.connected ? report->timestamp - hand.timestamp : 0;
+            hand = {Clock::now(), report->timestamp, report->connected};
+            if (!report->connected) {
+                neutral(report->side);
+                continue;
+            }
+            const auto id = Identifier(report->side);
+            for (const auto& binding : Buttons(report->side)) {
+                SetButton(id, static_cast<int>(binding.button),
+                          (report->buttons & (1u << binding.bit)) != 0);
+            }
+            const auto& a = report->axes;
+            SetAxis(id, 0, a[0]);
+            // The sender uses positive-down wire Y. The input engine uses positive-up.
+            SetAxis(id, 1, -a[1]);
+            if (report->has_motion) {
+                SetMotion(id, 0, {a[2], a[3], a[4], a[5], a[6], a[7], delta <= 50000 ? delta : 0});
+            } else {
+                SetMotion(id, 0, {});
+            }
+        }
+        const auto now = Clock::now();
+        for (int side = 0; side < 2; ++side) {
+            auto& hand = hands[static_cast<std::size_t>(side)];
+            if (hand.connected && now - hand.received > 250ms) {
+                hand = {};
+                neutral(side);
+            }
+        }
+        std::this_thread::sleep_for(2ms);
+    }
+    available.store(false);
+}
+
+} // namespace InputCommon

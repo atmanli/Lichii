@@ -106,6 +106,7 @@ add_executable(tests
     audio_core/command_generator_bounds.cpp
     audio_core/batch_decoder.cpp
     audio_core/adpcm_decode.cpp
+    audio_core/edge_matrix.cpp
     audio_core/resample.cpp
     audio_core/microphone.cpp
     audio_core/hardware_audio_codec.cpp

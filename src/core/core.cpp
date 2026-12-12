@@ -423,7 +423,7 @@ struct System::Impl {
             LOG_CRITICAL(Core, "Not enough host memory to start the guest kernel");
             return SystemResultStatus::ErrorMemoryAllocation;
         }
-        Kernel::Nx2ThreadStats::ReadSwitch();
+        Kernel::Nx2ThreadStats::StartSession();
 #if defined(ARCHITECTURE_x86_64)
         core_timing.ConfigureInlineCntpct(!Kernel::Nx2ThreadStats::g_enabled &&
                                          !system.DebuggerEnabled());
@@ -710,6 +710,7 @@ struct System::Impl {
 
     void ShutdownMainProcess() {
         VideoCore::Nx2Debug::EndSession();
+        Kernel::Nx2ThreadStats::EndSession();
         debug_service.reset();
         SetShuttingDown(true);
         Common::ADPF::Shutdown();

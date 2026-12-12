@@ -23,7 +23,9 @@ namespace Kernel::Nx2ThreadStats {
 
 inline bool g_enabled = std::getenv("EDEN_NX2_GUEST_THREAD_STATS") != nullptr;
 /// EDEN_NX2_GUEST_THREAD_STACKS=1, with the stats on: after each of the first 12 reports, every
-/// application thread's state and frame-pointer backtrace (module+offset and symbol).
+/// application thread's state and frame-pointer backtrace (module+offset and symbol). On Windows,
+/// once a game that presented shows nothing for 10 s, every named host thread's stacks
+/// (Nx2Sampler::StackSnapshot), up to 3 times.
 inline bool g_stacks = std::getenv("EDEN_NX2_GUEST_THREAD_STACKS") != nullptr;
 
 /// Called before the kernel starts: static initialization runs before the frontend loads
@@ -32,6 +34,11 @@ inline void ReadSwitch() {
     g_enabled = std::getenv("EDEN_NX2_GUEST_THREAD_STATS") != nullptr;
     g_stacks = std::getenv("EDEN_NX2_GUEST_THREAD_STACKS") != nullptr;
 }
+
+/// A session starts (ReadSwitch, then the present watch) and stops: presents between sessions
+/// start no hang watch.
+void StartSession();
+void EndSession();
 
 /// Whether a report asked for the stacks since the last call. The SVC handler that takes it logs
 /// them with DumpStacks, where the process's thread list can be locked.

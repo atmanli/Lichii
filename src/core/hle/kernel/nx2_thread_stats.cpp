@@ -8,10 +8,13 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
+#include <thread>
 #include <vector>
 #include <fmt/format.h>
 #include "common/cpu_features.h"
 #include "common/logging.h"
+#include "common/nx2_sampler.h"
 #include "core/arm/debug.h"
 #include "core/hardware_properties.h"
 #include "core/hle/kernel/k_process.h"
@@ -262,6 +265,65 @@ void Report(u64 now) {
 constexpr u32 StackDumps = 12;
 std::atomic<u32> g_stack_dumps_left{StackDumps};
 std::atomic<bool> g_stack_dump_due{false};
+// Bumped when a session starts and when it ends: odd while the guest runs. g_session_base is the
+// present count at the start.
+std::atomic<u64> g_session{};
+std::atomic<u64> g_session_base{};
+
+void LogHostStacks() {
+    const std::string stacks = Nx2Sampler::StackSnapshot(5, 20);
+    if (stacks.empty()) {
+        return;
+    }
+    LOG_WARNING(Kernel, "No guest presents for {} s: host thread stacks, frames as module+offset",
+                ReportSeconds);
+    for (size_t begin = 0; begin < stacks.size();) {
+        size_t end = stacks.find('\n', begin);
+        if (end == std::string::npos) {
+            end = stacks.size();
+        }
+        LOG_INFO(Kernel, "  {}", std::string_view{stacks}.substr(begin, end - begin));
+        begin = end + 1;
+    }
+}
+
+/// A game that presented and then stopped for ReportSeconds is hung (or loading, or paused). The
+/// guest stacks can't show what a core's host thread waits for, nor the GPU threads: log every
+/// named host thread's stacks, up to 3 times, each after presents resumed. A host thread of its
+/// own watches, since the reports need guest progress, which a hang can stop on every core.
+void WatchPresents() {
+    std::thread{[] {
+        u64 session = ~u64{0};
+        u64 seen = 0;
+        auto last_present = std::chrono::steady_clock::now();
+        bool presented = false;
+        for (u32 logs_left = 3; logs_left != 0;) {
+            std::this_thread::sleep_for(std::chrono::seconds{1});
+            const auto now = std::chrono::steady_clock::now();
+            const u64 presents = g_presents.load(std::memory_order_relaxed);
+            const u64 current = g_session.load(std::memory_order_acquire);
+            if (current != session) {
+                session = current;
+                seen = g_session_base.load(std::memory_order_relaxed);
+                presented = false;
+            }
+            // Between sessions presents arm nothing.
+            if ((current & 1) == 0) {
+                seen = presents;
+                continue;
+            }
+            if (presents != seen) {
+                seen = presents;
+                last_present = now;
+                presented = true;
+            } else if (presented && now - last_present >= std::chrono::seconds{ReportSeconds}) {
+                presented = false;
+                --logs_left;
+                LogHostStacks();
+            }
+        }
+    }}.detach();
+}
 
 void MaybeReport(u64 now) {
     std::unique_lock lk{g_report_mutex, std::try_to_lock};
@@ -282,6 +344,25 @@ void MaybeReport(u64 now) {
 }
 
 } // Anonymous namespace
+
+void StartSession() {
+    ReadSwitch();
+    if ((g_session.load(std::memory_order_relaxed) & 1) == 0) {
+        g_session_base.store(g_presents.load(std::memory_order_relaxed),
+                             std::memory_order_relaxed);
+        g_session.fetch_add(1, std::memory_order_release);
+    }
+    static std::once_flag watching;
+    if (g_stacks) {
+        std::call_once(watching, WatchPresents);
+    }
+}
+
+void EndSession() {
+    if ((g_session.load(std::memory_order_relaxed) & 1) != 0) {
+        g_session.fetch_add(1, std::memory_order_relaxed);
+    }
+}
 
 bool TakeStackDump() {
     return g_stack_dump_due.load(std::memory_order_relaxed) &&

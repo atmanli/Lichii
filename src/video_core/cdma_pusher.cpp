@@ -120,6 +120,14 @@ void CDmaPusher::ExecuteCommand(u32 method, u32 arg, const std::stop_token& stop
         host_processor.ProcessMethod(host1x, Host1x::Control::Method(method), arg, stop_token);
         break;
     default:
+        // method_offset is a guest command word's 12-bit field, and mask and incrementing
+        // sequences advance it further: it reaches well past the register block. A write past
+        // it lands in this pusher's other members, so drop it.
+        if (method >= ThiRegisters::NUM_REGS) {
+            LOG_ERROR(HW_GPU, "Class {} dropping write of {:#x} to out-of-range method {:#x}",
+                      u32(current_class), arg, method);
+            break;
+        }
         thi_regs.reg_array[method] = arg;
         switch (static_cast<ThiMethod>(method)) {
         case ThiMethod::IncSyncpt: {

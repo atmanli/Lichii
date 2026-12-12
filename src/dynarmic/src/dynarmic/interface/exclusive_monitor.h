@@ -9,13 +9,14 @@
 #pragma once
 
 #include <array>
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <boost/container/static_vector.hpp>
 
 #include <dynarmic/common/spin_lock.h>
+
+#include "common/atomic_ref_compat.h"
 
 namespace Dynarmic {
 

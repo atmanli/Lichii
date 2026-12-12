@@ -5,7 +5,6 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <chrono>
 #include <functional>
 #include <map>
@@ -17,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/atomic_ref_compat.h"
 #include "common/bit_util.h"
 #include "common/common_types.h"
 #include "common/thread.h"

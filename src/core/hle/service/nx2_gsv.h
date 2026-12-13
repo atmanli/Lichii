@@ -1125,6 +1125,16 @@ private:
         return process != nullptr && process->GetProgramId() == 0x0400D1D02399A000ULL;
     }
 
+    // Metroid Prime 4: Beyond NS2 creates its 3D SH irradiance volume pools via 214 without
+    // SparseRegionFlag and streams 64 KiB uncompressed cacheable tiles into them via 216.
+    // Other titles (such as Mario Kart World) also send 64 KiB 216 maps into lazily-backed
+    // GPU-only regions whose backing memory is untouched or shared across render targets,
+    // which faults in hundreds of MiB and triggers per-frame CPU-read / render-target flushes.
+    bool MapsTilesInGpuOnlyRegions() const {
+        const auto* const process = system.ApplicationProcess();
+        return process != nullptr && process->GetProgramId() == 0x040019A01E2F2001ULL;
+    }
+
     static bool LazyGpuOnlyRegions() {
         static const bool lazy = [] {
             const char* value = std::getenv("EDEN_NX2_GPU_ONLY_LAZY");
@@ -1432,11 +1442,14 @@ private:
             return;
         }
         ++m_tile_maps;
-        if (m_sparse_regions.contains(region)) {
+        const bool is_lazy_gpu_only = m_sparse_regions.contains(region);
+        if (is_lazy_gpu_only &&
+            (!MapsTilesInGpuOnlyRegions() || request.cacheable == 0 ||
+             request.kind != request.fallback_kind || size > Tegra::Nx2SparseTileSize)) {
             ++m_tile_kept;
             return;
         }
-        if (m_shared_regions.contains(region)) {
+        if (!is_lazy_gpu_only && m_shared_regions.contains(region)) {
             m_shared_memory[{request.memory_handle, request.offset}] = region;
             ++m_tile_kept;
             return;
@@ -1447,26 +1460,33 @@ private:
                         gpu_address, size, request.memory_handle, request.offset);
             return;
         }
-        if (const auto other = RegionSharing(request.memory_handle, request.offset, size, region)) {
-            ++m_tile_kept;
-            for (const u64 shared : {region, *other}) {
-                if (m_shared_regions.insert(shared).second) {
-                    const auto range = m_gpu_only_ranges.find(shared);
-                    if (range != m_gpu_only_ranges.end()) {
-                        DropGpuOnlyTiles(shared, range->second, true);
+        if (!is_lazy_gpu_only) {
+            if (const auto other =
+                    RegionSharing(request.memory_handle, request.offset, size, region)) {
+                ++m_tile_kept;
+                for (const u64 shared : {region, *other}) {
+                    if (m_shared_regions.insert(shared).second) {
+                        const auto range = m_gpu_only_ranges.find(shared);
+                        if (range != m_gpu_only_ranges.end()) {
+                            DropGpuOnlyTiles(shared, range->second, true);
+                        }
+                        LOG_INFO(Service,
+                                 "nx2:gpu GPU-only region at {:#x} shares memory with another: "
+                                 "it keeps its own",
+                                 shared);
                     }
-                    LOG_INFO(Service, "nx2:gpu GPU-only region at {:#x} shares memory with another: "
-                                      "it keeps its own",
-                             shared);
                 }
+                return;
             }
-            return;
         }
         DropGpuOnlyTiles(gpu_address, size, false);
         registry.MapAt(gpu_address, memory->second.address + request.offset, size);
         m_gpu_only_tiles[gpu_address] = {size, region, request.memory_handle, request.offset};
-        m_gpu_only_memory[{request.memory_handle, request.offset}] = {request.offset + size, region};
-        m_gpu_only_tile_max = (std::max)(m_gpu_only_tile_max, size);
+        if (!is_lazy_gpu_only) {
+            m_gpu_only_memory[{request.memory_handle, request.offset}] = {request.offset + size,
+                                                                          region};
+            m_gpu_only_tile_max = (std::max)(m_gpu_only_tile_max, size);
+        }
         m_gpu_only_tile_bytes += size;
     }
 

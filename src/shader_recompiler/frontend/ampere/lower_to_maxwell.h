@@ -2366,9 +2366,12 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
         case 0x305: case 0xb05: case 0xd05: { // F2I NTZ, register/constant-buffer/uniform source
             const u32 mode = insn.words[2] & ~(opcode == 0xd05 ? 0x08000000U : 0U);
             const bool signed_half = opcode == 0x305 && (mode == 0x00103100 || mode == 0x00107100);
-            const bool half = signed_half || (opcode == 0x305 && (mode & ~0x100U) == 0x0010f000);
+            const bool half_short_trunc = opcode == 0x305 && mode == 0x0010e800;
+            const bool half =
+                signed_half || half_short_trunc || (opcode == 0x305 && (mode & ~0x100U) == 0x0010f000);
             const bool small = (mode & ~0xc000U) == 0x00212800;
-            const bool short_trunc = opcode == 0x305 && (mode & ~0x100U) == 0x0021e800;
+            const bool short_trunc =
+                opcode == 0x305 && ((mode & ~0x100U) == 0x0021e800 || half_short_trunc);
             // Bit 62: |Rs| on the register form, and |c[..]| on the constant-buffer form; bit 63
             // negates either.
             const bool absolute = opcode != 0xd05 && !half && insn.Bits(62, 1);

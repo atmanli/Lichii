@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -55,7 +56,7 @@ inline bool Receive(std::span<const std::uint8_t> packet) {
     };
     std::scoped_lock lock{mutex};
     auto& history = samples[packet[5]];
-    if (history.size() == 16) {
+    if (history.size() == 64) {
         history.pop_front();
     }
     history.push_back({word(8), word(10), packet[6] != 0, Clock::now(), ++serial});
@@ -67,38 +68,72 @@ inline void Clear(std::size_t side) {
     samples[side].clear();
 }
 
-// Independent cursors prevent one guest session draining another. Coalesce motion
-// within a stroke, preserving the final position before each lift and the next landing.
-inline std::optional<Sample> Read(std::size_t side, std::uint64_t* cursor = nullptr) {
+struct Movement {
+    std::uint64_t sequence{};
+    bool on_surface{};
+    bool transition{};
+    int dx{};
+    int dy{};
+    std::int64_t interval_us{};
+    std::int64_t age_us{};
+};
+
+// Peek without consuming. Each guest advances its cursor only when publishing.
+// A stale, disconnected or evicted baseline cannot be used to measure a swipe.
+inline std::optional<Movement> Read(std::size_t side, std::uint64_t cursor) {
+    using namespace std::chrono;
     std::scoped_lock lock{mutex};
     const auto& history = samples[side];
     const auto now = Clock::now();
-    if (history.empty() || now - history.back().received >= std::chrono::milliseconds{100}) {
-        if (cursor) {
-            *cursor = 0;
-        }
+    constexpr auto freshness = milliseconds{100};
+    if (history.empty() || now - history.back().received >= freshness) {
         return std::nullopt;
     }
-    if (!cursor) {
-        return history.back();
+    const auto& latest = history.back();
+    const auto previous = std::find_if(history.rbegin(), history.rend(), [cursor](const Sample& s) {
+        return s.sequence == cursor;
+    });
+    if (previous == history.rend() || now - previous->received >= freshness) {
+        return Movement{.sequence = latest.sequence,
+                        .on_surface = latest.on_surface,
+                        .transition = true,
+                        .age_us = duration_cast<microseconds>(now - latest.received).count()};
     }
-    const Sample* next = nullptr;
-    if (*cursor) {
-        for (const auto& sample : history) {
-            if (sample.sequence <= *cursor || now - sample.received > std::chrono::milliseconds{32}) {
-                continue;
+
+    // Publish each lift and landing separately. In particular, keep the first
+    // landing coordinates even if the next push is already queued.
+    const Sample* next = &*previous;
+    for (auto it = previous.base(); it != history.end(); ++it) {
+        if (it->on_surface != previous->on_surface) {
+            // Skip redundant stationary or airborne reports, but deliver
+            // any remaining movement before publishing the lift.
+            if (!previous->on_surface || (next->x == previous->x && next->y == previous->y)) {
+                next = &*it;
             }
-            if (next && next->on_surface != sample.on_surface) {
+            break;
+        }
+        // Keep a reversal as two strokes instead of cancelling the motion.
+        if (it->on_surface && next != &*previous) {
+            const auto reverses = [](int total, int step) {
+                return (total > 0 && step < 0) || (total < 0 && step > 0);
+            };
+            if (reverses(Delta(previous->x, next->x), Delta(next->x, it->x)) ||
+                reverses(Delta(previous->y, next->y), Delta(next->y, it->y))) {
                 break;
             }
-            next = &sample;
         }
+        next = &*it;
     }
-    if (!next) {
-        next = &history.back();
-    }
-    *cursor = next->sequence;
-    return *next;
+    const bool move = previous->on_surface && next->on_surface;
+    return Movement{
+        .sequence = next->sequence,
+        .on_surface = next->on_surface,
+        .transition = previous->on_surface != next->on_surface,
+        .dx = move ? Delta(previous->x, next->x) : 0,
+        .dy = move ? Delta(previous->y, next->y) : 0,
+        .interval_us = duration_cast<microseconds>(next->received - previous->received).count(),
+        .age_us = duration_cast<microseconds>(now - next->received).count(),
+    };
 }
 
 } // namespace Common::JoyCon2LinkOptical

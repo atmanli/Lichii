@@ -253,7 +253,6 @@ private:
         std::array<s64, 2> motion_seen{};
         std::array<JcmsLiftDetector, JcmsHandCount> lift_detectors{};
         std::array<bool, JcmsHandCount> lifted{};
-        std::array<std::optional<std::array<u16, 2>>, JcmsHandCount> optical_position{};
         bool logged_lift{};
         std::optional<s64> paired_contact_since_ns;
         bool logged_paired_hold{};

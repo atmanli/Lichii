@@ -125,7 +125,7 @@ struct Nmouse::Session {
     std::array<NmouseWire::DeviceLifo, 2> lifos{};
     bool use_left;
     s64 last_update_ns{};
-    std::optional<std::array<u16, 2>> optical_position;
+    u64 optical_cursor{};
     bool logged_position_request{};
     bool logged_active{};
     bool logged_movement{};
@@ -239,12 +239,13 @@ std::optional<Core::HID::NpadButton> Nmouse::Update(u64 aruid, bool pair_active)
     auto& session = *it->second;
     const auto now_ns = hid_core.kernel.System().CoreTiming().GetGlobalTimeNs().count();
     const bool host_active = hid_core.IsNmouseHostActive();
-    if (pair_active && host_active) {
-        Common::JoyCon2LinkOptical::Request(session.use_left ? 0 : 1);
+    const std::size_t hand = session.use_left ? 0 : 1;
+    const bool active = pair_active && host_active;
+    if (active) {
+        Common::JoyCon2LinkOptical::Request(hand);
     }
-    const auto optical = pair_active && host_active
-                             ? Common::JoyCon2LinkOptical::Read(session.use_left ? 0 : 1)
-                             : std::nullopt;
+    const auto optical = active ? Common::JoyCon2LinkOptical::Read(hand, session.optical_cursor)
+                                : std::nullopt;
     const bool enabled = pair_active && host_active && (!optical || optical->on_surface);
     const auto* devices = hid_core.GetEmulatedDevices();
     const auto buttons = devices->GetMouseButtons();
@@ -264,20 +265,12 @@ std::optional<Core::HID::NpadButton> Nmouse::Update(u64 aruid, bool pair_active)
         (enabled && pointer_buttons != session.pointer.last.buttons)) {
         const auto previous = session.pointer.last;
         if (optical && enabled) {
-            const std::array position{optical->x, optical->y};
-            s32 dx = 0;
-            s32 dy = 0;
-            if (session.optical_position) {
-                dx = Common::JoyCon2LinkOptical::Delta((*session.optical_position)[0], position[0]);
-                dy = Common::JoyCon2LinkOptical::Delta((*session.optical_position)[1], position[1]);
-            }
-            session.pointer.MoveRelative(dx, dy);
-            session.optical_position = position;
-        } else if (session.optical_position) {
+            session.pointer.MoveRelative(optical->dx, optical->dy);
+        } else if (session.optical_cursor != 0) {
             // Anchor the first desktop sample without moving the guest pointer.
             session.pointer.ResetHostPosition();
-            session.optical_position.reset();
         }
+        session.optical_cursor = optical ? optical->sequence : 0;
         const auto position = devices->GetMousePosition();
         const auto sample = session.pointer.Sample(optical ? 0.0f : position.x,
                                                    optical ? 0.0f : position.y,

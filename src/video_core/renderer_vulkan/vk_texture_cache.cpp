@@ -5331,10 +5331,12 @@ bool Image::NeedsScaleHelper() const {
         return true;
     }
     static constexpr auto OPTIMAL_FORMAT = FormatType::Optimal;
-    const auto vk_format =
-        MaxwellToVK::SurfaceFormat(device, OPTIMAL_FORMAT, false, info.format).format;
+    // The format both images were made in, ASTC overrides included (ChooseImageHostFormats),
+    // not SurfaceFormat's for the guest format: an image decoded to RGBA8 is blitted, where the
+    // helper would draw into an image made without colour attachment usage.
     const auto blit_usage = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
-    const bool needs_blit_helper = !device.IsFormatSupported(vk_format, blit_usage, OPTIMAL_FORMAT);
+    const bool needs_blit_helper =
+        !device.IsFormatSupported(created_format, blit_usage, OPTIMAL_FORMAT);
     return needs_blit_helper;
 }
 

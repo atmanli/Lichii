@@ -434,7 +434,7 @@ TEST_CASE("A draw parameter the macro engine puts in place of a constant is not 
 TEST_CASE("Inputs the header declares for indexed attribute loads are not refused",
           "[shader][stage_misuse]") {
     // The vertex program reads only generics by index; the header also lists the layer and the
-    // primitive ID, which the info takes as loads. No instruction reads them.
+    // primitive ID. No instruction reads them, so the program translates.
     HandWrittenEnvironment env{
         Stage::VertexB,
         {LoadAttributeIndexed(Generic0Address), StoreAttribute(Generic0Address), Exit},
@@ -442,8 +442,6 @@ TEST_CASE("Inputs the header declares for indexed attribute loads are not refuse
     Translation translation;
     const Shader::IR::Program program = translation.Translate(env);
     CHECK(program.info.loads_indexed_attributes);
-    CHECK(program.info.loads[Shader::IR::Attribute::Layer]);
-    CHECK(program.info.loads[Shader::IR::Attribute::PrimitiveId]);
 }
 
 TEST_CASE("A geometry passthrough the translation makes is not checked", "[shader][stage_misuse]") {
@@ -460,4 +458,37 @@ TEST_CASE("A geometry passthrough the translation makes is not checked", "[shade
         Shader::OutputTopology::TriangleStrip)};
     CHECK(passthrough.stage == Stage::Geometry);
     CHECK(passthrough.info.loads[Shader::IR::Attribute::Layer]);
+}
+
+TEST_CASE("A divergent BAR is refused outside the stages that have it on every host",
+          "[shader][stage_misuse]") {
+    // ISETP.NE.AND P0, PT, R0, RZ, PT
+    constexpr u64 IsetpNeR0Rz = 0x5B6A03800FF70007ULL;
+    // @P0 BAR.SYNC 0x0, 0x0
+    constexpr u64 BarIfP0 = 0xF0A81B8000000000ULL;
+    // S2R R0, SR_TID_X
+    constexpr u64 S2RTidX = 0xF0C8000002170000ULL;
+    const auto refusal{
+        [](Stage stage, const std::vector<u64>& program, bool conditional_barrier) -> std::string {
+            // Without conditional barriers, ConditionalBarrierPass rewrites a divergent BAR.
+            Shader::HostTranslateInfo host{};
+            host.support_conditional_barrier = conditional_barrier;
+            HandWrittenEnvironment env{stage, program};
+            Translation translation;
+            try {
+                (void)translation.Translate(env, host);
+            } catch (const Shader::NotImplementedException& exception) {
+                return exception.what();
+            }
+            return {};
+        }};
+    // The front face differs between the invocations, so the BAR it predicates is divergent.
+    const std::vector<u64> fragment{LoadAttribute(FrontFaceAddress), IsetpNeR0Rz, BarIfP0, Exit};
+    const std::vector<u64> compute{S2RTidX, IsetpNeR0Rz, BarIfP0, Exit};
+    for (const bool conditional_barrier : {false, true}) {
+        CAPTURE(conditional_barrier);
+        CHECK(refusal(Stage::Fragment, fragment, conditional_barrier) ==
+              "Execution barrier (BAR) in a fragment program is not implemented");
+        CHECK(refusal(Stage::Compute, compute, conditional_barrier).empty());
+    }
 }

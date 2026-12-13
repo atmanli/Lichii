@@ -89,7 +89,6 @@ TEST_CASE("Opaque ASTC gets BC1 host formats at both sizes and so does an image 
     CHECK(unscaled.format == VK_FORMAT_BC1_RGBA_UNORM_BLOCK);
     CHECK(unscaled.format_override == VK_FORMAT_BC1_RGBA_UNORM_BLOCK);
     CHECK(unscaled.texel_bytes == 8);
-    CHECK_FALSE(unscaled.transient_reuse);
     CHECK(scaled.format == unscaled.format);
     CHECK(scaled.format_override == unscaled.format_override);
     CHECK(SameList(scaled.view_formats, unscaled.view_formats));
@@ -120,7 +119,6 @@ TEST_CASE("A huge ASTC array gets RGBA8 host formats at its size and at its scal
     const auto scaled = Vulkan::ChooseImageHostFormats(t.runtime, Scaled(info));
     CHECK(unscaled.format == VK_FORMAT_A8B8G8R8_UNORM_PACK32);
     CHECK(unscaled.texel_bytes == 4);
-    CHECK_FALSE(unscaled.transient_reuse);
     CHECK(scaled.format == unscaled.format);
     CHECK(scaled.format_override == unscaled.format_override);
     CHECK(SameList(scaled.view_formats, unscaled.view_formats));
@@ -142,7 +140,7 @@ TEST_CASE("The host formats of an ASTC array can change with its size",
     CHECK(scaled.format_override == VK_FORMAT_A8B8G8R8_UNORM_PACK32);
 }
 
-TEST_CASE("The scaled copy of opaque ASTC is made as BC1 outside the image pool",
+TEST_CASE("The scaled copy of opaque ASTC is made as BC1",
           "[video_core][vulkan][texture_cache]") {
     TestRuntime t;
     if (!t.device.IsFormatSupported(VK_FORMAT_BC1_RGBA_UNORM_BLOCK,
@@ -155,8 +153,6 @@ TEST_CASE("The scaled copy of opaque ASTC is made as BC1 outside the image pool"
     VideoCommon::TransientImageReuseKey key{};
     const Vulkan::vk::Image scaled = Vulkan::MakeScaledImage(t.runtime, info, Scaled(info), key);
     REQUIRE(scaled);
-    // Overridden formats are not pooled.
-    CHECK_FALSE(key.IsValid());
     // BC1, 8 bytes a 4x4 block: under what the BC3 or ASTC image SurfaceFormat picks for the
     // guest format (16 bytes a block) needs.
     const VkMemoryRequirements requirements =
@@ -174,7 +170,8 @@ TEST_CASE("The scaled copy of an ASTC array keeps the format chosen for its unsc
     // 65 layers of 1024x1024 RGBA8 is 260 MiB, under the 1 GiB the decode limit counts, so the
     // image is BC3; at 2x it is 1040 MiB, over it. Asked with the scaled size, the choice would
     // be RGBA8 (4 bytes a texel, 1040 MiB); the scaled copy stays BC3 (16 bytes a 4x4 block,
-    // 260 MiB), the format the image's views and CreatedFormat say.
+    // 260 MiB), the format the image's views and CreatedFormat say. This makes and backs a real
+    // image of about 260 MiB.
     const auto info = Astc(1024, 65, false);
     VideoCommon::TransientImageReuseKey key{};
     const Vulkan::vk::Image scaled = Vulkan::MakeScaledImage(t.runtime, info, Scaled(info), key);

@@ -3724,6 +3724,23 @@ ImageHostFormats ChooseImageHostFormats(TextureCacheRuntime& runtime, const Imag
     return formats;
 }
 
+vk::Image MakeScaledImage(TextureCacheRuntime& runtime, const ImageInfo& info,
+                          const ImageInfo& scaled_info,
+                          VideoCommon::TransientImageReuseKey& reuse_key) {
+    const ImageHostFormats host_formats = ChooseImageHostFormats(runtime, info);
+    reuse_key = {};
+    if (host_formats.transient_reuse) {
+        reuse_key = MakeTransientImageReuseKey(runtime.device, scaled_info, host_formats.view_formats);
+        if (reuse_key.IsValid()) {
+            if (vk::Image image = runtime.AcquireTransientImage(reuse_key)) {
+                return image;
+            }
+        }
+    }
+    return MakeImage(runtime.device, runtime.memory_allocator, scaled_info,
+                     host_formats.view_formats, host_formats.format_override);
+}
+
 Image::Image(TextureCacheRuntime& runtime_, const ImageInfo& info_, GPUVAddr gpu_addr_,
              VAddr cpu_addr_)
     : VideoCommon::ImageBase(info_, gpu_addr_, cpu_addr_), scheduler{&runtime_.scheduler},
@@ -5183,21 +5200,9 @@ bool Image::ScaleUp(bool ignore) {
         auto scaled_info = info;
         scaled_info.size.width = scaled_width;
         scaled_info.size.height = scaled_height;
-        // As the original is made, from the unscaled info: a scaled size could change the choice
-        // (IsHugeAstcArray goes by size), and the scaled image must be what CreatedFormat,
-        // CreatedTexelBytes and ViewFormats describe.
-        const ImageHostFormats host_formats = ChooseImageHostFormats(*runtime, info);
-        if (host_formats.transient_reuse) {
-            scaled_reuse_key =
-                MakeTransientImageReuseKey(runtime->device, scaled_info, host_formats.view_formats);
-            if (scaled_reuse_key.IsValid()) {
-                scaled_image = runtime->AcquireTransientImage(scaled_reuse_key);
-            }
-        }
-        if (!scaled_image) {
-            scaled_image = MakeImage(runtime->device, runtime->memory_allocator, scaled_info,
-                                     host_formats.view_formats, host_formats.format_override);
-        }
+        // In the formats of the original, which CreatedFormat, CreatedTexelBytes and
+        // ViewFormats describe.
+        scaled_image = MakeScaledImage(*runtime, info, scaled_info, scaled_reuse_key);
         ignore = false;
     }
     current_image = &Image::scaled_image;

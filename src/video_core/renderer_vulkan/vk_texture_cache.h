@@ -651,6 +651,15 @@ struct ImageHostFormats {
 [[nodiscard]] ImageHostFormats ChooseImageHostFormats(TextureCacheRuntime& runtime,
                                                       const VideoCommon::ImageInfo& info);
 
+/// The scaled copy of an image of `info` (Image::ScaleUp), at `scaled_info`'s size and in the
+/// formats ChooseImageHostFormats gives `info`, not `scaled_info`: a scaled size could change the
+/// choice (a huge ASTC array is decided by its size). Taken from the transient image pool where
+/// the choice allows it; `reuse_key` is set to the pool key of the image, or left invalid.
+[[nodiscard]] vk::Image MakeScaledImage(TextureCacheRuntime& runtime,
+                                        const VideoCommon::ImageInfo& info,
+                                        const VideoCommon::ImageInfo& scaled_info,
+                                        VideoCommon::TransientImageReuseKey& reuse_key);
+
 class Image : public VideoCommon::ImageBase {
 public:
     explicit Image(TextureCacheRuntime&, const VideoCommon::ImageInfo& info, GPUVAddr gpu_addr,

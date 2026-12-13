@@ -66,6 +66,11 @@ constexpr u64 Bar = 0xF0A81B8000070000ULL;
 constexpr u64 LodQuery = 0xDF580040AFF70200ULL;
 // MOV R0, c[0x0][0x10]
 constexpr u64 MoveConstant = 0x4C98078000470000ULL;
+// S2R R0, SR_TID.X and S2R R0, SR_CTAID.X
+constexpr u64 ReadThreadIdX = 0xF0C8000002170000ULL;
+constexpr u64 ReadWorkgroupIdX = 0xF0C8000002570000ULL;
+// S2R R0, SR_TID: the packed thread ID, which reads all three components
+constexpr u64 ReadThreadId = 0xF0C8000002070000ULL;
 
 struct Options {
     bool hle_base_instance{};
@@ -203,6 +208,16 @@ std::vector<u64> ReadAttribute(Stage stage, u32 address) {
     return program;
 }
 
+/// A program that reads a special register into R0 with S2R and keeps it
+std::vector<u64> ReadSpecial(Stage stage, u64 read) {
+    std::vector<u64> program{read};
+    for (const u64 keep : KeepR0(stage)) {
+        program.push_back(keep);
+    }
+    program.push_back(Exit);
+    return program;
+}
+
 struct Case {
     const char* expected;
     Stage stage;
@@ -249,6 +264,25 @@ TEST_CASE("Built-ins and operations a stage cannot have are refused", "[shader][
         {"Demote to helper invocation (KIL) in a vertex program", Stage::VertexB, {Kill, Exit}},
         {"Execution barrier (BAR) in a vertex program", Stage::VertexB, {Bar, Exit}},
         {"Execution barrier (BAR) in a fragment program", Stage::Fragment, {Bar, Exit}},
+        {"LocalInvocationId input (S2R SR_TID) in a tessellation control program",
+         Stage::TessellationControl, ReadSpecial(Stage::TessellationControl, ReadThreadIdX)},
+        // The packed SR_TID, which reads all three components
+        {"LocalInvocationId input (S2R SR_TID) in a tessellation evaluation program",
+         Stage::TessellationEval, ReadSpecial(Stage::TessellationEval, ReadThreadId)},
+        {"LocalInvocationId input (S2R SR_TID) in a geometry program", Stage::Geometry,
+         ReadSpecial(Stage::Geometry, ReadThreadIdX)},
+        {"LocalInvocationId input (S2R SR_TID) in a vertex program", Stage::VertexB,
+         ReadSpecial(Stage::VertexB, ReadThreadIdX)},
+        {"LocalInvocationId input (S2R SR_TID) in a fragment program", Stage::Fragment,
+         ReadSpecial(Stage::Fragment, ReadThreadIdX)},
+        {"WorkgroupId input (S2R SR_CTAID) in a tessellation control program",
+         Stage::TessellationControl, ReadSpecial(Stage::TessellationControl, ReadWorkgroupIdX)},
+        {"WorkgroupId input (S2R SR_CTAID) in a geometry program", Stage::Geometry,
+         ReadSpecial(Stage::Geometry, ReadWorkgroupIdX)},
+        {"WorkgroupId input (S2R SR_CTAID) in a fragment program", Stage::Fragment,
+         ReadSpecial(Stage::Fragment, ReadWorkgroupIdX)},
+        {"WorkgroupId input (S2R SR_CTAID) in a vertex program", Stage::VertexB,
+         ReadSpecial(Stage::VertexB, ReadWorkgroupIdX)},
     };
     for (const Case& refused : cases) {
         CAPTURE(refused.expected);
@@ -293,6 +327,15 @@ TEST_CASE("The same built-ins and operations translate in stages that have them"
         {"Demote to helper invocation (KIL)", Stage::Fragment, {Kill, Exit}},
         {"Execution barrier (BAR)", Stage::Compute, {Bar, Exit}},
         {"Execution barrier (BAR)", Stage::TessellationControl, {Bar, Exit}},
+        {"LocalInvocationId input (S2R SR_TID.X)", Stage::Compute,
+         ReadSpecial(Stage::Compute, ReadThreadIdX)},
+        {"LocalInvocationId input (S2R SR_TID)", Stage::Compute,
+         ReadSpecial(Stage::Compute, ReadThreadId)},
+        {"WorkgroupId input (S2R SR_CTAID.X)", Stage::Compute,
+         ReadSpecial(Stage::Compute, ReadWorkgroupIdX)},
+        // Dead code elimination removes a read nothing uses before the check.
+        {"Unused LocalInvocationId input (S2R SR_TID.X)", Stage::VertexB, {ReadThreadIdX, Exit}},
+        {"Unused WorkgroupId input (S2R SR_CTAID.X)", Stage::Geometry, {ReadWorkgroupIdX, Exit}},
     };
     for (const Case& accepted : cases) {
         CAPTURE(accepted.expected, static_cast<int>(accepted.stage));
@@ -357,6 +400,25 @@ TEST_CASE("TMML queries a level of detail only in fragment programs, and gives z
         REQUIRE(stored);
         REQUIRE(stored->IsImmediate());
         CHECK(stored->F32() == 0.0f);
+    }
+}
+
+TEST_CASE("Task and mesh programs keep the thread and workgroup IDs they read",
+          "[shader][stage_misuse]") {
+    for (const Stage stage : {Stage::Task, Stage::Mesh}) {
+        CAPTURE(static_cast<int>(stage));
+        {
+            HandWrittenEnvironment env{stage, ReadSpecial(stage, ReadThreadIdX)};
+            Translation translation;
+            const Shader::IR::Program program = translation.Translate(env);
+            CHECK(HasOpcode(program, Shader::IR::Opcode::LocalInvocationId));
+        }
+        {
+            HandWrittenEnvironment env{stage, ReadSpecial(stage, ReadWorkgroupIdX)};
+            Translation translation;
+            const Shader::IR::Program program = translation.Translate(env);
+            CHECK(HasOpcode(program, Shader::IR::Opcode::WorkgroupId));
+        }
     }
 }
 

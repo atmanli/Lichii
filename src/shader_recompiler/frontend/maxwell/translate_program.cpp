@@ -443,6 +443,12 @@ const char* StageMisuse(Stage stage, const IR::Inst& inst) {
         return stage != Stage::Compute && stage != Stage::TessellationControl
                    ? "Execution barrier (BAR)"
                    : nullptr;
+    case IR::Opcode::LocalInvocationId:
+        // S2R SR_TID: the thread's position in a workgroup, which only compute programs have.
+        return stage != Stage::Compute ? "LocalInvocationId input (S2R SR_TID)" : nullptr;
+    case IR::Opcode::WorkgroupId:
+        // S2R SR_CTAID: the workgroup's position in a dispatch, likewise.
+        return stage != Stage::Compute ? "WorkgroupId input (S2R SR_CTAID)" : nullptr;
     default:
         return nullptr;
     }

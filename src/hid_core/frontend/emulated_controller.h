@@ -630,6 +630,9 @@ private:
     // True while the output device last got a non-zero vibration from here. Used to cancel a
     // vibration that a driver may keep (and refresh) after vibration gets disabled.
     std::array<bool, 2> vibration_on_device{};
+    // Set when a request came in while vibration was disabled. What the device last got no longer
+    // counts as delivered, so the next enabled request is sent even if it equals last_vibration_value.
+    std::array<bool, 2> vibration_cache_stale{};
 
     // Atomically synched values
     std::atomic<HID::NpadStyleIndex> npad_type{HID::NpadStyleIndex::None};

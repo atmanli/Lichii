@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <string_view>
@@ -139,6 +140,22 @@ Common::Input::DriverResult JoyCon2Link::SetVibration(
         sides[1] = rumble;
     }
     return Common::Input::DriverResult::Success;
+}
+
+bool JoyCon2Link::HoldsVibration(const PadIdentifier& identifier) {
+    // ClearRumble() forgets every cached vibration when vibration or Direct is turned off, with no
+    // request going through EmulatedController at that time. This lets it see that, so a later
+    // request for the same value is sent again instead of being skipped as a duplicate.
+    std::scoped_lock lock{rumble_mutex};
+    for (std::size_t hand = 0; hand < rumble_sides.size(); ++hand) {
+        if (identifier != Identifier(static_cast<int>(hand))) {
+            continue;
+        }
+        return std::ranges::any_of(rumble_sides[hand], [](const auto& rumble) {
+            return rumble.low_amplitude != 0.0f || rumble.high_amplitude != 0.0f;
+        });
+    }
+    return true;
 }
 
 void JoyCon2Link::ClearRumble() {

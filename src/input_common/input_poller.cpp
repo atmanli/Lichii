@@ -825,6 +825,10 @@ public:
         return input_engine->IsVibrationStreamed(identifier);
     }
 
+    bool HoldsVibration() override {
+        return input_engine->HoldsVibration(identifier);
+    }
+
     Common::Input::DriverResult SetPollingMode(Common::Input::PollingMode polling_mode) override {
         return input_engine->SetPollingMode(identifier, polling_mode);
     }

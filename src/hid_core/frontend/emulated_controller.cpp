@@ -1335,6 +1335,7 @@ bool EmulatedController::SetVibration(DeviceIndex device_index, const VibrationV
             !Settings::values.vibration_enabled ||
             !Settings::values.players.GetValue()[disabled_player_index].vibration_enabled;
         if (vibration_disabled) {
+            vibration_cache_stale[index] = true;
             if (vibration_on_device[index]) {
                 vibration_on_device[index] = false;
                 outputs[index]->SetVibration({
@@ -1352,8 +1353,14 @@ bool EmulatedController::SetVibration(DeviceIndex device_index, const VibrationV
 
     const bool streamed = outputs[index]->IsVibrationStreamed();
     const bool changed_route = last_vibration_streamed[index] != streamed;
+    // A duplicate is only a duplicate while the device still holds the value. A request that came in
+    // while vibration was disabled, or a driver that dropped its cache on its own when vibration was
+    // turned off, makes the last value stale. Zero needs no resend.
+    const bool non_zero = vibration.low_amplitude != 0.0f || vibration.high_amplitude != 0.0f;
+    const bool cache_valid =
+        !vibration_cache_stale[index] && (!non_zero || outputs[index]->HoldsVibration());
     // Skip duplicated vibrations
-    if (!changed_route && last_vibration_value[index] == vibration &&
+    if (cache_valid && !changed_route && last_vibration_value[index] == vibration &&
         !(Settings::values.enable_renhdrum.GetValue() && streamed)) {
         return Settings::values.vibration_enabled.GetValue();
     }
@@ -1409,6 +1416,7 @@ bool EmulatedController::SetVibration(DeviceIndex device_index, const VibrationV
 
     const bool sent = outputs[index]->SetVibration(status) == Common::Input::DriverResult::Success;
     if (sent) {
+        vibration_cache_stale[index] = false;
         last_vibration_streamed[index] = streamed;
         vibration_on_device[index] = status.low_amplitude != 0.0f || status.high_amplitude != 0.0f;
     }

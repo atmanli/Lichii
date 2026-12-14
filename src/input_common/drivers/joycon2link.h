@@ -30,6 +30,8 @@ private:
     Common::ParamPackage Binding(int side) const;
     // Latest rumble per hand, the stronger of each emulated side on each band (as SDL does).
     JoyCon2LinkWire::Rumble DesiredRumble(int side);
+    // Forget every cached vibration (vibration or Direct turned off).
+    void ClearRumble();
 
     std::mutex rumble_mutex;
     // [hand][emulated side: 0 = left or both, 1 = right or both]

@@ -141,6 +141,11 @@ Common::Input::DriverResult JoyCon2Link::SetVibration(
     return Common::Input::DriverResult::Success;
 }
 
+void JoyCon2Link::ClearRumble() {
+    std::scoped_lock lock{rumble_mutex};
+    rumble_sides = {};
+}
+
 JoyCon2LinkWire::Rumble JoyCon2Link::DesiredRumble(int side) {
     std::scoped_lock lock{rumble_mutex};
     const auto& sides = rumble_sides[static_cast<std::size_t>(side)];
@@ -332,7 +337,14 @@ void JoyCon2Link::Run(std::stop_token stop) {
         // Rumble (J2LR) on the same reply path. A held vibration is not repeated by the HID
         // service, so it is refreshed here well inside its time-to-live; JoyCon2Link stops the
         // motor by itself if these stop arriving. A stop is sent a few times, as UDP may drop one.
-        const bool rumble_on = Settings::values.enable_joycon2link_direct.GetValue();
+        // Vibration off (globally, or Direct off) cancels the cached vibration for good, so
+        // it cannot come back when vibration is enabled again. A single player's vibration being
+        // off is cancelled by EmulatedController, which sends the device a zero.
+        const bool rumble_on = Settings::values.enable_joycon2link_direct.GetValue() &&
+                               Settings::values.vibration_enabled.GetValue();
+        if (!rumble_on) {
+            ClearRumble();
+        }
         for (int side = 0; side < 2; ++side) {
             auto& out = rumble_out[static_cast<std::size_t>(side)];
             auto want = rumble_on ? DesiredRumble(side) : JoyCon2LinkWire::Rumble{};

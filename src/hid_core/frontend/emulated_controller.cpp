@@ -1324,6 +1324,32 @@ bool EmulatedController::SetVibration(DeviceIndex device_index, const VibrationV
         return false;
     }
 
+    // Vibration disabled, globally or for this player: the checks below reject every value, so a
+    // vibration the device still holds has to be cancelled here first. That includes the zeros a
+    // caller sends to stop (for example the vibration test, which enables a player briefly and then
+    // restores the flag). A driver that keeps refreshing its last vibration, like JoyCon2Link Direct,
+    // would otherwise run on.
+    {
+        const auto disabled_player_index = Service::HID::NpadIdTypeToIndex(npad_id_type);
+        const bool vibration_disabled =
+            !Settings::values.vibration_enabled ||
+            !Settings::values.players.GetValue()[disabled_player_index].vibration_enabled;
+        if (vibration_disabled) {
+            if (vibration_on_device[index]) {
+                vibration_on_device[index] = false;
+                outputs[index]->SetVibration({
+                    .low_amplitude = 0.0f,
+                    .low_frequency = DEFAULT_VIBRATION_VALUE.low_frequency,
+                    .high_amplitude = 0.0f,
+                    .high_frequency = DEFAULT_VIBRATION_VALUE.high_frequency,
+                    .type = Common::Input::VibrationAmplificationType::Linear,
+                    .side = side,
+                    .nx2_mode2 = nx2_mode2,
+                });
+            }
+        }
+    }
+
     const bool streamed = outputs[index]->IsVibrationStreamed();
     const bool changed_route = last_vibration_streamed[index] != streamed;
     // Skip duplicated vibrations
@@ -1384,6 +1410,7 @@ bool EmulatedController::SetVibration(DeviceIndex device_index, const VibrationV
     const bool sent = outputs[index]->SetVibration(status) == Common::Input::DriverResult::Success;
     if (sent) {
         last_vibration_streamed[index] = streamed;
+        vibration_on_device[index] = status.low_amplitude != 0.0f || status.high_amplitude != 0.0f;
     }
     return sent;
 }

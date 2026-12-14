@@ -627,6 +627,9 @@ private:
                                                        DEFAULT_VIBRATION_VALUE};
     std::array<std::chrono::steady_clock::time_point, 2> last_vibration_timepoint{};
     std::array<bool, 2> last_vibration_streamed{};
+    // True while the output device last got a non-zero vibration from here. Used to cancel a
+    // vibration that a driver may keep (and refresh) after vibration gets disabled.
+    std::array<bool, 2> vibration_on_device{};
 
     // Atomically synched values
     std::atomic<HID::NpadStyleIndex> npad_type{HID::NpadStyleIndex::None};

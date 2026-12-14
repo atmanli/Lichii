@@ -1219,23 +1219,42 @@ namespace {
 // hands' USB vendor interface (MI_01) through libusb, which stops JoyCon2Link from setting the player
 // LEDs and starting USB motion while the hands sit in the charging grip, and would add a second copy of
 // their input. So, only while that setting is on, SDL is told in code, before SDL_Init, to ignore the
-// two Joy-Con 2 devices. Override priority makes this hold however Lichii is launched (a Steam
-// non-Steam game, a shortcut, a script), whatever the environment says. With Direct off none of this
-// runs and SDL behaves as stock. SDL starts once per Lichii start, so a change of the setting applies
-// the next time Lichii starts.
-constexpr const char* kJoyCon2LinkSwitch2Hint = "SDL_JOYSTICK_HIDAPI_SWITCH2";
+// two Joy-Con 2 devices (SDL's Switch 2 HIDAPI driver stays on: it also serves the USB Switch 2 Pro
+// Controller and the Switch 2 GameCube controller, which JoyCon2Link does not replace). Override
+// priority makes this hold however Lichii is launched (a Steam non-Steam game, a shortcut, a script),
+// whatever the environment says. With Direct off none of this runs and SDL behaves as stock. SDL
+// starts once per Lichii start, so a change of the setting applies the next time Lichii starts.
 constexpr const char* kJoyCon2LinkHidapiIgnoreHint = "SDL_HIDAPI_IGNORE_DEVICES";
 constexpr const char* kJoyCon2LinkGamepadIgnoreHint = "SDL_GAMECONTROLLER_IGNORE_DEVICES";
 // Joy-Con 2 (R) 057E:2066 and Joy-Con 2 (L) 057E:2067. USB and Bluetooth LE use the same IDs.
 constexpr const char* kJoyCon2LinkDeviceIds = "0x057E/0x2066,0x057E/0x2067";
 bool joycon2link_hints_applied = false;
 
-std::string JoyCon2LinkIgnoreList(const char* hint) {
+// The ignore list SDL should see for 'hint': the Joy-Con 2 IDs plus whatever the user or the
+// environment already has there, so existing entries are kept. SDL_GAMECONTROLLER_IGNORE_DEVICES also
+// takes "@path" and then reads the IDs from that file, but a value of "@path,0x057E/..." would be taken
+// as one file name and drop every entry, so the file is expanded here ('expand_file'). If it can't be
+// read, SDL would have ignored nothing from it either. SDL_HIDAPI_IGNORE_DEVICES is a plain text match
+// with no file form, so it is merged as is. Our IDs go first so an odd trailing entry in a file can't
+// pair up with them.
+std::string JoyCon2LinkIgnoreList(const char* hint, bool expand_file) {
     std::string merged{kJoyCon2LinkDeviceIds};
     const char* const current = SDL_GetHint(hint);
-    if (current != nullptr && *current != '\0') {
-        merged = std::string{current} + "," + merged;
+    if (current == nullptr || *current == '\0') {
+        return merged;
     }
+    if (expand_file && *current == '@') {
+        std::size_t size = 0;
+        void* const data = SDL_LoadFile(current + 1, &size);
+        if (data != nullptr) {
+            merged += ",";
+            merged.append(static_cast<const char*>(data), size);
+            SDL_free(data);
+        }
+        return merged;
+    }
+    merged += ",";
+    merged += current;
     return merged;
 }
 
@@ -1243,7 +1262,6 @@ void ApplyJoyCon2LinkDirectHints(bool direct) {
     if (!direct) {
         if (joycon2link_hints_applied) {
             // Direct was switched off since SDL last started in this process: restore stock values.
-            SDL_ResetHint(kJoyCon2LinkSwitch2Hint);
             SDL_ResetHint(kJoyCon2LinkHidapiIgnoreHint);
             SDL_ResetHint(kJoyCon2LinkGamepadIgnoreHint);
             joycon2link_hints_applied = false;
@@ -1253,15 +1271,14 @@ void ApplyJoyCon2LinkDirectHints(bool direct) {
     if (joycon2link_hints_applied) {
         return;
     }
-    const std::string hidapi_ignore = JoyCon2LinkIgnoreList(kJoyCon2LinkHidapiIgnoreHint);
-    const std::string gamepad_ignore = JoyCon2LinkIgnoreList(kJoyCon2LinkGamepadIgnoreHint);
-    SDL_SetHintWithPriority(kJoyCon2LinkSwitch2Hint, "0", SDL_HINT_OVERRIDE);
+    const std::string hidapi_ignore = JoyCon2LinkIgnoreList(kJoyCon2LinkHidapiIgnoreHint, false);
+    const std::string gamepad_ignore = JoyCon2LinkIgnoreList(kJoyCon2LinkGamepadIgnoreHint, true);
     SDL_SetHintWithPriority(kJoyCon2LinkHidapiIgnoreHint, hidapi_ignore.c_str(), SDL_HINT_OVERRIDE);
     SDL_SetHintWithPriority(kJoyCon2LinkGamepadIgnoreHint, gamepad_ignore.c_str(), SDL_HINT_OVERRIDE);
     joycon2link_hints_applied = true;
     LOG_INFO(Input,
              "JoyCon2Link Direct is on: SDL leaves the Joy-Con 2 hands (057E:2066, 057E:2067) to "
-             "JoyCon2Link (SDL Switch 2 HIDAPI driver off)");
+             "JoyCon2Link");
 }
 
 } // namespace

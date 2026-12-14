@@ -7,6 +7,7 @@
 #include <array>
 #include <numbers>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <vector>
 #ifdef _WIN32
@@ -1209,6 +1210,62 @@ void SDLDriver::CloseJoysticks() {
     closing.swap(joystick_map);
 }
 
+namespace {
+
+// JoyCon2Link Direct: leave the Joy-Con 2 hands to JoyCon2Link.
+//
+// With Controls -> Advanced -> JoyCon2Link Direct on, JoyCon2Link owns the Joy-Con 2 hands and sends
+// their buttons, sticks and motion to Lichii itself. SDL's Switch 2 HIDAPI driver would also open the
+// hands' USB vendor interface (MI_01) through libusb, which stops JoyCon2Link from setting the player
+// LEDs and starting USB motion while the hands sit in the charging grip, and would add a second copy of
+// their input. So, only while that setting is on, SDL is told in code, before SDL_Init, to ignore the
+// two Joy-Con 2 devices. Override priority makes this hold however Lichii is launched (a Steam
+// non-Steam game, a shortcut, a script), whatever the environment says. With Direct off none of this
+// runs and SDL behaves as stock. SDL starts once per Lichii start, so a change of the setting applies
+// the next time Lichii starts.
+constexpr const char* kJoyCon2LinkSwitch2Hint = "SDL_JOYSTICK_HIDAPI_SWITCH2";
+constexpr const char* kJoyCon2LinkHidapiIgnoreHint = "SDL_HIDAPI_IGNORE_DEVICES";
+constexpr const char* kJoyCon2LinkGamepadIgnoreHint = "SDL_GAMECONTROLLER_IGNORE_DEVICES";
+// Joy-Con 2 (R) 057E:2066 and Joy-Con 2 (L) 057E:2067. USB and Bluetooth LE use the same IDs.
+constexpr const char* kJoyCon2LinkDeviceIds = "0x057E/0x2066,0x057E/0x2067";
+bool joycon2link_hints_applied = false;
+
+std::string JoyCon2LinkIgnoreList(const char* hint) {
+    std::string merged{kJoyCon2LinkDeviceIds};
+    const char* const current = SDL_GetHint(hint);
+    if (current != nullptr && *current != '\0') {
+        merged = std::string{current} + "," + merged;
+    }
+    return merged;
+}
+
+void ApplyJoyCon2LinkDirectHints(bool direct) {
+    if (!direct) {
+        if (joycon2link_hints_applied) {
+            // Direct was switched off since SDL last started in this process: restore stock values.
+            SDL_ResetHint(kJoyCon2LinkSwitch2Hint);
+            SDL_ResetHint(kJoyCon2LinkHidapiIgnoreHint);
+            SDL_ResetHint(kJoyCon2LinkGamepadIgnoreHint);
+            joycon2link_hints_applied = false;
+        }
+        return;
+    }
+    if (joycon2link_hints_applied) {
+        return;
+    }
+    const std::string hidapi_ignore = JoyCon2LinkIgnoreList(kJoyCon2LinkHidapiIgnoreHint);
+    const std::string gamepad_ignore = JoyCon2LinkIgnoreList(kJoyCon2LinkGamepadIgnoreHint);
+    SDL_SetHintWithPriority(kJoyCon2LinkSwitch2Hint, "0", SDL_HINT_OVERRIDE);
+    SDL_SetHintWithPriority(kJoyCon2LinkHidapiIgnoreHint, hidapi_ignore.c_str(), SDL_HINT_OVERRIDE);
+    SDL_SetHintWithPriority(kJoyCon2LinkGamepadIgnoreHint, gamepad_ignore.c_str(), SDL_HINT_OVERRIDE);
+    joycon2link_hints_applied = true;
+    LOG_INFO(Input,
+             "JoyCon2Link Direct is on: SDL leaves the Joy-Con 2 hands (057E:2066, 057E:2067) to "
+             "JoyCon2Link (SDL Switch 2 HIDAPI driver off)");
+}
+
+} // namespace
+
 SDLDriver::SDLDriver(std::string input_engine_) : InputEngine(std::move(input_engine_)) {
     // Set our application name. Passed to DBus by SDL and visible to the user through their
     // desktop environment, and read by the audio backends to name the audio stream.
@@ -1258,6 +1315,9 @@ SDLDriver::SDLDriver(std::string input_engine_) : InputEngine(std::move(input_en
     // Disable hidapi driver for xbox. Already default on Windows, this causes conflict with native
     // driver on Linux.
     SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_XBOX, "0");
+
+    // JoyCon2Link Direct: keep SDL off the Joy-Con 2 hands. Must run before SDL_Init below.
+    ApplyJoyCon2LinkDirectHints(Settings::values.enable_joycon2link_direct.GetValue());
 
     // If the frontend is going to manage the event loop, then we don't start one here
     start_thread = SDL_WasInit(SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD) == 0;

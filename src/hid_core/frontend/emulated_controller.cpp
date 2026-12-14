@@ -1328,8 +1328,9 @@ bool EmulatedController::SetVibration(DeviceIndex device_index, const VibrationV
     // vibration the device still holds has to be cancelled here first. That includes the zeros a
     // caller sends to stop (for example the vibration test, which enables a player briefly and then
     // restores the flag). A driver that keeps refreshing its last vibration, like JoyCon2Link Direct,
-    // would otherwise run on.
-    {
+    // would otherwise run on. Only needed (and only done) while JoyCon2Link Direct is on, so the
+    // vibration handling of every other driver stays as it was with Direct off.
+    if (Settings::values.enable_joycon2link_direct.GetValue()) {
         const auto disabled_player_index = Service::HID::NpadIdTypeToIndex(npad_id_type);
         const bool vibration_disabled =
             !Settings::values.vibration_enabled ||

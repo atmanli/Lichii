@@ -3,7 +3,9 @@
 
 #include <array>
 #include <atomic>
+#include <mutex>
 #include <thread>
+#include "input_common/helpers/joycon2link_wire.h"
 #include "input_common/input_engine.h"
 
 namespace InputCommon {
@@ -18,10 +20,20 @@ public:
     AnalogMapping GetAnalogMappingForDevice(const Common::ParamPackage& params) override;
     MotionMapping GetMotionMappingForDevice(const Common::ParamPackage& params) override;
     Common::Input::ButtonNames GetUIName(const Common::ParamPackage& params) const override;
+    Common::Input::DriverResult SetVibration(
+        const PadIdentifier& identifier,
+        const Common::Input::VibrationStatus& vibration) override;
+    bool IsVibrationEnabled(const PadIdentifier& identifier) override;
 
 private:
     void Run(std::stop_token stop);
     Common::ParamPackage Binding(int side) const;
+    // Latest rumble per hand, the stronger of each emulated side on each band (as SDL does).
+    JoyCon2LinkWire::Rumble DesiredRumble(int side);
+
+    std::mutex rumble_mutex;
+    // [hand][emulated side: 0 = left or both, 1 = right or both]
+    std::array<std::array<JoyCon2LinkWire::Rumble, 2>, 2> rumble_sides{};
 
     std::atomic<bool> available{};
     std::jthread reader;

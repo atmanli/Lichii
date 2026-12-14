@@ -1954,6 +1954,21 @@ void ConfigureInputPlayer::UpdateMappingWithDefaults() {
             return;
         }
         ui->comboControllerType->setCurrentIndex(style_index);
+        if (player_index == 0) {
+            // The type handler only moves P1 between its Player1 and Handheld controllers
+            // while P1 is connected. If P1 started as Handheld and was disconnected, the
+            // mappings below and a later ConnectPlayer(true) would land on Handheld. Point
+            // P1 at the controller for the Direct style now, connected or not.
+            const auto type = GetControllerTypeFromIndex(style_index);
+            auto* const target = hid_core.GetEmulatedController(
+                type == Core::HID::NpadStyleIndex::Handheld ? Core::HID::NpadIdType::Handheld
+                                                            : Core::HID::NpadIdType::Player1);
+            if (target != emulated_controller) {
+                target->SetNpadStyleIndex(type);
+                emulated_controller = target;
+                ui->controllerFrame->SetController(emulated_controller);
+            }
+        }
     }
 
     for (int button_id = 0; button_id < Settings::NativeButton::NumButtons; ++button_id) {

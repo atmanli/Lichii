@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
@@ -48,6 +49,58 @@ inline std::optional<Report> Decode(std::span<const std::uint8_t> bytes) {
         }
     }
     return report;
+}
+
+// J2LR v1, 28 little-endian bytes, Lichii -> JoyCon2Link on the sender's port:
+// magic, version, side (0=L, 1=R), u16 sequence, u16 time-to-live ms, u16 reserved,
+// f32 low amplitude, f32 low frequency Hz, f32 high amplitude, f32 high frequency Hz.
+// Amplitudes are 0..1 after the per-player vibration strength. The receiver stops the
+// motor when the time-to-live passes without another packet for that hand. Older
+// JoyCon2Link builds ignore it; they only read the 6-byte J2LQ answer.
+constexpr std::size_t rumble_size = 28;
+constexpr std::uint16_t rumble_ttl_ms = 200;
+
+struct Rumble {
+    float low_amplitude{};
+    float low_frequency{};
+    float high_amplitude{};
+    float high_frequency{};
+
+    bool Silent() const {
+        return low_amplitude <= 0.0f && high_amplitude <= 0.0f;
+    }
+    bool operator==(const Rumble&) const = default;
+};
+
+inline std::array<std::uint8_t, rumble_size> EncodeRumble(std::uint8_t side,
+                                                          std::uint16_t sequence,
+                                                          const Rumble& rumble,
+                                                          std::uint16_t ttl_ms = rumble_ttl_ms) {
+    std::array<std::uint8_t, rumble_size> bytes{'J', '2', 'L', 'R', 1, side};
+    const auto put16 = [&](std::size_t at, std::uint16_t value) {
+        bytes[at] = static_cast<std::uint8_t>(value);
+        bytes[at + 1] = static_cast<std::uint8_t>(value >> 8);
+    };
+    const auto put32 = [&](std::size_t at, float value) {
+        if (!std::isfinite(value)) {
+            value = 0.0f;
+        }
+        const auto word = std::bit_cast<std::uint32_t>(value);
+        for (std::size_t i = 0; i < 4; ++i) {
+            bytes[at + i] = static_cast<std::uint8_t>(word >> (8 * i));
+        }
+    };
+    const auto amplitude = [](float value) {
+        return std::isfinite(value) ? std::clamp(value, 0.0f, 1.0f) : 0.0f;
+    };
+    put16(6, sequence);
+    put16(8, ttl_ms);
+    put16(10, 0);
+    put32(12, amplitude(rumble.low_amplitude));
+    put32(16, std::clamp(rumble.low_frequency, 0.0f, 4000.0f));
+    put32(20, amplitude(rumble.high_amplitude));
+    put32(24, std::clamp(rumble.high_frequency, 0.0f, 4000.0f));
+    return bytes;
 }
 
 } // namespace InputCommon::JoyCon2LinkWire

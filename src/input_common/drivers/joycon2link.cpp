@@ -100,6 +100,60 @@ Common::Input::ButtonNames JoyCon2Link::GetUIName(const Common::ParamPackage& pa
     return InputEngine::GetUIName(params);
 }
 
+bool JoyCon2Link::IsVibrationEnabled(const PadIdentifier& identifier) {
+    // Rumble only goes out while Controls -> JoyCon2Link Direct is on.
+    if (!Settings::values.enable_joycon2link_direct.GetValue() || !available.load()) {
+        return false;
+    }
+    return identifier == Identifier(0) || identifier == Identifier(1);
+}
+
+Common::Input::DriverResult JoyCon2Link::SetVibration(
+    const PadIdentifier& identifier, const Common::Input::VibrationStatus& vibration) {
+    if (!Settings::values.enable_joycon2link_direct.GetValue() || !available.load()) {
+        return Common::Input::DriverResult::NotSupported;
+    }
+    int hand = -1;
+    for (int side = 0; side < 2; ++side) {
+        if (identifier == Identifier(side)) {
+            hand = side;
+        }
+    }
+    if (hand < 0) {
+        return Common::Input::DriverResult::InvalidHandle;
+    }
+    // Joy-Con 2 plays HD rumble, so amplitudes go through unshaped (SDL uses a curve factor
+    // of 1.0 for HD rumble pads too). JoyCon2Link maps them onto the hand's two bands.
+    const JoyCon2LinkWire::Rumble rumble{
+        .low_amplitude = vibration.low_amplitude,
+        .low_frequency = vibration.low_frequency,
+        .high_amplitude = vibration.high_amplitude,
+        .high_frequency = vibration.high_frequency,
+    };
+    std::scoped_lock lock{rumble_mutex};
+    auto& sides = rumble_sides[static_cast<std::size_t>(hand)];
+    if (vibration.side != Common::Input::VibrationSide::Right) {
+        sides[0] = rumble;
+    }
+    if (vibration.side != Common::Input::VibrationSide::Left) {
+        sides[1] = rumble;
+    }
+    return Common::Input::DriverResult::Success;
+}
+
+JoyCon2LinkWire::Rumble JoyCon2Link::DesiredRumble(int side) {
+    std::scoped_lock lock{rumble_mutex};
+    const auto& sides = rumble_sides[static_cast<std::size_t>(side)];
+    const auto& low = sides[0].low_amplitude >= sides[1].low_amplitude ? sides[0] : sides[1];
+    const auto& high = sides[0].high_amplitude >= sides[1].high_amplitude ? sides[0] : sides[1];
+    return {
+        .low_amplitude = low.low_amplitude,
+        .low_frequency = low.low_frequency,
+        .high_amplitude = high.high_amplitude,
+        .high_frequency = high.high_frequency,
+    };
+}
+
 Common::ParamPackage JoyCon2Link::Binding(int side) const {
     return {{"engine", GetEngineName()}, {"guid", Identifier(side).guid.RawString()},
             {"port", "0"}, {"pad", std::to_string(side)}};
@@ -201,6 +255,13 @@ void JoyCon2Link::Run(std::stop_token stop) {
     udp::endpoint client;
     Clock::time_point next_request{};
     std::uint8_t last_request{};
+    struct RumbleOut {
+        JoyCon2LinkWire::Rumble sent{};
+        Clock::time_point next{};
+        std::uint16_t sequence{};
+        int stops_left{};
+    };
+    std::array<RumbleOut, 2> rumble_out{};
     const auto neutral = [&](int side) {
         Common::JoyCon2LinkOptical::Clear(static_cast<std::size_t>(side));
         ResetControllerInput(Identifier(side));
@@ -268,7 +329,48 @@ void JoyCon2Link::Run(std::stop_token stop) {
             next_request = now + 50ms;
             last_request = mask;
         }
+        // Rumble (J2LR) on the same reply path. A held vibration is not repeated by the HID
+        // service, so it is refreshed here well inside its time-to-live; JoyCon2Link stops the
+        // motor by itself if these stop arriving. A stop is sent a few times, as UDP may drop one.
+        const bool rumble_on = Settings::values.enable_joycon2link_direct.GetValue();
+        for (int side = 0; side < 2; ++side) {
+            auto& out = rumble_out[static_cast<std::size_t>(side)];
+            auto want = rumble_on ? DesiredRumble(side) : JoyCon2LinkWire::Rumble{};
+            if (want.Silent()) {
+                want = {};
+            }
+            const bool changed = !(want == out.sent);
+            if (changed) {
+                out.stops_left = want.Silent() ? 3 : 0;
+            }
+            const bool due = now >= out.next && (!want.Silent() || out.stops_left > 0);
+            if (!changed && !due) {
+                continue;
+            }
+            out.sent = want;
+            if (!client.address().is_loopback() || !hands[static_cast<std::size_t>(side)].connected) {
+                continue;
+            }
+            const auto packet = JoyCon2LinkWire::EncodeRumble(static_cast<std::uint8_t>(side),
+                                                              ++out.sequence, want);
+            socket.send_to(boost::asio::buffer(packet), client, 0, error);
+            if (want.Silent() && out.stops_left > 0) {
+                --out.stops_left;
+            }
+            out.next = now + 50ms;
+        }
         std::this_thread::sleep_for(1ms);
+    }
+    // Leave no motor running on shutdown (JoyCon2Link would also stop it after the timeout).
+    if (client.address().is_loopback()) {
+        for (int side = 0; side < 2; ++side) {
+            auto& out = rumble_out[static_cast<std::size_t>(side)];
+            if (!out.sent.Silent()) {
+                const auto packet = JoyCon2LinkWire::EncodeRumble(static_cast<std::uint8_t>(side),
+                                                                  ++out.sequence, {});
+                socket.send_to(boost::asio::buffer(packet), client, 0, error);
+            }
+        }
     }
     available.store(false);
 }

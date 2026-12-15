@@ -1,0 +1,316 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#pragma once
+
+#include <algorithm>
+#include <cctype>
+#include <cstddef>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace Common {
+
+struct ModSet {
+    std::string name;
+    std::vector<std::string> disabled_addons;
+
+    bool operator==(const ModSet&) const = default;
+};
+
+[[nodiscard]] inline std::string TrimModSetName(std::string_view name) {
+    const auto is_space = [](unsigned char c) { return std::isspace(c) != 0; };
+    std::size_t begin = 0;
+    while (begin < name.size() && is_space(static_cast<unsigned char>(name[begin]))) {
+        ++begin;
+    }
+    std::size_t end = name.size();
+    while (end > begin && is_space(static_cast<unsigned char>(name[end - 1]))) {
+        --end;
+    }
+    return std::string{name.substr(begin, end - begin)};
+}
+
+[[nodiscard]] inline bool ModSetNamesEqual(std::string_view lhs, std::string_view rhs) {
+    if (lhs.size() != rhs.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < lhs.size(); ++i) {
+        const auto a = static_cast<unsigned char>(lhs[i]);
+        const auto b = static_cast<unsigned char>(rhs[i]);
+        if (std::tolower(a) != std::tolower(b)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] inline std::vector<std::string> NormalizeDisabledAddons(
+    std::vector<std::string> disabled) {
+    std::sort(disabled.begin(), disabled.end());
+    disabled.erase(std::unique(disabled.begin(), disabled.end()), disabled.end());
+    return disabled;
+}
+
+[[nodiscard]] inline std::optional<std::size_t> FindModSetByName(std::span<const ModSet> sets,
+                                                                 std::string_view name) {
+    const std::string trimmed = TrimModSetName(name);
+    if (trimmed.empty()) {
+        return std::nullopt;
+    }
+    for (std::size_t i = 0; i < sets.size(); ++i) {
+        if (ModSetNamesEqual(sets[i].name, trimmed)) {
+            return i;
+        }
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] inline std::optional<std::size_t> FindMatchingModSet(
+    std::span<const ModSet> sets, std::span<const std::string> current_disabled) {
+    const std::vector<std::string> normalized = NormalizeDisabledAddons(
+        std::vector<std::string>{current_disabled.begin(), current_disabled.end()});
+    for (std::size_t i = 0; i < sets.size(); ++i) {
+        if (NormalizeDisabledAddons(sets[i].disabled_addons) == normalized) {
+            return i;
+        }
+    }
+    return std::nullopt;
+}
+
+inline bool UpsertModSet(std::vector<ModSet>& sets, std::string_view raw_name,
+                         std::vector<std::string> disabled_addons) {
+    std::string name = TrimModSetName(raw_name);
+    if (name.empty()) {
+        return false;
+    }
+    auto normalized = NormalizeDisabledAddons(std::move(disabled_addons));
+    if (const auto existing = FindModSetByName(sets, name)) {
+        sets[*existing].name = std::move(name);
+        sets[*existing].disabled_addons = std::move(normalized);
+        return true;
+    }
+    sets.push_back(ModSet{
+        .name = std::move(name),
+        .disabled_addons = std::move(normalized),
+    });
+    return true;
+}
+
+inline bool RenameModSet(std::vector<ModSet>& sets, std::string_view old_name,
+                         std::string_view new_raw_name) {
+    const auto index = FindModSetByName(sets, old_name);
+    if (!index) {
+        return false;
+    }
+    std::string new_name = TrimModSetName(new_raw_name);
+    if (new_name.empty()) {
+        return false;
+    }
+    if (const auto collision = FindModSetByName(sets, new_name);
+        collision && *collision != *index) {
+        return false;
+    }
+    sets[*index].name = std::move(new_name);
+    return true;
+}
+
+inline bool DeleteModSet(std::vector<ModSet>& sets, std::string_view name) {
+    const auto index = FindModSetByName(sets, name);
+    if (!index) {
+        return false;
+    }
+    sets.erase(sets.begin() + static_cast<std::ptrdiff_t>(*index));
+    return true;
+}
+
+[[nodiscard]] inline std::string EncodeModSetConfigName(std::string_view name) {
+    static constexpr char Hex[] = "0123456789ABCDEF";
+    // INI parsers trim unquoted values, so edge whitespace is escaped to survive a reload.
+    const auto is_edge_space = [](char ch) {
+        return std::isspace(static_cast<unsigned char>(ch)) != 0;
+    };
+    std::size_t first = 0;
+    while (first < name.size() && is_edge_space(name[first])) {
+        ++first;
+    }
+    std::size_t last = name.size();
+    while (last > first && is_edge_space(name[last - 1])) {
+        --last;
+    }
+    std::string out;
+    out.reserve(name.size());
+    for (std::size_t i = 0; i < name.size(); ++i) {
+        const char ch = name[i];
+        const auto byte = static_cast<unsigned char>(ch);
+        const bool edge_space = (i < first || i >= last) && is_edge_space(ch);
+        if (edge_space || ch == '%' || ch == '\\' || ch == '/' || ch == '"' || ch == '\r' ||
+            ch == '\n') {
+            out.push_back('%');
+            out.push_back(Hex[(byte >> 4) & 0xFU]);
+            out.push_back(Hex[byte & 0xFU]);
+        } else {
+            out.push_back(ch);
+        }
+    }
+    return out;
+}
+
+[[nodiscard]] inline std::string DecodeModSetConfigName(std::string_view encoded) {
+    const auto hex_val = [](char ch) -> int {
+        if (ch >= '0' && ch <= '9') {
+            return ch - '0';
+        }
+        if (ch >= 'A' && ch <= 'F') {
+            return 10 + (ch - 'A');
+        }
+        if (ch >= 'a' && ch <= 'f') {
+            return 10 + (ch - 'a');
+        }
+        return -1;
+    };
+    std::string out;
+    out.reserve(encoded.size());
+    for (std::size_t i = 0; i < encoded.size(); ++i) {
+        if (encoded[i] == '%' && i + 2 < encoded.size()) {
+            const int hi = hex_val(encoded[i + 1]);
+            const int lo = hex_val(encoded[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                out.push_back(static_cast<char>((hi << 4) | lo));
+                i += 2;
+                continue;
+            }
+        }
+        out.push_back(encoded[i]);
+    }
+    return out;
+}
+
+[[nodiscard]] inline std::vector<std::string> FilterDisabledAddonsForKeys(
+    std::span<const std::string> disabled_addons, std::span<const std::string> known_keys) {
+    std::vector<std::string> filtered;
+    for (const auto& entry : disabled_addons) {
+        if (std::find(known_keys.begin(), known_keys.end(), entry) != known_keys.end()) {
+            filtered.push_back(entry);
+        }
+    }
+    return NormalizeDisabledAddons(std::move(filtered));
+}
+
+[[nodiscard]] inline std::optional<std::size_t> FindMatchingModSetForKeys(
+    std::span<const ModSet> sets, std::span<const std::string> current_disabled,
+    std::span<const std::string> known_keys) {
+    const std::vector<std::string> normalized = NormalizeDisabledAddons(
+        std::vector<std::string>{current_disabled.begin(), current_disabled.end()});
+    for (std::size_t i = 0; i < sets.size(); ++i) {
+        if (FilterDisabledAddonsForKeys(sets[i].disabled_addons, known_keys) == normalized) {
+            return i;
+        }
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] inline bool IsAddonEnabledInSet(std::span<const std::string> set_disabled,
+                                              std::string_view addon_key, bool off_by_default,
+                                              std::string_view enabled_addon_key = {}) {
+    if (off_by_default) {
+        return !enabled_addon_key.empty() &&
+               std::find(set_disabled.begin(), set_disabled.end(), enabled_addon_key) !=
+                   set_disabled.end();
+    }
+    return std::find(set_disabled.begin(), set_disabled.end(), addon_key) == set_disabled.end();
+}
+
+struct ModSetAddon {
+    std::string key;
+    bool enabled{false};
+    bool is_update{false};
+    bool off_by_default{false};
+    std::string enabled_key{};
+};
+
+[[nodiscard]] inline bool IsHiddenUpdateAddonKey(std::string_view key) {
+    return key == "Update" || key == "Update (NAND)" || key == "Update (SDMC)" ||
+           key.starts_with("Update@");
+}
+
+[[nodiscard]] inline std::vector<std::string> CollectKnownStoredAddonKeys(
+    std::span<const ModSetAddon> addons) {
+    std::vector<std::string> keys;
+    keys.reserve(addons.size() * 2);
+    for (const auto& addon : addons) {
+        keys.push_back(addon.key);
+        if (addon.off_by_default && !addon.enabled_key.empty()) {
+            keys.push_back(addon.enabled_key);
+        }
+    }
+    return NormalizeDisabledAddons(std::move(keys));
+}
+
+[[nodiscard]] inline std::vector<std::string> ComputeStoredDisabledAddons(
+    std::span<const ModSetAddon> addons) {
+    std::vector<std::string> stored;
+    for (const auto& addon : addons) {
+        if (addon.off_by_default) {
+            if (addon.enabled && !addon.enabled_key.empty()) {
+                stored.push_back(addon.enabled_key);
+            }
+        } else if (!addon.enabled) {
+            stored.push_back(addon.key);
+        }
+    }
+    return NormalizeDisabledAddons(std::move(stored));
+}
+
+[[nodiscard]] inline std::vector<bool> ResolveModSetAddonStates(
+    std::span<const ModSetAddon> addons, std::span<const std::string> set_disabled) {
+    std::vector<bool> states;
+    states.reserve(addons.size());
+    bool has_enabled_update = false;
+    for (const auto& addon : addons) {
+        bool should_enable =
+            IsAddonEnabledInSet(set_disabled, addon.key, addon.off_by_default, addon.enabled_key);
+        if (addon.is_update && should_enable) {
+            if (has_enabled_update) {
+                should_enable = false;
+            } else {
+                has_enabled_update = true;
+            }
+        }
+        states.push_back(should_enable);
+    }
+    return states;
+}
+
+[[nodiscard]] inline std::optional<std::size_t> ResolveActiveModSet(
+    std::span<const ModSet> sets, std::span<const ModSetAddon> addons,
+    std::string_view preferred_name = {}) {
+    const auto current = ComputeStoredDisabledAddons(addons);
+    const auto known_keys = CollectKnownStoredAddonKeys(addons);
+    if (const auto preferred = FindModSetByName(sets, preferred_name);
+        preferred &&
+        FilterDisabledAddonsForKeys(sets[*preferred].disabled_addons, known_keys) == current) {
+        return preferred;
+    }
+    return FindMatchingModSetForKeys(sets, current, known_keys);
+}
+
+[[nodiscard]] inline std::vector<std::string> MergeAppliedDisabledAddons(
+    std::span<const ModSetAddon> addons, std::span<const std::string> previous_disabled,
+    bool show_installed_updates) {
+    std::vector<std::string> disabled = ComputeStoredDisabledAddons(addons);
+    if (!show_installed_updates) {
+        for (const auto& key : previous_disabled) {
+            if (IsHiddenUpdateAddonKey(key)) {
+                disabled.push_back(key);
+            }
+        }
+    }
+    return NormalizeDisabledAddons(std::move(disabled));
+}
+
+} // namespace Common

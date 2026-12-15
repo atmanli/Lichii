@@ -59,6 +59,10 @@ VoiceState& VoiceContext::GetState(const u32 index) {
     return cpu_states[index];
 }
 
+u32 VoiceContext::GetStateCount() const {
+    return static_cast<u32>(cpu_states.size());
+}
+
 u32 VoiceContext::GetCount() const {
     return voice_count;
 }

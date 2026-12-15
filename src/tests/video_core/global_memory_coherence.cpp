@@ -681,6 +681,89 @@ TEST_CASE("A routed global U16 store writes a halfword on capable devices",
     }
 }
 
+TEST_CASE("Untracked global U16 stores mark routable storage descriptors as written",
+          "[shader][spirv][za_global_store]") {
+    SECTION("Native runtime routing marks all bound descriptors written") {
+        TestEnvironment env{true};
+        Program fixture;
+        fixture.profile.support_int64 = true;
+        fixture.profile.support_int16 = true;
+        fixture.profile.support_storage_buffer_16bit = true;
+        fixture.profile.support_descriptor_aliasing = true;
+        fixture.profile.select_global_memory_buffer = true;
+
+        IR::IREmitter ir{fixture.block};
+        const auto word = [&](u32 bank, u32 offset) {
+            return ir.GetCbuf(ir.Imm32(bank), ir.Imm32(offset));
+        };
+        const auto select_first =
+            ir.IEqual(ir.BitwiseAnd(ir.LocalInvocationIdX(), ir.Imm32(1)), ir.Imm32(0));
+        const auto low = ir.Select(select_first, word(0, 0x168), word(0, 0x178));
+        const auto high = ir.Select(select_first, word(0, 0x16c), word(0, 0x17c));
+        const IR::U64 loaded_addr{ir.PackUint2x32(ir.CompositeConstruct(low, high))};
+        const IR::U32 loaded{ir.LoadGlobal32(loaded_addr)};
+        ir.WriteGlobalU16(ir.Imm64(u64{0x1200001002}), loaded);
+
+        HostTranslateInfo host{};
+        host.min_ssbo_alignment = 16;
+        host.support_int64 = true;
+        Optimization::GlobalMemoryToStorageBufferPass(env, fixture.program, host);
+        Optimization::CollectShaderInfoPass(env, fixture.program);
+
+        const auto& info = fixture.program.info;
+        REQUIRE(info.native_global_bounds);
+        REQUIRE(info.storage_buffers_descriptors.size() == 2);
+        for (const auto& descriptor : info.storage_buffers_descriptors) {
+            CHECK(descriptor.is_written);
+            CHECK_FALSE(descriptor.write_extent.bounded);
+        }
+        const auto code = Backend::SPIRV::EmitSPIRV(fixture.profile, fixture.program);
+        CHECK_FALSE(code.empty());
+    }
+
+    SECTION("NVN fallback marks only routable NVN descriptors written") {
+        TestEnvironment env{false};
+        Program fixture;
+        fixture.profile.support_int64 = true;
+        fixture.profile.support_int16 = true;
+        fixture.profile.support_storage_buffer_16bit = true;
+        fixture.profile.support_descriptor_aliasing = true;
+
+        IR::IREmitter ir{fixture.block};
+        const auto word = [&](u32 bank, u32 offset) {
+            return ir.GetCbuf(ir.Imm32(bank), ir.Imm32(offset));
+        };
+        const IR::U64 nvn_addr{
+            ir.PackUint2x32(ir.CompositeConstruct(word(0, 0x340), word(0, 0x344)))};
+        const IR::U64 other_addr{
+            ir.PackUint2x32(ir.CompositeConstruct(word(1, 0x340), word(1, 0x344)))};
+        const IR::U32 value{ir.IAdd(ir.LoadGlobal32(nvn_addr), ir.LoadGlobal32(other_addr))};
+        ir.WriteGlobalU16(ir.Imm64(u64{0x1200001002}), value);
+
+        HostTranslateInfo host{};
+        host.min_ssbo_alignment = 16;
+        host.support_int64 = true;
+        Optimization::GlobalMemoryToStorageBufferPass(env, fixture.program, host);
+        Optimization::CollectShaderInfoPass(env, fixture.program);
+
+        const auto& info = fixture.program.info;
+        REQUIRE_FALSE(info.native_global_bounds);
+        REQUIRE(info.storage_buffers_descriptors.size() == 2);
+        const auto nvn_desc = std::ranges::find_if(
+            info.storage_buffers_descriptors,
+            [](const auto& desc) { return desc.cbuf_index == 0 && desc.cbuf_offset == 0x340; });
+        const auto other_desc = std::ranges::find_if(
+            info.storage_buffers_descriptors,
+            [](const auto& desc) { return desc.cbuf_index == 1 && desc.cbuf_offset == 0x340; });
+        REQUIRE(nvn_desc != info.storage_buffers_descriptors.end());
+        REQUIRE(other_desc != info.storage_buffers_descriptors.end());
+        CHECK(nvn_desc->is_written);
+        CHECK_FALSE(other_desc->is_written);
+        const auto code = Backend::SPIRV::EmitSPIRV(fixture.profile, fixture.program);
+        CHECK_FALSE(code.empty());
+    }
+}
+
 TEST_CASE("Global atomic add without a routable buffer remains an explicit failure",
           "[shader][spirv][global_atomic]") {
     for (const u32 scenario : {0U, 1U, 2U, 3U}) {

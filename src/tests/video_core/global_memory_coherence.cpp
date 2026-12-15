@@ -20,6 +20,7 @@
 #include "shader_recompiler/frontend/maxwell/translate_program.h"
 #include "shader_recompiler/host_translate_info.h"
 #include "shader_recompiler/ir_opt/passes.h"
+#include "video_core/renderer_vulkan/legends_za_padding.h"
 
 namespace {
 using namespace Shader;
@@ -599,6 +600,84 @@ TEST_CASE("Global atomic add rejects unsupported 64-bit addressing",
         const std::string message{exception.what()};
         CHECK(message.find("GlobalAtomicIAdd32") != std::string::npos);
         CHECK(message.find("64-bit integers") != std::string::npos);
+    }
+}
+
+TEST_CASE("Legends Z-A masks only the matching six encoder input loads", "[za_padding]") {
+    namespace ZA = VideoCommon::LegendsZA;
+    for (const u32 count : {5U, 6U, 7U}) {
+        Program fixture;
+        auto& program = fixture.program;
+        program.workgroup_size = {256, 1, 1};
+        auto& buffers = program.info.storage_buffers_descriptors;
+        buffers.resize(8);
+        buffers[0] = {0, 0x160, 1, false};
+        IR::IREmitter ir{fixture.block};
+        for (u32 i = 0; i < count; ++i) {
+            fixture.block.AppendNewInst(IR::Opcode::LoadStorage128,
+                                        {ir.Imm32(0), ir.Imm32(i * 16)});
+        }
+        fixture.block.AppendNewInst(IR::Opcode::LoadStorage128, {ir.Imm32(1), ir.Imm32(0)});
+        CHECK_FALSE(Vulkan::MaskLegendsZAPadding(program, 0, ZA::EncoderHash));
+        CHECK_FALSE(Vulkan::MaskLegendsZAPadding(program, ZA::ProgramId, 0));
+        buffers[0].is_written = true;
+        CHECK_FALSE(Vulkan::MaskLegendsZAPadding(program, ZA::ProgramId, ZA::EncoderHash));
+        buffers[0].is_written = false;
+        CHECK(Vulkan::MaskLegendsZAPadding(program, ZA::ProgramId, ZA::EncoderHash) == (count == 6));
+        const auto selects = std::ranges::count_if(fixture.block, [](const IR::Inst& inst) {
+            return inst.GetOpcode() == IR::Opcode::SelectU32;
+        });
+        CHECK(selects == (count == 6 ? 24 : 0));
+    }
+}
+
+TEST_CASE("A routed global U16 store writes a halfword on capable devices",
+          "[shader][spirv][za_global_store]") {
+    enum class Missing { None, Storage16, Int16, Aliasing, Buffer };
+    for (const auto missing : {Missing::None, Missing::Storage16, Missing::Int16,
+                               Missing::Aliasing, Missing::Buffer}) {
+        TestEnvironment env{true};
+        Program fixture;
+        fixture.profile.support_int64 = true;
+        fixture.profile.support_int16 = missing != Missing::Int16;
+        fixture.profile.support_storage_buffer_16bit = missing != Missing::Storage16;
+        fixture.profile.support_descriptor_aliasing = missing != Missing::Aliasing;
+        fixture.profile.select_global_memory_buffer = true;
+        IR::IREmitter ir{fixture.block};
+        ir.WriteGlobalU16(ir.Imm64(u64{0x1200001002}), ir.Imm32(0x12345678));
+        Optimization::CollectShaderInfoPass(env, fixture.program);
+        auto& info = fixture.program.info;
+        info.native_global_bounds = true;
+        if (missing != Missing::Buffer) {
+            info.storage_buffers_descriptors = {{0, 0x168, 1, true}};
+        }
+        info.constant_buffer_descriptors = {{0, 1}};
+        CHECK(True(info.used_storage_buffer_types & IR::Type::U16));
+        if (missing != Missing::None) {
+            CHECK_THROWS_AS(Backend::SPIRV::EmitSPIRV(fixture.profile, fixture.program),
+                            Shader::NotImplementedException);
+            continue;
+        }
+        const auto code = Backend::SPIRV::EmitSPIRV(fixture.profile, fixture.program);
+        const auto types = Instructions(code, 21);
+        const auto u16 = std::ranges::find_if(types, [](const auto& op) {
+            return op.size() == 3 && op[1] == 16 && op[2] == 0;
+        });
+        REQUIRE(u16 != types.end());
+        const auto converts = Instructions(code, 113);
+        CHECK(std::ranges::any_of(converts, [&](const auto& op) { return op[0] == (*u16)[0]; }));
+        const auto pointers = Instructions(code, 32);
+        const auto pointer = std::ranges::find_if(pointers, [&](const auto& op) {
+            return op.size() == 3 && op[1] == 12 && op[2] == (*u16)[0];
+        });
+        REQUIRE(pointer != pointers.end());
+        const auto addresses = Instructions(code, 65);
+        const auto stores = Instructions(code, 62);
+        CHECK(std::ranges::any_of(addresses, [&](const auto& addr) {
+            return addr[0] == (*pointer)[0] && std::ranges::any_of(stores, [&](const auto& store) {
+                       return store[0] == addr[1];
+                   });
+        }));
     }
 }
 

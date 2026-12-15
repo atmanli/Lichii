@@ -186,6 +186,24 @@ Result InfoUpdater::UpdateVoices(VoiceContext& voice_context,
             continue;
         }
 
+        // The id, the channel count, the channel resource ids and the wave buffer fields are all
+        // guest data used as indices and counts below, and VoiceContext::GetInfo/GetState only
+        // log a bad index.
+        bool valid = in_param.id < voice_count && in_param.channel_count <= MaxChannels &&
+                     in_param.wave_buffer_index < MaxWaveBuffers &&
+                     in_param.wave_buffer_count <= MaxWaveBuffers;
+        for (u32 channel = 0; valid && channel < in_param.channel_count; channel++) {
+            valid = in_param.channel_resource_ids[channel] < voice_count;
+        }
+        if (!valid) {
+            LOG_ERROR(Service_Audio,
+                      "Invalid voice parameters, id={}, channel_count={}, wave_buffer_index={}, "
+                      "wave_buffer_count={}",
+                      in_param.id, in_param.channel_count, in_param.wave_buffer_index,
+                      in_param.wave_buffer_count);
+            return Service::Audio::ResultInvalidUpdateInfo;
+        }
+
         auto& voice_info{voice_context.GetInfo(in_param.id)};
 
         for (u32 channel = 0; channel < in_param.channel_count; channel++) {

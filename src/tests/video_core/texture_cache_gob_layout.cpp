@@ -171,6 +171,9 @@ struct TestRuntime {
     }
     // Reached by UpdateRenderTargets' paths. TransitionImageLayout and CanUploadMSAA are the
     // pool's, above; CopyImage, below, counts the copies the rescale tests make.
+    bool CutsAttachmentlessRenderArea() const noexcept {
+        return false;
+    }
     void CopyImageMSAA(auto&, auto&, auto) {
         FAIL("Unexpected multisampled image copy");
     }

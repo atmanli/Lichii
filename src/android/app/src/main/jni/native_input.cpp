@@ -215,13 +215,21 @@ void Java_io_github_zortos293_lichii_features_input_NativeInput_onGamePadMotionE
 
 void Java_io_github_zortos293_lichii_features_input_NativeInput_onReadNfcTag(JNIEnv* env, jobject j_obj,
                                                                      jbyteArray j_data) {
-    jboolean isCopy{false};
-    std::span<u8> data(reinterpret_cast<u8*>(env->GetByteArrayElements(j_data, &isCopy)),
-                       static_cast<size_t>(env->GetArrayLength(j_data)));
-
-    if (EmulationSession::GetInstance().IsRunning()) {
-        EmulationSession::GetInstance().GetInputSubsystem().GetVirtualAmiibo()->LoadAmiibo(data);
+    if (j_data == nullptr || !EmulationSession::GetInstance().IsRunning()) {
+        return;
     }
+    const jsize length = env->GetArrayLength(j_data);
+    if (length <= 0) {
+        return;
+    }
+    jboolean isCopy{false};
+    jbyte* elements = env->GetByteArrayElements(j_data, &isCopy);
+    if (elements == nullptr) {
+        return;
+    }
+    std::span<u8> data(reinterpret_cast<u8*>(elements), static_cast<size_t>(length));
+    EmulationSession::GetInstance().GetInputSubsystem().GetVirtualAmiibo()->LoadAmiibo(data);
+    env->ReleaseByteArrayElements(j_data, elements, JNI_ABORT);
 }
 
 void Java_io_github_zortos293_lichii_features_input_NativeInput_onRemoveNfcTag(JNIEnv* env, jobject j_obj) {

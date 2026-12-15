@@ -334,14 +334,13 @@ Common::Input::NfcState Joycons::ReadMifareData(const PadIdentifier& identifier,
         return Common::Input::NfcState::Unknown;
     }
 
-    const auto command = static_cast<Joycon::MifareCmd>(request.data[0].command);
     std::vector<Joycon::MifareReadChunk> read_request{};
     for (const auto& request_data : request.data) {
         if (request_data.command == 0) {
             continue;
         }
         Joycon::MifareReadChunk chunk = {
-            .command = command,
+            .command = static_cast<Joycon::MifareCmd>(request_data.command),
             .sector_key = {},
             .sector = request_data.sector,
         };
@@ -355,7 +354,7 @@ Common::Input::NfcState Joycons::ReadMifareData(const PadIdentifier& identifier,
     if (result == Common::Input::DriverResult::Success) {
         for (std::size_t i = 0; i < read_request.size(); i++) {
             data.data[i] = {
-                .command = static_cast<u8>(command),
+                .command = static_cast<u8>(read_request[i].command),
                 .sector = read_data[i].sector,
                 .key = {},
                 .data = read_data[i].data,
@@ -367,31 +366,35 @@ Common::Input::NfcState Joycons::ReadMifareData(const PadIdentifier& identifier,
 
 Common::Input::NfcState Joycons::WriteMifareData(const PadIdentifier& identifier,
                                                  const Common::Input::MifareRequest& request) {
+    return WriteMifareData(identifier, std::span<const Common::Input::MifareData>{request.data});
+}
+
+Common::Input::NfcState Joycons::WriteMifareData(
+    const PadIdentifier& identifier, std::span<const Common::Input::MifareData> commands) {
     auto handle = GetHandle(identifier);
     if (handle == nullptr) {
         return Common::Input::NfcState::Unknown;
     }
 
-    const auto command = static_cast<Joycon::MifareCmd>(request.data[0].command);
     std::vector<Joycon::MifareWriteChunk> write_request{};
-    for (const auto& request_data : request.data) {
+    for (const auto& request_data : commands) {
         if (request_data.command == 0) {
             continue;
         }
         Joycon::MifareWriteChunk chunk = {
-            .command = command,
+            .command = static_cast<Joycon::MifareCmd>(request_data.command),
             .sector_key = {},
             .sector = request_data.sector,
             .data = {},
         };
         memcpy(chunk.sector_key.data(), request_data.key.data(),
-               sizeof(Joycon::MifareReadChunk::sector_key));
+               sizeof(Joycon::MifareWriteChunk::sector_key));
         memcpy(chunk.data.data(), request_data.data.data(), sizeof(Joycon::MifareWriteChunk::data));
         write_request.emplace_back(chunk);
     }
 
     return TranslateDriverResult(handle->WriteMifareData(write_request));
-};
+}
 
 Common::Input::DriverResult Joycons::SetPollingMode(const PadIdentifier& identifier,
                                                     const Common::Input::PollingMode polling_mode) {

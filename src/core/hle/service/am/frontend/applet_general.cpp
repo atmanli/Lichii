@@ -62,7 +62,8 @@ void Auth::Initialize() {
     static_assert(sizeof(Arg) == 0xC, "Arg (AuthApplet) has incorrect size.");
 
     Arg arg{};
-    std::memcpy(&arg, data.data(), sizeof(Arg));
+    // A soft assert only logs: read no more than the storage holds.
+    std::memcpy(&arg, data.data(), (std::min)(data.size(), sizeof(Arg)));
 
     type = arg.type;
     arg0 = arg.arg0;

@@ -214,6 +214,21 @@ public:
                                                             VAddr framebuffer_addr,
                                                             u32 pixel_stride);
 
+#ifdef HAS_RESHADE
+    struct PreHudDrawInfo {
+        DAddr rt0_addr{};
+        GPUVAddr rt0_gpu{};
+        VkImage target_image{VK_NULL_HANDLE};
+        VkImageView target_view{VK_NULL_HANDLE};
+        VkExtent2D target_extent{};
+        bool depth_active{};
+        bool blend_active{};
+        bool hdr_float_rt{};
+        u8 rt_count{};
+    };
+    bool RunPreHudHookOnSchedulerThread(const PreHudDrawInfo& info);
+#endif
+
 private:
     static constexpr const u64 NEEDS_D24[] = {
         0x01006A800016E000ULL, // SSBU
@@ -506,13 +521,15 @@ private:
     static constexpr size_t MAX_KNOWN_PRESENT_TARGETS = 8;
     struct PreHudPresentSlot {
         DAddr address{};
+        u64 last_presented_3d_epoch{};
         bool scene_written{};
+        bool has_3d{};
         bool post_applied{};
     };
     std::array<PreHudPresentSlot, MAX_KNOWN_PRESENT_TARGETS> pre_hud_present_slots{};
     size_t pre_hud_present_slot_count{};
     size_t pre_hud_present_slot_next{};
-    bool pre_hud_frame_has_3d{};
+    u64 pre_hud_3d_epoch{};
     std::optional<PostProcessChain> pre_hud_post_process;
     u64 pre_hud_post_generation{};
     VkExtent2D pre_hud_post_extent{};
@@ -521,8 +538,8 @@ private:
     [[nodiscard]] bool PreHudPostActive() const;
     [[nodiscard]] PreHudPresentSlot* FindPreHudSlot(DAddr address);
     [[nodiscard]] PreHudPresentSlot& FindOrInsertPreHudSlot(DAddr address);
-    bool MaybeRunPreHudPostProcess(const Tegra::Engines::Maxwell3D::Regs& regs,
-                                   Tegra::MemoryManager& memory, bool post_to_render);
+    [[nodiscard]] static PreHudDrawInfo CapturePreHudDrawInfo(
+        const Tegra::Engines::Maxwell3D::Regs& regs, Tegra::MemoryManager& memory);
     void ApplyPreHudPostProcess(VkImage target_image, VkImageView target_view, VkExtent2D extent);
 #endif
     std::optional<u64> oot_effects_frame;

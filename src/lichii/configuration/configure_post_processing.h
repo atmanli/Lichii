@@ -51,5 +51,6 @@ private:
     QComboBox* add_combo{};
     Spotlight::StatusBanner* preset_status{};
     QAbstractButton* enabled_box{};
+    QAbstractButton* protect_hud_box{};
     QSet<int> expanded;
 };

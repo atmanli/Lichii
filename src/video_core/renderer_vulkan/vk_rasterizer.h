@@ -27,6 +27,9 @@
 #include "video_core/oot_network.h"
 #include "video_core/rasterizer_interface.h"
 #include "video_core/renderer_vulkan/blit_image.h"
+#ifdef HAS_RESHADE
+#include "video_core/renderer_vulkan/present/post_process.h"
+#endif
 #include "video_core/renderer_vulkan/vk_buffer_cache.h"
 #include "video_core/renderer_vulkan/vk_descriptor_buffer.h"
 #include "video_core/renderer_vulkan/vk_descriptor_pool.h"
@@ -498,6 +501,30 @@ private:
     u32 oot_jitter_phases{8}; ///< Halton sequence length for the last FSR frame's scale
     std::optional<u64> oot_4k_scene_frame;
     VkImage oot_4k_guest_present{};
+#ifdef HAS_RESHADE
+    static constexpr size_t PRE_HUD_POST_SLOTS = 4;
+    static constexpr size_t MAX_KNOWN_PRESENT_TARGETS = 8;
+    struct PreHudPresentSlot {
+        DAddr address{};
+        bool scene_written{};
+        bool post_applied{};
+    };
+    std::array<PreHudPresentSlot, MAX_KNOWN_PRESENT_TARGETS> pre_hud_present_slots{};
+    size_t pre_hud_present_slot_count{};
+    size_t pre_hud_present_slot_next{};
+    bool pre_hud_frame_has_3d{};
+    std::optional<PostProcessChain> pre_hud_post_process;
+    u64 pre_hud_post_generation{};
+    VkExtent2D pre_hud_post_extent{};
+    size_t pre_hud_post_slot{};
+    std::array<u64, PRE_HUD_POST_SLOTS> pre_hud_slot_ticks{};
+    [[nodiscard]] bool PreHudPostActive() const;
+    [[nodiscard]] PreHudPresentSlot* FindPreHudSlot(DAddr address);
+    [[nodiscard]] PreHudPresentSlot& FindOrInsertPreHudSlot(DAddr address);
+    bool MaybeRunPreHudPostProcess(const Tegra::Engines::Maxwell3D::Regs& regs,
+                                   Tegra::MemoryManager& memory, bool post_to_render);
+    void ApplyPreHudPostProcess(VkImage target_image, VkImageView target_view, VkExtent2D extent);
+#endif
     std::optional<u64> oot_effects_frame;
     GPUVAddr oot_effects_address{};
     VideoCommon::ImageViewId oot_effects_view{};

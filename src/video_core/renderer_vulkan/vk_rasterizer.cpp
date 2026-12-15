@@ -62,6 +62,9 @@
 #include "video_core/renderer_vulkan/vk_streamline_dlss.h"
 #include "video_core/vulkan_common/streamline.h"
 #endif
+#ifdef HAS_RESHADE
+#include "video_core/post_processing/fx_chain.h"
+#endif
 #include "video_core/memory_manager.h"
 #include "video_core/nx2.h"
 #include "video_core/nx2_backx.h"
@@ -1556,6 +1559,12 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
     const u64 draw_map_serial = gpu_memory->MapSerial();
     // update engine as channel may be different.
     pipeline->SetEngine(maxwell3d, gpu_memory);
+#ifdef HAS_RESHADE
+    const bool pre_hud_ran =
+        MaybeRunPreHudPostProcess(maxwell3d->regs, *gpu_memory, split.CanPostRender());
+#else
+    constexpr bool pre_hud_ran = false;
+#endif
     if (buffer_cache_runtime.HasVertexRepackPass()) {
         const bool dyn_vi = pipeline->HasDynamicVertexInput();
         auto& flags = maxwell3d->dirty.flags;
@@ -1577,7 +1586,7 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
         }
     }
     const bool delta_holds =
-        delta_pipeline != nullptr && DeltaStillHolds(draw_serial, draw_map_serial);
+        !pre_hud_ran && delta_pipeline != nullptr && DeltaStillHolds(draw_serial, draw_map_serial);
     const bool verify_views =
         delta_holds && verify_pipeline != nullptr && verify_pipeline == pipeline;
     if (delta_holds && verify_pipeline != nullptr) {
@@ -2458,6 +2467,11 @@ void RasterizerVulkan::PlayUnlentDraw(UnlentDraw& draw) {
         FlushWork();
     }
     std::scoped_lock lock{texture_cache.mutex};
+#ifdef HAS_RESHADE
+    if (render_gpu_memory != nullptr) {
+        MaybeRunPreHudPostProcess(view.regs, *render_gpu_memory, false);
+    }
+#endif
     GraphicsPipeline& pipeline = *draw.pipeline;
     bool configured;
     {
@@ -6883,6 +6897,236 @@ void RasterizerVulkan::InlineToMemoryPiece(GPUVAddr address, size_t copy_size,
     pipeline_cache.InvalidateRegion(*cpu_addr, copy_size);
 }
 
+#ifdef HAS_RESHADE
+bool RasterizerVulkan::PreHudPostActive() const {
+    return Settings::values.post_shader_enabled.GetValue() &&
+           Settings::values.post_shader_protect_hud.GetValue() &&
+           VideoCore::FxChain::Instance().Size() > 0;
+}
+
+RasterizerVulkan::PreHudPresentSlot* RasterizerVulkan::FindPreHudSlot(DAddr address) {
+    for (size_t i = 0; i < pre_hud_present_slot_count; ++i) {
+        if (pre_hud_present_slots[i].address == address) {
+            return &pre_hud_present_slots[i];
+        }
+    }
+    return nullptr;
+}
+
+RasterizerVulkan::PreHudPresentSlot& RasterizerVulkan::FindOrInsertPreHudSlot(DAddr address) {
+    if (auto* existing = FindPreHudSlot(address)) {
+        return *existing;
+    }
+    size_t idx = pre_hud_present_slot_count;
+    if (idx < MAX_KNOWN_PRESENT_TARGETS) {
+        ++pre_hud_present_slot_count;
+    } else {
+        idx = pre_hud_present_slot_next;
+        pre_hud_present_slot_next = (pre_hud_present_slot_next + 1) % MAX_KNOWN_PRESENT_TARGETS;
+    }
+    pre_hud_present_slots[idx] = PreHudPresentSlot{.address = address};
+    return pre_hud_present_slots[idx];
+}
+
+bool RasterizerVulkan::MaybeRunPreHudPostProcess(const Tegra::Engines::Maxwell3D::Regs& regs,
+                                                 Tegra::MemoryManager& memory,
+                                                 bool post_to_render) {
+    if (!PreHudPostActive()) {
+        return false;
+    }
+    const bool depth_active = regs.depth_test_enable != 0 || regs.depth_write_enabled != 0;
+    const auto rt0_format = regs.rt[0].format;
+    const bool hdr_float_rt =
+        rt0_format == Tegra::RenderTargetFormat::B10G11R11_FLOAT ||
+        rt0_format == Tegra::RenderTargetFormat::R16G16B16A16_FLOAT ||
+        rt0_format == Tegra::RenderTargetFormat::R16G16B16X16_FLOAT ||
+        rt0_format == Tegra::RenderTargetFormat::R32G32B32A32_FLOAT;
+    if (depth_active || hdr_float_rt) {
+        pre_hud_frame_has_3d = true;
+    }
+    if (pre_hud_present_slot_count == 0 || rt0_format == Tegra::RenderTargetFormat::NONE) {
+        return false;
+    }
+    const GPUVAddr rt0_gpu = regs.rt[0].Address();
+    if (rt0_gpu == 0) {
+        return false;
+    }
+    const auto rt0_addr = memory.GpuToCpuAddress(rt0_gpu);
+    if (!rt0_addr) {
+        return false;
+    }
+    auto* const slot = FindPreHudSlot(*rt0_addr);
+    if (slot == nullptr) {
+        return false;
+    }
+    const bool blend_active = regs.blend.enable[0] != 0;
+    const bool is_hud_draw = !depth_active && blend_active && regs.rt_control.count <= 1;
+    if (!is_hud_draw) {
+        slot->scene_written = true;
+        return false;
+    }
+    if (!slot->scene_written || slot->post_applied || !pre_hud_frame_has_3d) {
+        return false;
+    }
+
+    auto target_id = texture_cache.GetRenderTargets().color_buffer_ids[0];
+    if (!target_id || texture_cache.GetImageView(target_id).gpu_addr != rt0_gpu) {
+        texture_cache.UpdateRenderTargets(false);
+        target_id = texture_cache.GetRenderTargets().color_buffer_ids[0];
+    }
+    if (!target_id) {
+        return false;
+    }
+    const auto& target = texture_cache.GetImageView(target_id);
+    const VkImage target_image = target.ImageHandle();
+    const VkImageView target_view = target.Handle(Shader::TextureType::Color2D);
+    if (target_image == VK_NULL_HANDLE || target_view == VK_NULL_HANDLE) {
+        return false;
+    }
+    const auto& resolution = Settings::values.resolution_info;
+    const VkExtent2D extent{
+        .width = target.IsRescaled() ? resolution.ScaleUp(target.size.width) : target.size.width,
+        .height = target.IsRescaled() ? resolution.ScaleUp(target.size.height) : target.size.height,
+    };
+    if (extent.width == 0 || extent.height == 0) {
+        return false;
+    }
+
+    slot->post_applied = true;
+    if (post_to_render) {
+        VideoCommon::GpuSplit::Get().PostRender(
+            [this, target_image, target_view, extent]() {
+                ApplyPreHudPostProcess(target_image, target_view, extent);
+            });
+    } else {
+        ApplyPreHudPostProcess(target_image, target_view, extent);
+    }
+    return true;
+}
+
+void RasterizerVulkan::ApplyPreHudPostProcess(VkImage target_image, VkImageView target_view,
+                                              VkExtent2D extent) {
+    const u64 generation = VideoCore::FxChain::Instance().Snapshot().generation;
+    if (!pre_hud_post_process.has_value() || pre_hud_post_generation != generation ||
+        pre_hud_post_extent.width != extent.width ||
+        pre_hud_post_extent.height != extent.height) {
+        if (pre_hud_post_process.has_value()) {
+            const u64 tick = scheduler.CurrentTick();
+            scheduler.Flush();
+            scheduler.Wait(tick);
+        }
+        pre_hud_post_process.reset();
+        pre_hud_post_generation = generation;
+        pre_hud_post_extent = extent;
+        pre_hud_slot_ticks.fill(0);
+        if (VideoCore::FxChain::Instance().Size() == 0) {
+            return;
+        }
+        pre_hud_post_process.emplace(device, memory_allocator, scheduler, PRE_HUD_POST_SLOTS,
+                                     extent);
+        if (pre_hud_post_process->Empty()) {
+            pre_hud_post_process.reset();
+            return;
+        }
+    }
+
+    const size_t slot = pre_hud_post_slot;
+    pre_hud_post_slot = (pre_hud_post_slot + 1) % PRE_HUD_POST_SLOTS;
+    if (pre_hud_slot_ticks[slot] != 0 && pre_hud_slot_ticks[slot] < scheduler.CurrentTick()) {
+        scheduler.Wait(pre_hud_slot_ticks[slot]);
+    }
+
+    VkImage post_image = target_image;
+    VkImageView post_view = target_view;
+    pre_hud_post_process->Draw(device, scheduler, slot, &post_image, &post_view);
+    if (post_image == target_image) {
+        pre_hud_slot_ticks[slot] = scheduler.CurrentTick();
+        return;
+    }
+
+    scheduler.RequestOutsideRenderPassOperationContext();
+    scheduler.Record([post_image, target_image, extent](vk::CommandBuffer cmdbuf) {
+        constexpr VkImageSubresourceRange subresource_range{
+            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+            .baseMipLevel = 0,
+            .levelCount = 1,
+            .baseArrayLayer = 0,
+            .layerCount = 1,
+        };
+        const std::array<VkImageMemoryBarrier, 2> pre_barriers{{
+            {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .pNext = nullptr,
+                .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = post_image,
+                .subresourceRange = subresource_range,
+            },
+            {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .pNext = nullptr,
+                .srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = target_image,
+                .subresourceRange = subresource_range,
+            },
+        }};
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                               0, nullptr, nullptr, pre_barriers);
+
+        const VkImageBlit blit{
+            .srcSubresource{
+                .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                .mipLevel = 0,
+                .baseArrayLayer = 0,
+                .layerCount = 1,
+            },
+            .srcOffsets{
+                {0, 0, 0},
+                {static_cast<s32>(extent.width), static_cast<s32>(extent.height), 1},
+            },
+            .dstSubresource{
+                .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                .mipLevel = 0,
+                .baseArrayLayer = 0,
+                .layerCount = 1,
+            },
+            .dstOffsets{
+                {0, 0, 0},
+                {static_cast<s32>(extent.width), static_cast<s32>(extent.height), 1},
+            },
+        };
+        cmdbuf.BlitImage(post_image, VK_IMAGE_LAYOUT_GENERAL, target_image,
+                         VK_IMAGE_LAYOUT_GENERAL, blit, VK_FILTER_NEAREST);
+
+        const VkImageMemoryBarrier post_barrier{
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .pNext = nullptr,
+            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                             VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = target_image,
+            .subresourceRange = subresource_range,
+        };
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
+                               0, post_barrier);
+    });
+    pre_hud_slot_ticks[slot] = scheduler.CurrentTick();
+}
+#endif
+
 std::optional<FramebufferTextureInfo> RasterizerVulkan::AccelerateDisplay(
     const Tegra::FramebufferConfig& config, DAddr framebuffer_addr, u32 pixel_stride) {
     RENDER_LEND_RESULT(AccelerateDisplay(config, framebuffer_addr, pixel_stride))
@@ -6919,6 +7163,16 @@ std::optional<FramebufferTextureInfo> RasterizerVulkan::AccelerateDisplay(
     info.scaled_width = scaled ? resolution.ScaleUp(info.width) : info.width;
     info.scaled_height = scaled ? resolution.ScaleUp(info.height) : info.height;
     info.anti_aliased = oot_dlss_frame == render_trace_frame && !oot_live_dlss->EvaluationFailed();
+#ifdef HAS_RESHADE
+    {
+        auto& slot = FindOrInsertPreHudSlot(framebuffer_addr);
+        info.post_processed =
+            slot.post_applied || (PreHudPostActive() && !pre_hud_frame_has_3d);
+        slot.scene_written = false;
+        slot.post_applied = false;
+        pre_hud_frame_has_3d = false;
+    }
+#endif
     if (oot_4k_scene_frame == render_trace_frame && info.image &&
         info.image == oot_4k_guest_present && info.image_view &&
         info.width == 2560 && info.height == 1440 && !scaled &&

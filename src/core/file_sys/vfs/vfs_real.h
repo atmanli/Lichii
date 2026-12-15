@@ -12,6 +12,7 @@
 #include <optional>
 #include <string_view>
 #include <system_error>
+#include <vector>
 #include "common/intrusive_list.h"
 #include "core/file_sys/fs_filesystem.h"
 #include "core/file_sys/vfs/vfs.h"
@@ -26,6 +27,7 @@ struct FileReference : public Common::IntrusiveListBaseNode<FileReference> {
     std::string path;
     std::optional<u64> size;
     std::shared_ptr<Common::FS::IOFile> file{};
+    std::weak_ptr<VfsFile> self_file{};
     bool pending_close_error{};
     bool detached{};
     bool wrote{};
@@ -53,6 +55,13 @@ public:
     // Publishes a closed staging file. Existing VFS readers reopen the destination on next use.
     std::error_code ReplaceFileContents(const std::filesystem::path& staging,
                                         const std::filesystem::path& destination);
+    // Closes every open FileReference under dir_path. Returns false if any closed reference
+    // encountered a pending writeback error.
+    bool CloseFilesUnderPath(std::string_view dir_path);
+    bool CloseFilesUnderPaths(const std::vector<std::string>& dir_paths);
+    void RegisterWritebackObserver(std::string_view dir_path,
+                                   std::shared_ptr<std::atomic_bool> failed);
+    bool RenameDirectory(std::string_view old_path, std::string_view new_path);
     bool DeleteFile(std::string_view path) override;
     VirtualDir OpenDirectory(std::string_view path, OpenMode perms = OpenMode::Read) override;
     VirtualDir CreateDirectory(std::string_view path,
@@ -100,6 +109,9 @@ private:
     Result DeleteFileWithResult(std::string_view path);
     void DetachReferenceLocked(FileCache::iterator entry);
     void CloseCachedReferenceLocked(std::unique_lock<std::mutex>& lk, const std::string& path);
+    bool CloseFilesUnderPathLocked(std::unique_lock<std::mutex>& lk, std::string_view dir_path);
+    bool CloseFilesUnderPathsLocked(std::unique_lock<std::mutex>& lk,
+                                    const std::vector<std::string_view>& dir_paths);
     void CloseReferenceLocked(FileReference& reference);
     void CloseFileLocked(FileReference& reference);
     void EvictSingleReferenceLocked();
@@ -165,8 +177,17 @@ public:
     bool DeleteFile(std::string_view name) override;
     Result DeleteFileWithResult(std::string_view name) override;
     bool Rename(std::string_view name) override;
+    bool RenameSubdirectory(std::string_view src_path, std::string_view dest_path) override;
     std::string GetFullPath() const override;
     std::map<std::string, VfsEntryType, std::less<>> GetEntries() const override;
+
+    RealVfsFilesystem& GetFilesystem() const {
+        return base;
+    }
+
+    RealVfsDirectory* AsRealDirectory() override {
+        return this;
+    }
 
 private:
     template <typename T, typename R>

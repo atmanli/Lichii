@@ -229,6 +229,7 @@ add_executable(tests
     hid_core/nmouse.cpp
     hid_core/npad_assignment.cpp
     hid_core/sensor_info.cpp
+    hid_core/six_axis_rest.cpp
     common/flat_allocator.cpp
     common/paged_scalar.cpp
     common/queue_lifetime.cpp

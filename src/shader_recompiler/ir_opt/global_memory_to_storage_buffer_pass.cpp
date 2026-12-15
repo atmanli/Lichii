@@ -406,7 +406,14 @@ std::optional<LowAddrInfo> TrackLowAddress(IR::Inst* inst) {
         return std::nullopt;
     }
     // This address is expected to either be a PackUint2x32, a IAdd64, or a CompositeConstructU32x2
-    IR::Inst* addr_inst{addr.InstRecursive()};
+    const auto unwrap_identity{[&](IR::Value value) -> IR::Inst* {
+        IR::Inst* inst{value.InstRecursive()};
+        while (inst->GetOpcode() == IR::Opcode::Identity && !inst->Arg(0).IsImmediate()) {
+            inst = inst->Arg(0).InstRecursive();
+        }
+        return inst;
+    }};
+    IR::Inst* addr_inst{unwrap_identity(addr)};
     s32 imm_offset{0};
     if (addr_inst->GetOpcode() == IR::Opcode::IAdd64) {
         // If it's an IAdd64, get the immediate offset it is applying and grab the address
@@ -421,7 +428,7 @@ std::optional<LowAddrInfo> TrackLowAddress(IR::Inst* inst) {
         if (iadd_addr.IsImmediate()) {
             return std::nullopt;
         }
-        addr_inst = iadd_addr.InstRecursive();
+        addr_inst = unwrap_identity(iadd_addr);
     }
     // With IAdd64 handled, now PackUint2x32 is expected
     if (addr_inst->GetOpcode() == IR::Opcode::PackUint2x32) {
@@ -430,7 +437,7 @@ std::optional<LowAddrInfo> TrackLowAddress(IR::Inst* inst) {
         if (vector.IsImmediate()) {
             return std::nullopt;
         }
-        addr_inst = vector.InstRecursive();
+        addr_inst = unwrap_identity(vector);
     }
     // The vector is expected to be a CompositeConstructU32x2
     if (addr_inst->GetOpcode() != IR::Opcode::CompositeConstructU32x2) {
@@ -1129,7 +1136,13 @@ std::optional<std::pair<u32, u32>> DynamicPointerSlots(const IR::Value& offset) 
         if (value.IsImmediate()) {
             return std::nullopt;
         }
-        const IR::Inst* const inst{value.InstRecursive()};
+        const IR::Inst* inst{value.InstRecursive()};
+        while (inst->GetOpcode() == IR::Opcode::Identity) {
+            if (inst->Arg(0).IsImmediate()) {
+                return std::nullopt;
+            }
+            inst = inst->Arg(0).InstRecursive();
+        }
         if (inst->GetOpcode() == IR::Opcode::ShiftLeftLogical32 && inst->Arg(1).IsImmediate() &&
             inst->Arg(1).U32() < 16) {
             return 1U << inst->Arg(1).U32();
@@ -1162,23 +1175,56 @@ std::optional<std::pair<u32, u32>> DynamicPointerSlots(const IR::Value& offset) 
 /// pattern.
 bool CollectPointerSlots(const IR::Value& offset, small_vector<std::pair<u32, u32>, 4>& slots,
                          std::unordered_set<const IR::Inst*>& visited) {
-    if (offset.IsImmediate()) {
-        if (std::ranges::find(slots, std::pair{offset.U32(), 0U}) == slots.end()) {
-            slots.emplace_back(offset.U32(), 0U);
+    // Identity wrappers are transparent to the offset pattern.
+    IR::Value unwrapped{offset};
+    while (!unwrapped.IsImmediate() &&
+           unwrapped.InstRecursive()->GetOpcode() == IR::Opcode::Identity) {
+        unwrapped = unwrapped.InstRecursive()->Arg(0);
+    }
+    if (unwrapped.IsImmediate()) {
+        if (std::ranges::find(slots, std::pair{unwrapped.U32(), 0U}) == slots.end()) {
+            slots.emplace_back(unwrapped.U32(), 0U);
         }
         return true;
     }
-    const IR::Inst* const inst{offset.InstRecursive()};
+    const IR::Inst* const inst{unwrapped.InstRecursive()};
     if (!visited.insert(inst).second) {
         return true;
     }
-    if (const auto pattern{DynamicPointerSlots(offset)}) {
+    if (const auto pattern{DynamicPointerSlots(unwrapped)}) {
         if (std::ranges::find(slots, *pattern) == slots.end()) {
             slots.push_back(*pattern);
         }
         return true;
     }
     switch (inst->GetOpcode()) {
+    case IR::Opcode::IAdd32:
+    case IR::Opcode::ISub32: {
+        // A constant field offset (the next descriptor word) shifts every slot of the array
+        // read at the dynamic offset.
+        const bool add{inst->GetOpcode() == IR::Opcode::IAdd32};
+        if (!inst->Arg(0).IsImmediate() && !inst->Arg(1).IsImmediate()) {
+            return false;
+        }
+        const bool imm_first{inst->Arg(0).IsImmediate()};
+        if (!add && imm_first) {
+            return false;
+        }
+        const IR::Value& other{inst->Arg(imm_first ? 1 : 0)};
+        const u32 imm{inst->Arg(imm_first ? 0 : 1).U32()};
+        const size_t before{slots.size()};
+        const bool complete{CollectPointerSlots(other, slots, visited)};
+        for (size_t i = before; i < slots.size(); ++i) {
+            if (add) {
+                slots[i].first += imm;
+            } else if (slots[i].first >= imm) {
+                slots[i].first -= imm;
+            } else {
+                return false;
+            }
+        }
+        return complete;
+    }
     case IR::Opcode::Phi: {
         bool complete{true};
         for (size_t arg = 0; arg < inst->NumArgs(); ++arg) {
@@ -1224,6 +1270,9 @@ NativeCandidates NativePointerCandidates(const IR::U32& low_addr, Environment& e
                 }
             };
             switch (inst->GetOpcode()) {
+            case IR::Opcode::Identity:
+                follow(inst->Arg(0), foreign);
+                break;
             case IR::Opcode::IAdd32:
             case IR::Opcode::Phi:
                 for (size_t arg = 0; arg < inst->NumArgs(); ++arg) {
@@ -1304,6 +1353,9 @@ NativeCandidates NativePointerCandidates(const IR::U32& low_addr, Environment& e
             sources.emplace(inst, is_pointer);
             break;
         }
+        case IR::Opcode::Identity:
+            enqueue(inst->Arg(0));
+            break;
         case IR::Opcode::IAdd32:
         case IR::Opcode::Phi:
             for (size_t arg = inst->NumArgs(); arg--;) {
@@ -1407,6 +1459,9 @@ NativeCandidates NativePointerCandidates(const IR::U32& low_addr, Environment& e
                     }
                 };
                 switch (holder->GetOpcode()) {
+                case IR::Opcode::Identity:
+                    enqueue_holder(holder->Arg(0), false);
+                    continue;
                 case IR::Opcode::CompositeExtractU32x2:
                     if (holder->Arg(1).IsImmediate() && holder->Arg(1).U32() == 0) {
                         enqueue_holder(holder->Arg(0), false);
@@ -1507,6 +1562,9 @@ NativeCandidates NativePointerCandidates(const IR::U32& low_addr, Environment& e
         for (const IR::Inst* const inst : pending) {
             bool value{};
             switch (inst->GetOpcode()) {
+            case IR::Opcode::Identity:
+                value = is_complete(inst->Arg(0));
+                break;
             case IR::Opcode::IAdd32:
                 value = is_complete(inst->Arg(0)) || is_complete(inst->Arg(1));
                 break;

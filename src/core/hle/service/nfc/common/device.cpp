@@ -223,6 +223,7 @@ void NfcDevice::Finalize() {
             Unmount();
         }
         if (device_state == DeviceState::SearchingForTag ||
+            device_state == DeviceState::TagFound ||
             device_state == DeviceState::TagRemoved) {
             StopDetection();
         }
@@ -315,14 +316,8 @@ Result NfcDevice::ReadMifare(std::span<const MifareReadBlockParameter> parameter
         return ResultInvalidTagType;
     }
 
-    Common::Input::MifareRequest request{};
-    Common::Input::MifareRequest out_data{};
-
-    // The count comes from the size of the guest's input buffer; a request holds at most 16
-    // commands. read_block_data is sized from the same count, and checked as well in case a
-    // caller ever sizes it apart.
-    if (parameters.size() == 0 || parameters.size() > request.data.size() ||
-        read_block_data.size() > out_data.data.size()) {
+    if (parameters.empty() || parameters.size() > MaxMifareCommands ||
+        read_block_data.size() < parameters.size()) {
         return ResultInvalidArgument;
     }
 
@@ -333,32 +328,56 @@ Result NfcDevice::ReadMifare(std::span<const MifareReadBlockParameter> parameter
         }
     }
 
+    constexpr std::size_t BatchSize =
+        std::tuple_size_v<decltype(Common::Input::MifareRequest::data)>;
+
+    // Pack only active commands densely into 16-entry driver batches so both virtual and physical
+    // Joy-Con backends return dense responses that scatter cleanly back to each input index.
+    Common::Input::MifareRequest request{};
+    std::array<std::size_t, BatchSize> slot_to_input{};
+    std::size_t packed = 0;
+
+    const auto dispatch_batch = [&]() -> Result {
+        if (packed == 0) {
+            return ResultSuccess;
+        }
+        Common::Input::MifareRequest out_data{};
+        if (!npad_device->ReadMifareData(request, out_data)) {
+            return ResultMifareError288;
+        }
+        for (std::size_t i = 0; i < packed; i++) {
+            if (static_cast<MifareCmd>(out_data.data[i].command) == MifareCmd::None) {
+                continue;
+            }
+            read_block_data[slot_to_input[i]] = {
+                .data = out_data.data[i].data,
+                .sector_number = out_data.data[i].sector,
+            };
+        }
+        request = {};
+        packed = 0;
+        return ResultSuccess;
+    };
+
     for (std::size_t i = 0; i < parameters.size(); i++) {
-        if (parameters[i].sector_key.command == MifareCmd::None) {
+        const auto& param = parameters[i];
+        if (param.sector_key.command == MifareCmd::None) {
             continue;
         }
-        request.data[i].command = static_cast<u8>(parameters[i].sector_key.command);
-        request.data[i].sector = parameters[i].sector_number;
-        memcpy(request.data[i].key.data(), parameters[i].sector_key.sector_key.data(),
+        request.data[packed].command = static_cast<u8>(param.sector_key.command);
+        request.data[packed].sector = param.sector_number;
+        memcpy(request.data[packed].key.data(), param.sector_key.sector_key.data(),
                sizeof(KeyData));
-    }
-
-    if (!npad_device->ReadMifareData(request, out_data)) {
-        return ResultMifareError288;
-    }
-
-    for (std::size_t i = 0; i < read_block_data.size(); i++) {
-        if (static_cast<MifareCmd>(out_data.data[i].command) == MifareCmd::None) {
-            continue;
+        slot_to_input[packed] = i;
+        ++packed;
+        if (packed == BatchSize) {
+            if (const Result batch_result = dispatch_batch(); batch_result.IsError()) {
+                return batch_result;
+            }
         }
-
-        read_block_data[i] = {
-            .data = out_data.data[i].data,
-            .sector_number = out_data.data[i].sector,
-        };
     }
 
-    return ResultSuccess;
+    return dispatch_batch();
 }
 
 Result NfcDevice::WriteMifare(std::span<const MifareWriteBlockParameter> parameters) {
@@ -375,11 +394,7 @@ Result NfcDevice::WriteMifare(std::span<const MifareWriteBlockParameter> paramet
         return ResultInvalidTagType;
     }
 
-    Common::Input::MifareRequest request{};
-
-    // The count comes from the size of the guest's input buffer; a request holds at most 16
-    // commands.
-    if (parameters.size() == 0 || parameters.size() > request.data.size()) {
+    if (parameters.empty() || parameters.size() > MaxMifareCommands) {
         return ResultInvalidArgument;
     }
 
@@ -390,18 +405,23 @@ Result NfcDevice::WriteMifare(std::span<const MifareWriteBlockParameter> paramet
         }
     }
 
-    for (std::size_t i = 0; i < parameters.size(); i++) {
-        if (parameters[i].sector_key.command == MifareCmd::None) {
+    std::vector<Common::Input::MifareData> commands;
+    commands.reserve(parameters.size());
+    for (const auto& param : parameters) {
+        if (param.sector_key.command == MifareCmd::None) {
             continue;
         }
-        request.data[i].command = static_cast<u8>(parameters[i].sector_key.command);
-        request.data[i].sector = parameters[i].sector_number;
-        memcpy(request.data[i].key.data(), parameters[i].sector_key.sector_key.data(),
-               sizeof(KeyData));
-        memcpy(request.data[i].data.data(), parameters[i].data.data(), sizeof(KeyData));
+        Common::Input::MifareData entry{};
+        entry.command = static_cast<u8>(param.sector_key.command);
+        entry.sector = param.sector_number;
+        memcpy(entry.key.data(), param.sector_key.sector_key.data(), sizeof(KeyData));
+        memcpy(entry.data.data(), param.data.data(), sizeof(DataBlock));
+        commands.push_back(entry);
     }
 
-    if (!npad_device->WriteMifareData(request)) {
+    // Pass all active commands together so VirtualAmiibo validates and persists the entire request
+    // atomically. Physical Joy-Con hardware chunks at 16 commands per MCU packet (hardware limit).
+    if (!commands.empty() && !npad_device->WriteMifareData(commands)) {
         return ResultMifareError288;
     }
 

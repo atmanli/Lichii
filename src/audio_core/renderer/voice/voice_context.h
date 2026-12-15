@@ -71,6 +71,13 @@ public:
     VoiceState& GetState(u32 index);
 
     /**
+     * Get the number of host voice states.
+     *
+     * @return The number of host voice states.
+     */
+    u32 GetStateCount() const;
+
+    /**
      * Get the maximum number of voices.
      * Not all voices in the buffers may be in use, see GetActiveCount.
      *

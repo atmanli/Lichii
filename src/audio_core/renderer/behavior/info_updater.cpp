@@ -628,7 +628,7 @@ Result InfoUpdater::UpdateErrorInfo(const BehaviorInfo& behaviour_) {
 }
 
 Result InfoUpdater::UpdateSplitterInfo(SplitterContext& splitter_context) {
-    if (!splitter_context.Update(input)) {
+    if (!splitter_context.Update(input, in_header->splitter_size)) {
         return Service::Audio::ResultInvalidUpdateInfo;
     }
 

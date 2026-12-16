@@ -125,7 +125,7 @@ TEST_CASE("ADPCM wave buffers decode to the reference decoder's samples", "[audi
     AudioCore::Renderer::VoiceState voice{};
     std::array<AudioCore::WaveBufferVersion2, AudioCore::MaxWaveBuffers> wave_buffers{};
     // 40 samples a call: calls end inside frames, so whole frames and single samples both decode.
-    const auto render = [&](u32 total) {
+    const auto render = [&](u32 total, u64 coefficient_size = sizeof(Coefficients)) {
         std::vector<s32> output(total);
         for (u32 done = 0; done < total; done += 40) {
             const u32 count = (std::min)(40U, total - done);
@@ -143,7 +143,7 @@ TEST_CASE("ADPCM wave buffers decode to the reference decoder's samples", "[audi
                             .target_sample_rate = 48000,
                             .sample_count = count,
                             .data_address = CoefficientAddress,
-                            .data_size = sizeof(Coefficients),
+                            .data_size = coefficient_size,
                             .IsVoicePlayedSampleCountResetAtLoopPointSupported = false,
                             .IsVoicePitchAndSrcSkippedSupported = true,
                         });
@@ -181,6 +181,36 @@ TEST_CASE("ADPCM wave buffers decode to the reference decoder's samples", "[audi
         voice.wave_buffer_valid[0] = true;
         REQUIRE(FirstDifference(render(SampleCount - MidFrame),
                                 Reference(frames, MidFrame, SampleCount, context)) == "none");
+    }
+
+    SECTION("incomplete coefficients are rejected before loading a context") {
+        const AdpcmContext context{.header = 0x39, .yn0 = -12345, .yn1 = 6789};
+        place_context(context);
+        wave_buffers[0] = whole;
+        wave_buffers[0].context = ContextAddress;
+        wave_buffers[0].context_size = sizeof(context);
+        voice.wave_buffer_valid[0] = true;
+
+        REQUIRE(render(1, sizeof(Coefficients) - sizeof(s16)) == std::vector<s32>{0});
+        CHECK(voice.adpcm_context.header == 0);
+        CHECK(voice.adpcm_context.yn0 == 0);
+        CHECK(voice.played_sample_count == 0);
+        CHECK(voice.wave_buffer_valid[0]);
+    }
+
+    SECTION("an incomplete queued context is rejected before advancing the voice") {
+        wave_buffers[0] = whole;
+        wave_buffers[1] = whole;
+        wave_buffers[1].context = ContextAddress;
+        wave_buffers[1].context_size = sizeof(u16);
+        voice.wave_buffer_valid[0] = true;
+        voice.wave_buffer_valid[1] = true;
+
+        REQUIRE(render(1) == std::vector<s32>{0});
+        CHECK(voice.offset == 0);
+        CHECK(voice.played_sample_count == 0);
+        CHECK(voice.wave_buffer_valid[0]);
+        CHECK(voice.wave_buffer_valid[1]);
     }
 
     SECTION("a loop continues from its loop context at every pass") {

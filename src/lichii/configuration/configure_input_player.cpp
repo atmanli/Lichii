@@ -20,6 +20,7 @@
 #include <QVBoxLayout>
 #include "common/assert.h"
 #include "common/param_package.h"
+#include "common/settings.h"
 #include "hid_core/frontend/emulated_controller.h"
 #include "hid_core/hid_core.h"
 #include "hid_core/hid_types.h"
@@ -1156,19 +1157,33 @@ ConfigureInputPlayer::ConfigureInputPlayer(QWidget* parent, std::size_t player_i
                 hid_core.GetEmulatedController(Core::HID::NpadIdType::Player1);
             auto* emulated_controller_handheld =
                 hid_core.GetEmulatedController(Core::HID::NpadIdType::Handheld);
-            bool is_connected = emulated_controller->IsConnected(true);
+            const bool is_connected = emulated_controller->IsConnected(true);
+            // Direct styles are Player 1. A disconnected P1 widget can still point at
+            // Handheld (index 8). Writing the new style there makes Join, Split and Apply
+            // persist it on Handheld instead of Player 1.
+            const bool direct_player = Settings::values.enable_joycon2link_direct.GetValue() &&
+                                       type != Core::HID::NpadStyleIndex::Handheld;
 
-            emulated_controller_p1->SetNpadStyleIndex(type);
-            emulated_controller_handheld->SetNpadStyleIndex(type);
-            if (is_connected) {
-                if (type == Core::HID::NpadStyleIndex::Handheld) {
-                    emulated_controller_p1->Disconnect();
-                    emulated_controller_handheld->Connect(true);
-                    emulated_controller = emulated_controller_handheld;
-                } else {
+            if (direct_player) {
+                emulated_controller_p1->SetNpadStyleIndex(type);
+                if (is_connected) {
                     emulated_controller_handheld->Disconnect();
                     emulated_controller_p1->Connect(true);
-                    emulated_controller = emulated_controller_p1;
+                }
+                emulated_controller = emulated_controller_p1;
+            } else {
+                emulated_controller_p1->SetNpadStyleIndex(type);
+                emulated_controller_handheld->SetNpadStyleIndex(type);
+                if (is_connected) {
+                    if (type == Core::HID::NpadStyleIndex::Handheld) {
+                        emulated_controller_p1->Disconnect();
+                        emulated_controller_handheld->Connect(true);
+                        emulated_controller = emulated_controller_handheld;
+                    } else {
+                        emulated_controller_handheld->Disconnect();
+                        emulated_controller_p1->Connect(true);
+                        emulated_controller = emulated_controller_p1;
+                    }
                 }
             }
             ui->controllerFrame->SetController(emulated_controller);

@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <cstdint>
 #include <cstdlib>
+#include <span>
+#include <string>
 #include <string_view>
+#include <thread>
+#include <vector>
 #include <boost/asio.hpp>
 #include "common/joycon2link_optical.h"
 #include "common/logging.h"

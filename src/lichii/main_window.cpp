@@ -7,7 +7,6 @@
 // Static Qt on macOS doesn't use Vulkan
 // Other platforms do, and thus have conflicting VulkanMemoryAllocator symbols
 #include "core/launch_params.h"
-#include "input_common/drivers/joycon2link.h"
 #if defined(QT_STATICPLUGIN) && !defined(__APPLE__)
 #undef VMA_IMPLEMENTATION
 #endif
@@ -275,6 +274,7 @@ static void KeepOnScreen(QWidget* window) {
 #include "hid_core/hid_util.h"
 #include "common/param_package.h"
 #include "input_common/main.h"
+#include "input_common/drivers/joycon2link.h"
 #include "input_common/drivers/virtual_amiibo.h"
 
 // Video Core //

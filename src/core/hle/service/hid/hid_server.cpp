@@ -3,9 +3,9 @@
 
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-#include <atomic>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <mutex>

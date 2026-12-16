@@ -1934,7 +1934,10 @@ void MainWindow::InitializeHotkeys() {
         if (!is_direct(p1_devices)) {
             return;
         }
-        const bool split = p1_devices.size() == 2;
+        // Decide from P1's layout: a second binding on the other hand also counts as a device.
+        const auto p1_style = p1->GetNpadStyleIndex();
+        const bool split = p1_style != Core::HID::NpadStyleIndex::JoyconLeft &&
+                           p1_style != Core::HID::NpadStyleIndex::JoyconRight;
         const auto supported = hid.GetSupportedStyleTag();
         if (split ? !(supported.joycon_left && supported.joycon_right)
                   : !supported.SupportsJoyDual()) {

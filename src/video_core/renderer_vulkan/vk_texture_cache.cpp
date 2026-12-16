@@ -60,6 +60,7 @@
 #include "video_core/texture_cache/util.h"
 #include "video_core/dlss_contract.h"
 #include "video_core/dlss_evaluation.h"
+#include "video_core/legends_za_upscale.h"
 #include "video_core/scarlet_upscale.h"
 #include "video_core/vulkan_common/vulkan_device.h"
 #ifdef EGLANTINE_STREAMLINE
@@ -2668,7 +2669,8 @@ bool TextureCacheRuntime::TemporalUpscale(Framebuffer* dst_framebuffer, ImageVie
     // EDEN_NX2_TEMPORAL_SHARPEN=<stops>|off overrides the slider.
     static const char* const sharpen_override = std::getenv("EDEN_NX2_TEMPORAL_SHARPEN");
     const int slider = Settings::values.fsr_sharpening_slider.GetValue();
-    bool sharpen = slider < 200;
+    bool sharpen =
+        slider < 200 && Settings::GetCurrentProgramID() != VideoCommon::LegendsZA::ProgramId;
     f32 sharpness = static_cast<f32>(slider) / 100.0f;
     if (sharpen_override) {
         sharpen = std::string_view{sharpen_override} != "off";

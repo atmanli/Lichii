@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <future>
 #include <span>
 #include <string>
 #include <string_view>
@@ -49,6 +50,9 @@ std::span<const ButtonBinding> Buttons(int side) {
 constexpr int grip_button_ids[] = {0x100, 0x101};
 constexpr std::uint32_t grip_button_masks[] = {1u << 25, 1u << 24};
 
+// Set while a reader is listening for JoyCon2Link Direct reports (see JoyCon2LinkDirectListening).
+std::atomic<bool> direct_listening{};
+
 PadIdentifier Identifier(int side) {
     const auto guid = side == 0 ? Common::UUID{"4a324c4b-0000-0000-0000-000000000001"}
                                 : Common::UUID{"4a324c4b-0000-0000-0000-000000000002"};
@@ -56,6 +60,10 @@ PadIdentifier Identifier(int side) {
 }
 
 } // namespace
+
+bool JoyCon2LinkDirectListening() {
+    return direct_listening.load();
+}
 
 void NotifyJoyCon2LinkLayout(bool split) {
     using boost::asio::ip::udp;
@@ -91,7 +99,14 @@ JoyCon2Link::JoyCon2Link(std::string engine) : InputEngine(std::move(engine)) {
     const char* enabled = std::getenv("LICHII_JOYCON2LINK");
     if (Settings::values.enable_joycon2link_direct.GetValue() ||
         (enabled != nullptr && std::string_view{enabled} == "1")) {
-        reader = std::jthread([this](std::stop_token stop) { Run(stop); });
+        // Wait for the socket setup, so SDL (set up after this engine) knows whether Direct can
+        // take the Joy-Con 2 hands. Run() answers before it starts reading.
+        std::promise<bool> listening;
+        auto listening_result = listening.get_future();
+        reader = std::jthread([this, listening = std::move(listening)](std::stop_token stop) mutable {
+            Run(stop, listening);
+        });
+        direct_listening.store(listening_result.get());
     }
 }
 
@@ -267,7 +282,7 @@ MotionMapping JoyCon2Link::GetMotionMappingForDevice(const Common::ParamPackage&
     return mapping;
 }
 
-void JoyCon2Link::Run(std::stop_token stop) {
+void JoyCon2Link::Run(std::stop_token stop, std::promise<bool>& listening) {
     using boost::asio::ip::udp;
     using Clock = std::chrono::steady_clock;
     boost::asio::io_context context;
@@ -282,9 +297,11 @@ void JoyCon2Link::Run(std::stop_token stop) {
     }
     if (error) {
         LOG_ERROR(Input, "JoyCon2Link Direct socket setup failed: {}", error.message());
+        listening.set_value(false);
         return;
     }
     available.store(true);
+    listening.set_value(true);
     struct State {
         Clock::time_point received{};
         std::uint64_t timestamp{};
@@ -421,6 +438,7 @@ void JoyCon2Link::Run(std::stop_token stop) {
         }
     }
     available.store(false);
+    direct_listening.store(false);
 }
 
 } // namespace InputCommon

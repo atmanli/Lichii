@@ -3,6 +3,7 @@
 
 #include <array>
 #include <atomic>
+#include <future>
 #include <mutex>
 #include <thread>
 #include "input_common/helpers/joycon2link_wire.h"
@@ -11,6 +12,10 @@
 namespace InputCommon {
 
 void NotifyJoyCon2LinkLayout(bool split);
+
+// True while JoyCon2Link Direct has its reader listening for reports. False when Direct is off or
+// its socket could not be set up (for example the port is taken), so SDL keeps the Joy-Con 2 hands.
+bool JoyCon2LinkDirectListening();
 
 class JoyCon2Link final : public InputEngine {
 public:
@@ -28,7 +33,7 @@ public:
                         Common::Input::VibrationSide side) override;
 
 private:
-    void Run(std::stop_token stop);
+    void Run(std::stop_token stop, std::promise<bool>& listening);
     Common::ParamPackage Binding(int side) const;
     // Latest rumble per hand, the stronger of each emulated side on each band (as SDL does).
     JoyCon2LinkWire::Rumble DesiredRumble(int side);

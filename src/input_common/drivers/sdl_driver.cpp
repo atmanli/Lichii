@@ -26,6 +26,7 @@
 #include "common/settings.h"
 #include "common/thread.h"
 #include "common/vector_math.h"
+#include "input_common/drivers/joycon2link.h"
 #include "input_common/drivers/sdl_driver.h"
 #include "input_common/helpers/dualsense_haptics.h"
 #include "input_common/helpers/rumble_mapping.h"
@@ -1387,7 +1388,13 @@ SDLDriver::SDLDriver(std::string input_engine_) : InputEngine(std::move(input_en
     SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_XBOX, "0");
 
     // JoyCon2Link Direct: keep SDL off the Joy-Con 2 hands. Must run before SDL_Init below.
-    ApplyJoyCon2LinkDirectHints(Settings::values.enable_joycon2link_direct.GetValue());
+    // The JoyCon2Link engine is set up before this one. If its reader could not listen, Direct
+    // cannot take the hands, so SDL keeps them as it would with Direct off.
+    const bool direct = Settings::values.enable_joycon2link_direct.GetValue();
+    if (direct && !JoyCon2LinkDirectListening()) {
+        LOG_WARNING(Input, "JoyCon2Link Direct is not listening: SDL keeps the Joy-Con 2 hands");
+    }
+    ApplyJoyCon2LinkDirectHints(direct && JoyCon2LinkDirectListening());
 
     // If the frontend is going to manage the event loop, then we don't start one here
     start_thread = SDL_WasInit(SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD) == 0;

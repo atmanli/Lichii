@@ -1956,25 +1956,30 @@ void MainWindow::InitializeHotkeys() {
             (split && direct_devices[1].Get("engine", "").empty())) {
             return;
         }
-        const auto bind = [this](auto* controller, const auto& device, auto style) {
-            const auto buttons = input_subsystem->GetButtonMappingForDevice(device);
-            const auto sticks = input_subsystem->GetAnalogMappingForDevice(device);
-            const auto motion = input_subsystem->GetMotionMappingForDevice(device);
-            const auto apply = [](const auto& mapping, int count, auto setter) {
-                using Key = typename std::decay_t<decltype(mapping)>::key_type;
-                for (int i = 0; i < count; ++i) {
-                    const auto entry = mapping.find(static_cast<Key>(i));
-                    setter(i, entry == mapping.end() ? Common::ParamPackage{} : entry->second);
-                }
-            };
+        // Join and Split bind the backend defaults, plus the bindings the user customized (such
+        // as GL and GR) on the hand they read.
+        const auto defaults = [this](const Common::ParamPackage& device) {
+            return InputCommon::JoyCon2LinkBindingsFromMappings(
+                input_subsystem->GetButtonMappingForDevice(device),
+                input_subsystem->GetAnalogMappingForDevice(device),
+                input_subsystem->GetMotionMappingForDevice(device));
+        };
+        const auto apply = [](auto* controller, const InputCommon::JoyCon2LinkBindings& bindings) {
+            for (std::size_t i = 0; i < bindings.buttons.size(); ++i) {
+                controller->SetButtonParam(i, bindings.buttons[i]);
+            }
+            for (std::size_t i = 0; i < bindings.sticks.size(); ++i) {
+                controller->SetStickParam(i, bindings.sticks[i]);
+            }
+            for (std::size_t i = 0; i < bindings.motions.size(); ++i) {
+                controller->SetMotionParam(i, bindings.motions[i]);
+            }
+        };
+        const auto bind = [&apply](auto* controller,
+                                   const InputCommon::JoyCon2LinkBindings& bindings, auto style) {
             controller->Disconnect();
             controller->SetNpadStyleIndex(style);
-            apply(buttons, Settings::NativeButton::NumButtons,
-                  [controller](auto i, auto param) { controller->SetButtonParam(i, std::move(param)); });
-            apply(sticks, Settings::NativeAnalog::NumAnalogs,
-                  [controller](auto i, auto param) { controller->SetStickParam(i, std::move(param)); });
-            apply(motion, Settings::NativeMotion::NumMotions,
-                  [controller](auto i, auto param) { controller->SetMotionParam(i, std::move(param)); });
+            apply(controller, bindings);
             controller->Connect();
         };
         using Style = Core::HID::NpadStyleIndex;
@@ -1991,50 +1996,59 @@ void MainWindow::InitializeHotkeys() {
         struct ControllerLayout {
             Style style;
             bool connected;
-            std::array<Common::ParamPackage, Settings::NativeButton::NumButtons> buttons;
-            std::array<Common::ParamPackage, Settings::NativeAnalog::NumAnalogs> sticks;
-            std::array<Common::ParamPackage, Settings::NativeMotion::NumMotions> motion;
+            InputCommon::JoyCon2LinkBindings bindings;
         };
         const auto snapshot = [](const auto* controller) {
-            ControllerLayout layout{controller->GetNpadStyleIndex(), controller->IsConnected()};
-            for (std::size_t i = 0; i < layout.buttons.size(); ++i) {
-                layout.buttons[i] = controller->GetButtonParam(i);
+            ControllerLayout layout{controller->GetNpadStyleIndex(), controller->IsConnected(), {}};
+            auto& bindings = layout.bindings;
+            for (std::size_t i = 0; i < bindings.buttons.size(); ++i) {
+                bindings.buttons[i] = controller->GetButtonParam(i);
             }
-            for (std::size_t i = 0; i < layout.sticks.size(); ++i) {
-                layout.sticks[i] = controller->GetStickParam(i);
+            for (std::size_t i = 0; i < bindings.sticks.size(); ++i) {
+                bindings.sticks[i] = controller->GetStickParam(i);
             }
-            for (std::size_t i = 0; i < layout.motion.size(); ++i) {
-                layout.motion[i] = controller->GetMotionParam(i);
+            for (std::size_t i = 0; i < bindings.motions.size(); ++i) {
+                bindings.motions[i] = controller->GetMotionParam(i);
             }
             return layout;
         };
-        const auto restore = [](auto* controller, ControllerLayout& layout) {
+        const auto restore = [&apply](auto* controller, const ControllerLayout& layout) {
             controller->Disconnect();
             controller->SetNpadStyleIndex(layout.style);
-            for (std::size_t i = 0; i < layout.buttons.size(); ++i) {
-                controller->SetButtonParam(i, std::move(layout.buttons[i]));
-            }
-            for (std::size_t i = 0; i < layout.sticks.size(); ++i) {
-                controller->SetStickParam(i, std::move(layout.sticks[i]));
-            }
-            for (std::size_t i = 0; i < layout.motion.size(); ++i) {
-                controller->SetMotionParam(i, std::move(layout.motion[i]));
-            }
+            apply(controller, layout.bindings);
             if (layout.connected) {
                 // A supported-style update during the rebind may have dropped the old style.
                 controller->ConnectWithSupportedFallback();
             }
         };
-        auto p1_previous = snapshot(p1);
-        auto p2_previous = split ? std::optional{snapshot(p2)} : std::nullopt;
+        const auto p1_previous = snapshot(p1);
+        const auto p2_snapshot = snapshot(p2);
+        const auto p2_previous = split ? std::optional{p2_snapshot} : std::nullopt;
+        // P2 keeps its own bindings while joined, so a later Split gets its customizations back.
+        const auto& p2_bindings = p2_snapshot.bindings;
+        const std::size_t p1_pad = split ? 2 : p1_style == Style::JoyconRight ? 1 : 0;
+        const auto p1_defaults = defaults(direct_devices[p1_pad]);
+        const auto p2_style = p2->GetNpadStyleIndex();
+        const std::size_t p2_pad = p2_style == Style::JoyconLeft    ? 0
+                                   : p2_style == Style::JoyconRight ? 1
+                                                                    : 2;
+        const auto p2_defaults = defaults(direct_devices[p2_pad]);
         if (split) {
-            bind(p1, direct_devices[0], Style::JoyconLeft);
-            bind(p2, direct_devices[1], Style::JoyconRight);
+            auto left = defaults(direct_devices[0]);
+            InputCommon::KeepCustomJoyCon2LinkBindings(left, p1_previous.bindings, p1_defaults, 0);
+            auto right = defaults(direct_devices[1]);
+            InputCommon::KeepCustomJoyCon2LinkBindings(right, p2_bindings, p2_defaults, 1);
+            InputCommon::KeepCustomJoyCon2LinkBindings(right, p1_previous.bindings, p1_defaults, 1);
+            bind(p1, left, Style::JoyconLeft);
+            bind(p2, right, Style::JoyconRight);
         } else {
             if (p2_was_connected) {
                 p2->Disconnect();
             }
-            bind(p1, direct_devices[2], Style::JoyconDual);
+            auto dual = defaults(direct_devices[2]);
+            InputCommon::KeepCustomJoyCon2LinkBindings(dual, p2_bindings, p2_defaults, 1);
+            InputCommon::KeepCustomJoyCon2LinkBindings(dual, p1_previous.bindings, p1_defaults, -1);
+            bind(p1, dual, Style::JoyconDual);
         }
         // Reconnects stay blocked until the styles are committed, so a game-side style update
         // cannot put a rebound controller back in its old style. Only report success when each

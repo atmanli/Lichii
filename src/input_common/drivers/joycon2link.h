@@ -6,12 +6,33 @@
 #include <future>
 #include <mutex>
 #include <thread>
+#include "common/param_package.h"
+#include "common/settings_input.h"
 #include "input_common/helpers/joycon2link_wire.h"
 #include "input_common/input_engine.h"
 
 namespace InputCommon {
 
 void NotifyJoyCon2LinkLayout(bool split);
+
+// One controller's bindings by native index. A JoyCon2Link Direct Join or Split rebinds from the
+// backend defaults and uses these to keep the bindings a user customized.
+struct JoyCon2LinkBindings {
+    std::array<Common::ParamPackage, Settings::NativeButton::NumButtons> buttons;
+    std::array<Common::ParamPackage, Settings::NativeAnalog::NumAnalogs> sticks;
+    std::array<Common::ParamPackage, Settings::NativeMotion::NumMotions> motions;
+};
+
+// The default mapping of a JoyCon2Link Direct device as bindings.
+JoyCon2LinkBindings JoyCon2LinkBindingsFromMappings(const ButtonMapping& buttons,
+                                                    const AnalogMapping& sticks,
+                                                    const MotionMapping& motions);
+
+// Copies into 'target' each binding of 'previous' that reads JoyCon2Link Direct hand 'hand'
+// (0 = left, 1 = right, -1 = either) and differs from 'defaults', the default mapping of the Direct
+// device 'previous' was set up from. Those are the bindings the user customized.
+void KeepCustomJoyCon2LinkBindings(JoyCon2LinkBindings& target, const JoyCon2LinkBindings& previous,
+                                   const JoyCon2LinkBindings& defaults, int hand);
 
 // True while JoyCon2Link Direct has its reader listening for reports. False when Direct is off or
 // its socket could not be set up (for example the port is taken), so SDL keeps the Joy-Con 2 hands.

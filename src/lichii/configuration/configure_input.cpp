@@ -218,10 +218,19 @@ void ConfigureInput::Initialize(InputCommon::InputSubsystem* input_subsystem,
         auto* join = new Spotlight::PillButton(tr("Join Joy-Cons on P1"), {});
         direct_controls->addWidget(join);
         connect(join, &QAbstractButton::clicked, this, [this] {
-            if (!player_controllers[0]->CanSelectDirectJoyCon(2)) {
+            auto* const p1 = player_controllers[0];
+            auto* const p2 = player_controllers[1];
+            if (!p1->CanSelectDirectJoyCon(2)) {
                 return;
             }
-            player_controllers[0]->SelectDirectJoyCon(2);
+            // Keep the bindings each player customized, P1's over P2's.
+            const auto p1_previous = p1->CurrentBindings();
+            const auto p1_defaults = p1->DirectLayoutDefaults();
+            const auto p2_previous = p2->CurrentBindings();
+            const auto p2_defaults = p2->DirectLayoutDefaults();
+            p1->SelectDirectJoyCon(2);
+            p1->KeepCustomDirectBindings(p2_previous, p2_defaults, 1);
+            p1->KeepCustomDirectBindings(p1_previous, p1_defaults, -1);
             connected_controller_checkboxes[0]->setChecked(true);
             if (player_controllers[1]->UsesDirectJoyCon()) {
                 PropagatePlayerNumberChanged(1, false);
@@ -232,12 +241,21 @@ void ConfigureInput::Initialize(InputCommon::InputSubsystem* input_subsystem,
         auto* split = new Spotlight::PillButton(tr("Split Joy-Cons across P1 and P2"), {});
         direct_controls->addWidget(split);
         connect(split, &QAbstractButton::clicked, this, [this] {
-            if (!player_controllers[0]->CanSelectDirectJoyCon(0) ||
-                !player_controllers[1]->CanSelectDirectJoyCon(1)) {
+            auto* const p1 = player_controllers[0];
+            auto* const p2 = player_controllers[1];
+            if (!p1->CanSelectDirectJoyCon(0) || !p2->CanSelectDirectJoyCon(1)) {
                 return;
             }
-            player_controllers[0]->SelectDirectJoyCon(0);
-            player_controllers[1]->SelectDirectJoyCon(1);
+            // Keep the bindings each player customized on the hand it now has, P1's over P2's.
+            const auto p1_previous = p1->CurrentBindings();
+            const auto p1_defaults = p1->DirectLayoutDefaults();
+            const auto p2_previous = p2->CurrentBindings();
+            const auto p2_defaults = p2->DirectLayoutDefaults();
+            p1->SelectDirectJoyCon(0);
+            p2->SelectDirectJoyCon(1);
+            p1->KeepCustomDirectBindings(p1_previous, p1_defaults, 0);
+            p2->KeepCustomDirectBindings(p2_previous, p2_defaults, 1);
+            p2->KeepCustomDirectBindings(p1_previous, p1_defaults, 1);
             connected_controller_checkboxes[0]->setChecked(true);
             connected_controller_checkboxes[1]->setChecked(true);
         });

@@ -30,6 +30,7 @@ class InputProfiles;
 
 namespace InputCommon {
 class InputSubsystem;
+struct JoyCon2LinkBindings;
 }
 
 namespace InputCommon::Polling {
@@ -89,6 +90,14 @@ public:
     bool CanSelectDirectJoyCon(int pad) const;
     void SelectDirectJoyCon(int pad);
     bool UsesDirectJoyCon() const;
+
+    /// For a JoyCon2Link Direct Join or Split: this player's bindings, the default bindings of
+    /// the Direct device for its current layout, and keeping the bindings of 'previous' that read
+    /// Direct hand 'hand' (-1 = either) and differ from 'defaults'.
+    InputCommon::JoyCon2LinkBindings CurrentBindings() const;
+    InputCommon::JoyCon2LinkBindings DirectLayoutDefaults() const;
+    void KeepCustomDirectBindings(const InputCommon::JoyCon2LinkBindings& previous,
+                                  const InputCommon::JoyCon2LinkBindings& defaults, int hand);
 
     /// Updates the list of controller profiles.
     void UpdateInputProfiles();

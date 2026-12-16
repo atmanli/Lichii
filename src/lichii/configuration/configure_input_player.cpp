@@ -24,6 +24,7 @@
 #include "hid_core/frontend/emulated_controller.h"
 #include "hid_core/hid_core.h"
 #include "hid_core/hid_types.h"
+#include "input_common/drivers/joycon2link.h"
 #include "input_common/drivers/keyboard.h"
 #include "input_common/drivers/mouse.h"
 #include "input_common/main.h"
@@ -1980,6 +1981,53 @@ bool ConfigureInputPlayer::UsesDirectJoyCon() const {
     return !devices.empty() && std::all_of(devices.begin(), devices.end(), [](const auto& device) {
         return device.Get("engine", "") == "joycon2link";
     });
+}
+
+InputCommon::JoyCon2LinkBindings ConfigureInputPlayer::CurrentBindings() const {
+    InputCommon::JoyCon2LinkBindings bindings;
+    for (std::size_t i = 0; i < bindings.buttons.size(); ++i) {
+        bindings.buttons[i] = emulated_controller->GetButtonParam(i);
+    }
+    for (std::size_t i = 0; i < bindings.sticks.size(); ++i) {
+        bindings.sticks[i] = emulated_controller->GetStickParam(i);
+    }
+    for (std::size_t i = 0; i < bindings.motions.size(); ++i) {
+        bindings.motions[i] = emulated_controller->GetMotionParam(i);
+    }
+    return bindings;
+}
+
+InputCommon::JoyCon2LinkBindings ConfigureInputPlayer::DirectLayoutDefaults() const {
+    const auto style = emulated_controller->GetNpadStyleIndex(true);
+    const int pad = style == Core::HID::NpadStyleIndex::JoyconLeft    ? 0
+                    : style == Core::HID::NpadStyleIndex::JoyconRight ? 1
+                                                                      : 2;
+    const int index = DirectJoyConDeviceIndex(pad);
+    if (index < 0) {
+        return {};
+    }
+    const auto& device = input_devices[index];
+    return InputCommon::JoyCon2LinkBindingsFromMappings(
+        input_subsystem->GetButtonMappingForDevice(device),
+        input_subsystem->GetAnalogMappingForDevice(device),
+        input_subsystem->GetMotionMappingForDevice(device));
+}
+
+void ConfigureInputPlayer::KeepCustomDirectBindings(
+    const InputCommon::JoyCon2LinkBindings& previous,
+    const InputCommon::JoyCon2LinkBindings& defaults, int hand) {
+    auto bindings = CurrentBindings();
+    InputCommon::KeepCustomJoyCon2LinkBindings(bindings, previous, defaults, hand);
+    for (std::size_t i = 0; i < bindings.buttons.size(); ++i) {
+        emulated_controller->SetButtonParam(i, bindings.buttons[i]);
+    }
+    for (std::size_t i = 0; i < bindings.sticks.size(); ++i) {
+        emulated_controller->SetStickParam(i, bindings.sticks[i]);
+    }
+    for (std::size_t i = 0; i < bindings.motions.size(); ++i) {
+        emulated_controller->SetMotionParam(i, bindings.motions[i]);
+    }
+    UpdateUI();
 }
 
 void ConfigureInputPlayer::UpdateMappingWithDefaults() {

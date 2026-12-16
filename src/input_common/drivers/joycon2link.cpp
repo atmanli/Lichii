@@ -59,7 +59,59 @@ PadIdentifier Identifier(int side) {
     return {.guid = guid, .port = 0, .pad = static_cast<std::size_t>(side)};
 }
 
+// ParamPackage keeps its keys unordered, so compare the serialized entries in sorted order.
+bool SameParams(const Common::ParamPackage& a, const Common::ParamPackage& b) {
+    const auto entries = [](const Common::ParamPackage& param) {
+        const std::string serialized = param.Serialize();
+        std::vector<std::string> result;
+        std::size_t begin = 0;
+        while (begin < serialized.size()) {
+            const std::size_t end = std::min(serialized.find(',', begin), serialized.size());
+            result.emplace_back(serialized, begin, end - begin);
+            begin = end + 1;
+        }
+        std::sort(result.begin(), result.end());
+        return result;
+    };
+    return entries(a) == entries(b);
+}
 } // namespace
+
+JoyCon2LinkBindings JoyCon2LinkBindingsFromMappings(const ButtonMapping& buttons,
+                                                    const AnalogMapping& sticks,
+                                                    const MotionMapping& motions) {
+    JoyCon2LinkBindings bindings;
+    const auto copy = [](const auto& mapping, auto& target) {
+        for (const auto& [index, param] : mapping) {
+            const auto slot = static_cast<std::size_t>(index);
+            if (slot < target.size()) {
+                target[slot] = param;
+            }
+        }
+    };
+    copy(buttons, bindings.buttons);
+    copy(sticks, bindings.sticks);
+    copy(motions, bindings.motions);
+    return bindings;
+}
+
+void KeepCustomJoyCon2LinkBindings(JoyCon2LinkBindings& target, const JoyCon2LinkBindings& previous,
+                                   const JoyCon2LinkBindings& defaults, int hand) {
+    const auto keep = [hand](auto& to, const auto& from, const auto& base) {
+        for (std::size_t i = 0; i < to.size(); ++i) {
+            const auto& param = from[i];
+            const int pad = param.Get("pad", -1);
+            if (param.Get("engine", "") != "joycon2link" || (hand >= 0 && pad != hand) ||
+                SameParams(param, base[i])) {
+                continue;
+            }
+            to[i] = param;
+        }
+    };
+    keep(target.buttons, previous.buttons, defaults.buttons);
+    keep(target.sticks, previous.sticks, defaults.sticks);
+    keep(target.motions, previous.motions, defaults.motions);
+}
 
 bool JoyCon2LinkDirectListening() {
     return direct_listening.load();

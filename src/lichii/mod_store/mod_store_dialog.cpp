@@ -10,6 +10,7 @@
 #include <type_traits>
 #include <utility>
 #include <variant>
+#include <vector>
 
 #include <QAbstractItemView>
 #include <QAction>
@@ -54,6 +55,7 @@
 
 #include "common/scm_rev.h"
 #include "lichii/mod_store/mod_store_client.h"
+#include "lichii/mod_store/mod_store_compatibility.h"
 #include "lichii/mod_store/mod_store_install.h"
 #include "lichii/spotlight/dialog.h"
 #include "lichii/spotlight/menu.h"
@@ -68,8 +70,10 @@ namespace {
 constexpr int GamePageSize = 50;
 constexpr int ModPageSize = 8;
 constexpr int MaxDownloadAttempts = 3;
+constexpr int MaxDetailBusyRetries = 3;
 constexpr int CardColumns = 4;
 constexpr qsizetype ThumbnailConcurrency = 3;
+constexpr qsizetype DetailConcurrency = 2;
 constexpr std::array Categories{ModType::Graphics, ModType::Fps, ModType::Cheats,
                                 ModType::Translation, ModType::Gameplay};
 using Spotlight::CircleButton;
@@ -77,56 +81,6 @@ using Spotlight::PillButton;
 using Spotlight::SegmentedControl;
 using Spotlight::ToggleSwitch;
 namespace Color = Spotlight::Color;
-
-enum class Compatibility { Match, Unknown, Mismatch };
-
-std::optional<qulonglong> BuildOrdinal(const QString& tag) {
-    static const QRegularExpression format(QStringLiteral("^build-[1-9][0-9]*$"));
-    bool ok = false;
-    const auto number = tag.mid(6).toULongLong(&ok);
-    if (!ok || !format.match(tag).hasMatch()) {
-        return std::nullopt;
-    }
-    return number;
-}
-
-bool KnownBuild(const QString& build) {
-    static const QRegularExpression format(QStringLiteral("^[0-9A-Fa-f]{64}$"));
-    return format.match(build).hasMatch() &&
-           std::ranges::any_of(build, [](QChar digit) { return digit != QLatin1Char('0'); });
-}
-
-Compatibility MatchVersion(const QString& selected_title, const GameIdentity& game,
-                           const Version& version) {
-    if (selected_title != version.title_id ||
-        (!game.display_version.isEmpty() && game.display_version != version.game_version) ||
-        (KnownBuild(game.build_id) &&
-         game.build_id.compare(version.build_id, Qt::CaseInsensitive) != 0)) {
-        return Compatibility::Mismatch;
-    }
-    const auto running = BuildOrdinal(QString::fromLatin1(Common::g_build_release_tag));
-    const auto required = BuildOrdinal(version.min_lichii_build);
-    if (running && required && *running < *required) {
-        return Compatibility::Mismatch;
-    }
-    return game.installed && !game.display_version.isEmpty() && KnownBuild(game.build_id) &&
-                   running && required
-               ? Compatibility::Match
-               : Compatibility::Unknown;
-}
-
-Compatibility MatchGitHubBuild(const GameIdentity& game, const GitHubBuild& build) {
-    if (!game.installed || !KnownBuild(game.build_id)) {
-        return Compatibility::Unknown;
-    }
-    if (build.main) {
-        return game.build_id.startsWith(build.id, Qt::CaseInsensitive) ? Compatibility::Match
-                                                                      : Compatibility::Mismatch;
-    }
-    return build.id.size() == 64 && game.build_id.compare(build.id, Qt::CaseInsensitive) == 0
-               ? Compatibility::Match
-               : Compatibility::Unknown;
-}
 
 struct Offer {
     std::variant<Version, ExternalFile, GitHubBuild> file;
@@ -388,6 +342,13 @@ public:
         Spotlight::SetTextColor(this, color);
     }
 
+    void SetAppearance(const QString& text, const QColor& fill_, const QColor& color) {
+        setText(text);
+        fill = fill_;
+        Spotlight::SetTextColor(this, color);
+        update();
+    }
+
 protected:
     void paintEvent(QPaintEvent* event) override {
         {
@@ -446,16 +407,17 @@ private:
 
 class ModCard final : public QAbstractButton {
 public:
-    ModCard(const QString& title, QString subtitle_, QString source_, QString verification_,
-            QWidget* parent)
+    ModCard(const QString& title, QString subtitle_, QString source_,
+            std::optional<Compatibility> compatibility_, QString verification_, QWidget* parent)
         : QAbstractButton(parent), subtitle(std::move(subtitle_)), source(std::move(source_)),
-          verification(std::move(verification_)) {
+          compatibility(compatibility_), verification(std::move(verification_)) {
         setText(title);
         setAccessibleName(title);
         setCursor(Qt::PointingHandCursor);
         setFocusPolicy(Qt::StrongFocus);
         setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
         setMinimumWidth(160);
+        UpdateAccessibleDescription();
     }
 
     QSize sizeHint() const override {
@@ -478,8 +440,14 @@ public:
     void SetInstalled(QString label, bool enabled) {
         installed = std::move(label);
         installed_enabled = enabled;
-        setAccessibleDescription(
-            QStringList{subtitle, source, installed, verification}.join(u'\n'));
+        UpdateAccessibleDescription();
+        update();
+    }
+
+    void SetCompatibility(std::optional<Compatibility> value, QString label) {
+        compatibility = value;
+        verification = std::move(label);
+        UpdateAccessibleDescription();
         update();
     }
 
@@ -544,10 +512,15 @@ protected:
         painter.setPen(Color::TextSecondary());
         painter.drawText(QRect(14, title_top + 24, content_width, 16), Qt::AlignVCenter,
                          painter.fontMetrics().elidedText(subtitle, Qt::ElideRight, content_width));
+        const auto compat_icon =
+            compatibility == Compatibility::Match ? u"seal-check" : u"warning-circle";
+        const auto compat_color = compatibility == Compatibility::Match      ? Color::Success()
+                                  : compatibility == Compatibility::Mismatch ? Color::Accent()
+                                                                             : Color::Warning();
         const int verification_width =
             verification.isEmpty()
                 ? 0
-                : mark(u"warning-circle", verification, Color::Warning(), 12, QFont::DemiBold,
+                : mark(compat_icon, verification, compat_color, 12, QFont::DemiBold,
                        title_top + 46, 16, true, content_width * 3 / 5, 4) +
                       8;
         mark(u"globe", source, Color::TextSecondary(), 12, QFont::Medium, title_top + 46, 16,
@@ -555,8 +528,14 @@ protected:
     }
 
 private:
+    void UpdateAccessibleDescription() {
+        setAccessibleDescription(
+            QStringList{subtitle, source, installed, verification}.join(u'\n'));
+    }
+
     QString subtitle;
     QString source;
+    std::optional<Compatibility> compatibility;
     QString verification;
     QString installed;
     Picture picture{14, true};
@@ -641,6 +620,8 @@ public:
         game_picker = new PillCombo(header, 290);
         game_picker->setAccessibleName(tr("Game"));
         game_picker->setIconSize({24, 24});
+        game_version_chip = new Chip({}, Color::Control(), Color::TextSecondary(), header);
+        game_version_chip->hide();
         installed_mode = new QAction(Spotlight::Icon(u"archive", Color::TextSecondary(), 16),
                                      tr("Installed mods"), this);
         installed_mode->setCheckable(true);
@@ -673,6 +654,7 @@ public:
         header_layout->addWidget(heading);
         header_layout->addSpacing(6);
         header_layout->addWidget(game_picker);
+        header_layout->addWidget(game_version_chip);
         header_layout->addStretch(1);
         header_layout->addWidget(search, 1);
         header_layout->addWidget(store_menu);
@@ -709,10 +691,13 @@ public:
         connect(sort, &QComboBox::currentIndexChanged, this, filters_changed);
         connect(refresh, &QAction::triggered, this, [this] {
             identities.clear();
+            detail_cache.clear();
+            UpdateGamePicker();
             if (!installed_mode->isChecked()) {
                 LoadGames();
             }
             ReloadMods();
+            StartIdentityPrewarm();
         });
         connect(installed_mode, &QAction::toggled, this, [this](bool installed) {
             if (installed && installed_list == nullptr) {
@@ -735,7 +720,14 @@ public:
         QTimer::singleShot(0, this, [this] {
             LoadGames();
             ReloadMods();
+            StartIdentityPrewarm();
         });
+    }
+
+    ~Dialog() override {
+        ++identity_prewarm_epoch;
+        identity_prewarm_queue.clear();
+        CancelInstalledUpdates();
     }
 
     bool Changed() const {
@@ -1269,6 +1261,40 @@ private:
         status->setVisible(!text.isEmpty());
     }
 
+    void StartIdentityPrewarm() {
+        ++identity_prewarm_epoch;
+        identity_prewarm_queue.clear();
+        if (!context.game_identity) {
+            return;
+        }
+        for (const auto& game : context.library_games) {
+            if (!game.title_id.isEmpty() && !identities.contains(game.title_id) &&
+                !identity_prewarm_queue.contains(game.title_id)) {
+                identity_prewarm_queue.append(game.title_id);
+            }
+        }
+        if (!identity_prewarm_queue.isEmpty()) {
+            const auto epoch = identity_prewarm_epoch;
+            QTimer::singleShot(0, this, [this, epoch] { PrewarmNextIdentity(epoch); });
+        }
+    }
+
+    void PrewarmNextIdentity(int epoch) {
+        if (epoch != identity_prewarm_epoch || !context.game_identity) {
+            return;
+        }
+        while (!identity_prewarm_queue.isEmpty()) {
+            const auto id = identity_prewarm_queue.takeFirst();
+            if (!identities.contains(id)) {
+                Identity(id);
+                break;
+            }
+        }
+        if (!identity_prewarm_queue.isEmpty()) {
+            QTimer::singleShot(0, this, [this, epoch] { PrewarmNextIdentity(epoch); });
+        }
+    }
+
     GameIdentity Identity(const QString& title_id) {
         const auto found = identities.constFind(title_id);
         if (found != identities.cend()) {
@@ -1321,13 +1347,46 @@ private:
     void UpdateGamePicker() {
         const auto game_name = game_picker->currentText();
         const auto mods = game_picker->currentData(Qt::ToolTipRole).toString();
-        game_picker->setToolTip(mods.isEmpty() ? game_name : tr("%1 · %2").arg(game_name, mods));
+        QStringList tip_parts{game_name};
+        if (title.isEmpty()) {
+            game_version_chip->hide();
+        } else {
+            const auto identity = Identity(title);
+            if (identity.installed && !identity.display_version.isEmpty()) {
+                const auto version_text = tr("Version %1").arg(identity.display_version);
+                game_version_chip->SetAppearance(version_text, Color::Control(), Color::Text());
+                game_version_chip->setToolTip(
+                    KnownBuild(identity.build_id)
+                        ? tr("Installed game version: %1\nBuild ID: %2")
+                              .arg(identity.display_version, identity.build_id)
+                        : tr("Installed game version: %1").arg(identity.display_version));
+                tip_parts.append(version_text);
+            } else if (identity.installed) {
+                game_version_chip->SetAppearance(tr("Version unknown"), Color::Control(),
+                                                 Color::TextSecondary());
+                game_version_chip->setToolTip(
+                    KnownBuild(identity.build_id)
+                        ? tr("Build ID: %1").arg(identity.build_id)
+                        : tr("Installed game version unknown"));
+            } else {
+                game_version_chip->SetAppearance(tr("Not in library"), Color::Control(),
+                                                 Color::TextSecondary());
+                game_version_chip->setToolTip(
+                    tr("Install or add this game to check mod version compatibility."));
+            }
+            game_version_chip->show();
+        }
+        if (!mods.isEmpty()) {
+            tip_parts.append(mods);
+        }
+        game_picker->setToolTip(tip_parts.join(QStringLiteral(" · ")));
     }
 
     void LoadGames(int offset = 0) {
         if (offset == 0) {
             if (games_request) {
                 games_request->Cancel();
+                games_request.clear();
             }
             ++game_epoch;
             incoming_games.clear();
@@ -1347,6 +1406,8 @@ private:
                 games = std::move(incoming_games);
                 PopulateGames();
             }
+            games_request.clear();
+            LoadCardDetails();
         });
     }
 
@@ -1365,6 +1426,7 @@ private:
         pages->setCurrentWidget(installed_mode->isChecked() ? installed_page : browse_page);
         back->setAccessibleName(tr("Close Mod Store"));
         back->setToolTip(tr("Close Mod Store"));
+        LoadCardDetails();
     }
 
     void ReloadMods() {
@@ -1372,6 +1434,7 @@ private:
         ++list_epoch;
         if (list_request) {
             list_request->Cancel();
+            list_request.clear();
         }
         for (const auto& request : thumbnail_requests) {
             if (request) {
@@ -1380,6 +1443,16 @@ private:
         }
         thumbnail_requests.clear();
         thumbnail_queue.clear();
+        for (const auto& request : detail_requests) {
+            if (request) {
+                request->Cancel();
+            }
+        }
+        detail_requests.clear();
+        detail_generations.clear();
+        detail_retries.clear();
+        detail_queue.clear();
+        CancelInstalledUpdates();
         next.reset();
         more->hide();
         ClearDetail();
@@ -1443,6 +1516,100 @@ private:
         card->SetInstalled(installed ? tr("Off") : QString{}, false);
     }
 
+    void ApplyCardCompatibility(ModCard* card, const Mod& mod) {
+        const auto compat = ModCompatibility(
+            mod, title, [this](const QString& target) { return Identity(target); },
+            QString::fromLatin1(Common::g_build_release_tag));
+        card->SetCompatibility(compat, CompatibilityName(compat));
+        const auto target_versions = ModTargetGameVersions(mod, title);
+        QString tooltip = mod.summary;
+        if (!target_versions.isEmpty()) {
+            const auto version_line = target_versions.size() == 1
+                                          ? tr("Target game version: %1").arg(target_versions.front())
+                                          : tr("Target game versions: %1")
+                                                .arg(target_versions.join(QStringLiteral(", ")));
+            tooltip = tooltip.isEmpty() ? version_line : tooltip + QLatin1Char('\n') + version_line;
+        }
+        card->setToolTip(tooltip);
+    }
+
+    void PauseCardDetails() {
+        QList<QString> paused;
+        for (auto it = detail_requests.cbegin(); it != detail_requests.cend(); ++it) {
+            if (!detail_cache.contains(it.key())) {
+                paused.append(it.key());
+            }
+            if (it.value()) {
+                it.value()->Cancel();
+            }
+        }
+        detail_requests.clear();
+        detail_generations.clear();
+        for (auto it = paused.crbegin(); it != paused.crend(); ++it) {
+            if (!detail_queue.contains(*it)) {
+                detail_queue.prepend(*it);
+            }
+        }
+    }
+
+    void LoadCardDetails() {
+        if (!pages || pages->currentWidget() != browse_page || busy || applying || games_request ||
+            list_request || mod_request || preview_loading) {
+            return;
+        }
+        while (detail_requests.size() < DetailConcurrency && !detail_queue.isEmpty()) {
+            const auto id = detail_queue.takeFirst();
+            if (detail_requests.contains(id) || detail_cache.contains(id)) {
+                continue;
+            }
+            const auto epoch = list_epoch;
+            const auto generation = ++detail_serial;
+            detail_generations.insert(id, generation);
+            detail_requests.insert(id, client.GetMod(id, [this, id, epoch, generation](auto response) {
+                // A paused (cancelled) request still calls back later; only the request that
+                // currently owns the entry may update it.
+                if (epoch != list_epoch || detail_generations.value(id) != generation) {
+                    return;
+                }
+                detail_requests.remove(id);
+                detail_generations.remove(id);
+                if (const auto* detailed = std::get_if<Mod>(&response)) {
+                    detail_retries.remove(id);
+                    if (!detail_cache.contains(id)) {
+                        detail_cache.insert(id, *detailed);
+                        if (auto* card = cards.value(id)) {
+                            ApplyCardCompatibility(card, *detailed);
+                        }
+                    }
+                } else {
+                    const auto code = std::get<Error>(response).code;
+                    if (code == ErrorCode::Busy && !detail_cache.contains(id)) {
+                        const int attempt = detail_retries.value(id);
+                        if (attempt < MaxDetailBusyRetries) {
+                            detail_retries.insert(id, attempt + 1);
+                            if (!detail_queue.contains(id) && !detail_requests.contains(id)) {
+                                detail_queue.append(id);
+                            }
+                            QTimer::singleShot(100, this, [this, epoch] {
+                                if (epoch == list_epoch) {
+                                    LoadCardDetails();
+                                }
+                            });
+                            return;
+                        }
+                    }
+                    detail_retries.remove(id);
+                    if (auto* card = cards.value(id);
+                        card && !detail_cache.contains(id) && code != ErrorCode::Cancelled) {
+                        card->SetCompatibility(Compatibility::Unknown,
+                                               CompatibilityName(Compatibility::Unknown));
+                    }
+                }
+                LoadCardDetails();
+            }));
+        }
+    }
+
     void LoadCardThumbnails() {
         while (thumbnail_requests.size() < ThumbnailConcurrency && !thumbnail_queue.isEmpty()) {
             const auto id = thumbnail_queue.takeFirst();
@@ -1475,6 +1642,7 @@ private:
                 if (epoch != list_epoch) {
                     return;
                 }
+                list_request.clear();
                 if (const auto* error = std::get_if<Error>(&response)) {
                     const auto message =
                         tr("Could not load the catalog: %1. Retry with Refresh; installed mods "
@@ -1487,6 +1655,7 @@ private:
                         Status(message, Spotlight::Notice::Tone::Error);
                     }
                     more->setEnabled(true);
+                    LoadCardDetails();
                     return;
                 }
                 auto page = std::get<Page<Mod>>(std::move(response));
@@ -1496,10 +1665,13 @@ private:
                     }
                     const auto id = mod.id;
                     const auto position = static_cast<int>(cards.size());
-                    auto* card =
-                        new ModCard(mod.name, Byline(mod), SourceName(mod.source),
-                                    mod.source == Source::GameBanana ? tr("Unverified") : QString{},
-                                    browse_page);
+                    auto* card = new ModCard(
+                        mod.name, Byline(mod), SourceName(mod.source),
+                        mod.source == Source::GameBanana ? std::optional{Compatibility::Unknown}
+                                                         : std::nullopt,
+                        mod.source == Source::GameBanana ? CompatibilityName(Compatibility::Unknown)
+                                                         : QString{},
+                        browse_page);
                     card->setToolTip(mod.summary);
                     SetCardStatus(card, mod);
                     card_grid->addWidget(card, position / CardColumns, position % CardColumns);
@@ -1508,10 +1680,17 @@ private:
                     if (mod.preview_url.isValid() && !mod.preview_url.isEmpty()) {
                         thumbnail_queue.append(id);
                     }
+                    if (const auto cached = detail_cache.constFind(id);
+                        cached != detail_cache.cend()) {
+                        ApplyCardCompatibility(card, *cached);
+                    } else if (mod.source != Source::GameBanana) {
+                        detail_queue.append(id);
+                    }
                     catalog.insert(id, std::move(mod));
                 }
                 FitCards();
                 LoadCardThumbnails();
+                LoadCardDetails();
                 next = page.next_offset && *page.next_offset > offset ? page.next_offset
                                                                       : std::nullopt;
                 more->setVisible(next.has_value() && !debounce.isActive() && !reload_after_install);
@@ -1638,7 +1817,8 @@ private:
                     meta->addWidget(
                         new Chip(tr("Update"), Color::Accent(), Color::OnAccent(), row));
                 }
-                if (!update_checked.contains(target + u'/' + id)) {
+                if (!update_checked.contains(target + u'/' + id) &&
+                    !update_in_flight.contains(target + u'/' + id)) {
                     update_queue.append({target, id});
                 }
                 meta->addStretch();
@@ -1691,18 +1871,40 @@ private:
         }
     }
 
+    void CancelInstalledUpdates() {
+        ++update_epoch;
+        for (const auto& request : update_requests) {
+            if (request) {
+                request->Cancel();
+            }
+        }
+        update_requests.clear();
+        update_queue.clear();
+        update_in_flight.clear();
+        update_changed = false;
+    }
+
     void CheckInstalledUpdates() {
-        while (update_requests < ThumbnailConcurrency && !update_queue.isEmpty()) {
+        while (static_cast<qsizetype>(update_requests.size()) < ThumbnailConcurrency &&
+               !update_queue.isEmpty()) {
             const auto [target, id] = update_queue.takeFirst();
             const auto key = target + u'/' + id;
-            if (update_checked.contains(key)) {
+            if (update_checked.contains(key) || update_in_flight.contains(key)) {
                 continue;
             }
-            update_checked.insert(key);
-            ++update_requests;
-            client.GetMod(id, [this, target, id](auto response) {
-                --update_requests;
+            update_in_flight.insert(key);
+            const auto epoch = update_epoch;
+            auto slot = std::make_shared<QPointer<Request>>();
+            *slot = client.GetMod(id, [this, target, id, key, epoch, slot](auto response) {
+                if (epoch != update_epoch) {
+                    return;
+                }
+                std::erase_if(update_requests, [&slot](const QPointer<Request>& entry) {
+                    return !entry || entry == *slot;
+                });
+                update_in_flight.remove(key);
                 if (const auto* mod = std::get_if<Mod>(&response)) {
+                    update_checked.insert(key);
                     const auto installed = ReadInstalledMods(context.mods_root, target);
                     const auto it = std::ranges::find(installed, id, &InstalledMod::id);
                     if (it != installed.cend()) {
@@ -1710,8 +1912,11 @@ private:
                         RecordUpdateCheck(context.mods_root, target, id, it->version, update);
                         update_changed |= it->update_available.value_or(false) != update;
                     }
+                } else if (const auto code = std::get<Error>(response).code;
+                           code != ErrorCode::Cancelled && code != ErrorCode::Busy) {
+                    update_checked.insert(key);
                 }
-                if (update_requests == 0 && update_queue.isEmpty() && update_changed) {
+                if (update_requests.empty() && update_queue.isEmpty() && update_changed) {
                     update_changed = false;
                     if (installed_mode->isChecked()) {
                         ShowInstalled();
@@ -1720,6 +1925,7 @@ private:
                 }
                 CheckInstalledUpdates();
             });
+            update_requests.push_back(*slot);
         }
     }
 
@@ -1748,9 +1954,11 @@ private:
         ++mod_epoch;
         if (mod_request) {
             mod_request->Cancel();
+            mod_request.clear();
         }
         if (preview_request) {
             preview_request->Cancel();
+            preview_request.clear();
         }
         selected.reset();
         offer_list.clear();
@@ -1788,6 +1996,7 @@ private:
 
     void SelectMod(const QString& id, const QString& target = {}) {
         ClearDetail();
+        PauseCardDetails();
         Status({});
         local_id = id;
         local_title = target;
@@ -1818,12 +2027,17 @@ private:
             if (epoch != mod_epoch) {
                 return;
             }
+            mod_request.clear();
             if (const auto* error = std::get_if<Error>(&response)) {
                 hint->setText(tr("Could not load details: %1").arg(error->message));
                 hint->show();
                 return;
             }
             selected = std::get<Mod>(std::move(response));
+            detail_cache.insert(selected->id, *selected);
+            if (auto* card = cards.value(selected->id)) {
+                ApplyCardCompatibility(card, *selected);
+            }
             if (local_title.isEmpty()) {
                 local_title = title;
                 if (local_title.isEmpty()) {
@@ -1937,6 +2151,7 @@ private:
             if (epoch != mod_epoch) {
                 return;
             }
+            preview_request.clear();
             preview_loading = false;
             QImage picture;
             if (const auto* image = std::get_if<QImage>(&response)) {
@@ -2022,8 +2237,9 @@ private:
                 }
             }
         } else {
+            const auto running_build = QString::fromLatin1(Common::g_build_release_tag);
             for (const auto& version : mod.versions) {
-                const auto match = MatchVersion(target, identity, version);
+                const auto match = MatchVersion(target, identity, version, running_build);
                 offers.append({version, version.id, match, true,
                                tr("%1 · %2 · %3")
                                    .arg(version.id, version.game_version, CompatibilityName(match)),
@@ -2442,6 +2658,11 @@ private:
         refresh->setEnabled(!value);
         installed_mode->setEnabled(!value);
         UpdateButtons();
+        if (value) {
+            PauseCardDetails();
+        } else {
+            LoadCardDetails();
+        }
     }
 
     void StartInstall() {
@@ -2728,11 +2949,21 @@ private:
     QHash<QString, QList<InstalledMod>> installed_by_title;
     QList<QString> thumbnail_queue;
     QHash<QString, QPointer<Request>> thumbnail_requests;
+    QHash<QString, Mod> detail_cache;
+    QList<QString> detail_queue;
+    QHash<QString, QPointer<Request>> detail_requests;
+    QHash<QString, quint64> detail_generations;
+    QHash<QString, int> detail_retries;
+    quint64 detail_serial{};
     QHash<QString, GameIdentity> identities;
+    QList<QString> identity_prewarm_queue;
+    int identity_prewarm_epoch{};
     QList<Offer> offer_list;
     QList<std::pair<QString, QString>> update_queue;
     QSet<QString> update_checked;
-    int update_requests{};
+    QSet<QString> update_in_flight;
+    std::vector<QPointer<Request>> update_requests;
+    int update_epoch{};
     bool update_changed{};
     ModFilter list_filter{};
     std::optional<int> next;
@@ -2776,6 +3007,7 @@ private:
     QLabel* installed_count{};
     QLabel* browse_message{};
     QComboBox* game_picker{};
+    Chip* game_version_chip{};
     SegmentedControl* type{};
     QComboBox* sort{};
     QComboBox* release{};

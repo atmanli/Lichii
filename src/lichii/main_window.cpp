@@ -2035,7 +2035,12 @@ void MainWindow::InitializeHotkeys() {
             }
             bind(p1, direct_devices[2], Style::JoyconDual);
         }
-        if (!p1->IsConnected() || (split && !p2->IsConnected())) {
+        // Reconnects stay blocked until the styles are committed, so a game-side style update
+        // cannot put a rebound controller back in its old style. Only report success when each
+        // controller is live in the style it is about to get.
+        const auto p1_target = split ? Style::JoyconLeft : Style::JoyconDual;
+        if (!p1->IsConnected() || p1->GetNpadStyleIndex() != p1_target ||
+            (split && (!p2->IsConnected() || p2->GetNpadStyleIndex() != Style::JoyconRight))) {
             restore(p1, p1_previous);
             if (p2_previous) {
                 restore(p2, *p2_previous);
@@ -2045,7 +2050,7 @@ void MainWindow::InitializeHotkeys() {
             statusBar()->showMessage(tr("Could not apply the requested Joy-Con layout."), 4000);
             return;
         }
-        p1->CommitNpadStyleIndex(split ? Style::JoyconLeft : Style::JoyconDual);
+        p1->CommitNpadStyleIndex(p1_target);
         p1->SaveCurrentConfig();
         if (split) {
             p2->CommitNpadStyleIndex(Style::JoyconRight);

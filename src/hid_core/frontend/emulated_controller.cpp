@@ -1814,15 +1814,25 @@ void EmulatedController::SetSupportedNpadStyleTag(NpadStyleTag supported_styles)
 
     // Attempt to reconnect with the original type
     if (npad_type != original_npad_type) {
-        Disconnect();
-        const auto current_npad_type = npad_type.load();
-        SetNpadStyleIndex(original_npad_type);
-        if (IsControllerSupported()) {
-            Connect();
-            return;
+        // While JoyCon2Link Direct's Join/Split rebinds this controller (reconnects blocked), its
+        // original type is about to be replaced. Reconnecting with it would pair the old style with
+        // the new mappings.
+        const bool direct = Settings::values.enable_joycon2link_direct.GetValue();
+        std::unique_lock reconnect_lock{input_reconnect_mutex, std::defer_lock};
+        if (direct) {
+            reconnect_lock.lock();
         }
-        SetNpadStyleIndex(current_npad_type);
-        Connect();
+        if (!direct || !input_reconnect_blocked) {
+            Disconnect();
+            const auto current_npad_type = npad_type.load();
+            SetNpadStyleIndex(original_npad_type);
+            if (IsControllerSupported()) {
+                Connect();
+                return;
+            }
+            SetNpadStyleIndex(current_npad_type);
+            Connect();
+        }
     }
 
     if (IsControllerSupported()) {

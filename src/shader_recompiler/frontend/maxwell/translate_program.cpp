@@ -467,6 +467,12 @@ const char* StageMisuse(Stage stage, const IR::Inst& inst) {
         return StageMisuseInput(stage, inst.Arg(0).Attribute());
     case IR::Opcode::SetAttribute:
         return stage == Stage::Compute ? "Attribute output" : nullptr;
+    // An indexed access's attribute is known only when the program runs, so a graphics program's
+    // can't be judged here. A compute program has no attributes at all.
+    case IR::Opcode::GetAttributeIndexed:
+        return stage == Stage::Compute ? "Indexed attribute input" : nullptr;
+    case IR::Opcode::SetAttributeIndexed:
+        return stage == Stage::Compute ? "Indexed attribute output" : nullptr;
     case IR::Opcode::EmitVertex:
         return stage != Stage::Geometry ? "EmitVertex" : nullptr;
     case IR::Opcode::EndPrimitive:

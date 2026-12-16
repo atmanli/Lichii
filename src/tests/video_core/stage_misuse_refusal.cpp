@@ -45,13 +45,26 @@ constexpr u32 FrontFaceAddress = 0x3fc;
 constexpr u64 LoadAttribute(u32 address) {
     return 0xEFD87F800007FF00ULL | (static_cast<u64>(address) << 20);
 }
-/// ALD.32 R0, a[R1 + address] of vertex RZ: an indexed attribute load
+/// ALD.32 R0, a[R1 + address] of vertex RZ: an indexed attribute load. The translation takes the
+/// attribute from R1 alone and drops the offset (HandleIndexed).
 constexpr u64 LoadAttributeIndexed(u32 address) {
     return 0xEFD87F8000070100ULL | (static_cast<u64>(address) << 20);
 }
+/// IPA.PASS R0, a[R1], RZ: an indexed interpolation (bit 38) by the index register in bits 8..15,
+/// under PT (bits 16..19). The attribute field (generic 0) only picks the interpolation.
+constexpr u64 InterpolateIndexed = 0xE000000000000000ULL | (1ULL << 38) |
+                                   (u64{Generic0Address / 4} << 30) | (0xFFULL << 20) |
+                                   (0x7ULL << 16) | (1ULL << 8);
+/// ISBERD R0, [R1] in attribute mode (bits 33..34 = 3): reads an attribute by index
+constexpr u64 IsberdAttribute = 0xEFD0000000000000ULL | (3ULL << 33) | (0x7ULL << 16) | (1ULL << 8);
 /// AST.32 a[address], R0 of vertex RZ
 constexpr u64 StoreAttribute(u32 address) {
     return 0xEFF07F800007FF00ULL | (static_cast<u64>(address) << 20);
+}
+/// AST.32 a[R1 + address], R0 of vertex RZ: an indexed attribute store, whose offset the
+/// translation drops as the load's.
+constexpr u64 StoreAttributeIndexed(u32 address) {
+    return 0xEFF07F8000070100ULL | (static_cast<u64>(address) << 20);
 }
 // STS.32 [RZ], R0
 constexpr u64 StoreShared = 0xEF5C00000007FF00ULL;
@@ -198,9 +211,9 @@ std::vector<u64> KeepR0(Stage stage) {
     }
 }
 
-/// A program that reads the attribute at the address into R0 and keeps it
-std::vector<u64> ReadAttribute(Stage stage, u32 address) {
-    std::vector<u64> program{LoadAttribute(address)};
+/// A program that reads the attribute at the address, or by R1 if indexed, into R0 and keeps it
+std::vector<u64> ReadAttribute(Stage stage, u32 address, bool indexed = false) {
+    std::vector<u64> program{indexed ? LoadAttributeIndexed(address) : LoadAttribute(address)};
     for (const u64 keep : KeepR0(stage)) {
         program.push_back(keep);
     }
@@ -208,7 +221,8 @@ std::vector<u64> ReadAttribute(Stage stage, u32 address) {
     return program;
 }
 
-/// A program that reads a special register into R0 with S2R and keeps it
+/// A program that reads into R0 with one instruction (a special register with S2R, or another
+/// read) and keeps it
 std::vector<u64> ReadSpecial(Stage stage, u64 read) {
     std::vector<u64> program{read};
     for (const u64 keep : KeepR0(stage)) {
@@ -258,6 +272,15 @@ TEST_CASE("Built-ins and operations a stage cannot have are refused", "[shader][
         {"Attribute output in a compute program",
          Stage::Compute,
          {StoreAttribute(PositionXAddress), Exit}},
+        {"Indexed attribute input in a compute program", Stage::Compute,
+         ReadAttribute(Stage::Compute, Generic0Address, true)},
+        {"Indexed attribute output in a compute program",
+         Stage::Compute,
+         {StoreAttributeIndexed(Generic0Address), Exit}},
+        {"Indexed attribute input in a compute program", Stage::Compute,
+         ReadSpecial(Stage::Compute, InterpolateIndexed)},
+        {"Indexed attribute input in a compute program", Stage::Compute,
+         ReadSpecial(Stage::Compute, IsberdAttribute)},
         {"EmitVertex in a compute program", Stage::Compute, {Emit, Exit}},
         {"EndPrimitive in a vertex program", Stage::VertexB, {Cut, Exit}},
         {"Demote to helper invocation (KIL) in a compute program", Stage::Compute, {Kill, Exit}},
@@ -321,6 +344,13 @@ TEST_CASE("The same built-ins and operations translate in stages that have them"
          ReadAttribute(Stage::TessellationEval, TessCoordUAddress)},
         {"Generic attribute input", Stage::VertexB, ReadAttribute(Stage::VertexB, Generic0Address)},
         {"Position output", Stage::VertexB, {StoreAttribute(PositionXAddress), Exit}},
+        {"Indexed attribute input", Stage::VertexB,
+         ReadAttribute(Stage::VertexB, Generic0Address, true)},
+        {"Indexed attribute input", Stage::Geometry,
+         ReadAttribute(Stage::Geometry, Generic0Address, true)},
+        {"Indexed attribute output",
+         Stage::VertexB,
+         {StoreAttributeIndexed(Generic0Address), Exit}},
         {"EmitVertex and EndPrimitive",
          Stage::Geometry,
          {StoreAttribute(PositionXAddress), Emit, Cut, Exit}},
@@ -336,6 +366,9 @@ TEST_CASE("The same built-ins and operations translate in stages that have them"
         // Dead code elimination removes a read nothing uses before the check.
         {"Unused LocalInvocationId input (S2R SR_TID.X)", Stage::VertexB, {ReadThreadIdX, Exit}},
         {"Unused WorkgroupId input (S2R SR_CTAID.X)", Stage::Geometry, {ReadWorkgroupIdX, Exit}},
+        {"Unused indexed attribute input",
+         Stage::Compute,
+         {LoadAttributeIndexed(Generic0Address), Exit}},
     };
     for (const Case& accepted : cases) {
         CAPTURE(accepted.expected, static_cast<int>(accepted.stage));

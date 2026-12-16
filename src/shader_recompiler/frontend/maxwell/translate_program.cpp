@@ -470,14 +470,21 @@ const char* StageMisuse(Stage stage, const IR::Inst& inst) {
     case IR::Opcode::GetAttribute:
     case IR::Opcode::GetAttributeU32:
         return StageMisuseInput(stage, inst.Arg(0).Attribute());
+    // A fragment program's outputs are its colours, depth and sample mask (SetFragColor,
+    // SetFragDepth, SetSampleMask), and a compute program has none: an attribute store there has
+    // nowhere to go.
     case IR::Opcode::SetAttribute:
-        return stage == Stage::Compute ? "Attribute output" : nullptr;
+        return stage == Stage::Compute || stage == Stage::Fragment ? "Attribute output"
+                                                                   : nullptr;
     // An indexed access's attribute is known only when the program runs, so a graphics program's
-    // can't be judged here. A compute program has no attributes at all.
+    // read can't be judged here. A compute program has no attributes at all, and a store has
+    // nowhere to go in a fragment program either.
     case IR::Opcode::GetAttributeIndexed:
         return stage == Stage::Compute ? "Indexed attribute input" : nullptr;
     case IR::Opcode::SetAttributeIndexed:
-        return stage == Stage::Compute ? "Indexed attribute output" : nullptr;
+        return stage == Stage::Compute || stage == Stage::Fragment
+                   ? "Indexed attribute output"
+                   : nullptr;
     case IR::Opcode::EmitVertex:
         return stage != Stage::Geometry ? "EmitVertex" : nullptr;
     case IR::Opcode::EndPrimitive:
@@ -494,6 +501,18 @@ const char* StageMisuse(Stage stage, const IR::Inst& inst) {
     case IR::Opcode::WorkgroupId:
         // S2R SR_CTAID: the workgroup's position in a dispatch, likewise.
         return stage != Stage::Compute ? "WorkgroupId input (S2R SR_CTAID)" : nullptr;
+    case IR::Opcode::InvocationId:
+        // S2R SR_INVOCATION_ID: the invocation of a tessellation control or geometry program,
+        // which Vulkan has only in those stages.
+        return stage != Stage::TessellationControl && stage != Stage::Geometry
+                   ? "InvocationId input (S2R SR_INVOCATION_ID)"
+                   : nullptr;
+    case IR::Opcode::IsHelperInvocation:
+        // S2R SR_THREAD_KILL: whether a fragment is a helper invocation, only fragments have it.
+        return stage != Stage::Fragment ? "HelperInvocation input (S2R SR_THREAD_KILL)" : nullptr;
+    case IR::Opcode::SampleId:
+        // PIXLD.MY_INDEX: the sample a fragment program runs for, likewise.
+        return stage != Stage::Fragment ? "SampleId input (PIXLD.MY_INDEX)" : nullptr;
     default:
         return nullptr;
     }

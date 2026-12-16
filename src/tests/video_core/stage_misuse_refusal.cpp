@@ -102,6 +102,13 @@ constexpr u64 ReadThreadIdX = 0xF0C8000002170000ULL;
 constexpr u64 ReadWorkgroupIdX = 0xF0C8000002570000ULL;
 // S2R R0, SR_TID: the packed thread ID, which reads all three components
 constexpr u64 ReadThreadId = 0xF0C8000002070000ULL;
+// S2R R0, SR_INVOCATION_ID
+constexpr u64 ReadInvocationId = 0xF0C8000001170000ULL;
+// S2R R0, SR_THREAD_KILL: read as whether the fragment is a helper invocation
+constexpr u64 ReadThreadKill = 0xF0C8000001370000ULL;
+// PIXLD.MY_INDEX R0, [RZ]: the sample index
+constexpr u64 ReadSampleIndex =
+    0xEFE8000000000000ULL | (0x7ULL << 45) | (5ULL << 31) | (0x7ULL << 16) | (0xFFULL << 8);
 
 struct Options {
     bool hle_base_instance{};
@@ -356,6 +363,38 @@ TEST_CASE("Built-ins and operations a stage cannot have are refused", "[shader][
          ReadSpecial(Stage::Fragment, ReadWorkgroupIdX)},
         {"WorkgroupId input (S2R SR_CTAID) in a vertex program", Stage::VertexB,
          ReadSpecial(Stage::VertexB, ReadWorkgroupIdX)},
+        {"InvocationId input (S2R SR_INVOCATION_ID) in a vertex program", Stage::VertexB,
+         ReadSpecial(Stage::VertexB, ReadInvocationId)},
+        {"InvocationId input (S2R SR_INVOCATION_ID) in a tessellation evaluation program",
+         Stage::TessellationEval, ReadSpecial(Stage::TessellationEval, ReadInvocationId)},
+        {"InvocationId input (S2R SR_INVOCATION_ID) in a fragment program", Stage::Fragment,
+         ReadSpecial(Stage::Fragment, ReadInvocationId)},
+        {"InvocationId input (S2R SR_INVOCATION_ID) in a compute program", Stage::Compute,
+         ReadSpecial(Stage::Compute, ReadInvocationId)},
+        {"HelperInvocation input (S2R SR_THREAD_KILL) in a vertex program", Stage::VertexB,
+         ReadSpecial(Stage::VertexB, ReadThreadKill)},
+        {"HelperInvocation input (S2R SR_THREAD_KILL) in a geometry program", Stage::Geometry,
+         ReadSpecial(Stage::Geometry, ReadThreadKill)},
+        {"HelperInvocation input (S2R SR_THREAD_KILL) in a compute program", Stage::Compute,
+         ReadSpecial(Stage::Compute, ReadThreadKill)},
+        {"SampleId input (PIXLD.MY_INDEX) in a vertex program", Stage::VertexB,
+         ReadSpecial(Stage::VertexB, ReadSampleIndex)},
+        {"SampleId input (PIXLD.MY_INDEX) in a tessellation control program",
+         Stage::TessellationControl, ReadSpecial(Stage::TessellationControl, ReadSampleIndex)},
+        {"SampleId input (PIXLD.MY_INDEX) in a compute program", Stage::Compute,
+         ReadSpecial(Stage::Compute, ReadSampleIndex)},
+        {"Attribute output in a fragment program",
+         Stage::Fragment,
+         {StoreAttribute(Generic0Address), Exit}},
+        {"Attribute output in a fragment program",
+         Stage::Fragment,
+         {StoreAttribute(PositionXAddress), Exit}},
+        {"Attribute output in a fragment program",
+         Stage::Fragment,
+         {StoreAttribute(PointSizeAddress), Exit}},
+        {"Indexed attribute output in a fragment program",
+         Stage::Fragment,
+         {StoreAttributeIndexed(Generic0Address), Exit}},
     };
     for (const Case& refused : cases) {
         CAPTURE(refused.expected);
@@ -420,6 +459,19 @@ TEST_CASE("The same built-ins and operations translate in stages that have them"
          Stage::Compute,
          {LoadAttributeIndexed(Generic0Address), Exit}},
         {"Unused fog coordinate input", Stage::Compute, {LoadAttribute(FogCoordinateAddress), Exit}},
+        {"InvocationId input (S2R SR_INVOCATION_ID)", Stage::TessellationControl,
+         ReadSpecial(Stage::TessellationControl, ReadInvocationId)},
+        {"InvocationId input (S2R SR_INVOCATION_ID)", Stage::Geometry,
+         ReadSpecial(Stage::Geometry, ReadInvocationId)},
+        {"HelperInvocation input (S2R SR_THREAD_KILL)", Stage::Fragment,
+         ReadSpecial(Stage::Fragment, ReadThreadKill)},
+        {"SampleId input (PIXLD.MY_INDEX)", Stage::Fragment,
+         ReadSpecial(Stage::Fragment, ReadSampleIndex)},
+        {"Unused InvocationId input (S2R SR_INVOCATION_ID)", Stage::VertexB,
+         {ReadInvocationId, Exit}},
+        {"Unused HelperInvocation input (S2R SR_THREAD_KILL)", Stage::Compute,
+         {ReadThreadKill, Exit}},
+        {"Unused SampleId input (PIXLD.MY_INDEX)", Stage::VertexB, {ReadSampleIndex, Exit}},
         {"Unused patch input", Stage::Compute, {LoadPatch(PatchComponent0Address), Exit}},
     };
     for (const Case& accepted : cases) {

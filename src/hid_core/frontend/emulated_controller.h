@@ -627,9 +627,10 @@ private:
                                                        DEFAULT_VIBRATION_VALUE};
     std::array<std::chrono::steady_clock::time_point, 2> last_vibration_timepoint{};
     std::array<bool, 2> last_vibration_streamed{};
-    // True while the output device last got a non-zero vibration from here. Used to cancel a
-    // vibration that a driver may keep (and refresh) after vibration gets disabled.
-    std::array<bool, 2> vibration_on_device{};
+    // [output][side: 0 = left, 1 = right] True while that side of the output device last got a
+    // non-zero vibration from here (a Both vibration sets both sides). Used to cancel a vibration
+    // that a driver may keep (and refresh) after vibration gets disabled.
+    std::array<std::array<bool, 2>, 2> vibration_on_device{};
     // Set when a request came in while vibration was disabled. What the device last got no longer
     // counts as delivered, so the next enabled request is sent even if it equals last_vibration_value.
     std::array<bool, 2> vibration_cache_stale{};

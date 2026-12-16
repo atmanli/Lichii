@@ -1424,15 +1424,22 @@ bool EmulatedController::SetVibration(DeviceIndex device_index, const VibrationV
             !Settings::values.players.GetValue()[disabled_player_index].vibration_enabled;
         if (vibration_disabled) {
             vibration_cache_stale[index] = true;
-            if (vibration_on_device[index]) {
-                vibration_on_device[index] = false;
+            // Stop every side this output left vibrating, not only the side of this request (a
+            // GameCube rumble, for example, goes to both sides through the left output).
+            auto& on_device = vibration_on_device[index];
+            if (on_device[0] || on_device[1]) {
+                const auto stop_side = on_device[0] && on_device[1]
+                                           ? Common::Input::VibrationSide::Both
+                                       : on_device[0] ? Common::Input::VibrationSide::Left
+                                                      : Common::Input::VibrationSide::Right;
+                on_device = {};
                 outputs[index]->SetVibration({
                     .low_amplitude = 0.0f,
                     .low_frequency = DEFAULT_VIBRATION_VALUE.low_frequency,
                     .high_amplitude = 0.0f,
                     .high_frequency = DEFAULT_VIBRATION_VALUE.high_frequency,
                     .type = Common::Input::VibrationAmplificationType::Linear,
-                    .side = side,
+                    .side = stop_side,
                     .nx2_mode2 = nx2_mode2,
                 });
             }
@@ -1506,7 +1513,13 @@ bool EmulatedController::SetVibration(DeviceIndex device_index, const VibrationV
     if (sent) {
         vibration_cache_stale[index] = false;
         last_vibration_streamed[index] = streamed;
-        vibration_on_device[index] = status.low_amplitude != 0.0f || status.high_amplitude != 0.0f;
+        const bool vibrating = status.low_amplitude != 0.0f || status.high_amplitude != 0.0f;
+        if (side != Common::Input::VibrationSide::Right) {
+            vibration_on_device[index][0] = vibrating;
+        }
+        if (side != Common::Input::VibrationSide::Left) {
+            vibration_on_device[index][1] = vibrating;
+        }
     }
     return sent;
 }

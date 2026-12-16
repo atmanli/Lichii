@@ -227,8 +227,11 @@ std::optional<Core::HID::NpadButton> Jcms::Update(u64 aruid, bool pair_active, s
     const auto both_hands_button = GetJcmsBothHandsButton();
     const bool both_hands = active && IsJcmsBothHandsHeld(buttons, both_hands_button);
     const bool other_contact = active && buttons.middle != 0;
-    if (active && p1_started[static_cast<std::size_t>(session.hand)]) {
-        Common::JoyCon2LinkOptical::Request(static_cast<std::size_t>(session.hand));
+    // Every started hand reads its optical stream below, so each one needs its own request.
+    for (std::size_t hand = 0; hand < JcmsHandCount; ++hand) {
+        if (active && p1_started[hand]) {
+            Common::JoyCon2LinkOptical::Request(hand);
+        }
     }
     const bool relative = active && (width <= 0 || height <= 0);
     const bool relative_changed = relative != session.relative;

@@ -97,15 +97,45 @@ JoyCon2LinkBindings JoyCon2LinkBindingsFromMappings(const ButtonMapping& buttons
 
 void KeepCustomJoyCon2LinkBindings(JoyCon2LinkBindings& target, const JoyCon2LinkBindings& previous,
                                    const JoyCon2LinkBindings& defaults, int hand) {
-    const auto keep = [hand](auto& to, const auto& from, const auto& base) {
+    const auto reads_hand = [hand](const Common::ParamPackage& param) {
+        return param.Get("engine", "") == "joycon2link" &&
+               (hand < 0 || param.Get("pad", -1) == hand);
+    };
+    const auto keep = [&reads_hand](auto& to, const auto& from, const auto& base) {
         for (std::size_t i = 0; i < to.size(); ++i) {
             const auto& param = from[i];
-            const int pad = param.Get("pad", -1);
-            if (param.Get("engine", "") != "joycon2link" || (hand >= 0 && pad != hand) ||
-                SameParams(param, base[i])) {
+            if (SameParams(param, base[i])) {
                 continue;
             }
-            to[i] = param;
+            // A second binding ("alt") may read the other hand, so each binding follows the hand
+            // it reads. A second binding from another engine stays with the first one.
+            Common::ParamPackage first = param;
+            first.Erase("alt");
+            const bool has_alt = param.Has("alt");
+            const auto alt = has_alt ? Common::ParamPackage{param.Get("alt", "")}
+                                     : Common::ParamPackage{};
+            const bool alt_direct = alt.Get("engine", "") == "joycon2link";
+            if (reads_hand(first)) {
+                if (!has_alt || !alt_direct || reads_hand(alt)) {
+                    to[i] = param;
+                } else if (!SameParams(first, base[i])) {
+                    to[i] = first;
+                }
+                continue;
+            }
+            if (!alt_direct || !reads_hand(alt)) {
+                continue;
+            }
+            if (!to[i].Has("engine")) {
+                to[i] = alt;
+                continue;
+            }
+            Common::ParamPackage to_first = to[i];
+            to_first.Erase("alt");
+            if (!SameParams(to_first, alt)) {
+                to_first.Set("alt", alt.Serialize());
+                to[i] = to_first;
+            }
         }
     };
     keep(target.buttons, previous.buttons, defaults.buttons);

@@ -162,6 +162,9 @@ public:
     Result CheckConsumedSize();
 
 private:
+    /// Do the next input and output bytes fit inside the guest's buffers?
+    bool Fits(u64 input_bytes, u64 output_bytes) const;
+
     /**
      * Update effects version 1.
      *

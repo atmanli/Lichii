@@ -2021,7 +2021,8 @@ void MainWindow::InitializeHotkeys() {
                 controller->SetMotionParam(i, std::move(layout.motion[i]));
             }
             if (layout.connected) {
-                controller->Connect();
+                // A supported-style update during the rebind may have dropped the old style.
+                controller->ConnectWithSupportedFallback();
             }
         };
         auto p1_previous = snapshot(p1);
@@ -2045,7 +2046,7 @@ void MainWindow::InitializeHotkeys() {
             if (p2_previous) {
                 restore(p2, *p2_previous);
             } else if (p2_was_connected) {
-                p2->Connect();
+                p2->ConnectWithSupportedFallback();
             }
             statusBar()->showMessage(tr("Could not apply the requested Joy-Con layout."), 4000);
             return;

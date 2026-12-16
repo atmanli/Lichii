@@ -217,6 +217,9 @@ public:
     void SetNpadStyleIndex(NpadStyleIndex npad_type_);
     void CommitNpadStyleIndex(NpadStyleIndex style);
     void SetInputReconnectBlocked(bool blocked);
+    /// Connects in the current style, or in the style the supported-style fallback picks when the
+    /// game does not support the current one (JoyCon2Link Direct Join/Split rollback).
+    void ConnectWithSupportedFallback();
 
     /**
      * Gets the NpadStyleIndex for this controller
@@ -538,6 +541,10 @@ private:
      * @return true if the controller is supported
      */
     bool IsControllerSupported(bool use_temporary_value = false) const;
+
+    /// Connects a disconnected controller in the supported fallback style for its current style.
+    /// Returns false when there is none.
+    bool ConnectFallbackStyle();
 
     /**
      * Updates the button status of the controller

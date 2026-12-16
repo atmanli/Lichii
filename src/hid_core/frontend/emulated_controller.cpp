@@ -1858,12 +1858,19 @@ void EmulatedController::SetSupportedNpadStyleTag(NpadStyleTag supported_styles)
 
     Disconnect();
 
+    if (ConnectFallbackStyle()) {
+        return;
+    }
+    LOG_ERROR(Service_HID, "Controller type {} is not supported. Disconnecting controller", npad_type.load());
+}
+
+bool EmulatedController::ConnectFallbackStyle() {
     // Fallback Fullkey controllers to Pro controllers
     if (IsControllerFullkey() && supported_style_tag.fullkey) {
         LOG_WARNING(Service_HID, "Reconnecting controller type {} as Pro controller", npad_type.load());
         SetNpadStyleIndex(NpadStyleIndex::Fullkey);
         Connect();
-        return;
+        return true;
     }
 
     // Fallback Dual joycon controllers to Pro controllers
@@ -1871,7 +1878,7 @@ void EmulatedController::SetSupportedNpadStyleTag(NpadStyleTag supported_styles)
         LOG_WARNING(Service_HID, "Reconnecting controller type {} as Pro controller", npad_type.load());
         SetNpadStyleIndex(NpadStyleIndex::Fullkey);
         Connect();
-        return;
+        return true;
     }
 
     // Fallback Pro controllers to Dual joycon
@@ -1879,9 +1886,19 @@ void EmulatedController::SetSupportedNpadStyleTag(NpadStyleTag supported_styles)
         LOG_WARNING(Service_HID, "Reconnecting controller type {} as Dual Joycons", npad_type.load());
         SetNpadStyleIndex(NpadStyleIndex::JoyconDual);
         Connect();
+        return true;
+    }
+    return false;
+}
+
+void EmulatedController::ConnectWithSupportedFallback() {
+    if (IsControllerSupported()) {
+        Connect();
         return;
     }
-    LOG_ERROR(Service_HID, "Controller type {} is not supported. Disconnecting controller", npad_type.load());
+    if (!ConnectFallbackStyle()) {
+        LOG_ERROR(Service_HID, "Controller type {} is not supported", npad_type.load());
+    }
 }
 
 bool EmulatedController::IsControllerFullkey(bool use_temporary_value) const {

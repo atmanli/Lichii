@@ -6973,6 +6973,9 @@ RasterizerVulkan::PreHudPresentSlot& RasterizerVulkan::FindOrInsertPreHudSlot(DA
 RasterizerVulkan::PreHudDrawInfo RasterizerVulkan::CapturePreHudDrawInfo(
     const Tegra::Engines::Maxwell3D::Regs& regs, Tegra::MemoryManager& memory) {
     PreHudDrawInfo info{};
+    if (regs.rasterize_enable == 0) {
+        return info;
+    }
     info.depth_active = regs.depth_test_enable != 0 || regs.depth_write_enabled != 0;
     info.blend_active = regs.blend.enable[0] != 0;
     info.rt_count = static_cast<u8>(regs.rt_control.count);
@@ -6982,7 +6985,9 @@ RasterizerVulkan::PreHudDrawInfo RasterizerVulkan::CapturePreHudDrawInfo(
         rt0_format == Tegra::RenderTargetFormat::R16G16B16A16_FLOAT ||
         rt0_format == Tegra::RenderTargetFormat::R16G16B16X16_FLOAT ||
         rt0_format == Tegra::RenderTargetFormat::R32G32B32A32_FLOAT;
-    if (rt0_format != Tegra::RenderTargetFormat::NONE) {
+    const auto& cm = regs.color_mask[0];
+    const bool writes_rgb = cm.R != 0 || cm.G != 0 || cm.B != 0;
+    if (writes_rgb && rt0_format != Tegra::RenderTargetFormat::NONE) {
         info.rt0_gpu = regs.rt[0].Address();
         if (info.rt0_gpu != 0) {
             if (const auto addr = memory.GpuToCpuAddress(info.rt0_gpu)) {

@@ -34,6 +34,8 @@ private:
     JoyCon2LinkWire::Rumble DesiredRumble(int side);
     // Forget every cached vibration (vibration or Direct turned off).
     void ClearRumble();
+    // Forget one hand's cached vibration (that hand disconnected or timed out).
+    void ClearHandRumble(int side);
 
     std::mutex rumble_mutex;
     // [hand][emulated side: 0 = left or both, 1 = right or both]

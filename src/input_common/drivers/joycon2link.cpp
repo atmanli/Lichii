@@ -175,6 +175,11 @@ void JoyCon2Link::ClearRumble() {
     rumble_sides = {};
 }
 
+void JoyCon2Link::ClearHandRumble(int side) {
+    std::scoped_lock lock{rumble_mutex};
+    rumble_sides[static_cast<std::size_t>(side)] = {};
+}
+
 JoyCon2LinkWire::Rumble JoyCon2Link::DesiredRumble(int side) {
     std::scoped_lock lock{rumble_mutex};
     const auto& sides = rumble_sides[static_cast<std::size_t>(side)];
@@ -299,6 +304,8 @@ void JoyCon2Link::Run(std::stop_token stop) {
     const auto neutral = [&](int side) {
         Common::JoyCon2LinkOptical::Clear(static_cast<std::size_t>(side));
         ResetControllerInput(Identifier(side));
+        // A hand that comes back must not resume the old vibration without a new request.
+        ClearHandRumble(side);
     };
     while (!stop.stop_requested()) {
         // Bound the drain so disconnect timeouts and shutdown can run under load.

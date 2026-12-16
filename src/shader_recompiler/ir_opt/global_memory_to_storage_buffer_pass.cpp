@@ -9,6 +9,7 @@
 #include <deque>
 #include <map>
 #include <optional>
+#include <set>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -1172,35 +1173,42 @@ std::optional<std::pair<u32, u32>> DynamicPointerSlots(const IR::Value& offset) 
 
 /// Slots of a pointer array read at a dynamic offset, following phis and selects of the offset.
 /// A stride of zero is a single slot. Returns false when a path of the offset matches no slot
-/// pattern.
+/// pattern. `shift` is the constant field offset accumulated from enclosing additions: it is
+/// applied when a slot is emitted, so revisiting an instruction under a different shift
+/// re-emits its slots shifted instead of reusing the earlier result.
 bool CollectPointerSlots(const IR::Value& offset, small_vector<std::pair<u32, u32>, 4>& slots,
-                         std::unordered_set<const IR::Inst*>& visited) {
+                         std::set<std::pair<const IR::Inst*, s32>>& visited, s32 shift = 0) {
     // Identity wrappers are transparent to the offset pattern.
     IR::Value unwrapped{offset};
     while (!unwrapped.IsImmediate() &&
            unwrapped.InstRecursive()->GetOpcode() == IR::Opcode::Identity) {
         unwrapped = unwrapped.InstRecursive()->Arg(0);
     }
-    if (unwrapped.IsImmediate()) {
-        if (std::ranges::find(slots, std::pair{unwrapped.U32(), 0U}) == slots.end()) {
-            slots.emplace_back(unwrapped.U32(), 0U);
+    const auto emit{[&](u32 first, u32 stride) -> bool {
+        const s64 shifted{static_cast<s64>(first) + shift};
+        if (shifted < 0 || shifted > 0xFFFFFFFFLL) {
+            return false;
+        }
+        const auto slot{std::pair{static_cast<u32>(shifted), stride}};
+        if (std::ranges::find(slots, slot) == slots.end()) {
+            slots.push_back(slot);
         }
         return true;
+    }};
+    if (unwrapped.IsImmediate()) {
+        return emit(unwrapped.U32(), 0U);
     }
     const IR::Inst* const inst{unwrapped.InstRecursive()};
-    if (!visited.insert(inst).second) {
+    if (!visited.insert({inst, shift}).second) {
         return true;
     }
     if (const auto pattern{DynamicPointerSlots(unwrapped)}) {
-        if (std::ranges::find(slots, *pattern) == slots.end()) {
-            slots.push_back(*pattern);
-        }
-        return true;
+        return emit(pattern->first, pattern->second);
     }
     switch (inst->GetOpcode()) {
     case IR::Opcode::IAdd32:
     case IR::Opcode::ISub32: {
-        // A constant field offset (the next descriptor word) shifts every slot of the array
+        // A constant field offset (the next descriptor word) shifts the slots of the array
         // read at the dynamic offset.
         const bool add{inst->GetOpcode() == IR::Opcode::IAdd32};
         if (!inst->Arg(0).IsImmediate() && !inst->Arg(1).IsImmediate()) {
@@ -1211,30 +1219,19 @@ bool CollectPointerSlots(const IR::Value& offset, small_vector<std::pair<u32, u3
             return false;
         }
         const IR::Value& other{inst->Arg(imm_first ? 1 : 0)};
-        const u32 imm{inst->Arg(imm_first ? 0 : 1).U32()};
-        const size_t before{slots.size()};
-        const bool complete{CollectPointerSlots(other, slots, visited)};
-        for (size_t i = before; i < slots.size(); ++i) {
-            if (add) {
-                slots[i].first += imm;
-            } else if (slots[i].first >= imm) {
-                slots[i].first -= imm;
-            } else {
-                return false;
-            }
-        }
-        return complete;
+        const s32 delta{static_cast<s32>(inst->Arg(imm_first ? 0 : 1).U32())};
+        return CollectPointerSlots(other, slots, visited, shift + (add ? delta : -delta));
     }
     case IR::Opcode::Phi: {
         bool complete{true};
         for (size_t arg = 0; arg < inst->NumArgs(); ++arg) {
-            complete &= CollectPointerSlots(inst->Arg(arg), slots, visited);
+            complete &= CollectPointerSlots(inst->Arg(arg), slots, visited, shift);
         }
         return complete;
     }
     case IR::Opcode::SelectU32: {
-        const bool lhs{CollectPointerSlots(inst->Arg(1), slots, visited)};
-        return CollectPointerSlots(inst->Arg(2), slots, visited) && lhs;
+        const bool lhs{CollectPointerSlots(inst->Arg(1), slots, visited, shift)};
+        return CollectPointerSlots(inst->Arg(2), slots, visited, shift) && lhs;
     }
     default:
         return false;
@@ -1319,7 +1316,7 @@ NativeCandidates NativePointerCandidates(const IR::U32& low_addr, Environment& e
             if (index.IsImmediate() && !offset.IsImmediate()) {
                 static constexpr u32 max_slots{16};
                 small_vector<std::pair<u32, u32>, 4> slots;
-                std::unordered_set<const IR::Inst*> slot_visited;
+                std::set<std::pair<const IR::Inst*, s32>> slot_visited;
                 const bool complete{CollectPointerSlots(offset, slots, slot_visited) &&
                                     !slots.empty()};
                 for (const auto& [first, stride] : slots) {
@@ -1520,7 +1517,7 @@ NativeCandidates NativePointerCandidates(const IR::U32& low_addr, Environment& e
                 }
                 static constexpr u32 max_slots{16};
                 small_vector<std::pair<u32, u32>, 4> slots;
-                std::unordered_set<const IR::Inst*> slot_visited;
+                std::set<std::pair<const IR::Inst*, s32>> slot_visited;
                 table_complete &=
                     CollectPointerSlots(holder->Arg(1), slots, slot_visited) && !slots.empty();
                 for (const auto& [first, stride] : slots) {

@@ -554,6 +554,36 @@ TEST_CASE("Pointer table entries stay within the stage's storage buffer limit",
                                 [](const auto& desc) { return desc.indirect_offset != ~0U; }) == 1);
 }
 
+TEST_CASE("A field offset on a dynamic pointer array keeps its shifted slots", "[shader][storage_buffer]") {
+    // The second descriptor word of each 32-byte record is read through a select between the
+    // array base and the base plus the field offset: both slot series must be collected, not
+    // only the unshifted base the first arm emitted.
+    KernelProgram fixture;
+    fixture.env.native = true;
+    IR::IREmitter ir{fixture.entry};
+    const IR::U32 lane{ir.LocalInvocationIdX()};
+    const IR::U32 base{ir.ShiftLeftLogical(lane, ir.Imm32(5))};
+    const IR::U1 cond{ir.INotEqual(lane, ir.Imm32(0))};
+    SECTION("Select of the base and the base plus the field offset") {
+        const IR::U32 cell{IR::U32{ir.Select(cond, base, ir.IAdd(base, ir.Imm32(8)))}};
+        const IR::Value pointer{ir.GetCbuf(ir.Imm32(0), cell, 64, false)};
+        static_cast<void>(ir.LoadGlobal128(Address(
+            ir, IR::U32{ir.CompositeExtract(pointer, 0)}, IR::U32{ir.CompositeExtract(pointer, 1)})));
+        const std::vector<u32> offsets{fixture.TrackedOffsets()};
+        CHECK(offsets.size() == 32);
+        CHECK(std::ranges::find(offsets, 488) != offsets.end());
+    }
+    SECTION("Select of the field offset and the shifted array") {
+        const IR::U32 cell{IR::U32{ir.Select(cond, ir.Imm32(8), ir.IAdd(base, ir.Imm32(8)))}};
+        const IR::Value pointer{ir.GetCbuf(ir.Imm32(0), cell, 64, false)};
+        static_cast<void>(ir.LoadGlobal128(Address(
+            ir, IR::U32{ir.CompositeExtract(pointer, 0)}, IR::U32{ir.CompositeExtract(pointer, 1)})));
+        const std::vector<u32> offsets{fixture.TrackedOffsets()};
+        CHECK(offsets.size() == 16);
+        CHECK(std::ranges::find(offsets, 488) != offsets.end());
+    }
+}
+
 TEST_CASE("Programs that read more pointers than a stage binds are rejected",
           "[shader][storage_buffer]") {
     KernelProgram fixture;

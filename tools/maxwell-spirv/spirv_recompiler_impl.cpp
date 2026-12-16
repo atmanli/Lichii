@@ -21,7 +21,8 @@ int SpirvShaderRecompilerImpl(int argc, char *argv[]) {
     const char* stage_option{};
     if (!ProgramArguments(argc, argv, stage_option)) {
         std::printf(ProgramUsage, argv[0]);
-        std::printf("       %s <program file> -n: the reference recompiler (not the shader recompiler)\n"
+        std::printf("va is for maxwell-ir: a vertex A program has no SPIR-V entry point of its own.\n"
+                    "       %s <program file> -n: the reference recompiler (not the shader recompiler)\n"
                     "RAW SPIRV CODE WILL BE SENT TO STDOUT!\n",
                     argv[0]);
         return EXIT_FAILURE;
@@ -35,6 +36,14 @@ int SpirvShaderRecompilerImpl(int argc, char *argv[]) {
     FileEnvironment env;
     const auto stage = ProgramStage(argv[1], stage_option);
     if (!stage) {
+        return EXIT_FAILURE;
+    }
+    if (*stage == Shader::Stage::VertexA) {
+        std::fprintf(stderr,
+                     "%s: a vertex A program has no SPIR-V entry point of its own: the emulator "
+                     "merges it with its vertex B program. Use maxwell-ir for its IR, or --stage vs "
+                     "to translate it as a vertex program.\n",
+                     argv[1]);
         return EXIT_FAILURE;
     }
     env.SetStage(*stage);

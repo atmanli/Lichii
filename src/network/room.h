@@ -124,7 +124,9 @@ public:
                 const u32 max_connections = MaxConcurrentConnections,
                 const std::string& host_username = "", const GameInfo = {},
                 std::unique_ptr<VerifyUser::Backend> verify_backend = nullptr,
-                const BanList& ban_list = {});
+                const BanList& ban_list = {},
+                const std::vector<std::string>& mod_list = {},
+                bool mod_list_truncated = false);
 
     /**
      * Sets the verification GUID of the room.

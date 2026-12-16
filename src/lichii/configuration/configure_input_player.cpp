@@ -1984,7 +1984,9 @@ void ConfigureInputPlayer::UpdateMappingWithDefaults() {
         return;
     }
 
-    const auto& device = input_devices[ui->comboDevices->currentIndex()];
+    // A copy: changing the controller type below runs signal handlers that may refresh
+    // input_devices.
+    const auto device = input_devices[ui->comboDevices->currentIndex()];
     if (device.Get("engine", "") == "joycon2link") {
         const int pad = device.Get("pad", -1);
         if (pad < 0 || pad > 2) {

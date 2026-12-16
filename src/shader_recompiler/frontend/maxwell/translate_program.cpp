@@ -453,9 +453,14 @@ const char* StageMisuseInput(Stage stage, IR::Attribute attribute) {
     case IR::Attribute::TessellationEvaluationPointV:
         return stage != Stage::TessellationEval ? "TessCoord input" : nullptr;
     default:
-        // BaseVertex, BaseInstance and DrawID are left alone: constant propagation reads them
-        // in place of the driver constants the macro engine replaces, in any graphics stage.
-        return nullptr;
+        // A compute program has no attributes at all, so it refuses a read of any other kind
+        // too: legacy colours, fog and fixed-function texture coordinates, clip distances, point
+        // size, viewport index and mask, and the draw parameters below.
+        // A graphics program's BaseVertex, BaseInstance and DrawID are left alone: constant
+        // propagation reads them in place of the driver constants the macro engine replaces, in
+        // any graphics stage. A compute program never has them: its environment replaces no
+        // constants.
+        return compute ? "Attribute input" : nullptr;
     }
 }
 

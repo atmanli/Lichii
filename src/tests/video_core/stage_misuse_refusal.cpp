@@ -40,10 +40,24 @@ constexpr u32 TessCoordUAddress = 0x2f0;
 constexpr u32 InstanceIdAddress = 0x2f8;
 constexpr u32 VertexIdAddress = 0x2fc;
 constexpr u32 FrontFaceAddress = 0x3fc;
+constexpr u32 ViewportIndexAddress = 0x068;
+constexpr u32 PointSizeAddress = 0x06c;
+constexpr u32 ColorFrontDiffuseAddress = 0x280;
+constexpr u32 ColorBackSpecularAddress = 0x2b0;
+constexpr u32 ClipDistance0Address = 0x2c0;
+constexpr u32 FogCoordinateAddress = 0x2e8;
+constexpr u32 FixedFncTexture0Address = 0x300;
+constexpr u32 ViewportMaskAddress = 0x3a0;
+// Patch addresses
+constexpr u32 PatchComponent0Address = 0x018;
 
 /// ALD.32 R0, a[address] of vertex RZ
 constexpr u64 LoadAttribute(u32 address) {
     return 0xEFD87F800007FF00ULL | (static_cast<u64>(address) << 20);
+}
+/// ALD.32.P R0, a[address]: a tessellation patch load
+constexpr u64 LoadPatch(u32 address) {
+    return LoadAttribute(address) | (1ULL << 31);
 }
 /// ALD.32 R0, a[R1 + address] of vertex RZ: an indexed attribute load. The translation takes the
 /// attribute from R1 alone and drops the offset (HandleIndexed).
@@ -60,6 +74,10 @@ constexpr u64 IsberdAttribute = 0xEFD0000000000000ULL | (3ULL << 33) | (0x7ULL <
 /// AST.32 a[address], R0 of vertex RZ
 constexpr u64 StoreAttribute(u32 address) {
     return 0xEFF07F800007FF00ULL | (static_cast<u64>(address) << 20);
+}
+/// AST.32.P a[address], R0: a tessellation patch store
+constexpr u64 StorePatch(u32 address) {
+    return StoreAttribute(address) | (1ULL << 31);
 }
 /// AST.32 a[R1 + address], R0 of vertex RZ: an indexed attribute store, whose offset the
 /// translation drops as the load's.
@@ -266,6 +284,38 @@ TEST_CASE("Built-ins and operations a stage cannot have are refused", "[shader][
          ReadAttribute(Stage::VertexB, TessCoordUAddress)},
         {"Generic attribute input in a compute program", Stage::Compute,
          ReadAttribute(Stage::Compute, Generic0Address)},
+        // Refused before this change too (StageMisuseInput names these built-ins): pinned here.
+        {"VertexId input in a compute program", Stage::Compute,
+         ReadAttribute(Stage::Compute, VertexIdAddress)},
+        {"InstanceId input in a compute program", Stage::Compute,
+         ReadAttribute(Stage::Compute, InstanceIdAddress)},
+        {"TessCoord input in a compute program", Stage::Compute,
+         ReadAttribute(Stage::Compute, TessCoordUAddress)},
+        {"PointCoord input in a compute program", Stage::Compute,
+         ReadAttribute(Stage::Compute, PointSpriteSAddress)},
+        // A compute program has no attributes at all: a read of any other family is refused too.
+        {"Attribute input in a compute program", Stage::Compute,
+         ReadAttribute(Stage::Compute, FogCoordinateAddress)},
+        {"Attribute input in a compute program", Stage::Compute,
+         ReadAttribute(Stage::Compute, ColorFrontDiffuseAddress)},
+        {"Attribute input in a compute program", Stage::Compute,
+         ReadAttribute(Stage::Compute, ColorBackSpecularAddress)},
+        {"Attribute input in a compute program", Stage::Compute,
+         ReadAttribute(Stage::Compute, FixedFncTexture0Address)},
+        {"Attribute input in a compute program", Stage::Compute,
+         ReadAttribute(Stage::Compute, ClipDistance0Address)},
+        {"Attribute input in a compute program", Stage::Compute,
+         ReadAttribute(Stage::Compute, PointSizeAddress)},
+        {"Attribute input in a compute program", Stage::Compute,
+         ReadAttribute(Stage::Compute, ViewportIndexAddress)},
+        {"Attribute input in a compute program", Stage::Compute,
+         ReadAttribute(Stage::Compute, ViewportMaskAddress)},
+        // Patches, which the shader info pass refuses outside tessellation programs
+        {"Patch load outside tessellation programs", Stage::Compute,
+         ReadSpecial(Stage::Compute, LoadPatch(PatchComponent0Address))},
+        {"Patch store outside tessellation control programs",
+         Stage::Compute,
+         {StorePatch(PatchComponent0Address), Exit}},
         {"Attribute output in a compute program",
          Stage::Compute,
          {StoreAttribute(Generic0Address), Exit}},
@@ -369,6 +419,8 @@ TEST_CASE("The same built-ins and operations translate in stages that have them"
         {"Unused indexed attribute input",
          Stage::Compute,
          {LoadAttributeIndexed(Generic0Address), Exit}},
+        {"Unused fog coordinate input", Stage::Compute, {LoadAttribute(FogCoordinateAddress), Exit}},
+        {"Unused patch input", Stage::Compute, {LoadPatch(PatchComponent0Address), Exit}},
     };
     for (const Case& accepted : cases) {
         CAPTURE(accepted.expected, static_cast<int>(accepted.stage));

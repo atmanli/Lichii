@@ -93,7 +93,9 @@ void EmulatedConsole::ReloadInput() {
         });
     }
 
-    // Restore motion state
+    // Restore motion state. The motion devices' callbacks are already set, and SetMotion writes
+    // this state under `mutex`: a sample that arrives meanwhile lands before or after the restore.
+    std::unique_lock motion_lock{mutex};
     auto& motion_info = console.motion_values;
     auto& emulated_motion = motion_info.emulated;
     auto& motion = console.motion_state;
@@ -114,6 +116,7 @@ void EmulatedConsole::ReloadInput() {
     motion.quaternion = emulated_motion.GetQuaternion();
     motion.gyro_bias = emulated_motion.GetGyroBias();
     motion.is_at_rest = !emulated_motion.IsMoving(motion_sensitivity);
+    motion_lock.unlock();
 
     // Unique index for identifying touch device source
     std::size_t index = 0;

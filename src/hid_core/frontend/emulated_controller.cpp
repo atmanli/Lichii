@@ -1822,6 +1822,10 @@ void EmulatedController::SetGyroscopeZeroDriftMode(GyroscopeZeroDriftMode mode) 
 
 void EmulatedController::SetSupportedNpadStyleTag(NpadStyleTag supported_styles) {
     supported_style_tag = supported_styles;
+    ReconnectForSupportedStyles();
+}
+
+void EmulatedController::ReconnectForSupportedStyles() {
     if (!is_connected) {
         return;
     }
@@ -1999,8 +2003,9 @@ void EmulatedController::SetInputReconnectBlocked(bool blocked) {
     }
     if (replay) {
         // A supported-style update skipped its reconnect while blocked. Run it for the style that
-        // is configured now.
-        SetSupportedNpadStyleTag(supported_style_tag);
+        // is configured now. Only the reconnect runs again: the supported styles are not written,
+        // so a newer update from the game that lands meanwhile is not replaced by an older copy.
+        ReconnectForSupportedStyles();
     }
 }
 

@@ -546,6 +546,10 @@ private:
     /// Returns false when there is none.
     bool ConnectFallbackStyle();
 
+    /// Reconnects the controller in a style the current supported_style_tag allows (the part of
+    /// SetSupportedNpadStyleTag that runs after the styles are stored).
+    void ReconnectForSupportedStyles();
+
     /**
      * Updates the button status of the controller
      * @param callback A CallbackStatus containing the button status

@@ -31,7 +31,7 @@ namespace VideoCommon {
 
 using Tegra::Texture::TICEntry;
 
-using LevelArray = std::array<u32, MAX_MIP_LEVELS>;
+using LevelArray = std::array<u64, MAX_MIP_LEVELS>;
 
 struct OverlapResult {
     GPUVAddr gpu_addr;
@@ -45,22 +45,29 @@ struct OverlapResult {
 /// tiling padding past its width or height): a whole-surface zero clear zeroes its whole range.
 [[nodiscard]] bool GuestBytesArePixels(const ImageInfo& info) noexcept;
 
-[[nodiscard]] u32 CalculateUnswizzledSizeBytes(const ImageInfo& info) noexcept;
+[[nodiscard]] u64 CalculateUnswizzledSizeBytes(const ImageInfo& info) noexcept;
 
-[[nodiscard]] u32 CalculateConvertedSizeBytes(const ImageInfo& info) noexcept;
+[[nodiscard]] u64 CalculateConvertedSizeBytes(const ImageInfo& info) noexcept;
+
+/// Whether every byte extent of the image fits the host's u32 addressing domain: staging
+/// maps, upload copies and the BCn/ASTC conversion passes index image bytes in u32, so an
+/// image whose true footprint exceeds 32 bits cannot be processed. Such descriptors used to
+/// have their sizes wrap to a fraction of the real extent while the copy loops walked it in
+/// full; they are rejected instead of processed.
+[[nodiscard]] bool IsImageSizeSupported(const ImageInfo& info) noexcept;
 
 /// True if no 16-byte ASTC block in `data` decodes to alpha below 1.
 [[nodiscard]] bool AstcDataLooksOpaque(std::span<const u8> data) noexcept;
 
-[[nodiscard]] u32 CalculateLayerStride(const ImageInfo& info) noexcept;
+[[nodiscard]] u64 CalculateLayerStride(const ImageInfo& info) noexcept;
 
-[[nodiscard]] u32 CalculateLayerSize(const ImageInfo& info) noexcept;
+[[nodiscard]] u64 CalculateLayerSize(const ImageInfo& info) noexcept;
 
 [[nodiscard]] LevelArray CalculateMipLevelOffsets(const ImageInfo& info) noexcept;
 
 [[nodiscard]] LevelArray CalculateMipLevelSizes(const ImageInfo& info) noexcept;
 
-[[nodiscard]] boost::container::small_vector<u32, 16> CalculateSliceOffsets(const ImageInfo& info);
+[[nodiscard]] boost::container::small_vector<u64, 16> CalculateSliceOffsets(const ImageInfo& info);
 
 [[nodiscard]] boost::container::small_vector<SubresourceBase, 16> CalculateSliceSubresources(
     const ImageInfo& info);
@@ -263,6 +270,6 @@ struct RenderTargetClip {
 void DeduceBlitImages(ImageInfo& dst_info, ImageInfo& src_info, const ImageBase* dst,
                       const ImageBase* src);
 
-[[nodiscard]] u32 MapSizeBytes(const ImageBase& image);
+[[nodiscard]] u64 MapSizeBytes(const ImageBase& image);
 
 } // namespace VideoCommon

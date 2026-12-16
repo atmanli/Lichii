@@ -439,7 +439,9 @@ void IHidServer::TraceImuCommand(HLERequestContext& ctx) {
     const u32 command = ctx.GetCommand();
     const u32 bit = 1u << (command == 86 ? 0u : command - 319u);
     static std::atomic<u32> seen{};
-    if ((seen.fetch_or(bit, std::memory_order_relaxed) & bit) == 0) {
+    // JoyCon2Link Direct motion preview only. With Direct off these stay silent stubs.
+    if (Settings::values.enable_joycon2link_direct.GetValue() &&
+        (seen.fetch_or(bit, std::memory_order_relaxed) & bit) == 0) {
         LOG_WARNING(Service_HID,
                     "Motion preview: HID command {} read={} bytes write={} bytes",
                     command, ctx.CanReadBuffer() ? ctx.GetReadBufferSize() : 0,

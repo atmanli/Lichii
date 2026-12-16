@@ -1133,8 +1133,11 @@ ConfigureInputPlayer::ConfigureInputPlayer(QWidget* parent, std::size_t player_i
     if (debug) {
         ui->buttonScreenshot->setEnabled(false);
         ui->buttonHome->setEnabled(false);
-        index_controller_type_pairs.emplace_back(ui->comboControllerType->count(),
-                                                 Core::HID::NpadStyleIndex::Fullkey);
+        // Lets a JoyCon2Link Direct Dual device map onto the debug controller's fixed Pro layout.
+        if (Settings::values.enable_joycon2link_direct.GetValue()) {
+            index_controller_type_pairs.emplace_back(ui->comboControllerType->count(),
+                                                     Core::HID::NpadStyleIndex::Fullkey);
+        }
         ui->comboControllerType->addItem(tr("Pro Controller"));
     } else {
         SetConnectableControllers();

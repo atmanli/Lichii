@@ -10,6 +10,7 @@
 
 #include <ranges>
 #include <thread>
+#include <utility>
 #include "common/thread.h"
 #include "common/assert.h"
 #include "hid_core/frontend/emulated_controller.h"
@@ -1822,7 +1823,10 @@ void EmulatedController::SetSupportedNpadStyleTag(NpadStyleTag supported_styles)
         if (direct) {
             reconnect_lock.lock();
         }
-        if (!direct || !input_reconnect_blocked) {
+        if (direct && input_reconnect_blocked) {
+            // Run again once the rebind ends (see SetInputReconnectBlocked).
+            style_reconnect_skipped = true;
+        } else {
             Disconnect();
             const auto current_npad_type = npad_type.load();
             SetNpadStyleIndex(original_npad_type);
@@ -1957,8 +1961,17 @@ void EmulatedController::CommitNpadStyleIndex(NpadStyleIndex style) {
 }
 
 void EmulatedController::SetInputReconnectBlocked(bool blocked) {
-    std::scoped_lock reconnect_lock{input_reconnect_mutex};
-    input_reconnect_blocked = blocked;
+    bool replay = false;
+    {
+        std::scoped_lock reconnect_lock{input_reconnect_mutex};
+        input_reconnect_blocked = blocked;
+        replay = !blocked && std::exchange(style_reconnect_skipped, false);
+    }
+    if (replay) {
+        // A supported-style update skipped its reconnect while blocked. Run it for the style that
+        // is configured now.
+        SetSupportedNpadStyleTag(supported_style_tag);
+    }
 }
 
 void EmulatedController::SetNpadStyleIndex(NpadStyleIndex npad_type_) {

@@ -666,6 +666,8 @@ private:
     std::mutex load_mutex;
     std::mutex input_reconnect_mutex;
     bool input_reconnect_blocked{};
+    // A supported-style update skipped its reconnect while input_reconnect_blocked was set.
+    bool style_reconnect_skipped{};
     /// Guards which devices motion_devices and output_devices hold (not the devices' state), for
     /// the threads that call them. Never held while a device is called or destroyed.
     mutable std::mutex device_mutex;

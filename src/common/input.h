@@ -395,9 +395,10 @@ public:
         return false;
     }
 
-    // False when the device dropped the vibration it was last given (for example a driver that
-    // forgets it when vibration is turned off), so an identical request must be sent again
-    virtual bool HoldsVibration() {
+    // False when the device dropped the vibration it was last given on this side (for example a
+    // driver that forgets it when vibration is turned off), so an identical request must be sent
+    // again
+    virtual bool HoldsVibration([[maybe_unused]] VibrationSide side) {
         return true;
     }
 

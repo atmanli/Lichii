@@ -1445,7 +1445,7 @@ bool EmulatedController::SetVibration(DeviceIndex device_index, const VibrationV
     // turned off, makes the last value stale. Zero needs no resend.
     const bool non_zero = vibration.low_amplitude != 0.0f || vibration.high_amplitude != 0.0f;
     const bool cache_valid =
-        !vibration_cache_stale[index] && (!non_zero || outputs[index]->HoldsVibration());
+        !vibration_cache_stale[index] && (!non_zero || outputs[index]->HoldsVibration(side));
     // Skip duplicated vibrations
     if (cache_valid && !changed_route && last_vibration_value[index] == vibration &&
         !(Settings::values.enable_renhdrum.GetValue() && streamed)) {

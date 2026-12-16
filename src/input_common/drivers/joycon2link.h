@@ -24,7 +24,8 @@ public:
         const PadIdentifier& identifier,
         const Common::Input::VibrationStatus& vibration) override;
     bool IsVibrationEnabled(const PadIdentifier& identifier) override;
-    bool HoldsVibration(const PadIdentifier& identifier) override;
+    bool HoldsVibration(const PadIdentifier& identifier,
+                        Common::Input::VibrationSide side) override;
 
 private:
     void Run(std::stop_token stop);

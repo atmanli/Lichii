@@ -137,7 +137,8 @@ public:
 
     // Returns false if the device dropped the vibration it was last given (see
     // Common::Input::OutputDevice::HoldsVibration)
-    virtual bool HoldsVibration([[maybe_unused]] const PadIdentifier& identifier) {
+    virtual bool HoldsVibration([[maybe_unused]] const PadIdentifier& identifier,
+                                [[maybe_unused]] Common::Input::VibrationSide side) {
         return true;
     }
 

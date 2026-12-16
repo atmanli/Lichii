@@ -142,18 +142,24 @@ Common::Input::DriverResult JoyCon2Link::SetVibration(
     return Common::Input::DriverResult::Success;
 }
 
-bool JoyCon2Link::HoldsVibration(const PadIdentifier& identifier) {
+bool JoyCon2Link::HoldsVibration(const PadIdentifier& identifier,
+                                 Common::Input::VibrationSide side) {
     // ClearRumble() forgets every cached vibration when vibration or Direct is turned off, with no
     // request going through EmulatedController at that time. This lets it see that, so a later
-    // request for the same value is sent again instead of being skipped as a duplicate.
+    // request for the same value is sent again instead of being skipped as a duplicate. Only the
+    // slots the request writes count (see SetVibration), so a value another emulated side set on
+    // the same hand cannot stand in for this one.
     std::scoped_lock lock{rumble_mutex};
     for (std::size_t hand = 0; hand < rumble_sides.size(); ++hand) {
         if (identifier != Identifier(static_cast<int>(hand))) {
             continue;
         }
-        return std::ranges::any_of(rumble_sides[hand], [](const auto& rumble) {
+        const auto holds = [](const JoyCon2LinkWire::Rumble& rumble) {
             return rumble.low_amplitude != 0.0f || rumble.high_amplitude != 0.0f;
-        });
+        };
+        const auto& sides = rumble_sides[hand];
+        return (side == Common::Input::VibrationSide::Right || holds(sides[0])) &&
+               (side == Common::Input::VibrationSide::Left || holds(sides[1]));
     }
     return true;
 }

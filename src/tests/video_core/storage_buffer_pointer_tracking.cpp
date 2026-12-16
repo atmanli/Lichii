@@ -584,6 +584,57 @@ TEST_CASE("A field offset on a dynamic pointer array keeps its shifted slots", "
     }
 }
 
+TEST_CASE("A loop-carried offset cycle stops at the collection budget", "[shader][storage_buffer]") {
+    // P = Phi(0, P + 8): every revisit of P carries a new shift, so the
+    // (instruction, shift) visited set never repeats. The shared budget must
+    // stop the walk and keep the slots emitted so far instead of recursing
+    // until the host stack runs out.
+    KernelProgram fixture;
+    fixture.env.native = true;
+    fixture.entry.AddBranch(&fixture.loop);
+    fixture.loop.AddBranch(&fixture.loop);
+    fixture.program.blocks = {&fixture.entry, &fixture.loop};
+    fixture.program.post_order_blocks = {&fixture.loop, &fixture.entry};
+    IR::IREmitter entry{fixture.entry};
+    fixture.loop.AppendNewInst(IR::Opcode::Phi, {});
+    auto& phi = fixture.loop.back();
+    phi.SetFlags(IR::Type::U32);
+    phi.AddPhiOperand(&fixture.entry, entry.Imm32(0));
+    IR::IREmitter body{fixture.loop};
+    phi.AddPhiOperand(&fixture.loop, body.IAdd(IR::U32{&phi}, body.Imm32(8)));
+    const IR::Value pointer{body.GetCbuf(body.Imm32(0), IR::U32{&phi}, 64, false)};
+    static_cast<void>(body.LoadGlobal128(Address(
+        body, IR::U32{body.CompositeExtract(pointer, 0)},
+        IR::U32{body.CompositeExtract(pointer, 1)})));
+    // The bounded slot set still exceeds the stage's binding limit, which the
+    // pass refuses; reaching that refusal at all (instead of hanging or
+    // crashing in the collector) is the regression being pinned.
+    CHECK_THROWS_AS(fixture.TrackedOffsets(), Shader::NotImplementedException);
+}
+
+TEST_CASE("A select chain with exponentially many offsets stays bounded", "[shader][storage_buffer]") {
+    // Pi = Select(c, P(i-1), P(i-1) + (8 << i)): every subset of arms gives a
+    // distinct shift, so the slot count would double per level. The shared
+    // budget keeps the collection finite and reports it incomplete.
+    KernelProgram fixture;
+    fixture.env.native = true;
+    IR::IREmitter ir{fixture.entry};
+    const IR::U32 lane{ir.LocalInvocationIdX()};
+    const IR::U1 cond{ir.INotEqual(lane, ir.Imm32(0))};
+    IR::U32 offset{ir.Imm32(0)};
+    for (u32 level = 1; level <= 16; ++level) {
+        offset = IR::U32{ir.Select(cond, offset, ir.IAdd(offset, ir.Imm32(8U << level)))};
+    }
+    const IR::Value pointer{ir.GetCbuf(ir.Imm32(0), offset, 64, false)};
+    static_cast<void>(ir.LoadGlobal128(Address(
+        ir, IR::U32{ir.CompositeExtract(pointer, 0)},
+        IR::U32{ir.CompositeExtract(pointer, 1)})));
+    // The bounded slot set still exceeds the stage's binding limit, which the
+    // pass refuses; reaching that refusal at all (instead of hanging or
+    // crashing in the collector) is the regression being pinned.
+    CHECK_THROWS_AS(fixture.TrackedOffsets(), Shader::NotImplementedException);
+}
+
 TEST_CASE("Programs that read more pointers than a stage binds are rejected",
           "[shader][storage_buffer]") {
     KernelProgram fixture;

@@ -522,6 +522,7 @@ private:
     struct PreHudPresentSlot {
         DAddr address{};
         u64 last_presented_3d_epoch{};
+        bool presented{};
         bool scene_written{};
         bool has_3d{};
         bool post_applied{};

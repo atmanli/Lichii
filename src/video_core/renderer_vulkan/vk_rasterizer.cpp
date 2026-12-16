@@ -7012,6 +7012,12 @@ bool RasterizerVulkan::RunPreHudHookOnSchedulerThread(const PreHudDrawInfo& info
     if (slot == nullptr) {
         return false;
     }
+    if (slot->presented) {
+        slot->presented = false;
+        slot->scene_written = false;
+        slot->has_3d = false;
+        slot->post_applied = false;
+    }
     const bool is_hud_draw = !info.depth_active && info.blend_active && info.rt_count <= 1;
     if (!is_hud_draw) {
         slot->scene_written = true;
@@ -7227,14 +7233,20 @@ std::optional<FramebufferTextureInfo> RasterizerVulkan::AccelerateDisplay(
 #ifdef HAS_RESHADE
     {
         auto& slot = FindOrInsertPreHudSlot(framebuffer_addr);
+        const bool active = PreHudPostActive();
         const bool frame_had_3d =
             slot.has_3d || (pre_hud_3d_epoch > slot.last_presented_3d_epoch);
-        info.post_processed =
-            slot.post_applied || (PreHudPostActive() && !frame_had_3d);
-        slot.last_presented_3d_epoch = pre_hud_3d_epoch;
-        slot.scene_written = false;
-        slot.has_3d = false;
-        slot.post_applied = false;
+        if (active && !slot.post_applied && frame_had_3d && info.image != VK_NULL_HANDLE &&
+            info.image_view != VK_NULL_HANDLE && info.scaled_width > 0 && info.scaled_height > 0) {
+            ApplyPreHudPostProcess(info.image, info.image_view,
+                                   VkExtent2D{info.scaled_width, info.scaled_height});
+            slot.post_applied = true;
+        }
+        info.post_processed = slot.post_applied || active;
+        if (!slot.presented) {
+            slot.last_presented_3d_epoch = pre_hud_3d_epoch;
+            slot.presented = true;
+        }
     }
 #endif
     if (oot_4k_scene_frame == render_trace_frame && info.image &&

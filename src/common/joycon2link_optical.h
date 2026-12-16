@@ -45,17 +45,27 @@ inline int Delta(std::uint16_t previous, std::uint16_t current) {
     return wrapped >= 0x8000u ? static_cast<int>(wrapped) - 0x10000 : wrapped;
 }
 
-inline bool Receive(std::span<const std::uint8_t> packet) {
+// Returns true for an optical packet. Its sample is only stored for a hand in 'live_hands' (bit 0
+// left, bit 1 right: hands the reader has a live controller connection for) while a guest holds a
+// request for it, so nothing else can feed the mouse services.
+inline bool Receive(std::span<const std::uint8_t> packet, std::uint8_t live_hands) {
     if (packet.size() != 12 || packet[0] != 'J' || packet[1] != '2' || packet[2] != 'L' ||
         packet[3] != 'M' || packet[4] != 1 || packet[5] >= samples.size() ||
         packet[6] > 1 || packet[7] != 0) {
         return false;
     }
+    const std::size_t side = packet[5];
+    if ((live_hands & (1u << side)) == 0) {
+        return true;
+    }
     const auto word = [&](std::size_t offset) {
         return static_cast<std::uint16_t>(packet[offset] | (packet[offset + 1] << 8));
     };
     std::scoped_lock lock{mutex};
-    auto& history = samples[packet[5]];
+    if (requested[side] <= Clock::now()) {
+        return true;
+    }
+    auto& history = samples[side];
     if (history.size() == 64) {
         history.pop_front();
     }

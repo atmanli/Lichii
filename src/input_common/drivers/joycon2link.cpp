@@ -416,7 +416,15 @@ void JoyCon2Link::Run(std::stop_token stop, std::promise<bool>& listening) {
                 break;
             }
             const auto packet = std::span{bytes}.first(size);
-            if (Common::JoyCon2LinkOptical::Receive(packet)) {
+            // While a hand is live, only the sender that connected it (the JoyCon2Link
+            // companion) is heard. Another local sender is only taken once both hands are gone.
+            const bool live = hands[0].connected || hands[1].connected;
+            if (live && sender != client) {
+                continue;
+            }
+            const auto live_hands = static_cast<std::uint8_t>((hands[0].connected ? 1 : 0) |
+                                                              (hands[1].connected ? 2 : 0));
+            if (Common::JoyCon2LinkOptical::Receive(packet, live_hands)) {
                 continue;
             }
             const auto report = JoyCon2LinkWire::Decode(packet);

@@ -6,6 +6,7 @@
 #include <cmath>
 #include <limits>
 
+#include "common/atomic_ref.h"
 #include "common/joycon2link_optical.h"
 #include "common/logging.h"
 #include "common/settings.h"
@@ -36,7 +37,7 @@ public:
         if (!word) {
             return false;
         }
-        std::atomic_ref{*word}.store(value, std::memory_order_release);
+        Common::AtomicRef<u64>{*word}.store(value, std::memory_order_release);
         return true;
     }
 

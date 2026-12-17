@@ -13,6 +13,14 @@
 
 namespace Shader::Optimization {
 namespace {
+void ValidateConstantBufferBank(Stage stage, u32 index) {
+    const size_t limit{stage == Stage::Compute ? Info::MAX_COMPUTE_CBUFS : Info::MAX_CBUFS};
+    if (index >= limit) {
+        throw RuntimeError("Constant buffer bank {} is out of range for {} (limit {})", index,
+                           stage, limit);
+    }
+}
+
 void AddConstantBufferDescriptor(Info& info, u32 index, u32 count) {
     if (count != 1) {
         throw NotImplementedException("Constant buffer descriptor indexing");
@@ -118,7 +126,7 @@ void CheckCBufNVN(Info& info, IR::Inst& inst) {
 }
 
 /// Records the features, types and resources an instruction needs in the shader info
-void VisitUsages(Info& info, IR::Inst& inst) {
+void VisitUsages(Stage stage, Info& info, IR::Inst& inst) {
     switch (inst.GetOpcode()) {
     case IR::Opcode::ImageRead:
     case IR::Opcode::ImageWrite:
@@ -546,9 +554,11 @@ void VisitUsages(Info& info, IR::Inst& inst) {
         const IR::Value index{inst.Arg(0)};
         const IR::Value offset{inst.Arg(1)};
         if (index.IsImmediate()) {
-            AddConstantBufferDescriptor(info, index.U32(), 1);
+            const u32 bank{index.U32()};
+            ValidateConstantBufferBank(stage, bank);
+            AddConstantBufferDescriptor(info, bank, 1);
             u32 element_size = GetElementSize(info.used_constant_buffer_types, inst.GetOpcode());
-            u32& size{info.constant_buffer_used_sizes[index.U32()]};
+            u32& size{info.constant_buffer_used_sizes[bank]};
             if (offset.IsImmediate()) {
                 size = Common::AlignUp((std::max)(size, offset.U32() + element_size), 16u);
             } else {
@@ -882,27 +892,27 @@ void VisitFpModifiers(Info& info, IR::Inst& inst) {
     }
 }
 
-void VisitCbufs(Info& info, IR::Inst& inst) {
-    switch (inst.GetOpcode()) {
+bool IsConstantBufferRead(IR::Opcode opcode) {
+    switch (opcode) {
     case IR::Opcode::GetCbufU8:
     case IR::Opcode::GetCbufS8:
     case IR::Opcode::GetCbufU16:
     case IR::Opcode::GetCbufS16:
     case IR::Opcode::GetCbufU32:
     case IR::Opcode::GetCbufF32:
-    case IR::Opcode::GetCbufU32x2: {
-        CheckCBufNVN(info, inst);
-        break;
-    }
+    case IR::Opcode::GetCbufU32x2:
+        return true;
     default:
-        break;
+        return false;
     }
 }
 
-void Visit(Info& info, IR::Inst& inst) {
-    VisitUsages(info, inst);
+void Visit(Stage stage, Info& info, IR::Inst& inst) {
+    VisitUsages(stage, info, inst);
     VisitFpModifiers(info, inst);
-    VisitCbufs(info, inst);
+    if (IsConstantBufferRead(inst.GetOpcode())) {
+        CheckCBufNVN(info, inst);
+    }
 }
 
 void GatherInfoFromHeader(Environment& env, Info& info, const VaryingState& direct_stores) {
@@ -1092,6 +1102,16 @@ void RejectPatchAccessOutsideTessellation(Stage stage, const IR::Inst& inst) {
 
 } // Anonymous namespace
 
+void ValidateConstantBufferBanks(const IR::Program& program) {
+    for (const IR::Block* block : program.post_order_blocks) {
+        for (const IR::Inst& inst : block->Instructions()) {
+            if (IsConstantBufferRead(inst.GetOpcode()) && inst.Arg(0).IsImmediate()) {
+                ValidateConstantBufferBank(program.stage, inst.Arg(0).U32());
+            }
+        }
+    }
+}
+
 void CollectShaderInfoPass(Environment& env, IR::Program& program) {
     Info& info{program.info};
     const u32 base{[&] {
@@ -1128,7 +1148,7 @@ void CollectShaderInfoPass(Environment& env, IR::Program& program) {
     for (IR::Block* const block : program.post_order_blocks) {
         for (IR::Inst& inst : block->Instructions()) {
             RejectPatchAccessOutsideTessellation(program.stage, inst);
-            Visit(info, inst);
+            Visit(program.stage, info, inst);
             if (inst.GetOpcode() == IR::Opcode::SetAttribute) {
                 direct_stores.Set(inst.Arg(0).Attribute());
             }

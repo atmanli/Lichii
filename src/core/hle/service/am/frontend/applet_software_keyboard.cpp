@@ -11,6 +11,7 @@
 #include "core/frontend/applets/software_keyboard.h"
 #include "core/hle/service/am/am.h"
 #include "core/hle/service/am/frontend/applet_software_keyboard.h"
+#include "core/hle/service/am/library_applet_storage.h"
 #include "core/hle/service/am/service/storage.h"
 
 namespace Service::AM::Frontend {
@@ -306,14 +307,24 @@ void SoftwareKeyboard::InitializePartialForeground(LibraryAppletMode library_app
 
     is_background = true;
 
-    const auto swkbd_inline_initialize_arg_storage = PopInData();
-    ASSERT(swkbd_inline_initialize_arg_storage != nullptr);
-
-    const auto& swkbd_inline_initialize_arg = swkbd_inline_initialize_arg_storage->GetData();
-    ASSERT(swkbd_inline_initialize_arg.size() == sizeof(SwkbdInitializeArg));
-
-    std::memcpy(&swkbd_initialize_arg, swkbd_inline_initialize_arg.data(),
-                swkbd_inline_initialize_arg.size());
+    const auto storage = PopInData();
+    const auto impl = storage ? storage->GetImpl() : nullptr;
+    constexpr s64 initialize_arg_size = sizeof(SwkbdInitializeArg);
+    if (!impl || impl->GetSize() != initialize_arg_size) {
+        status = ResultUnknown;
+    } else {
+        status = impl->Read(0, &swkbd_initialize_arg, initialize_arg_size);
+    }
+    if (status.IsError()) {
+        LOG_ERROR(Service_AM, "Invalid inline software keyboard initialization storage");
+        complete = true;
+        if (const auto applet_ = applet.lock()) {
+            std::scoped_lock lk{applet_->lock};
+            applet_->terminate_result = status;
+        }
+        Exit();
+        return;
+    }
 
     if (swkbd_initialize_arg.library_applet_mode_flag) {
         ASSERT(library_applet_mode == LibraryAppletMode::PartialForeground);

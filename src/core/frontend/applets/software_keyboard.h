@@ -6,6 +6,7 @@
 #pragma once
 
 #include <functional>
+#include <string_view>
 
 #include "common/common_types.h"
 
@@ -49,6 +50,18 @@ struct InlineAppearParameters {
     bool enable_return_button;
     bool disable_cancel_button;
 };
+
+[[nodiscard]] constexpr std::u16string_view LimitInlineText(std::u16string_view text,
+                                                           std::size_t max_length) {
+    if (text.size() > max_length) {
+        // Leave a surrogate pair intact when it crosses the limit.
+        if (max_length > 0 && text[max_length - 1] >= 0xD800 && text[max_length - 1] <= 0xDBFF) {
+            --max_length;
+        }
+        text = text.substr(0, max_length);
+    }
+    return text;
+}
 
 struct InlineTextParameters {
     std::u16string input_text;

@@ -3,6 +3,9 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+#include <utility>
+
 #include "common/string_util.h"
 #include "core/core.h"
 #include "core/frontend/applets/software_keyboard.h"
@@ -20,6 +23,23 @@ constexpr u32 DEFAULT_MAX_TEXT_LENGTH = 500;
 constexpr std::size_t REPLY_BASE_SIZE = sizeof(SwkbdState) + sizeof(SwkbdReplyType);
 constexpr std::size_t REPLY_UTF8_SIZE = 0x7D4;
 constexpr std::size_t REPLY_UTF16_SIZE = 0x3EC;
+
+s32 ClampInlineCursor(s32 cursor, std::size_t text_length) {
+    return std::clamp(cursor, 0, static_cast<s32>(text_length));
+}
+
+std::pair<std::string, u32> EncodeInlineReplyUtf8(std::u16string_view text) {
+    // A valid UTF-16 string uses at most three UTF-8 bytes per code unit.
+    text = Core::Frontend::LimitInlineText(text, REPLY_UTF8_SIZE / 3);
+    if (!Common::IsValidUTF16(text)) {
+        text = u"\uFFFD";
+    }
+    auto encoded = Common::UTF16ToUTF8(text);
+    if (encoded.size() > REPLY_UTF8_SIZE) {
+        return {};
+    }
+    return {std::move(encoded), static_cast<u32>(text.size())};
+}
 
 constexpr const char* GetTextCheckResultName(SwkbdTextCheckResult text_check_result) {
     switch (text_check_result) {
@@ -131,8 +151,10 @@ void SoftwareKeyboard::SubmitTextInline(SwkbdReplyType reply_type, std::u16strin
         return;
     }
 
+    submitted_text.resize(
+        Core::Frontend::LimitInlineText(submitted_text, DEFAULT_MAX_TEXT_LENGTH).size());
     current_text = std::move(submitted_text);
-    current_cursor_position = cursor_position;
+    current_cursor_position = ClampInlineCursor(cursor_position, current_text.size());
 
     if (inline_use_utf8) {
         switch (reply_type) {
@@ -606,7 +628,7 @@ void SoftwareKeyboard::InitializeFrontendInlineKeyboard(
     frontend.InitializeKeyboard(
         true, std::move(initialize_parameters), {},
         [this](SwkbdReplyType reply_type, std::u16string submitted_text, s32 cursor_position) {
-            SubmitTextInline(reply_type, submitted_text, cursor_position);
+            SubmitTextInline(reply_type, std::move(submitted_text), cursor_position);
         });
 }
 
@@ -878,11 +900,14 @@ void SoftwareKeyboard::RequestCalcOld() {
     if (swkbd_calc_arg_common.flags.set_input_text) {
         current_text = Common::UTF16StringFromFixedZeroTerminatedBuffer(
             swkbd_calc_arg_old.input_text.data(), swkbd_calc_arg_old.input_text.size());
+        current_text.resize(
+            Core::Frontend::LimitInlineText(current_text, DEFAULT_MAX_TEXT_LENGTH).size());
     }
 
     if (swkbd_calc_arg_common.flags.set_cursor_position) {
         current_cursor_position = swkbd_calc_arg_old.cursor_position;
     }
+    current_cursor_position = ClampInlineCursor(current_cursor_position, current_text.size());
 
     if (swkbd_calc_arg_common.flags.set_utf8_mode) {
         inline_use_utf8 = swkbd_calc_arg_old.utf8_mode;
@@ -928,11 +953,14 @@ void SoftwareKeyboard::RequestCalcNew() {
     if (swkbd_calc_arg_common.flags.set_input_text) {
         current_text = Common::UTF16StringFromFixedZeroTerminatedBuffer(
             swkbd_calc_arg_new.input_text.data(), swkbd_calc_arg_new.input_text.size());
+        current_text.resize(
+            Core::Frontend::LimitInlineText(current_text, DEFAULT_MAX_TEXT_LENGTH).size());
     }
 
     if (swkbd_calc_arg_common.flags.set_cursor_position) {
         current_cursor_position = swkbd_calc_arg_new.cursor_position;
     }
+    current_cursor_position = ClampInlineCursor(current_cursor_position, current_text.size());
 
     if (swkbd_calc_arg_common.flags.set_utf8_mode) {
         inline_use_utf8 = swkbd_calc_arg_new.utf8_mode;
@@ -1029,15 +1057,17 @@ void SoftwareKeyboard::ReplyChangedString() {
 
     SetReplyBase(reply, swkbd_state, SwkbdReplyType::ChangedString);
 
+    const auto text =
+        Core::Frontend::LimitInlineText(current_text, REPLY_UTF16_SIZE / sizeof(char16_t));
+
     const SwkbdChangedStringArg changed_string_arg{
-        .text_length{static_cast<u32>(current_text.size())},
+        .text_length{static_cast<u32>(text.size())},
         .dictionary_start_cursor_position{-1},
         .dictionary_end_cursor_position{-1},
-        .cursor_position{current_cursor_position},
+        .cursor_position{ClampInlineCursor(current_cursor_position, text.size())},
     };
 
-    std::memcpy(reply.data() + REPLY_BASE_SIZE, current_text.data(),
-                current_text.size() * sizeof(char16_t));
+    std::memcpy(reply.data() + REPLY_BASE_SIZE, text.data(), text.size() * sizeof(char16_t));
     std::memcpy(reply.data() + REPLY_BASE_SIZE + REPLY_UTF16_SIZE, &changed_string_arg,
                 sizeof(SwkbdChangedStringArg));
 
@@ -1051,13 +1081,15 @@ void SoftwareKeyboard::ReplyMovedCursor() {
 
     SetReplyBase(reply, swkbd_state, SwkbdReplyType::MovedCursor);
 
+    const auto text =
+        Core::Frontend::LimitInlineText(current_text, REPLY_UTF16_SIZE / sizeof(char16_t));
+
     const SwkbdMovedCursorArg moved_cursor_arg{
-        .text_length{static_cast<u32>(current_text.size())},
-        .cursor_position{current_cursor_position},
+        .text_length{static_cast<u32>(text.size())},
+        .cursor_position{ClampInlineCursor(current_cursor_position, text.size())},
     };
 
-    std::memcpy(reply.data() + REPLY_BASE_SIZE, current_text.data(),
-                current_text.size() * sizeof(char16_t));
+    std::memcpy(reply.data() + REPLY_BASE_SIZE, text.data(), text.size() * sizeof(char16_t));
     std::memcpy(reply.data() + REPLY_BASE_SIZE + REPLY_UTF16_SIZE, &moved_cursor_arg,
                 sizeof(SwkbdMovedCursorArg));
 
@@ -1071,13 +1103,15 @@ void SoftwareKeyboard::ReplyMovedTab() {
 
     SetReplyBase(reply, swkbd_state, SwkbdReplyType::MovedTab);
 
+    const auto text =
+        Core::Frontend::LimitInlineText(current_text, REPLY_UTF16_SIZE / sizeof(char16_t));
+
     const SwkbdMovedTabArg moved_tab_arg{
-        .text_length{static_cast<u32>(current_text.size())},
-        .cursor_position{current_cursor_position},
+        .text_length{static_cast<u32>(text.size())},
+        .cursor_position{ClampInlineCursor(current_cursor_position, text.size())},
     };
 
-    std::memcpy(reply.data() + REPLY_BASE_SIZE, current_text.data(),
-                current_text.size() * sizeof(char16_t));
+    std::memcpy(reply.data() + REPLY_BASE_SIZE, text.data(), text.size() * sizeof(char16_t));
     std::memcpy(reply.data() + REPLY_BASE_SIZE + REPLY_UTF16_SIZE, &moved_tab_arg,
                 sizeof(SwkbdMovedTabArg));
 
@@ -1091,12 +1125,14 @@ void SoftwareKeyboard::ReplyDecidedEnter() {
 
     SetReplyBase(reply, swkbd_state, SwkbdReplyType::DecidedEnter);
 
+    const auto text =
+        Core::Frontend::LimitInlineText(current_text, REPLY_UTF16_SIZE / sizeof(char16_t));
+
     const SwkbdDecidedEnterArg decided_enter_arg{
-        .text_length{static_cast<u32>(current_text.size())},
+        .text_length{static_cast<u32>(text.size())},
     };
 
-    std::memcpy(reply.data() + REPLY_BASE_SIZE, current_text.data(),
-                current_text.size() * sizeof(char16_t));
+    std::memcpy(reply.data() + REPLY_BASE_SIZE, text.data(), text.size() * sizeof(char16_t));
     std::memcpy(reply.data() + REPLY_BASE_SIZE + REPLY_UTF16_SIZE, &decided_enter_arg,
                 sizeof(SwkbdDecidedEnterArg));
 
@@ -1124,16 +1160,16 @@ void SoftwareKeyboard::ReplyChangedStringUtf8() {
 
     SetReplyBase(reply, swkbd_state, SwkbdReplyType::ChangedStringUtf8);
 
-    std::string utf8_current_text = Common::UTF16ToUTF8(current_text);
+    const auto [text, text_length] = EncodeInlineReplyUtf8(current_text);
 
     const SwkbdChangedStringArg changed_string_arg{
-        .text_length{static_cast<u32>(current_text.size())},
+        .text_length{text_length},
         .dictionary_start_cursor_position{-1},
         .dictionary_end_cursor_position{-1},
-        .cursor_position{current_cursor_position},
+        .cursor_position{ClampInlineCursor(current_cursor_position, text_length)},
     };
 
-    std::memcpy(reply.data() + REPLY_BASE_SIZE, utf8_current_text.data(), utf8_current_text.size());
+    std::memcpy(reply.data() + REPLY_BASE_SIZE, text.data(), text.size());
     std::memcpy(reply.data() + REPLY_BASE_SIZE + REPLY_UTF8_SIZE, &changed_string_arg,
                 sizeof(SwkbdChangedStringArg));
 
@@ -1147,14 +1183,14 @@ void SoftwareKeyboard::ReplyMovedCursorUtf8() {
 
     SetReplyBase(reply, swkbd_state, SwkbdReplyType::MovedCursorUtf8);
 
-    std::string utf8_current_text = Common::UTF16ToUTF8(current_text);
+    const auto [text, text_length] = EncodeInlineReplyUtf8(current_text);
 
     const SwkbdMovedCursorArg moved_cursor_arg{
-        .text_length{static_cast<u32>(current_text.size())},
-        .cursor_position{current_cursor_position},
+        .text_length{text_length},
+        .cursor_position{ClampInlineCursor(current_cursor_position, text_length)},
     };
 
-    std::memcpy(reply.data() + REPLY_BASE_SIZE, utf8_current_text.data(), utf8_current_text.size());
+    std::memcpy(reply.data() + REPLY_BASE_SIZE, text.data(), text.size());
     std::memcpy(reply.data() + REPLY_BASE_SIZE + REPLY_UTF8_SIZE, &moved_cursor_arg,
                 sizeof(SwkbdMovedCursorArg));
 
@@ -1168,13 +1204,13 @@ void SoftwareKeyboard::ReplyDecidedEnterUtf8() {
 
     SetReplyBase(reply, swkbd_state, SwkbdReplyType::DecidedEnterUtf8);
 
-    std::string utf8_current_text = Common::UTF16ToUTF8(current_text);
+    const auto [text, text_length] = EncodeInlineReplyUtf8(current_text);
 
     const SwkbdDecidedEnterArg decided_enter_arg{
-        .text_length{static_cast<u32>(current_text.size())},
+        .text_length{text_length},
     };
 
-    std::memcpy(reply.data() + REPLY_BASE_SIZE, utf8_current_text.data(), utf8_current_text.size());
+    std::memcpy(reply.data() + REPLY_BASE_SIZE, text.data(), text.size());
     std::memcpy(reply.data() + REPLY_BASE_SIZE + REPLY_UTF8_SIZE, &decided_enter_arg,
                 sizeof(SwkbdDecidedEnterArg));
 
@@ -1220,17 +1256,19 @@ void SoftwareKeyboard::ReplyChangedStringV2() {
 
     SetReplyBase(reply, swkbd_state, SwkbdReplyType::ChangedStringV2);
 
+    const auto text =
+        Core::Frontend::LimitInlineText(current_text, REPLY_UTF16_SIZE / sizeof(char16_t));
+
     const SwkbdChangedStringArg changed_string_arg{
-        .text_length{static_cast<u32>(current_text.size())},
+        .text_length{static_cast<u32>(text.size())},
         .dictionary_start_cursor_position{-1},
         .dictionary_end_cursor_position{-1},
-        .cursor_position{current_cursor_position},
+        .cursor_position{ClampInlineCursor(current_cursor_position, text.size())},
     };
 
     constexpr u8 flag = 0;
 
-    std::memcpy(reply.data() + REPLY_BASE_SIZE, current_text.data(),
-                current_text.size() * sizeof(char16_t));
+    std::memcpy(reply.data() + REPLY_BASE_SIZE, text.data(), text.size() * sizeof(char16_t));
     std::memcpy(reply.data() + REPLY_BASE_SIZE + REPLY_UTF16_SIZE, &changed_string_arg,
                 sizeof(SwkbdChangedStringArg));
     std::memcpy(reply.data() + REPLY_BASE_SIZE + REPLY_UTF16_SIZE + sizeof(SwkbdChangedStringArg),
@@ -1246,15 +1284,17 @@ void SoftwareKeyboard::ReplyMovedCursorV2() {
 
     SetReplyBase(reply, swkbd_state, SwkbdReplyType::MovedCursorV2);
 
+    const auto text =
+        Core::Frontend::LimitInlineText(current_text, REPLY_UTF16_SIZE / sizeof(char16_t));
+
     const SwkbdMovedCursorArg moved_cursor_arg{
-        .text_length{static_cast<u32>(current_text.size())},
-        .cursor_position{current_cursor_position},
+        .text_length{static_cast<u32>(text.size())},
+        .cursor_position{ClampInlineCursor(current_cursor_position, text.size())},
     };
 
     constexpr u8 flag = 0;
 
-    std::memcpy(reply.data() + REPLY_BASE_SIZE, current_text.data(),
-                current_text.size() * sizeof(char16_t));
+    std::memcpy(reply.data() + REPLY_BASE_SIZE, text.data(), text.size() * sizeof(char16_t));
     std::memcpy(reply.data() + REPLY_BASE_SIZE + REPLY_UTF16_SIZE, &moved_cursor_arg,
                 sizeof(SwkbdMovedCursorArg));
     std::memcpy(reply.data() + REPLY_BASE_SIZE + REPLY_UTF16_SIZE + sizeof(SwkbdMovedCursorArg),
@@ -1270,18 +1310,18 @@ void SoftwareKeyboard::ReplyChangedStringUtf8V2() {
 
     SetReplyBase(reply, swkbd_state, SwkbdReplyType::ChangedStringUtf8V2);
 
-    std::string utf8_current_text = Common::UTF16ToUTF8(current_text);
+    const auto [text, text_length] = EncodeInlineReplyUtf8(current_text);
 
     const SwkbdChangedStringArg changed_string_arg{
-        .text_length{static_cast<u32>(current_text.size())},
+        .text_length{text_length},
         .dictionary_start_cursor_position{-1},
         .dictionary_end_cursor_position{-1},
-        .cursor_position{current_cursor_position},
+        .cursor_position{ClampInlineCursor(current_cursor_position, text_length)},
     };
 
     constexpr u8 flag = 0;
 
-    std::memcpy(reply.data() + REPLY_BASE_SIZE, utf8_current_text.data(), utf8_current_text.size());
+    std::memcpy(reply.data() + REPLY_BASE_SIZE, text.data(), text.size());
     std::memcpy(reply.data() + REPLY_BASE_SIZE + REPLY_UTF8_SIZE, &changed_string_arg,
                 sizeof(SwkbdChangedStringArg));
     std::memcpy(reply.data() + REPLY_BASE_SIZE + REPLY_UTF8_SIZE + sizeof(SwkbdChangedStringArg),
@@ -1297,16 +1337,16 @@ void SoftwareKeyboard::ReplyMovedCursorUtf8V2() {
 
     SetReplyBase(reply, swkbd_state, SwkbdReplyType::MovedCursorUtf8V2);
 
-    std::string utf8_current_text = Common::UTF16ToUTF8(current_text);
+    const auto [text, text_length] = EncodeInlineReplyUtf8(current_text);
 
     const SwkbdMovedCursorArg moved_cursor_arg{
-        .text_length{static_cast<u32>(current_text.size())},
-        .cursor_position{current_cursor_position},
+        .text_length{text_length},
+        .cursor_position{ClampInlineCursor(current_cursor_position, text_length)},
     };
 
     constexpr u8 flag = 0;
 
-    std::memcpy(reply.data() + REPLY_BASE_SIZE, utf8_current_text.data(), utf8_current_text.size());
+    std::memcpy(reply.data() + REPLY_BASE_SIZE, text.data(), text.size());
     std::memcpy(reply.data() + REPLY_BASE_SIZE + REPLY_UTF8_SIZE, &moved_cursor_arg,
                 sizeof(SwkbdMovedCursorArg));
     std::memcpy(reply.data() + REPLY_BASE_SIZE + REPLY_UTF8_SIZE + sizeof(SwkbdMovedCursorArg),

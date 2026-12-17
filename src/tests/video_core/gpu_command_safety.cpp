@@ -6,8 +6,14 @@
 #include <utility>
 #include <catch2/catch_test_macros.hpp>
 
+#include <cstring>
+#include <memory>
+
 #include "core/core.h"
 #include "core/device_memory.h"
+#include "core/hle/kernel/k_process.h"
+#include "core/hle/kernel/kernel.h"
+#include "core/memory.h"
 #include "tests/core/system_test_context.h"
 #include "video_core/host1x/syncpoint_manager.h"
 #include "video_core/memory_manager.h"
@@ -43,6 +49,46 @@ TEST_CASE("GPU command ranges cannot walk past the address space", "[gpu_command
         memory.ReadBlockUnsafe(address, bytes.data(), bytes.size());
         REQUIRE(std::ranges::all_of(bytes, [](u8 value) { return value == 0; }));
     }
+}
+
+TEST_CASE("IsGranularRange measures the offset within a continuous big page",
+          "[gpu_command_safety]") {
+    ScopedSystemTestContext context;
+    Core::System system;
+    system.Initialize();
+    Core::DeviceMemory physical;
+    Tegra::MaxwellDeviceMemoryManager device_memory{physical};
+    Tegra::MemoryManager memory{system, device_memory, 32, 1ULL << 31, 16};
+
+    auto process = std::make_unique<Kernel::KProcess>(system.Kernel());
+    auto& table = process->GetPageTable().GetImpl();
+    table.Resize(24, 12);
+    u8* bytes = physical.GetPointerFromRaw<u8>(0x10000);
+    std::memset(bytes, 0, 0x40000);
+    for (u64 page = 0; page < 0x40; ++page) {
+        table.entries.GetAndFault(0x10 + page)
+            .Store(false, Common::PageType::Memory, 1,
+                   reinterpret_cast<uintptr_t>(bytes) - 0x10000);
+    }
+    process->GetMemory().SetCurrentPageTable(*process);
+    const Core::Asid asid = device_memory.RegisterProcess(&process->GetMemory());
+    device_memory.Map(0x10000, 0x10000, 0x40000, asid);
+
+    constexpr GPUVAddr base = 0x100000;
+    constexpr u64 big_page = 1ULL << 16;
+    memory.Map(base, 0x10000, 2 * big_page, Tegra::PTEKind::PITCH, true);
+    REQUIRE(memory.IsContinuousRange(base, 2 * big_page));
+
+    // 0x200 bytes starting 0x100 bytes before the big-page boundary cross into the next page:
+    // not granular. A page INDEX masked with the address mask used to answer true here.
+    CHECK(!memory.IsGranularRange(base + big_page - 0x100, 0x200));
+    // The same length fully inside one big page is granular.
+    CHECK(memory.IsGranularRange(base + 0x100, 0x200));
+
+    memory.Unmap(base, 2 * big_page);
+    device_memory.Unmap(0x10000, 0x40000);
+    device_memory.UnregisterProcess(asid);
+    system.Kernel().UnregisterKernelObject(process.get());
 }
 
 TEST_CASE("Invalid GPU syncpoint increments leave valid counters and actions intact",

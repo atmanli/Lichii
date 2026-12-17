@@ -3,6 +3,10 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+#include <cstring>
+#include <vector>
+
 #include "audio_core/common/audio_renderer_parameter.h"
 #include "audio_core/common/workbuffer_allocator.h"
 #include "audio_core/renderer/behavior/behavior_info.h"
@@ -92,14 +96,18 @@ bool SplitterContext::Initialize(const BehaviorInfo& behavior,
     return true;
 }
 
-bool SplitterContext::Update(const u8* input) {
-    auto in_params{reinterpret_cast<const InParameterHeader*>(input)};
-
+bool SplitterContext::Update(std::span<const u8> input) {
     if (destinations_count == 0 || info_count == 0) {
         return true;
     }
 
-    if (in_params->magic != GetSplitterInParamHeaderMagic()) {
+    InParameterHeader header;
+    if (input.size() < sizeof(header)) {
+        return false;
+    }
+    std::memcpy(&header, input.data(), sizeof(header));
+    if (header.magic != GetSplitterInParamHeaderMagic() || header.info_count < 0 ||
+        header.destination_count < 0) {
         return false;
     }
 
@@ -107,86 +115,104 @@ bool SplitterContext::Update(const u8* input) {
         splitter_info.ClearNewConnectionFlag();
     }
 
-    u32 offset{sizeof(InParameterHeader)};
-    offset = UpdateInfo(input, offset, in_params->info_count);
-    offset = UpdateData(input, offset, in_params->destination_count);
+    input = input.subspan(sizeof(header));
+    return UpdateInfo(input, static_cast<u32>(header.info_count)) &&
+           UpdateData(input, static_cast<u32>(header.destination_count));
+}
+
+bool SplitterContext::UpdateInfo(std::span<const u8>& input, const u32 splitter_count) {
+    std::vector<u32> destination_ids;
+    for (u32 i = 0; i < splitter_count; i++) {
+        SplitterInfo::InParameter header;
+        const size_t fixed_size = sizeof(header) + 3 * sizeof(s32);
+        if (input.size() < fixed_size) {
+            return false;
+        }
+        std::memcpy(&header, input.data(), sizeof(header));
+        if (header.magic != GetSplitterInfoMagic() || header.id < 0 || header.id >= info_count ||
+            header.destination_count > (input.size() - fixed_size) / sizeof(u32)) {
+            return false;
+        }
+
+        auto dest_count = header.destination_count;
+        if (!splitter_bug_fixed) {
+            dest_count = (std::min)(dest_count, GetDestCountPerInfoForCompat());
+        }
+        if (dest_count > GetDataCount()) {
+            return false;
+        }
+
+        destination_ids.resize(dest_count);
+        if (!destination_ids.empty()) {
+            std::memcpy(destination_ids.data(), input.data() + sizeof(header),
+                        destination_ids.size() * sizeof(u32));
+            if (std::ranges::any_of(destination_ids,
+                                    [this](u32 id) { return id >= GetDataCount(); })) {
+                return false;
+            }
+        }
+
+        auto& info = splitter_infos[header.id];
+        RecomposeDestination(info, destination_ids);
+        const auto record_size = fixed_size + size_t{header.destination_count} * sizeof(u32);
+        info.Update(&header);
+        input = input.subspan(record_size);
+    }
+
     return true;
 }
 
-u32 SplitterContext::UpdateInfo(const u8* input, u32 offset, const u32 splitter_count) {
-    for (u32 i = 0; i < splitter_count; i++) {
-        auto info_header{reinterpret_cast<const SplitterInfo::InParameter*>(input + offset)};
-
-        if (info_header->magic != GetSplitterInfoMagic()) {
-            continue;
-        }
-
-        if (info_header->id < 0 || info_header->id > info_count) {
-            break;
-        }
-
-        auto& info{splitter_infos[info_header->id]};
-        RecomposeDestination(info, info_header);
-
-        offset += info.Update(info_header);
-    }
-
-    return offset;
-}
-
-u32 SplitterContext::UpdateData(const u8* input, u32 offset, const u32 count) {
+bool SplitterContext::UpdateData(std::span<const u8> input, const u32 count) {
     for (u32 i = 0; i < count; i++) {
         // Version selection based on feature flags:
         // - REV12: integer biquad params (Version2a)
         // - REV15: float coeff/biquad v2b
         // - older: no biquad fields
         if (!splitter_biquad_param_supported) {
-            const auto* data_header =
-                reinterpret_cast<const SplitterDestinationData::InParameter*>(input + offset);
-
-            if (data_header->magic != GetSplitterSendDataMagic()) {
-                continue;
+            SplitterDestinationData::InParameter params;
+            if (input.size() < sizeof(params)) {
+                return false;
             }
-            if (data_header->id < 0 || data_header->id > destinations_count) {
-                continue;
+            std::memcpy(&params, input.data(), sizeof(params));
+            if (params.magic != GetSplitterSendDataMagic() || params.id < 0 ||
+                params.id >= destinations_count) {
+                return false;
             }
 
-            auto modified_params = *data_header;
             if (!splitter_prev_volume_reset_supported) {
-                modified_params.reset_prev_volume = false;
+                params.reset_prev_volume = false;
             }
-            splitter_destinations[data_header->id].Update(modified_params);
-            offset += sizeof(SplitterDestinationData::InParameter);
+            splitter_destinations[params.id].Update(params);
+            input = input.subspan(sizeof(params));
         } else if (!splitter_float_coeff_supported) {
             // Version 2a: struct contains legacy fixed-point biquad filter fields (REV12+)
-            const auto* data_header_v2a =
-                reinterpret_cast<const SplitterDestinationData::InParameterVersion2a*>(input +
-                                                                                       offset);
-
-            if (data_header_v2a->magic != GetSplitterSendDataMagic()) {
-                continue;
+            SplitterDestinationData::InParameterVersion2a params;
+            if (input.size() < sizeof(params)) {
+                return false;
             }
-            if (data_header_v2a->id < 0 || data_header_v2a->id > destinations_count) {
-                continue;
+            std::memcpy(&params, input.data(), sizeof(params));
+            if (params.magic != GetSplitterSendDataMagic() || params.id < 0 ||
+                params.id >= destinations_count) {
+                return false;
             }
 
             // Map common fields to the base format
             SplitterDestinationData::InParameter mapped{};
-            mapped.magic = data_header_v2a->magic;
-            mapped.id = data_header_v2a->id;
-            mapped.mix_volumes = data_header_v2a->mix_volumes;
-            mapped.mix_id = data_header_v2a->mix_id;
-            mapped.in_use = data_header_v2a->in_use;
+            mapped.magic = params.magic;
+            mapped.id = params.id;
+            mapped.mix_volumes = params.mix_volumes;
+            mapped.mix_id = params.mix_id;
+            mapped.in_use = params.in_use;
             mapped.reset_prev_volume =
-                splitter_prev_volume_reset_supported ? data_header_v2a->reset_prev_volume : false;
+                splitter_prev_volume_reset_supported ? params.reset_prev_volume : false;
 
-            auto& destination = splitter_destinations[data_header_v2a->id];
+            auto& destination = splitter_destinations[params.id];
             destination.Update(mapped);
 
             // Convert legacy fixed-point biquad params into float representation
             auto biquad_filters = destination.GetBiquadFilters();
             for (size_t filter_idx = 0; filter_idx < MaxBiquadFilters; filter_idx++) {
-                const auto& legacy = data_header_v2a->biquad_filters[filter_idx];
+                const auto& legacy = params.biquad_filters[filter_idx];
                 auto& out = biquad_filters[filter_idx];
                 out.enabled = legacy.enabled;
                 // s16 fixed-point scale: use Q14 like voices (b and a are s16, 1.0 ~= 1<<14)
@@ -198,45 +224,44 @@ u32 SplitterContext::UpdateData(const u8* input, u32 offset, const u32 count) {
                 out.denominator[1] = static_cast<float>(legacy.a[1]) * scale;
             }
 
-            offset += static_cast<u32>(sizeof(SplitterDestinationData::InParameterVersion2a));
+            input = input.subspan(sizeof(params));
         } else {
             // Version 2b: struct contains extra biquad filter fields with float coeffs
-            const auto* data_header_v2b =
-                reinterpret_cast<const SplitterDestinationData::InParameterVersion2b*>(input +
-                                                                                       offset);
-
-            if (data_header_v2b->magic != GetSplitterSendDataMagic()) {
-                continue;
+            SplitterDestinationData::InParameterVersion2b params;
+            if (input.size() < sizeof(params)) {
+                return false;
             }
-            if (data_header_v2b->id < 0 || data_header_v2b->id > destinations_count) {
-                continue;
+            std::memcpy(&params, input.data(), sizeof(params));
+            if (params.magic != GetSplitterSendDataMagic() || params.id < 0 ||
+                params.id >= destinations_count) {
+                return false;
             }
 
             // Map common fields to the old format
             SplitterDestinationData::InParameter mapped{};
-            mapped.magic = data_header_v2b->magic;
-            mapped.id = data_header_v2b->id;
-            mapped.mix_volumes = data_header_v2b->mix_volumes;
-            mapped.mix_id = data_header_v2b->mix_id;
-            mapped.in_use = data_header_v2b->in_use;
+            mapped.magic = params.magic;
+            mapped.id = params.id;
+            mapped.mix_volumes = params.mix_volumes;
+            mapped.mix_id = params.mix_id;
+            mapped.in_use = params.in_use;
             mapped.reset_prev_volume =
-                splitter_prev_volume_reset_supported ? data_header_v2b->reset_prev_volume : false;
+                splitter_prev_volume_reset_supported ? params.reset_prev_volume : false;
 
             // Store biquad filters from V2b (REV15+)
-            auto& destination = splitter_destinations[data_header_v2b->id];
+            auto& destination = splitter_destinations[params.id];
             destination.Update(mapped);
 
             // Copy biquad filter parameters
             auto biquad_filters = destination.GetBiquadFilters();
             for (size_t filter_idx = 0; filter_idx < MaxBiquadFilters; filter_idx++) {
-                biquad_filters[filter_idx] = data_header_v2b->biquad_filters[filter_idx];
+                biquad_filters[filter_idx] = params.biquad_filters[filter_idx];
             }
 
-            offset += static_cast<u32>(sizeof(SplitterDestinationData::InParameterVersion2b));
+            input = input.subspan(sizeof(params));
         }
     }
 
-    return offset;
+    return true;
 }
 
 void SplitterContext::UpdateInternalState() {
@@ -246,7 +271,7 @@ void SplitterContext::UpdateInternalState() {
 }
 
 void SplitterContext::RecomposeDestination(SplitterInfo& out_info,
-                                           const SplitterInfo::InParameter* info_header) {
+                                           std::span<const u32> destination_ids) {
     auto destination{out_info.GetData(0)};
     while (destination != nullptr) {
         auto dest{destination->GetNext()};
@@ -255,27 +280,20 @@ void SplitterContext::RecomposeDestination(SplitterInfo& out_info,
     }
     out_info.SetDestinations(nullptr);
 
-    auto dest_count{info_header->destination_count};
-    if (!splitter_bug_fixed) {
-        dest_count = (std::min)(dest_count, GetDestCountPerInfoForCompat());
-    }
-
-    if (dest_count == 0) {
+    if (destination_ids.empty()) {
         return;
     }
 
-    std::span<const u32> destination_ids{reinterpret_cast<const u32*>(&info_header[1]), dest_count};
-
     auto head{&splitter_destinations[destination_ids[0]]};
     auto current_destination{head};
-    for (u32 i = 1; i < dest_count; i++) {
+    for (u32 i = 1; i < destination_ids.size(); i++) {
         auto next_destination{&splitter_destinations[destination_ids[i]]};
         current_destination->SetNext(next_destination);
         current_destination = next_destination;
     }
 
     out_info.SetDestinations(head);
-    out_info.SetDestinationCount(dest_count);
+    out_info.SetDestinationCount(static_cast<u32>(destination_ids.size()));
 }
 
 u32 SplitterContext::GetDestCountPerInfoForCompat() const {

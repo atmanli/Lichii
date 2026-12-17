@@ -31,6 +31,10 @@ const std::size_t output_devices_size = 5;
 struct ControllerMotionInfo {
     Common::Input::MotionStatus raw_status{};
     MotionInput emulated{};
+    // Whether `emulated` holds a device's sample, and whether that came from the virtual
+    // motion (Android's phone sensor), which feeds the slot whatever its mapping.
+    bool has_sample{};
+    bool virtual_sample{};
 };
 
 using ButtonDevices =
@@ -565,8 +569,10 @@ private:
      * Updates the motion status of the controller
      * @param callback A CallbackStatus containing gyro and accelerometer data
      * @param index motion ID of the to be updated
+     * @param from_virtual whether the virtual motion sent it
      */
-    void SetMotion(const Common::Input::CallbackStatus& callback, std::size_t index);
+    void SetMotion(const Common::Input::CallbackStatus& callback, std::size_t index,
+                   bool from_virtual = false);
 
     /**
      * Updates the color status of the controller

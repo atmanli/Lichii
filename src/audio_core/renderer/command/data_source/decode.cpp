@@ -222,6 +222,19 @@ void DecodeFromWaveBuffers(Core::Memory::Memory& memory, const DecodeFromWaveBuf
         consumed++;
     };
     auto& voice_state{*args.voice_state};
+    if (args.sample_format == SampleFormat::Adpcm) {
+        if (args.data_size != sizeof(AdpcmCoefficients)) {
+            return;
+        }
+        for (u32 i = 0; i < MaxWaveBuffers && i < args.wave_buffers.size(); ++i) {
+            const auto& wavebuffer = args.wave_buffers[i];
+            if (voice_state.wave_buffer_valid[i] && wavebuffer.context != 0 &&
+                wavebuffer.context_size != sizeof(VoiceState::AdpcmContext)) {
+                return;
+            }
+        }
+    }
+
     auto remaining_sample_count{args.sample_count};
     auto fraction{voice_state.fraction};
 
@@ -284,7 +297,8 @@ void DecodeFromWaveBuffers(Core::Memory::Memory& memory, const DecodeFromWaveBuf
 
             auto& wavebuffer = args.wave_buffers[wavebuffer_index];
             if (offset == 0 && args.sample_format == SampleFormat::Adpcm && wavebuffer.context != 0) {
-                memory.ReadBlockUnsafe(wavebuffer.context, &voice_state.adpcm_context, wavebuffer.context_size);
+                memory.ReadBlockUnsafe(wavebuffer.context, &voice_state.adpcm_context,
+                                       sizeof(voice_state.adpcm_context));
             }
 
             auto start_offset{wavebuffer.start_offset};
@@ -326,7 +340,8 @@ void DecodeFromWaveBuffers(Core::Memory::Memory& memory, const DecodeFromWaveBuf
 
             case SampleFormat::Adpcm: {
                 decode_arg.adpcm_context = &voice_state.adpcm_context;
-                memory.ReadBlockUnsafe(args.data_address, &decode_arg.coefficients, args.data_size);
+                memory.ReadBlockUnsafe(args.data_address, decode_arg.coefficients.data(),
+                                       sizeof(decode_arg.coefficients));
                 samples_decoded = DecodeAdpcm( memory, {&temp_buffer[temp_buffer_pos], TempBufferSize - temp_buffer_pos}, decode_arg);
             } break;
 

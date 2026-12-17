@@ -92,7 +92,12 @@ void VoiceInfo::UpdateParameters(BehaviorInfo::ErrorInfo& error_info, const InPa
         voice_dropped = false;
     }
 
-    if (ShouldUpdateParameters(params)) {
+    if (sample_format == SampleFormat::Adpcm && params.src_data_size != sizeof(AdpcmCoefficients)) {
+        data_address.Setup(0, 0);
+        data_unmapped = true;
+        error_info.error_code = Service::Audio::ResultInvalidUpdateInfo;
+        error_info.address = params.src_data_address;
+    } else if (ShouldUpdateParameters(params)) {
         data_unmapped = !pool_mapper.TryAttachBuffer(error_info, data_address,
                                                      params.src_data_address, params.src_data_size);
     } else {
@@ -232,6 +237,15 @@ void VoiceInfo::UpdateWaveBuffer(std::span<BehaviorInfo::ErrorInfo> error_info,
         return;
     }
 
+    const bool has_adpcm_context = sample_format_ == SampleFormat::Adpcm &&
+                                   behavior.IsAdpcmLoopContextBugFixed() &&
+                                   wave_buffer_internal.context_address != 0;
+    if (has_adpcm_context && wave_buffer_internal.context_size != sizeof(VoiceState::AdpcmContext)) {
+        error_info[1].error_code = Service::Audio::ResultInvalidUpdateInfo;
+        error_info[1].address = wave_buffer_internal.context_address;
+        return;
+    }
+
     wave_buffer.start_offset = wave_buffer_internal.start_offset;
     wave_buffer.end_offset = wave_buffer_internal.end_offset;
     wave_buffer.loop = wave_buffer_internal.loop;
@@ -245,8 +259,7 @@ void VoiceInfo::UpdateWaveBuffer(std::span<BehaviorInfo::ErrorInfo> error_info,
         !pool_mapper.TryAttachBuffer(error_info[0], wave_buffer.buffer_address,
                                      wave_buffer_internal.address, wave_buffer_internal.size);
 
-    if (sample_format_ == SampleFormat::Adpcm && behavior.IsAdpcmLoopContextBugFixed() &&
-        wave_buffer_internal.context_address != 0) {
+    if (has_adpcm_context) {
         buffer_unmapped = !pool_mapper.TryAttachBuffer(error_info[1], wave_buffer.context_address,
                                                        wave_buffer_internal.context_address,
                                                        wave_buffer_internal.context_size) ||

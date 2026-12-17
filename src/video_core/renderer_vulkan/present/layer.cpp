@@ -183,7 +183,8 @@ void Layer::ConfigureDraw(const Device& device, PresentPushConstants* out_push_c
     }
 
 #ifdef HAS_RESHADE
-    if (!already_upscaled && post_process.has_value()) {
+    const bool already_post_processed = texture_info && texture_info->post_processed;
+    if (!already_upscaled && !already_post_processed && post_process.has_value()) {
         post_process->Draw(device, scheduler, image_index, &source_image, &source_image_view);
     }
 #endif

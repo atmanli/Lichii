@@ -13,6 +13,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
@@ -22,9 +23,11 @@
 #include "shader_recompiler/environment.h"
 #include "shader_recompiler/exception.h"
 #include "shader_recompiler/frontend/ampere/program_address_map.h"
+#include "shader_recompiler/frontend/ir/ir_emitter.h"
 #include "shader_recompiler/frontend/maxwell/control_flow.h"
 #include "shader_recompiler/frontend/maxwell/translate_program.h"
 #include "shader_recompiler/host_translate_info.h"
+#include "shader_recompiler/ir_opt/passes.h"
 #include "shader_recompiler/profile.h"
 #include "video_core/renderer_vulkan/pipeline_shader_emission.h"
 #include "video_core/shader_jobs.h"
@@ -497,4 +500,22 @@ TEST_CASE("A texture descriptor pool's last byte is found without wrapping",
     // The last byte of the 64-bit range is reachable, one past it wraps
     CHECK(TexturePoolLastAddress(~u64{0} - 31, 0) == ~u64{0});
     CHECK_FALSE(TexturePoolLastAddress(~u64{0} - 30, 0).has_value());
+}
+
+TEST_CASE("Resolved constant buffer banks fit their shader stage", "[stage_translation]") {
+    using namespace Shader;
+    for (const auto& [stage, last_bank] : {std::pair{Stage::VertexB, 17U},
+                                         std::pair{Stage::Compute, 7U}}) {
+        ObjectPool<IR::Inst> pool{16};
+        IR::Block block{pool};
+        IR::Program program;
+        program.stage = stage;
+        program.post_order_blocks = {&block};
+        IR::IREmitter ir{block};
+        (void)ir.GetCbuf(ir.Imm32(last_bank), ir.Imm32(0));
+        REQUIRE_NOTHROW(Optimization::ValidateConstantBufferBanks(program));
+
+        (void)ir.GetCbuf(ir.Imm32(last_bank + 1), ir.Imm32(0));
+        CHECK_THROWS_AS(Optimization::ValidateConstantBufferBanks(program), RuntimeError);
+    }
 }

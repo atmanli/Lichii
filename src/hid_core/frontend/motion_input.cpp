@@ -103,6 +103,17 @@ void MotionInput::ResetQuaternion() {
     quat = Common::Vec<f32, 4>{0.0f, 0.0f, -1.0f, 0.0f};
 }
 
+void MotionInput::ResetToRest() {
+    accel = Common::Vec<f32, 3>{0.0f, 0.0f, -1.0f};
+    gyro = {};
+    gyro_bias = {};
+    real_error = {};
+    integral_error = {};
+    derivative_error = {};
+    reset_counter = 0;
+    only_accelerometer = true;
+}
+
 bool MotionInput::IsMoving(f32 sensitivity) const {
     return gyro.Length() >= sensitivity || accel.Length() <= 0.9f || accel.Length() >= 1.1f;
 }

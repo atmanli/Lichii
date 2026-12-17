@@ -48,6 +48,9 @@ public:
     void EnableReset(bool reset);
     void ResetRotations();
     void ResetQuaternion();
+    /// A still device lying flat, for a slot with no sample of its own: gravity on the reset
+    /// orientation's down axis (0, 0, -1), and nothing learned from an earlier device's samples.
+    void ResetToRest();
 
     void UpdateRotation(u64 elapsed_time);
     void UpdateOrientation(u64 elapsed_time);

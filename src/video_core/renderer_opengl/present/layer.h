@@ -13,6 +13,7 @@
 #include "video_core/renderer_opengl/gl_resource_manager.h"
 #include "video_core/renderer_opengl/present/smaa.h"
 #include "video_core/renderer_opengl/present/fxaa.h"
+#include "video_core/renderer_opengl/present/cmaa2.h"
 #include "video_core/renderer_opengl/present/fsr.h"
 
 namespace Layout {
@@ -80,7 +81,7 @@ private:
     TextureInfo framebuffer_texture;
 
     std::optional<FSR> fsr;
-    std::variant<std::monostate, FXAA, SMAA> anti_alias;
+    std::variant<std::monostate, FXAA, SMAA, CMAA2> anti_alias;
 };
 
 } // namespace OpenGL

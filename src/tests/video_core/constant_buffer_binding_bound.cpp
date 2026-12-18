@@ -60,8 +60,9 @@ constexpr u64 StoreR0 =
 
 class HandWrittenEnvironment final : public Shader::Environment {
 public:
-    explicit HandWrittenEnvironment(const std::vector<u64>& instructions) {
-        stage = Shader::Stage::Compute;
+    explicit HandWrittenEnvironment(const std::vector<u64>& instructions,
+                                    Shader::Stage stage_ = Shader::Stage::Compute) {
+        stage = stage_;
         start_address = 0;
         // A scheduling word wherever the decoder expects one.
         u32 address = 0;
@@ -124,8 +125,9 @@ struct Translated {
     std::optional<u32> highest_bank_read;
 };
 
-Translated Translate(const std::vector<u64>& instructions) {
-    HandWrittenEnvironment env{instructions};
+Translated Translate(const std::vector<u64>& instructions,
+                       Shader::Stage stage = Shader::Stage::Compute) {
+    HandWrittenEnvironment env{instructions, stage};
     Shader::ObjectPool<Shader::IR::Inst> inst_pool{8192};
     Shader::ObjectPool<Shader::IR::Block> block_pool{32};
     Shader::ObjectPool<Shader::Maxwell::Flow::Block> flow_pool{32};
@@ -137,14 +139,19 @@ Translated Translate(const std::vector<u64>& instructions) {
                               .info;
     } catch (const Shader::NotImplementedException& e) {
         translated.refusal = e.what();
+    } catch (const Shader::RuntimeError& e) {
+        translated.refusal = e.what();
     }
     translated.highest_bank_read = env.highest_bank_read;
     return translated;
 }
 
 bool Refused(const Translated& translated, u32 bank) {
-    return translated.refusal.find("Out of bounds constant buffer binding " +
-                                   std::to_string(bank)) != std::string::npos;
+    const std::string bank_text{std::to_string(bank)};
+    return translated.refusal.find("Out of bounds constant buffer binding " + bank_text) !=
+               std::string::npos ||
+           translated.refusal.find("Constant buffer bank " + bank_text +
+                                   " is out of range") != std::string::npos;
 }
 
 } // Anonymous namespace
@@ -158,7 +165,7 @@ TEST_CASE("LDC from bank 31 is refused", "[shader][constant_buffer_binding_bound
 }
 
 TEST_CASE("LDC from bank 17 reads that bank", "[shader][constant_buffer_binding_bound]") {
-    const Translated translated{Translate({Ldc(0, 0xFF, 17, LdcMode::Default), StoreR0, Exit})};
+    const Translated translated{Translate({Ldc(0, 0xFF, 17, LdcMode::Default), StoreR0, Exit}, Shader::Stage::VertexA)};
     REQUIRE(translated.refusal.empty());
     CHECK(translated.info.constant_buffer_mask == (1U << 17));
     REQUIRE(translated.info.constant_buffer_descriptors.size() == 1);
@@ -175,7 +182,8 @@ TEST_CASE("Segmented LDC whose register makes bank 18 is refused",
 TEST_CASE("Segmented LDC whose register makes bank 17 reads that bank",
           "[shader][constant_buffer_binding_bound]") {
     const Translated translated{
-        Translate({Mov32i(1, 0x110000), Ldc(0, 1, 0, LdcMode::IS), StoreR0, Exit})};
+        Translate({Mov32i(1, 0x110000), Ldc(0, 1, 0, LdcMode::IS), StoreR0, Exit},
+                Shader::Stage::VertexA)};
     REQUIRE(translated.refusal.empty());
     CHECK(translated.info.constant_buffer_mask == (1U << 17));
 }

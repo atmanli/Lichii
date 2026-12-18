@@ -454,9 +454,10 @@ Result System::Update(std::span<const u8> input, std::span<u8> performance, std:
     std::scoped_lock l{lock};
 
     const auto start_time{core.CoreTiming().GetGlobalTimeNs().count()};
-    std::memset(output.data(), 0, output.size());
-
     InfoUpdater info_updater(input, output, process_handle, behavior);
+    if (!info_updater.HasValidHeaders()) {
+        return Service::Audio::ResultInvalidUpdateInfo;
+    }
 
     auto result{info_updater.UpdateBehaviorInfo(behavior)};
     if (result.IsError()) {

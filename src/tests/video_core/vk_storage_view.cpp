@@ -4,7 +4,9 @@
 // The Vulkan rule for a sized storage access (ImageView::StorageView): the host texel sizes, and
 // which accesses the image can be viewed in.
 
+#include <algorithm>
 #include <array>
+#include <vector>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -13,17 +15,19 @@
 #include "video_core/renderer_vulkan/maxwell_to_vk.h"
 #include "tests/video_core/astc_recompression_override.h"
 #include "tests/video_core/vulkan_test_device.h"
+#include "video_core/compatible_formats.h"
 #include "video_core/renderer_vulkan/vk_storage_view.h"
 #include "video_core/surface.h"
 
 namespace {
 
 using Shader::ImageFormat;
+using VideoCore::Surface::PixelFormat;
 using Vulkan::HostTexelBytes;
 using Vulkan::StorageViewAllowed;
 using Vulkan::StorageViewImage;
+using Vulkan::TypelessStorageFormat;
 using Vulkan::TypelessStorageViewFormat;
-using VideoCore::Surface::PixelFormat;
 
 constexpr bool WithLists = true;
 constexpr bool WithoutLists = false;
@@ -193,6 +197,148 @@ TEST_CASE("A typeless view keeps the view's format where the image can be viewed
           VK_FORMAT_R32_SFLOAT);
     CHECK(TypelessStorageViewFormat(StorageViewImage{}, VK_FORMAT_R32_UINT, WithLists) ==
           VK_FORMAT_R32_UINT);
+}
+
+TEST_CASE("A refused access on an sRGB view gets a storage view in the linear format",
+          "[video_core][texture_cache][storage_view]") {
+    // An sRGB guest image is created in its linear format and listed with the sRGB one: mutable,
+    // with storage usage because the linear format supports it. Its sRGB view's typeless storage
+    // view would be sRGB, which has no storage support, and inherit that usage. A refused R8_UINT
+    // access (another texel size) is given the linear format instead.
+    constexpr std::array list{VK_FORMAT_A8B8G8R8_UNORM_PACK32, VK_FORMAT_A8B8G8R8_SRGB_PACK32};
+    const StorageViewImage image{
+        .created_format = VK_FORMAT_A8B8G8R8_UNORM_PACK32, .texel_bytes = 4, .view_formats = list};
+    const auto no_srgb = [](VkFormat format) { return Vulkan::LinearFormat(format) == format; };
+    for (const bool lists : {WithLists, WithoutLists}) {
+        REQUIRE_FALSE(StorageViewAllowed(image, VK_FORMAT_R8_UINT, ImageFormat::R8_UINT, lists));
+        REQUIRE(TypelessStorageViewFormat(image, VK_FORMAT_A8B8G8R8_SRGB_PACK32, lists) ==
+                VK_FORMAT_A8B8G8R8_SRGB_PACK32);
+        CHECK(TypelessStorageFormat(image, VK_FORMAT_A8B8G8R8_SRGB_PACK32, lists, no_srgb) ==
+              VK_FORMAT_A8B8G8R8_UNORM_PACK32);
+        // Where the device has storage in the view's format, nothing changes.
+        CHECK(TypelessStorageFormat(image, VK_FORMAT_A8B8G8R8_SRGB_PACK32, lists, [](VkFormat) {
+                  return true;
+              }) == VK_FORMAT_A8B8G8R8_SRGB_PACK32);
+    }
+}
+
+TEST_CASE("An image created sRGB and mutable through its list gets a linear storage view",
+          "[video_core][texture_cache][storage_view]") {
+    // Native sRGB formats are created in sRGB, and their list (R32_UINT, the linear twin, ...)
+    // makes them mutable, with storage usage because a listed format supports it. The typeless
+    // storage view's format is then the image's own, sRGB, without storage support.
+    constexpr std::array list{VK_FORMAT_R32_UINT, VK_FORMAT_A8B8G8R8_UNORM_PACK32,
+                              VK_FORMAT_A8B8G8R8_SRGB_PACK32};
+    const StorageViewImage image{
+        .created_format = VK_FORMAT_A8B8G8R8_SRGB_PACK32, .texel_bytes = 4, .view_formats = list};
+    const auto no_srgb = [](VkFormat format) { return Vulkan::LinearFormat(format) == format; };
+    for (const bool lists : {WithLists, WithoutLists}) {
+        REQUIRE(TypelessStorageViewFormat(image, VK_FORMAT_A8B8G8R8_SRGB_PACK32, lists) ==
+                VK_FORMAT_A8B8G8R8_SRGB_PACK32);
+        CHECK(TypelessStorageFormat(image, VK_FORMAT_A8B8G8R8_SRGB_PACK32, lists, no_srgb) ==
+              VK_FORMAT_A8B8G8R8_UNORM_PACK32);
+    }
+}
+
+TEST_CASE("The linear format keeps the view's channel order, and must be one the image allows",
+          "[video_core][texture_cache][storage_view]") {
+    const auto no_srgb = [](VkFormat format) { return Vulkan::LinearFormat(format) == format; };
+    // B8G8R8A8: its linear format where listed...
+    constexpr std::array bgra{VK_FORMAT_A8B8G8R8_UNORM_PACK32, VK_FORMAT_B8G8R8A8_SRGB,
+                              VK_FORMAT_B8G8R8A8_UNORM};
+    const StorageViewImage listed{
+        .created_format = VK_FORMAT_A8B8G8R8_UNORM_PACK32, .texel_bytes = 4, .view_formats = bgra};
+    CHECK(TypelessStorageFormat(listed, VK_FORMAT_B8G8R8A8_SRGB, WithLists, no_srgb) ==
+          VK_FORMAT_B8G8R8A8_UNORM);
+    // ...and with lists, the image's own format where it is not.
+    constexpr std::array bgra_srgb_only{VK_FORMAT_A8B8G8R8_UNORM_PACK32, VK_FORMAT_B8G8R8A8_SRGB};
+    const StorageViewImage unlisted{.created_format = VK_FORMAT_A8B8G8R8_UNORM_PACK32,
+                                    .texel_bytes = 4,
+                                    .view_formats = bgra_srgb_only};
+    CHECK(TypelessStorageFormat(unlisted, VK_FORMAT_B8G8R8A8_SRGB, WithLists, no_srgb) ==
+          VK_FORMAT_A8B8G8R8_UNORM_PACK32);
+    // An image that is not mutable is only viewed in its own format.
+    constexpr std::array single{VK_FORMAT_A8B8G8R8_SRGB_PACK32};
+    const StorageViewImage fixed{
+        .created_format = VK_FORMAT_A8B8G8R8_SRGB_PACK32, .texel_bytes = 4, .view_formats = single};
+    CHECK(TypelessStorageFormat(fixed, VK_FORMAT_A8B8G8R8_SRGB_PACK32, WithoutLists, no_srgb) ==
+          VK_FORMAT_A8B8G8R8_SRGB_PACK32);
+    // Where no format the image can be viewed in supports storage, the format is kept.
+    CHECK(TypelessStorageFormat(listed, VK_FORMAT_B8G8R8A8_SRGB, WithLists,
+                                [](VkFormat) { return false; }) == VK_FORMAT_B8G8R8A8_SRGB);
+}
+
+TEST_CASE("On a real device, sRGB views get storage views in a format with storage support",
+          "[video_core][texture_cache][storage_view][vulkan]") {
+    // Every sRGB colour guest format, its image created as MakeImageCreateInfo creates it (in sRGB
+    // for the native formats, linear for decoded or transcoded ones) and listed as
+    // TextureCacheRuntime lists it, on a real driver (lavapipe in CI): where the image gets storage
+    // usage (mutable, with a listed format that supports storage), so does the typeless storage
+    // view's format.
+    VideoCore::Tests::VulkanTestDevice vk;
+    const auto supports_storage = [&vk](VkFormat format) {
+        return vk.device->IsFormatSupported(format, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT,
+                                            Vulkan::FormatType::Optimal);
+    };
+    u32 checked = 0;
+    u32 created_srgb = 0;
+    for (u32 a = 0; a < VideoCore::Surface::MaxPixelFormat; ++a) {
+        const auto format = static_cast<PixelFormat>(a);
+        if (!VideoCore::Surface::IsPixelFormatSRGB(format) ||
+            VideoCore::Surface::GetFormatType(format) !=
+                VideoCore::Surface::SurfaceType::ColorTexture) {
+            continue;
+        }
+        const VkFormat created = Vulkan::MaxwellToVK::SurfaceFormat(
+                                     *vk.device, Vulkan::FormatType::Optimal, false, format)
+                                     .format;
+        const VkFormat view = Vulkan::MaxwellToVK::SurfaceFormat(
+                                  *vk.device, Vulkan::FormatType::Optimal, true, format)
+                                  .format;
+        // The list TextureCacheRuntime makes: every compatible view's host format, then the
+        // image's own format.
+        std::vector<VkFormat> list;
+        const auto add = [&](VkFormat listed) {
+            if (std::ranges::find(list, listed) == list.end()) {
+                list.push_back(listed);
+            }
+        };
+        for (u32 b = 0; b < VideoCore::Surface::MaxPixelFormat; ++b) {
+            const auto view_format = static_cast<PixelFormat>(b);
+            if (VideoCore::Surface::IsViewCompatible(format, view_format, false, true)) {
+                add(Vulkan::MaxwellToVK::SurfaceFormat(*vk.device, Vulkan::FormatType::Optimal,
+                                                       true, view_format)
+                        .format);
+            }
+        }
+        add(created);
+        if (list.size() <= 1 || std::ranges::none_of(list, supports_storage)) {
+            continue; // No storage usage: no storage view to make.
+        }
+        const StorageViewImage image{.created_format = created,
+                                     .texel_bytes = HostTexelBytes(created),
+                                     .view_formats = list};
+        INFO("format " << a << ": created VkFormat " << static_cast<u32>(created) << ", view "
+                       << static_cast<u32>(view));
+        for (const bool lists : {WithLists, WithoutLists}) {
+            const VkFormat chosen = TypelessStorageFormat(image, view, lists, supports_storage);
+            // Where the image can be viewed in a format with storage support (its own, or the
+            // view's linear twin on its list), the storage view is made in one.
+            const bool any = supports_storage(created) ||
+                             (std::ranges::find(list, Vulkan::LinearFormat(view)) != list.end() &&
+                              supports_storage(Vulkan::LinearFormat(view)));
+            if (any) {
+                CHECK(supports_storage(chosen));
+            }
+        }
+        ++checked;
+        created_srgb += created == view ? 1 : 0;
+    }
+    if (checked == 0) {
+        SKIP("This device has no sRGB colour format with storage usage");
+    }
+    INFO("checked " << checked << " formats, " << created_srgb << " of them created in sRGB");
+    SUCCEED();
 }
 
 TEST_CASE("A typeless read is viewed in its declared format only where the image allows it",

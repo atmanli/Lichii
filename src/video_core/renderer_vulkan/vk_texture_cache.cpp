@@ -5752,9 +5752,14 @@ VkFormat ImageView::TypelessStorageFormat() const {
             ? typeless_storage_format
             : MaxwellToVK::SurfaceFormat(*device, FormatType::Optimal, true, format).format;
     // Never a format the image can't be viewed in: that would be the view a refused access was
-    // refused (TypelessStorageViewFormat).
-    return TypelessStorageViewFormat(storage_image, view_format,
-                                     device->IsKhrImageFormatListSupported());
+    // refused (TypelessStorageViewFormat). Nor one without storage support, whose view would
+    // inherit the image's storage usage (Vulkan::TypelessStorageFormat).
+    return Vulkan::TypelessStorageFormat(
+        storage_image, view_format, device->IsKhrImageFormatListSupported(),
+        [this](VkFormat candidate) {
+            return device->IsFormatSupported(candidate, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT,
+                                             FormatType::Optimal);
+        });
 }
 
 VkImageView ImageView::TypelessStorageView(Shader::TextureType texture_type) {

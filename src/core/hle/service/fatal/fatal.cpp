@@ -159,7 +159,8 @@ void Module::Interface::ThrowFatalWithCpuContext(HLERequestContext& ctx) {
     FatalInfo info{};
 
     ASSERT_MSG(fatal_info.size() == sizeof(FatalInfo), "Invalid fatal info buffer size!");
-    std::memcpy(&info, fatal_info.data(), sizeof(FatalInfo));
+    // A soft assert only logs: read no more than the buffer holds.
+    std::memcpy(&info, fatal_info.data(), (std::min)(fatal_info.size(), sizeof(FatalInfo)));
 
     ThrowFatalError(system, error_code, fatal_type, info);
     IPC::ResponseBuilder rb{ctx, 2};

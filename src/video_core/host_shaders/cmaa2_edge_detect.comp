@@ -1,0 +1,128 @@
+// Based on CMAA2 by Intel Corporation and the ReShade port by Pascal Gilcher.
+// CMAA2 is licensed under Apache-2.0; see cmaa2_license.txt.
+// Modified for Lichii's GLSL presentation pass.
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+layout(binding = 0) uniform sampler2D colorInput;
+layout(r8, binding = 1) writeonly uniform image2D workingEdges;
+
+shared vec4 groupSharedEdgesH[16 * 16];
+shared vec4 groupSharedEdgesV[16 * 16];
+
+vec3 LoadSourceColor(ivec2 pos) {
+    return texelFetch(colorInput, clamp(pos, ivec2(0), textureSize(colorInput, 0) - 1), 0).rgb;
+}
+
+void GroupsharedLoadQuadHV(uint addr, out vec2 e00, out vec2 e10, out vec2 e01, out vec2 e11) {
+    vec4 horizontal = groupSharedEdgesH[addr];
+    e00.y = horizontal.x;
+    e10.y = horizontal.y;
+    e01.y = horizontal.z;
+    e11.y = horizontal.w;
+    vec4 vertical = groupSharedEdgesV[addr];
+    e00.x = vertical.x;
+    e10.x = vertical.y;
+    e01.x = vertical.z;
+    e11.x = vertical.w;
+}
+
+#define LOCAL_CONTRAST_V(px, py) \
+    max(max(neighborhood[((px) + 1) * 4 + ((py) + 0)].y, \
+            neighborhood[((px) + 1) * 4 + ((py) + 1)].y), \
+        max(neighborhood[((px) + 2) * 4 + ((py) + 0)].y, \
+            neighborhood[((px) + 2) * 4 + ((py) + 1)].y)) * 0.10
+#define LOCAL_CONTRAST_H(px, py) \
+    max(max(neighborhood[((px) + 0) * 4 + ((py) + 1)].x, \
+            neighborhood[((px) + 1) * 4 + ((py) + 1)].x), \
+        max(neighborhood[((px) + 0) * 4 + ((py) + 2)].x, \
+            neighborhood[((px) + 1) * 4 + ((py) + 2)].x)) * 0.10
+
+uint PackEdges(vec4 edges) {
+    return uint(dot(edges, vec4(1.0, 2.0, 4.0, 8.0)));
+}
+
+void main() {
+    const ivec2 localId = ivec2(gl_LocalInvocationID.xy);
+    const ivec2 groupId = ivec2(gl_WorkGroupID.xy);
+    const ivec2 outputQuad = groupId * 14 + localId - ivec2(1);
+    const ivec2 pixelPos = outputQuad * 2;
+    const uint centerAddr = uint(localId.x + localId.y * 16);
+    const bool inOutputKernel =
+        localId.x > 0 && localId.x < 15 && localId.y > 0 && localId.y < 15;
+    const ivec2 offsets[4] = ivec2[4](
+        ivec2(0, 0), ivec2(1, 0), ivec2(0, 1), ivec2(1, 1));
+
+    vec2 qe[4];
+    for (uint i = 0; i < 4; ++i) {
+        ivec2 pos = pixelPos + offsets[i];
+        vec3 color = sqrt(max(LoadSourceColor(pos), vec3(0.0)));
+        vec3 right = sqrt(max(LoadSourceColor(pos + ivec2(1, 0)), vec3(0.0)));
+        vec3 below = sqrt(max(LoadSourceColor(pos + ivec2(0, 1)), vec3(0.0)));
+        qe[i].x = dot(abs(color - right), vec3(0.299, 0.587, 0.114));
+        qe[i].y = dot(abs(color - below), vec3(0.299, 0.587, 0.114));
+    }
+
+    groupSharedEdgesV[centerAddr] = vec4(qe[0].x, qe[1].x, qe[2].x, qe[3].x);
+    groupSharedEdgesH[centerAddr] = vec4(qe[0].y, qe[1].y, qe[2].y, qe[3].y);
+    barrier();
+
+    uvec4 packedEdges = uvec4(0);
+    if (inOutputKernel) {
+        vec2 topRow = groupSharedEdgesH[centerAddr - 16].zw;
+        vec2 leftColumn = groupSharedEdgesV[centerAddr - 1].yw;
+
+        if (any(greaterThan(qe[0], vec2(0.0))) || any(greaterThan(qe[1], vec2(0.0))) ||
+            any(greaterThan(qe[2], vec2(0.0))) || any(greaterThan(qe[3], vec2(0.0))) ||
+            any(greaterThan(vec4(topRow, leftColumn), vec4(0.0)))) {
+            vec2 neighborhood[16];
+            for (int i = 0; i < 16; ++i) {
+                neighborhood[i] = vec2(0.0);
+            }
+
+            vec2 d0, d1, d2;
+            GroupsharedLoadQuadHV(centerAddr - 17, d0, d1, d2, neighborhood[0]);
+            GroupsharedLoadQuadHV(centerAddr - 16, d0, d1, neighborhood[4], neighborhood[8]);
+            GroupsharedLoadQuadHV(centerAddr - 15, d0, d1, neighborhood[12], d2);
+            GroupsharedLoadQuadHV(centerAddr - 1, d0, neighborhood[1], d1, neighborhood[2]);
+            GroupsharedLoadQuadHV(centerAddr + 1, neighborhood[13], d0, neighborhood[14], d1);
+            GroupsharedLoadQuadHV(centerAddr + 15, d0, neighborhood[3], d1, d2);
+            GroupsharedLoadQuadHV(centerAddr + 16, neighborhood[7], neighborhood[11], d0, d1);
+
+            neighborhood[4].y = topRow.x;
+            neighborhood[8].y = topRow.y;
+            neighborhood[1].x = leftColumn.x;
+            neighborhood[2].x = leftColumn.y;
+            neighborhood[5] = qe[0];
+            neighborhood[9] = qe[1];
+            neighborhood[6] = qe[2];
+            neighborhood[10] = qe[3];
+
+            topRow.x = topRow.x - LOCAL_CONTRAST_H(0, -1) > 0.10 ? 1.0 : 0.0;
+            topRow.y = topRow.y - LOCAL_CONTRAST_H(1, -1) > 0.10 ? 1.0 : 0.0;
+            leftColumn.x = leftColumn.x - LOCAL_CONTRAST_V(-1, 0) > 0.10 ? 1.0 : 0.0;
+            leftColumn.y = leftColumn.y - LOCAL_CONTRAST_V(-1, 1) > 0.10 ? 1.0 : 0.0;
+
+            vec4 ce[4];
+            for (int i = 0; i < 4; ++i) {
+                int x = i % 2;
+                int y = i / 2;
+                ce[i].x = qe[i].x - LOCAL_CONTRAST_V(x, y) > 0.10 ? 1.0 : 0.0;
+                ce[i].y = qe[i].y - LOCAL_CONTRAST_H(x, y) > 0.10 ? 1.0 : 0.0;
+                ce[i].z = (x == 0) ? leftColumn[y] : ce[i - 1].x;
+                ce[i].w = (y == 0) ? topRow[x] : ce[i - 2].y;
+                packedEdges[i] = PackEdges(ce[i]);
+            }
+        }
+    }
+
+    if (inOutputKernel) {
+        ivec2 outputExtent = imageSize(workingEdges);
+        for (int i = 0; i < 4; ++i) {
+            ivec2 pos = pixelPos + offsets[i];
+            if (all(greaterThanEqual(pos, ivec2(0))) && all(lessThan(pos, outputExtent))) {
+                imageStore(workingEdges, pos, vec4(float(packedEdges[i]) / 255.0));
+            }
+        }
+    }
+}

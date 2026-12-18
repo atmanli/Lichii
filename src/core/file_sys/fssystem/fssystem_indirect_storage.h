@@ -274,9 +274,11 @@ Result IndirectStorage::OperatePerEntry(s64 offset, s64 size, F func, OperateOpt
                     // the walk below: over a missing base it skips the base entries, counting only
                     // their bytes against the allowance, and reads the patch fragments among
                     // them; over a base that is present it reads up to the entry that does not
-                    // fit and stops there.
+                    // fit and stops there. Over a missing base the span can start at any offset up
+                    // to the largest, so the end is not added to it.
                     entry_by_entry =
-                        cur_entry_phys_offset + data_offset + cur_size > cur_data_storage_size;
+                        cur_entry_phys_offset > cur_data_storage_size ||
+                        data_offset + cur_size > cur_data_storage_size - cur_entry_phys_offset;
                 }
 
                 if (entry_by_entry) {

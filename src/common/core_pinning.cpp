@@ -26,15 +26,19 @@ GpuThreadPinning PlanGpuThreadPinning(std::span<const LogicalProcessor> processo
     plan.performance_cores = cores.size();
     plan.domain_cores = cores.size();
     if (cores.size() == CoresForGpuBackCorePinning) {
-        // Only on a CPU of one class whose every core has two SMT siblings: the back's speed comes
-        // from its sibling staying idle, which a 4-thread CPU cannot afford.
+        // Reserve a dedicated performance core for the GPU back thread on either:
+        // - a uniform 4-core CPU with 2 SMT siblings per core (4c/8t, e.g. Steam Deck), or
+        // - a hybrid CPU with 4 performance cores and enough efficiency cores (at least 8
+        //   logical processors total) so the remaining threads are not starved.
         const bool uniform = std::ranges::all_of(processors, [fastest](const auto& processor) {
             return processor.efficiency_class == fastest;
         });
         const bool smt = std::ranges::all_of(cores, [&processors](u32 core) {
             return std::ranges::count(processors, core, &LogicalProcessor::core) == 2;
         });
-        if (!uniform || !smt) {
+        const bool hybrid_with_headroom =
+            !uniform && processors.size() >= CoresForGpuBackCorePinning * 2;
+        if (!(uniform && smt) && !hybrid_with_headroom) {
             return plan;
         }
         const u32 back_core = cores[1];

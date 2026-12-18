@@ -219,7 +219,35 @@ std::string_view OutputPrimitive(OutputTopology topology) {
     throw InvalidArgument("Invalid output topology {}", topology);
 }
 
+// A tessellation control program writes its built-ins through gl_out[gl_InvocationID]. OpenGL
+// links each stage as a separable program, and a separable program must redeclare gl_PerVertex
+// before it uses any of its members, with each member it uses (OpenGL 4.6, 7.4.1). Redeclare the
+// members the program writes, as the other stages declare them.
+void SetupTessellationControlOutPerVertex(EmitContext& ctx, std::string& header) {
+    const bool stores_position{ctx.info.stores.AnyComponent(IR::Attribute::PositionX)};
+    const bool stores_point_size{ctx.info.stores[IR::Attribute::PointSize]};
+    const bool stores_clip_distance{ctx.info.stores.ClipDistances()};
+    if (!stores_position && !stores_point_size && !stores_clip_distance) {
+        return;
+    }
+    header += "out gl_PerVertex{";
+    if (stores_position) {
+        header += "vec4 gl_Position;";
+    }
+    if (stores_point_size) {
+        header += "float gl_PointSize;";
+    }
+    if (stores_clip_distance) {
+        header += "float gl_ClipDistance[];";
+    }
+    header += "}gl_out[];";
+}
+
 void SetupOutPerVertex(EmitContext& ctx, std::string& header) {
+    if (ctx.stage == Stage::TessellationControl) {
+        SetupTessellationControlOutPerVertex(ctx, header);
+        return;
+    }
     if (!StoresPerVertexAttributes(ctx.stage)) {
         return;
     }
@@ -244,14 +272,24 @@ void SetupOutPerVertex(EmitContext& ctx, std::string& header) {
 }
 
 void SetupInPerVertex(EmitContext& ctx, std::string& header) {
-    // Currently only required for TessellationControl to adhere to
-    // ARB_separate_shader_objects requirements
-    if (ctx.stage != Stage::TessellationControl) {
+    // Tessellation programs read their input vertices through gl_in[]. As separable programs they
+    // must redeclare gl_PerVertex before reading it (ARB_separate_shader_objects; NVIDIA refuses
+    // to link one that doesn't). Geometry programs declare their input block with their layout.
+    if (ctx.stage != Stage::TessellationControl && ctx.stage != Stage::TessellationEval) {
         return;
     }
-    const bool loads_position{ctx.info.loads.AnyComponent(IR::Attribute::PositionX)};
-    const bool loads_point_size{ctx.info.loads[IR::Attribute::PointSize]};
-    const bool loads_clip_distance{ctx.info.loads.ClipDistances()};
+    // At the interface between two separable programs the gl_PerVertex blocks only match when
+    // their members match exactly, in order (OpenGL 4.6, 7.4.1). A tessellation evaluation program
+    // therefore declares what the previous stage's output block declares, from the previous
+    // stage's stores as that stage chose them, besides what it loads itself.
+    const bool mirror{ctx.stage == Stage::TessellationEval};
+    const VaryingState& previous{ctx.runtime_info.previous_stage_stores};
+    const bool loads_position{ctx.info.loads.AnyComponent(IR::Attribute::PositionX) ||
+                              (mirror && previous.AnyComponent(IR::Attribute::PositionX))};
+    const bool loads_point_size{ctx.info.loads[IR::Attribute::PointSize] ||
+                                (mirror && previous[IR::Attribute::PointSize])};
+    const bool loads_clip_distance{ctx.info.loads.ClipDistances() ||
+                                   (mirror && previous.ClipDistances())};
     const bool loads_per_vertex{loads_position || loads_point_size || loads_clip_distance};
     if (!loads_per_vertex) {
         return;

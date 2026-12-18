@@ -1759,14 +1759,15 @@ TEST_CASE("An indirect storage without its base skips base entries read together
           "largest offset",
           "[core][file_sys]") {
     // As above, with base entries whose physical offsets end past the largest: their span is taken
-    // one entry at a time, and none is read from the base. The last entry starts below the largest
-    // offset and ends past it.
+    // one entry at a time, and none is read from the base. The third entry starts below the
+    // largest offset and ends past it, so the fourth continues nothing.
     constexpr s64 Largest = std::numeric_limits<s64>::max();
     const auto patch = Pattern(0x800, 2);
     IndirectLayout layout{MakeFile({}), MakeFile(patch),
-                          IndirectLayout::Entries{{0x0000, Largest - 0x4000, 0},
+                          IndirectLayout::Entries{{0x0000, Largest - 0x3C00, 0},
                                                   {0x3000, 0x0000, 1},
-                                                  {0x3800, Largest - 0x800, 0}}};
+                                                  {0x3800, Largest - 0x400, 0},
+                                                  {0x4000, 0x0000, 0}}};
     std::vector<u8> buffer(IndirectLayout::End, 0xEE);
     CHECK(layout.storage->Read(buffer.data(), buffer.size(), 0) == buffer.size());
     CHECK(std::equal(patch.begin(), patch.end(), buffer.begin() + 0x3000));

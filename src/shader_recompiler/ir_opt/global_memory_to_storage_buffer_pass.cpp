@@ -9,6 +9,7 @@
 #include <deque>
 #include <map>
 #include <optional>
+#include <set>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -406,7 +407,14 @@ std::optional<LowAddrInfo> TrackLowAddress(IR::Inst* inst) {
         return std::nullopt;
     }
     // This address is expected to either be a PackUint2x32, a IAdd64, or a CompositeConstructU32x2
-    IR::Inst* addr_inst{addr.InstRecursive()};
+    const auto unwrap_identity{[&](IR::Value value) -> IR::Inst* {
+        IR::Inst* inst{value.InstRecursive()};
+        while (inst->GetOpcode() == IR::Opcode::Identity && !inst->Arg(0).IsImmediate()) {
+            inst = inst->Arg(0).InstRecursive();
+        }
+        return inst;
+    }};
+    IR::Inst* addr_inst{unwrap_identity(addr)};
     s32 imm_offset{0};
     if (addr_inst->GetOpcode() == IR::Opcode::IAdd64) {
         // If it's an IAdd64, get the immediate offset it is applying and grab the address
@@ -421,7 +429,7 @@ std::optional<LowAddrInfo> TrackLowAddress(IR::Inst* inst) {
         if (iadd_addr.IsImmediate()) {
             return std::nullopt;
         }
-        addr_inst = iadd_addr.InstRecursive();
+        addr_inst = unwrap_identity(iadd_addr);
     }
     // With IAdd64 handled, now PackUint2x32 is expected
     if (addr_inst->GetOpcode() == IR::Opcode::PackUint2x32) {
@@ -430,7 +438,7 @@ std::optional<LowAddrInfo> TrackLowAddress(IR::Inst* inst) {
         if (vector.IsImmediate()) {
             return std::nullopt;
         }
-        addr_inst = vector.InstRecursive();
+        addr_inst = unwrap_identity(vector);
     }
     // The vector is expected to be a CompositeConstructU32x2
     if (addr_inst->GetOpcode() != IR::Opcode::CompositeConstructU32x2) {
@@ -1129,7 +1137,13 @@ std::optional<std::pair<u32, u32>> DynamicPointerSlots(const IR::Value& offset) 
         if (value.IsImmediate()) {
             return std::nullopt;
         }
-        const IR::Inst* const inst{value.InstRecursive()};
+        const IR::Inst* inst{value.InstRecursive()};
+        while (inst->GetOpcode() == IR::Opcode::Identity) {
+            if (inst->Arg(0).IsImmediate()) {
+                return std::nullopt;
+            }
+            inst = inst->Arg(0).InstRecursive();
+        }
         if (inst->GetOpcode() == IR::Opcode::ShiftLeftLogical32 && inst->Arg(1).IsImmediate() &&
             inst->Arg(1).U32() < 16) {
             return 1U << inst->Arg(1).U32();
@@ -1157,38 +1171,80 @@ std::optional<std::pair<u32, u32>> DynamicPointerSlots(const IR::Value& offset) 
     return std::pair{base, *stride};
 }
 
+static constexpr u32 MAX_COLLECT_STATES{512};
+
 /// Slots of a pointer array read at a dynamic offset, following phis and selects of the offset.
 /// A stride of zero is a single slot. Returns false when a path of the offset matches no slot
-/// pattern.
+/// pattern. `shift` is the constant field offset accumulated from enclosing additions: it is
+/// applied when a slot is emitted, so revisiting an instruction under a different shift
+/// re-emits its slots shifted instead of reusing the earlier result. One budget
+/// covers the whole collection: when it runs out the search stops, keeps the slots
+/// emitted so far, and reports incomplete through the return value.
 bool CollectPointerSlots(const IR::Value& offset, small_vector<std::pair<u32, u32>, 4>& slots,
-                         std::unordered_set<const IR::Inst*>& visited) {
-    if (offset.IsImmediate()) {
-        if (std::ranges::find(slots, std::pair{offset.U32(), 0U}) == slots.end()) {
-            slots.emplace_back(offset.U32(), 0U);
+                         std::set<std::pair<const IR::Inst*, s64>>& visited, s64 shift,
+                         u32& budget) {
+    if (budget == 0) {
+        return false;
+    }
+    --budget;
+    // Identity wrappers are transparent to the offset pattern.
+    IR::Value unwrapped{offset};
+    while (!unwrapped.IsImmediate() &&
+           unwrapped.InstRecursive()->GetOpcode() == IR::Opcode::Identity) {
+        unwrapped = unwrapped.InstRecursive()->Arg(0);
+    }
+    const auto emit{[&](u32 first, u32 stride) -> bool {
+        const s64 shifted{static_cast<s64>(first) + shift};
+        if (shifted < 0 || shifted > 0xFFFFFFFFLL) {
+            return false;
+        }
+        const auto slot{std::pair{static_cast<u32>(shifted), stride}};
+        if (std::ranges::find(slots, slot) == slots.end()) {
+            if (budget == 0) {
+                return false;
+            }
+            --budget;
+            slots.push_back(slot);
         }
         return true;
+    }};
+    if (unwrapped.IsImmediate()) {
+        return emit(unwrapped.U32(), 0U);
     }
-    const IR::Inst* const inst{offset.InstRecursive()};
-    if (!visited.insert(inst).second) {
+    const IR::Inst* const inst{unwrapped.InstRecursive()};
+    if (!visited.insert({inst, shift}).second) {
         return true;
     }
-    if (const auto pattern{DynamicPointerSlots(offset)}) {
-        if (std::ranges::find(slots, *pattern) == slots.end()) {
-            slots.push_back(*pattern);
-        }
-        return true;
+    if (const auto pattern{DynamicPointerSlots(unwrapped)}) {
+        return emit(pattern->first, pattern->second);
     }
     switch (inst->GetOpcode()) {
+    case IR::Opcode::IAdd32:
+    case IR::Opcode::ISub32: {
+        // A constant field offset (the next descriptor word) shifts the slots of the array
+        // read at the dynamic offset.
+        const bool add{inst->GetOpcode() == IR::Opcode::IAdd32};
+        if (!inst->Arg(0).IsImmediate() && !inst->Arg(1).IsImmediate()) {
+            return false;
+        }
+        const bool imm_first{inst->Arg(0).IsImmediate()};
+        if (!add && imm_first) {
+            return false;
+        }
+        const IR::Value& other{inst->Arg(imm_first ? 1 : 0)};
+        const s64 delta{static_cast<s64>(static_cast<s32>(inst->Arg(imm_first ? 0 : 1).U32()))};
+        return CollectPointerSlots(other, slots, visited, shift + (add ? delta : -delta), budget);
+    }
     case IR::Opcode::Phi: {
         bool complete{true};
         for (size_t arg = 0; arg < inst->NumArgs(); ++arg) {
-            complete &= CollectPointerSlots(inst->Arg(arg), slots, visited);
+            complete &= CollectPointerSlots(inst->Arg(arg), slots, visited, shift, budget);
         }
         return complete;
     }
     case IR::Opcode::SelectU32: {
-        const bool lhs{CollectPointerSlots(inst->Arg(1), slots, visited)};
-        return CollectPointerSlots(inst->Arg(2), slots, visited) && lhs;
+        const bool lhs{CollectPointerSlots(inst->Arg(1), slots, visited, shift, budget)};
+        return CollectPointerSlots(inst->Arg(2), slots, visited, shift, budget) && lhs;
     }
     default:
         return false;
@@ -1224,6 +1280,9 @@ NativeCandidates NativePointerCandidates(const IR::U32& low_addr, Environment& e
                 }
             };
             switch (inst->GetOpcode()) {
+            case IR::Opcode::Identity:
+                follow(inst->Arg(0), foreign);
+                break;
             case IR::Opcode::IAdd32:
             case IR::Opcode::Phi:
                 for (size_t arg = 0; arg < inst->NumArgs(); ++arg) {
@@ -1270,8 +1329,9 @@ NativeCandidates NativePointerCandidates(const IR::U32& low_addr, Environment& e
             if (index.IsImmediate() && !offset.IsImmediate()) {
                 static constexpr u32 max_slots{16};
                 small_vector<std::pair<u32, u32>, 4> slots;
-                std::unordered_set<const IR::Inst*> slot_visited;
-                const bool complete{CollectPointerSlots(offset, slots, slot_visited) &&
+                std::set<std::pair<const IR::Inst*, s64>> slot_visited;
+                u32 budget{MAX_COLLECT_STATES};
+                const bool complete{CollectPointerSlots(offset, slots, slot_visited, 0, budget) &&
                                     !slots.empty()};
                 for (const auto& [first, stride] : slots) {
                     if (stride != 0) {
@@ -1304,6 +1364,9 @@ NativeCandidates NativePointerCandidates(const IR::U32& low_addr, Environment& e
             sources.emplace(inst, is_pointer);
             break;
         }
+        case IR::Opcode::Identity:
+            enqueue(inst->Arg(0));
+            break;
         case IR::Opcode::IAdd32:
         case IR::Opcode::Phi:
             for (size_t arg = inst->NumArgs(); arg--;) {
@@ -1407,6 +1470,9 @@ NativeCandidates NativePointerCandidates(const IR::U32& low_addr, Environment& e
                     }
                 };
                 switch (holder->GetOpcode()) {
+                case IR::Opcode::Identity:
+                    enqueue_holder(holder->Arg(0), false);
+                    continue;
                 case IR::Opcode::CompositeExtractU32x2:
                     if (holder->Arg(1).IsImmediate() && holder->Arg(1).U32() == 0) {
                         enqueue_holder(holder->Arg(0), false);
@@ -1465,9 +1531,11 @@ NativeCandidates NativePointerCandidates(const IR::U32& low_addr, Environment& e
                 }
                 static constexpr u32 max_slots{16};
                 small_vector<std::pair<u32, u32>, 4> slots;
-                std::unordered_set<const IR::Inst*> slot_visited;
+                std::set<std::pair<const IR::Inst*, s64>> slot_visited;
+                u32 budget{MAX_COLLECT_STATES};
                 table_complete &=
-                    CollectPointerSlots(holder->Arg(1), slots, slot_visited) && !slots.empty();
+                    CollectPointerSlots(holder->Arg(1), slots, slot_visited, 0, budget) &&
+                    !slots.empty();
                 for (const auto& [first, stride] : slots) {
                     if (stride != 0) {
                         result.arrays.push_back(
@@ -1507,6 +1575,9 @@ NativeCandidates NativePointerCandidates(const IR::U32& low_addr, Environment& e
         for (const IR::Inst* const inst : pending) {
             bool value{};
             switch (inst->GetOpcode()) {
+            case IR::Opcode::Identity:
+                value = is_complete(inst->Arg(0));
+                break;
             case IR::Opcode::IAdd32:
                 value = is_complete(inst->Arg(0)) || is_complete(inst->Arg(1));
                 break;

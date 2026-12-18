@@ -199,6 +199,57 @@ struct StorageViewImage {
     return view_format;
 }
 
+/// The linear format of an uncompressed sRGB format (the same texels without the sRGB
+/// conversion), or `format` itself. Storage images have no sRGB formats on most devices.
+[[nodiscard]] constexpr VkFormat LinearFormat(VkFormat format) {
+    switch (format) {
+    case VK_FORMAT_R8_SRGB:
+        return VK_FORMAT_R8_UNORM;
+    case VK_FORMAT_R8G8_SRGB:
+        return VK_FORMAT_R8G8_UNORM;
+    case VK_FORMAT_R8G8B8_SRGB:
+        return VK_FORMAT_R8G8B8_UNORM;
+    case VK_FORMAT_B8G8R8_SRGB:
+        return VK_FORMAT_B8G8R8_UNORM;
+    case VK_FORMAT_R8G8B8A8_SRGB:
+        return VK_FORMAT_R8G8B8A8_UNORM;
+    case VK_FORMAT_B8G8R8A8_SRGB:
+        return VK_FORMAT_B8G8R8A8_UNORM;
+    case VK_FORMAT_A8B8G8R8_SRGB_PACK32:
+        return VK_FORMAT_A8B8G8R8_UNORM_PACK32;
+    default:
+        return format;
+    }
+}
+
+/// The format a typeless storage access, or a refused sized one, gets its storage view of `image`
+/// in: TypelessStorageViewFormat's, where the device supports storage images in it
+/// (`supports_storage`). Otherwise the first the image can be viewed in that does: its linear
+/// format (on a mutable image), then the image's own format. A mutable image has storage usage
+/// where any listed format supports it, and a view inherits that usage, so a view in a format
+/// without storage support (an sRGB view of an image created linear) is one Vulkan forbids. With
+/// none, TypelessStorageViewFormat's format is kept, as before.
+template <typename SupportsStorage>
+[[nodiscard]] constexpr VkFormat TypelessStorageFormat(const StorageViewImage& image,
+                                                       VkFormat view_format, bool format_lists,
+                                                       SupportsStorage&& supports_storage) {
+    const VkFormat format = TypelessStorageViewFormat(image, view_format, format_lists);
+    if (supports_storage(format)) {
+        return format;
+    }
+    const VkFormat linear = LinearFormat(format);
+    if (linear != format && image.view_formats.size() > 1 &&
+        TypelessStorageViewFormat(image, linear, format_lists) == linear &&
+        supports_storage(linear)) {
+        return linear;
+    }
+    if (image.created_format != VK_FORMAT_UNDEFINED && image.created_format != format &&
+        supports_storage(image.created_format)) {
+        return image.created_format;
+    }
+    return format;
+}
+
 /// The format the views of `image` are made in, for a view whose host format is `view_format`:
 /// that format, unless it has another texel size than the image's created format (both known, on
 /// a colour image), which Vulkan forbids for any view of the image; then the created format. The

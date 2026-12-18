@@ -342,10 +342,11 @@ Result IndirectStorage::OperatePerEntry(s64 offset, s64 size, F func, OperateOpt
                 // Get the current data storage's size.
                 s64 cur_data_storage_size = m_data_storage[cur_entry.storage_index]->GetSize();
 
-                // Ensure that we remain within range.
+                // Ensure that we remain within range. The entry's end can be as far as the table's,
+                // so it is compared with what the storage holds after the entry's start.
                 const bool in_range =
                     0 <= cur_entry_phys_offset && cur_entry_phys_offset <= cur_data_storage_size &&
-                    cur_entry_phys_offset + data_offset + cur_size <= cur_data_storage_size;
+                    data_offset + cur_size <= cur_data_storage_size - cur_entry_phys_offset;
                 // A negative offset is refused as any bad entry is, base or not.
                 if (!in_range && 0 <= cur_entry_phys_offset && options.skip_missing_original &&
                     cur_entry.storage_index == 0 && m_original_missing) {
@@ -363,8 +364,8 @@ Result IndirectStorage::OperatePerEntry(s64 offset, s64 size, F func, OperateOpt
                     R_UNLESS(0 <= cur_entry_phys_offset &&
                                  cur_entry_phys_offset <= cur_data_storage_size,
                              ResultIndirectStorageCorrupted);
-                    R_UNLESS(cur_entry_phys_offset + data_offset + cur_size <=
-                                 cur_data_storage_size,
+                    R_UNLESS(data_offset + cur_size <=
+                                 cur_data_storage_size - cur_entry_phys_offset,
                              ResultIndirectStorageCorrupted);
                 }
             }

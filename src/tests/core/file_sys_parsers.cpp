@@ -1774,6 +1774,16 @@ TEST_CASE("An indirect storage without its base skips base entries read together
     CHECK(std::all_of(buffer.begin() + 0x3800, buffer.end(), [](u8 b) { return b == 0xEE; }));
 }
 
+TEST_CASE("An indirect storage refuses an entry read up to the largest offset",
+          "[core][file_sys]") {
+    // A table that ends at the largest offset, one patch entry starting at the end of its data,
+    // read at its last bytes: the entry's end is past what the patch holds.
+    constexpr s64 Largest = std::numeric_limits<s64>::max();
+    IndirectLayout layout{MakeFile(Pattern(0x1000, 1)), MakeFile(Pattern(0x800, 2)),
+                          IndirectLayout::Entries{{0x0000, 0x800, 1}}, Largest};
+    CHECK(layout.storage->Refusal(Largest - 0x10, 0x10) == ResultIndirectStorageCorrupted);
+}
+
 TEST_CASE("An indirect storage without its base counts up to 64 MiB of it in one read",
           "[core][file_sys]") {
     // A section claiming 1 TiB, its first 0x1000 bytes patch data and the rest base entries over a

@@ -567,10 +567,23 @@ void EmulatedController::ReloadInputLocked() {
         }
 
         // Restore motion state (the device's callback was set in LoadDevices)
-        auto& emulated_motion = controller.motion_values[index].emulated;
+        auto& motion_info = controller.motion_values[index];
+        auto& emulated_motion = motion_info.emulated;
         auto& motion = controller.motion_state[index];
         emulated_motion.ResetRotations();
         emulated_motion.ResetQuaternion();
+        // A slot with no sample reads as a still pad, as the six-axis state with motion off:
+        // zero acceleration is no state a real controller has. That is a slot with no motion
+        // device (a pad without a motion sensor), whose last sample, if any, came from a device
+        // it no longer has, and a key motion before its first press. A slot the virtual motion
+        // feeds, and any other device, keeps its last sample across the reload, and a device's
+        // first sample replaces this.
+        if (motion_params[index].Get("engine", "null") == "null" && !motion_info.virtual_sample) {
+            motion_info.has_sample = false;
+        }
+        if (!motion_info.has_sample) {
+            emulated_motion.ResetToRest();
+        }
         motion.accel = emulated_motion.GetAcceleration();
         motion.gyro = emulated_motion.GetGyroscope();
         motion.rotation = emulated_motion.GetRotations();
@@ -669,7 +682,7 @@ void EmulatedController::ReloadInputLocked() {
         virtual_motion_devices[index]->SetCallback({
             .on_change =
                 [this, index](const Common::Input::CallbackStatus& callback) {
-                    SetMotion(callback, index);
+                    SetMotion(callback, index, true);
                 },
         });
     }
@@ -1183,8 +1196,8 @@ void EmulatedController::SetTrigger(const Common::Input::CallbackStatus& callbac
     }
 }
 
-void EmulatedController::SetMotion(const Common::Input::CallbackStatus& callback,
-                                   std::size_t index) {
+void EmulatedController::SetMotion(const Common::Input::CallbackStatus& callback, std::size_t index,
+                                   bool from_virtual) {
     if (index >= controller.motion_values.size()) {
         return;
     }
@@ -1193,6 +1206,8 @@ void EmulatedController::SetMotion(const Common::Input::CallbackStatus& callback
     };
     auto& raw_status = controller.motion_values[index].raw_status;
     auto& emulated = controller.motion_values[index].emulated;
+    controller.motion_values[index].has_sample = true;
+    controller.motion_values[index].virtual_sample = from_virtual;
 
     raw_status = TransformToMotion(callback);
     emulated.SetAcceleration(Common::Vec<f32, 3>{

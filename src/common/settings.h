@@ -489,6 +489,14 @@ struct Values {
                                                 true,
                                                 true};
 
+    SwitchableSetting<bool> post_shader_protect_hud{linkage,
+                                                    false,
+                                                    "post_shader_protect_hud",
+                                                    Category::Renderer,
+                                                    Specialization::Default,
+                                                    true,
+                                                    true};
+
     SwitchableSetting<bool> frame_gen{linkage, false, "frame_gen", Category::Renderer,
                                       Specialization::Default, true, false};
 

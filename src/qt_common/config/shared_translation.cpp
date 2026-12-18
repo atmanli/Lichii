@@ -265,6 +265,9 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
     INSERT(Settings, post_shader_preset, QString(), QString());
     INSERT(Settings, post_shader_enabled, tr("Enable post-processing effects"),
            tr("Applies post-processing effects to the final image."));
+    INSERT(Settings, post_shader_protect_hud, tr("Protect HUD (3D scene only)"),
+           tr("Applies post-processing shaders to the 3D scene before HUD elements are drawn, "
+              "keeping UI icons and text at their original colours."));
     INSERT(Settings, fullscreen_mode, tr("Fullscreen Mode:"),
            tr("The method used to render the window in fullscreen.\nBorderless offers the best "
               "compatibility with the on-screen keyboard that some games request for "

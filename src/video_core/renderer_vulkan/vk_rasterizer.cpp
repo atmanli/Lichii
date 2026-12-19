@@ -3539,8 +3539,9 @@ void RasterizerVulkan::ClearImpl(Maxwell& regs, u32 layer_count) {
     // unused slots in between: in-pass clears name the guest slot.
     const std::optional<u32> color_attachment = framebuffer->ColorAttachment(regs.clear_surface.RT);
     if (use_color && color_attachment && framebuffer->HasAspectColorBit(regs.clear_surface.RT)) {
-        const auto format = VideoCore::Surface::PixelFormatFromRenderTargetFormat(
-            regs.rt[regs.clear_surface.RT].format);
+        // The format of the render pass's attachment: the masked clear's pipeline is built for
+        // that render pass, so its shader's output type and the clear value's type follow it.
+        const auto format = framebuffer->RenderPassKeyBase().color_formats[regs.clear_surface.RT];
         bool is_integer = IsPixelFormatInteger(format);
         bool is_signed = IsPixelFormatSignedInteger(format);
         size_t int_size = PixelComponentSizeBitsInteger(format);
@@ -3577,8 +3578,8 @@ void RasterizerVulkan::ClearImpl(Maxwell& regs, u32 layer_count) {
                 Offset2D{.x = clear_rect.rect.offset.x, .y = clear_rect.rect.offset.y},
                 Offset2D{.x = clear_rect.rect.offset.x + s32(clear_rect.rect.extent.width),
                          .y = clear_rect.rect.offset.y + s32(clear_rect.rect.extent.height)}};
-            blit_image.ClearColor(framebuffer, regs.clear_surface.RT, color_mask, regs.clear_color,
-                                  dst_region);
+            blit_image.ClearColor(framebuffer, regs.clear_surface.RT, color_mask, clear_value.color,
+                                  ClearColorNumericOf(format), dst_region);
         }
         const auto& rt = regs.rt[regs.clear_surface.RT];
         const bool zero_bits =

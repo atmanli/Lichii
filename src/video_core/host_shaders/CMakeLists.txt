@@ -228,6 +228,21 @@ set(SHADER_TYPE_VARIANTS
     "convert_non_msaa_to_msaa.frag|sint|isampler2D|ivec4"
     "convert_non_msaa_to_msaa.frag|uint|usampler2D|uvec4"
 )
+# The masked colour clear, per numeric type and colour slot (CLEAR_SLOT): each has one output, of
+# its type and at its slot. The float slot 0 one is vulkan_color_clear.frag's own header; the
+# others are vulkan_color_clear_[uint_|sint_][slotN_]frag (no sampler: "-").
+foreach(CLEAR_SLOT RANGE 0 7)
+    if (CLEAR_SLOT GREATER 0)
+        list(APPEND SHADER_TYPE_VARIANTS
+            "vulkan_color_clear.frag|slot${CLEAR_SLOT}|-|vec4|${CLEAR_SLOT}")
+        set(CLEAR_SLOT_SUFFIX _slot${CLEAR_SLOT})
+    else()
+        set(CLEAR_SLOT_SUFFIX "")
+    endif()
+    list(APPEND SHADER_TYPE_VARIANTS
+        "vulkan_color_clear.frag|uint${CLEAR_SLOT_SUFFIX}|-|uvec4|${CLEAR_SLOT}"
+        "vulkan_color_clear.frag|sint${CLEAR_SLOT_SUFFIX}|-|ivec4|${CLEAR_SLOT}")
+endforeach()
 
 foreach(VARIANT IN ITEMS ${SHADER_TYPE_VARIANTS})
     string(REPLACE "|" ";" VARIANT_PARTS ${VARIANT})
@@ -235,6 +250,15 @@ foreach(VARIANT IN ITEMS ${SHADER_TYPE_VARIANTS})
     list(GET VARIANT_PARTS 1 VARIANT_SUFFIX)
     list(GET VARIANT_PARTS 2 VARIANT_SAMPLER)
     list(GET VARIANT_PARTS 3 VARIANT_TEXEL)
+    set(VARIANT_DEFINES -DTEXEL_TYPE=${VARIANT_TEXEL})
+    if (NOT VARIANT_SAMPLER STREQUAL "-")
+        list(APPEND VARIANT_DEFINES -DSAMPLER_TYPE=${VARIANT_SAMPLER})
+    endif()
+    list(LENGTH VARIANT_PARTS VARIANT_PART_COUNT)
+    if (VARIANT_PART_COUNT GREATER 4)
+        list(GET VARIANT_PARTS 4 VARIANT_CLEAR_SLOT)
+        list(APPEND VARIANT_DEFINES -DCLEAR_SLOT=${VARIANT_CLEAR_SLOT})
+    endif()
 
     set(VARIANT_SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/${VARIANT_FILENAME})
     get_filename_component(VARIANT_STEM ${VARIANT_FILENAME} NAME_WE)
@@ -249,7 +273,7 @@ foreach(VARIANT IN ITEMS ${SHADER_TYPE_VARIANTS})
             ${VARIANT_HEADER_FILE}
         COMMAND
             ${GLSLANGVALIDATOR} -V ${QUIET_FLAG} -I"${FIDELITYFX_INCLUDE_DIR}" ${GLSL_FLAGS}
-            -DSAMPLER_TYPE=${VARIANT_SAMPLER} -DTEXEL_TYPE=${VARIANT_TEXEL}
+            ${VARIANT_DEFINES}
             --variable-name ${VARIANT_VARIABLE_NAME} -o ${VARIANT_HEADER_FILE} ${VARIANT_SOURCE}
             --target-env ${SPIR_V_VERSION}
         MAIN_DEPENDENCY

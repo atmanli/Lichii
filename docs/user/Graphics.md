@@ -57,6 +57,7 @@ Enhancements aimed at removing jagged lines/sharp edges and/or masking artifacts
 - **No AA**: Default, provides no anti-aliasing.
 - **FXAA**: Fast Anti-Aliasing, an implementation as described on [this blog post](https://web.archive.org/web/20110831051323/http://timothylottes.blogspot.com/2011/03/nvidia-fxaa.html). Generally fast but with some innocuos artifacts.
 - **SMAA**: Subpixel Morphological Anti-Aliasing, an implementation as described on [this article](https://web.archive.org/web/20250000000000*/https://www.iryoku.com/smaa/).
+- **CMAA2**: Intel's Conservative Morphological Anti-Aliasing 2, which targets jagged edges while preserving detail.
 
 ### Filters
 

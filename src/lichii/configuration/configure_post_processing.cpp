@@ -101,6 +101,21 @@ ConfigurePostProcessing::ConfigurePostProcessing(QWidget* parent) : Spotlight::D
     enable_row->addWidget(enabled);
     root->addLayout(enable_row);
 
+    auto* hud_row = new QHBoxLayout;
+    hud_row->setContentsMargins(18, 0, 16, 0);
+    hud_row->addWidget(SettingsPage::Text(tr("Protect HUD (3D scene only)"), 14, 600), 1);
+    auto* protect_hud = new Spotlight::ToggleSwitch;
+    protect_hud->setAccessibleName(tr("Protect HUD (3D scene only)"));
+    protect_hud->setToolTip(
+        tr("Applies post-processing shaders before HUD overlays are drawn so UI icons and text "
+           "keep their original colours."));
+    protect_hud->setChecked(Settings::values.post_shader_protect_hud.GetValue());
+    connect(protect_hud, &QAbstractButton::toggled, this,
+            [](bool checked) { Settings::values.post_shader_protect_hud.SetValue(checked); });
+    protect_hud_box = protect_hud;
+    hud_row->addWidget(protect_hud);
+    root->addLayout(hud_row);
+
     auto* preset_row = new QHBoxLayout;
     preset_row->setSpacing(8);
     preset_row->addWidget(SettingsPage::Text(tr("Preset"), 13, 600));

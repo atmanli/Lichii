@@ -3,6 +3,10 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+#include <cstring>
+#include <limits>
+
 #include "audio_core/common/feature_support.h"
 #include "audio_core/renderer/behavior/behavior_info.h"
 #include "audio_core/renderer/behavior/info_updater.h"
@@ -21,20 +25,41 @@ namespace AudioCore::Renderer {
 
 InfoUpdater::InfoUpdater(std::span<const u8> input_, std::span<u8> output_,
                          Kernel::KProcess* process_handle_, BehaviorInfo& behaviour_)
-    : input{input_.data() + sizeof(UpdateDataHeader)},
-      input_origin{input_}, output{output_.data() + sizeof(UpdateDataHeader)},
-      output_origin{output_}, in_header{reinterpret_cast<const UpdateDataHeader*>(
-                                  input_origin.data())},
-      out_header{reinterpret_cast<UpdateDataHeader*>(output_origin.data())},
-      expected_input_size{input_.size()}, expected_output_size{output_.size()},
-      process_handle{process_handle_}, behaviour{behaviour_} {
-    std::construct_at<UpdateDataHeader>(out_header, behaviour.GetProcessRevision());
+    : input{input_}, output{output_}, process_handle{process_handle_}, behaviour{behaviour_} {
+    if (input.size() < sizeof(UpdateDataHeader) || output.size() < sizeof(UpdateDataHeader) ||
+        output.size() > std::numeric_limits<u32>::max()) {
+        return;
+    }
+
+    std::memcpy(&in_header, input.data(), sizeof(in_header));
+    std::ranges::fill(output, u8{0});
+    out_header = std::construct_at(reinterpret_cast<UpdateDataHeader*>(output.data()),
+                                   behaviour.GetProcessRevision());
+    input = input.subspan(sizeof(UpdateDataHeader));
+    output = output.subspan(sizeof(UpdateDataHeader));
+}
+
+bool InfoUpdater::HasValidHeaders() const {
+    return out_header != nullptr;
+}
+
+bool InfoUpdater::CanReadSection(u32 declared_size, u64 required_size) const {
+    return declared_size == required_size && required_size <= input.size();
+}
+
+bool InfoUpdater::CanWriteSection(u64 required_size) const {
+    return required_size <= output.size();
 }
 
 Result InfoUpdater::UpdateVoiceChannelResources(VoiceContext& voice_context) {
     const auto voice_count{voice_context.GetCount()};
+    const u64 consumed_input_size{u64{voice_count} * sizeof(VoiceChannelResource::InParameter)};
+    if (!CanReadSection(in_header.voice_resources_size, consumed_input_size)) {
+        return Service::Audio::ResultInvalidUpdateInfo;
+    }
+
     std::span<const VoiceChannelResource::InParameter> in_params{
-        reinterpret_cast<const VoiceChannelResource::InParameter*>(input), voice_count};
+        reinterpret_cast<const VoiceChannelResource::InParameter*>(input.data()), voice_count};
 
     for (u32 i = 0; i < voice_count; i++) {
         auto& resource{voice_context.GetChannelResource(i)};
@@ -44,16 +69,7 @@ Result InfoUpdater::UpdateVoiceChannelResources(VoiceContext& voice_context) {
         }
     }
 
-    const auto consumed_input_size{voice_count *
-                                   static_cast<u32>(sizeof(VoiceChannelResource::InParameter))};
-    if (consumed_input_size != in_header->voice_resources_size) {
-        LOG_ERROR(Service_Audio,
-                  "Consumed an incorrect voice resource size, header size={}, consumed={}",
-                  in_header->voice_resources_size, consumed_input_size);
-        return Service::Audio::ResultInvalidUpdateInfo;
-    }
-
-    input += consumed_input_size;
+    input = input.subspan(consumed_input_size);
     return ResultSuccess;
 }
 
@@ -63,8 +79,19 @@ Result InfoUpdater::UpdateVoices(VoiceContext& voice_context,
     const PoolMapper pool_mapper(process_handle, memory_pools, memory_pool_count,
                                  behaviour.IsMemoryForceMappingEnabled());
     const auto voice_count{voice_context.GetCount()};
-    std::span<VoiceInfo::OutStatus> out_params{reinterpret_cast<VoiceInfo::OutStatus*>(output),
-                                               voice_count};
+    // Two input formats exist: legacy (0x170) and v2 with float biquad (0x188).
+    const bool use_v2 = behaviour.IsVoiceInParameterV2Supported();
+    const u32 in_stride = use_v2 ? 0x188u : static_cast<u32>(sizeof(VoiceInfo::InParameter));
+
+    const u64 consumed_input_size{u64{voice_count} * in_stride};
+    const u64 consumed_output_size{u64{voice_count} * sizeof(VoiceInfo::OutStatus)};
+    if (!CanReadSection(in_header.voices_size, consumed_input_size) ||
+        !CanWriteSection(consumed_output_size)) {
+        return Service::Audio::ResultInvalidUpdateInfo;
+    }
+
+    std::span<VoiceInfo::OutStatus> out_params{
+        reinterpret_cast<VoiceInfo::OutStatus*>(output.data()), voice_count};
 
     for (u32 i = 0; i < voice_count; i++) {
         auto& voice_info{voice_context.GetInfo(i)};
@@ -73,17 +100,13 @@ Result InfoUpdater::UpdateVoices(VoiceContext& voice_context,
 
     u32 new_voice_count{0};
 
-    // Two input formats exist: legacy (0x170) and v2 with float biquad (0x188).
-    const bool use_v2 = behaviour.IsVoiceInParameterV2Supported();
-    const u32 in_stride = use_v2 ? 0x188u : static_cast<u32>(sizeof(VoiceInfo::InParameter));
-
     for (u32 i = 0; i < voice_count; i++) {
         VoiceInfo::InParameter local_in{};
         std::array<VoiceInfo::BiquadFilterParameter2, MaxBiquadFilters> float_biquads{};
 
         if (!use_v2) {
             const auto* in_param_ptr = reinterpret_cast<const VoiceInfo::InParameter*>(
-                input + i * sizeof(VoiceInfo::InParameter));
+                input.data() + i * sizeof(VoiceInfo::InParameter));
             local_in = *in_param_ptr;
         } else {
             struct VoiceInParameterV2 {
@@ -130,7 +153,8 @@ Result InfoUpdater::UpdateVoices(VoiceContext& voice_context,
             };
             static_assert(sizeof(VoiceInParameterV2) == 0x188);
             static_assert(offsetof(VoiceInParameterV2, crossfade_curve) == 0x177);
-            const auto* vin = reinterpret_cast<const VoiceInParameterV2*>(input + i * in_stride);
+            const auto* vin =
+                reinterpret_cast<const VoiceInParameterV2*>(input.data() + i * in_stride);
             if (behaviour.GetUserRevisionNum() >= 16 && vin->in_use && vin->crossfade_curve != 0) {
                 LOG_ERROR(Service_Audio, "Unsupported voice biquad crossfade curve {}",
                           vin->crossfade_curve);
@@ -231,18 +255,10 @@ Result InfoUpdater::UpdateVoices(VoiceContext& voice_context,
         new_voice_count += in_param.channel_count;
     }
 
-    auto consumed_input_size{voice_count * in_stride};
-    auto consumed_output_size{voice_count * static_cast<u32>(sizeof(VoiceInfo::OutStatus))};
-    if (consumed_input_size != in_header->voices_size) {
-        LOG_ERROR(Service_Audio, "Consumed an incorrect voices size, header size={}, consumed={}",
-                  in_header->voices_size, consumed_input_size);
-        return Service::Audio::ResultInvalidUpdateInfo;
-    }
-
-    out_header->voices_size = consumed_output_size;
-    out_header->size += consumed_output_size;
-    input += consumed_input_size;
-    output += consumed_output_size;
+    out_header->voices_size = static_cast<u32>(consumed_output_size);
+    out_header->size += out_header->voices_size;
+    input = input.subspan(consumed_input_size);
+    output = output.subspan(consumed_output_size);
 
     voice_context.SetActiveCount(new_voice_count);
 
@@ -269,10 +285,17 @@ Result InfoUpdater::UpdateEffectsVersion1(EffectContext& effect_context, const b
 
     const auto effect_count{effect_context.GetCount()};
 
+    const u64 consumed_input_size{u64{effect_count} * sizeof(EffectInfoBase::InParameterVersion1)};
+    const u64 consumed_output_size{u64{effect_count} * sizeof(EffectInfoBase::OutStatusVersion1)};
+    if (!CanReadSection(in_header.effects_size, consumed_input_size) ||
+        !CanWriteSection(consumed_output_size)) {
+        return Service::Audio::ResultInvalidUpdateInfo;
+    }
+
     std::span<const EffectInfoBase::InParameterVersion1> in_params{
-        reinterpret_cast<const EffectInfoBase::InParameterVersion1*>(input), effect_count};
+        reinterpret_cast<const EffectInfoBase::InParameterVersion1*>(input.data()), effect_count};
     std::span<EffectInfoBase::OutStatusVersion1> out_params{
-        reinterpret_cast<EffectInfoBase::OutStatusVersion1*>(output), effect_count};
+        reinterpret_cast<EffectInfoBase::OutStatusVersion1*>(output.data()), effect_count};
 
     for (u32 i = 0; i < effect_count; i++) {
         auto effect_info{&effect_context.GetInfo(i)};
@@ -290,20 +313,10 @@ Result InfoUpdater::UpdateEffectsVersion1(EffectContext& effect_context, const b
         effect_info->StoreStatus(out_params[i], renderer_active);
     }
 
-    auto consumed_input_size{effect_count *
-                             static_cast<u32>(sizeof(EffectInfoBase::InParameterVersion1))};
-    auto consumed_output_size{effect_count *
-                              static_cast<u32>(sizeof(EffectInfoBase::OutStatusVersion1))};
-    if (consumed_input_size != in_header->effects_size) {
-        LOG_ERROR(Service_Audio, "Consumed an incorrect effects size, header size={}, consumed={}",
-                  in_header->effects_size, consumed_input_size);
-        return Service::Audio::ResultInvalidUpdateInfo;
-    }
-
-    out_header->effects_size = consumed_output_size;
-    out_header->size += consumed_output_size;
-    input += consumed_input_size;
-    output += consumed_output_size;
+    out_header->effects_size = static_cast<u32>(consumed_output_size);
+    out_header->size += out_header->effects_size;
+    input = input.subspan(consumed_input_size);
+    output = output.subspan(consumed_output_size);
 
     return ResultSuccess;
 }
@@ -316,10 +329,17 @@ Result InfoUpdater::UpdateEffectsVersion2(EffectContext& effect_context, const b
 
     const auto effect_count{effect_context.GetCount()};
 
+    const u64 consumed_input_size{u64{effect_count} * sizeof(EffectInfoBase::InParameterVersion2)};
+    const u64 consumed_output_size{u64{effect_count} * sizeof(EffectInfoBase::OutStatusVersion2)};
+    if (!CanReadSection(in_header.effects_size, consumed_input_size) ||
+        !CanWriteSection(consumed_output_size)) {
+        return Service::Audio::ResultInvalidUpdateInfo;
+    }
+
     std::span<const EffectInfoBase::InParameterVersion2> in_params{
-        reinterpret_cast<const EffectInfoBase::InParameterVersion2*>(input), effect_count};
+        reinterpret_cast<const EffectInfoBase::InParameterVersion2*>(input.data()), effect_count};
     std::span<EffectInfoBase::OutStatusVersion2> out_params{
-        reinterpret_cast<EffectInfoBase::OutStatusVersion2*>(output), effect_count};
+        reinterpret_cast<EffectInfoBase::OutStatusVersion2*>(output.data()), effect_count};
 
     for (u32 i = 0; i < effect_count; i++) {
         auto effect_info{&effect_context.GetInfo(i)};
@@ -345,59 +365,46 @@ Result InfoUpdater::UpdateEffectsVersion2(EffectContext& effect_context, const b
                                        effect_context.GetResultState(i));
     }
 
-    auto consumed_input_size{effect_count *
-                             static_cast<u32>(sizeof(EffectInfoBase::InParameterVersion2))};
-    auto consumed_output_size{effect_count *
-                              static_cast<u32>(sizeof(EffectInfoBase::OutStatusVersion2))};
-    if (consumed_input_size != in_header->effects_size) {
-        LOG_ERROR(Service_Audio, "Consumed an incorrect effects size, header size={}, consumed={}",
-                  in_header->effects_size, consumed_input_size);
-        return Service::Audio::ResultInvalidUpdateInfo;
-    }
-
-    out_header->effects_size = consumed_output_size;
-    out_header->size += consumed_output_size;
-    input += consumed_input_size;
-    output += consumed_output_size;
+    out_header->effects_size = static_cast<u32>(consumed_output_size);
+    out_header->size += out_header->effects_size;
+    input = input.subspan(consumed_input_size);
+    output = output.subspan(consumed_output_size);
 
     return ResultSuccess;
 }
 
 Result InfoUpdater::UpdateMixes(MixContext& mix_context, const u32 mix_buffer_count,
                                 EffectContext& effect_context, SplitterContext& splitter_context) {
-    s32 mix_count{0};
-    u32 consumed_input_size{0};
-    u32 input_mix_size{0};
-
-    if (behaviour.IsMixInParameterDirtyOnlyUpdateSupported()) {
-        auto in_dirty_params{reinterpret_cast<const MixInfo::InDirtyParameter*>(input)};
-        mix_count = in_dirty_params->count;
-
-        // Validate against expected header size to ensure structure is correct
-        if (mix_count < 0 || mix_count > 0x100) {
-            LOG_ERROR(
-                Service_Audio,
-                "Invalid mix count from dirty parameter: count={}, magic={:#x}, expected_size={}",
-                mix_count, in_dirty_params->magic, in_header->mix_size);
-            return Service::Audio::ResultInvalidUpdateInfo;
-        }
-
-        consumed_input_size += static_cast<u32>(sizeof(MixInfo::InDirtyParameter));
-        input += sizeof(MixInfo::InDirtyParameter);
-    } else {
-        mix_count = mix_context.GetCount();
+    const bool dirty_only = behaviour.IsMixInParameterDirtyOnlyUpdateSupported();
+    const size_t header_size = dirty_only ? sizeof(MixInfo::InDirtyParameter) : 0;
+    if (in_header.mix_size < header_size || in_header.mix_size > input.size() ||
+        mix_buffer_count == 0) {
+        return Service::Audio::ResultInvalidUpdateInfo;
     }
 
-    input_mix_size = static_cast<u32>(mix_count * sizeof(MixInfo::InParameter));
-    consumed_input_size += input_mix_size;
+    s32 mix_count = mix_context.GetCount();
+    if (dirty_only) {
+        MixInfo::InDirtyParameter dirty_params;
+        std::memcpy(&dirty_params, input.data(), sizeof(dirty_params));
+        mix_count = dirty_params.count;
 
+        if (mix_count < 0 || mix_count > 0x100) {
+            LOG_ERROR(Service_Audio,
+                      "Invalid mix count from dirty parameter: count={}, magic={:#x}, expected_size={}",
+                      mix_count, dirty_params.magic, in_header.mix_size);
+            return Service::Audio::ResultInvalidUpdateInfo;
+        }
+    }
 
-    if (mix_buffer_count == 0) {
+    if (mix_count < 0 ||
+        !CanReadSection(in_header.mix_size,
+                        header_size + static_cast<u64>(mix_count) * sizeof(MixInfo::InParameter))) {
         return Service::Audio::ResultInvalidUpdateInfo;
     }
 
     std::span<const MixInfo::InParameter> in_params{
-        reinterpret_cast<const MixInfo::InParameter*>(input), static_cast<size_t>(mix_count)};
+        reinterpret_cast<const MixInfo::InParameter*>(input.data() + header_size),
+        static_cast<size_t>(mix_count)};
 
     u32 total_buffer_count{0};
     for (s32 i = 0; i < mix_count; i++) {
@@ -450,13 +457,7 @@ Result InfoUpdater::UpdateMixes(MixContext& mix_context, const u32 mix_buffer_co
         }
     }
 
-    if (consumed_input_size != in_header->mix_size) {
-        LOG_ERROR(Service_Audio, "Consumed an incorrect mixes size, header size={}, consumed={}",
-                  in_header->mix_size, consumed_input_size);
-        return Service::Audio::ResultInvalidUpdateInfo;
-    }
-
-    input += mix_count * sizeof(MixInfo::InParameter);
+    input = input.subspan(in_header.mix_size);
 
     return ResultSuccess;
 }
@@ -466,12 +467,19 @@ Result InfoUpdater::UpdateSinks(SinkContext& sink_context, std::span<MemoryPoolI
     PoolMapper pool_mapper(process_handle, memory_pools, memory_pool_count,
                            behaviour.IsMemoryForceMappingEnabled());
 
-    std::span<const SinkInfoBase::InParameter> in_params{
-        reinterpret_cast<const SinkInfoBase::InParameter*>(input), memory_pool_count};
-    std::span<SinkInfoBase::OutStatus> out_params{
-        reinterpret_cast<SinkInfoBase::OutStatus*>(output), memory_pool_count};
-
     const auto sink_count{sink_context.GetCount()};
+
+    const u64 consumed_input_size{u64{sink_count} * sizeof(SinkInfoBase::InParameter)};
+    const u64 consumed_output_size{u64{sink_count} * sizeof(SinkInfoBase::OutStatus)};
+    if (!CanReadSection(in_header.sinks_size, consumed_input_size) ||
+        !CanWriteSection(consumed_output_size)) {
+        return Service::Audio::ResultInvalidUpdateInfo;
+    }
+
+    std::span<const SinkInfoBase::InParameter> in_params{
+        reinterpret_cast<const SinkInfoBase::InParameter*>(input.data()), sink_count};
+    std::span<SinkInfoBase::OutStatus> out_params{
+        reinterpret_cast<SinkInfoBase::OutStatus*>(output.data()), sink_count};
 
     for (u32 i = 0; i < sink_count; i++) {
         const auto& params{in_params[i]};
@@ -504,19 +512,10 @@ Result InfoUpdater::UpdateSinks(SinkContext& sink_context, std::span<MemoryPoolI
         }
     }
 
-    const auto consumed_input_size{sink_count *
-                                   static_cast<u32>(sizeof(SinkInfoBase::InParameter))};
-    const auto consumed_output_size{sink_count * static_cast<u32>(sizeof(SinkInfoBase::OutStatus))};
-    if (consumed_input_size != in_header->sinks_size) {
-        LOG_ERROR(Service_Audio, "Consumed an incorrect sinks size, header size={}, consumed={}",
-                  in_header->sinks_size, consumed_input_size);
-        return Service::Audio::ResultInvalidUpdateInfo;
-    }
-
-    input += consumed_input_size;
-    output += consumed_output_size;
-    out_header->sinks_size = consumed_output_size;
-    out_header->size += consumed_output_size;
+    input = input.subspan(consumed_input_size);
+    output = output.subspan(consumed_output_size);
+    out_header->sinks_size = static_cast<u32>(consumed_output_size);
+    out_header->size += out_header->sinks_size;
 
     return ResultSuccess;
 }
@@ -525,10 +524,17 @@ Result InfoUpdater::UpdateMemoryPools(std::span<MemoryPoolInfo> memory_pools,
                                       const u32 memory_pool_count) {
     PoolMapper pool_mapper(process_handle, memory_pools, memory_pool_count,
                            behaviour.IsMemoryForceMappingEnabled());
+    const u64 consumed_input_size{u64{memory_pool_count} * sizeof(MemoryPoolInfo::InParameter)};
+    const u64 consumed_output_size{u64{memory_pool_count} * sizeof(MemoryPoolInfo::OutStatus)};
+    if (!CanReadSection(in_header.memory_pool_size, consumed_input_size) ||
+        !CanWriteSection(consumed_output_size)) {
+        return Service::Audio::ResultInvalidUpdateInfo;
+    }
+
     std::span<const MemoryPoolInfo::InParameter> in_params{
-        reinterpret_cast<const MemoryPoolInfo::InParameter*>(input), memory_pool_count};
+        reinterpret_cast<const MemoryPoolInfo::InParameter*>(input.data()), memory_pool_count};
     std::span<MemoryPoolInfo::OutStatus> out_params{
-        reinterpret_cast<MemoryPoolInfo::OutStatus*>(output), memory_pool_count};
+        reinterpret_cast<MemoryPoolInfo::OutStatus*>(output.data()), memory_pool_count};
 
     for (size_t i = 0; i < memory_pool_count; i++) {
         auto state{pool_mapper.Update(memory_pools[i], in_params[i], out_params[i])};
@@ -541,29 +547,25 @@ Result InfoUpdater::UpdateMemoryPools(std::span<MemoryPoolInfo> memory_pools,
         }
     }
 
-    const auto consumed_input_size{memory_pool_count *
-                                   static_cast<u32>(sizeof(MemoryPoolInfo::InParameter))};
-    const auto consumed_output_size{memory_pool_count *
-                                    static_cast<u32>(sizeof(MemoryPoolInfo::OutStatus))};
-    if (consumed_input_size != in_header->memory_pool_size) {
-        LOG_ERROR(Service_Audio,
-                  "Consumed an incorrect memory pool size, header size={}, consumed={}",
-                  in_header->memory_pool_size, consumed_input_size);
-        return Service::Audio::ResultInvalidUpdateInfo;
-    }
-
-    input += consumed_input_size;
-    output += consumed_output_size;
-    out_header->memory_pool_size = consumed_output_size;
-    out_header->size += consumed_output_size;
+    input = input.subspan(consumed_input_size);
+    output = output.subspan(consumed_output_size);
+    out_header->memory_pool_size = static_cast<u32>(consumed_output_size);
+    out_header->size += out_header->memory_pool_size;
     return ResultSuccess;
 }
 
 Result InfoUpdater::UpdatePerformanceBuffer(std::span<u8> performance_output,
                                             const u64 performance_output_size,
                                             PerformanceManager* performance_manager) {
-    auto in_params{reinterpret_cast<const PerformanceManager::InParameter*>(input)};
-    auto out_params{reinterpret_cast<PerformanceManager::OutStatus*>(output)};
+    const auto consumed_input_size{static_cast<u32>(sizeof(PerformanceManager::InParameter))};
+    const auto consumed_output_size{static_cast<u32>(sizeof(PerformanceManager::OutStatus))};
+    if (!CanReadSection(in_header.performance_buffer_size, consumed_input_size) ||
+        !CanWriteSection(consumed_output_size)) {
+        return Service::Audio::ResultInvalidUpdateInfo;
+    }
+
+    auto in_params{reinterpret_cast<const PerformanceManager::InParameter*>(input.data())};
+    auto out_params{reinterpret_cast<PerformanceManager::OutStatus*>(output.data())};
 
     if (performance_manager != nullptr) {
         out_params->history_size =
@@ -573,24 +575,19 @@ Result InfoUpdater::UpdatePerformanceBuffer(std::span<u8> performance_output,
         out_params->history_size = 0;
     }
 
-    const auto consumed_input_size{static_cast<u32>(sizeof(PerformanceManager::InParameter))};
-    const auto consumed_output_size{static_cast<u32>(sizeof(PerformanceManager::OutStatus))};
-    if (consumed_input_size != in_header->performance_buffer_size) {
-        LOG_ERROR(Service_Audio,
-                  "Consumed an incorrect performance size, header size={}, consumed={}",
-                  in_header->performance_buffer_size, consumed_input_size);
-        return Service::Audio::ResultInvalidUpdateInfo;
-    }
-
-    input += consumed_input_size;
-    output += consumed_output_size;
+    input = input.subspan(consumed_input_size);
+    output = output.subspan(consumed_output_size);
     out_header->performance_buffer_size = consumed_output_size;
     out_header->size += consumed_output_size;
     return ResultSuccess;
 }
 
 Result InfoUpdater::UpdateBehaviorInfo(BehaviorInfo& behaviour_) {
-    const auto in_params{reinterpret_cast<const BehaviorInfo::InParameter*>(input)};
+    if (!CanReadSection(in_header.behaviour_size, sizeof(BehaviorInfo::InParameter))) {
+        return Service::Audio::ResultInvalidUpdateInfo;
+    }
+
+    const auto in_params{reinterpret_cast<const BehaviorInfo::InParameter*>(input.data())};
 
     if (!CheckValidRevision(in_params->revision)) {
         return Service::Audio::ResultInvalidUpdateInfo;
@@ -607,32 +604,32 @@ Result InfoUpdater::UpdateBehaviorInfo(BehaviorInfo& behaviour_) {
     behaviour_.ClearError();
     behaviour_.UpdateFlags(in_params->flags);
 
-    if (in_header->behaviour_size != sizeof(BehaviorInfo::InParameter)) {
-        return Service::Audio::ResultInvalidUpdateInfo;
-    }
-
-    input += sizeof(BehaviorInfo::InParameter);
+    input = input.subspan(sizeof(BehaviorInfo::InParameter));
     return ResultSuccess;
 }
 
 Result InfoUpdater::UpdateErrorInfo(const BehaviorInfo& behaviour_) {
-    auto out_params{reinterpret_cast<BehaviorInfo::OutStatus*>(output)};
+    const auto consumed_output_size{static_cast<u32>(sizeof(BehaviorInfo::OutStatus))};
+    if (!CanWriteSection(consumed_output_size)) {
+        return Service::Audio::ResultInvalidUpdateInfo;
+    }
+
+    auto out_params{reinterpret_cast<BehaviorInfo::OutStatus*>(output.data())};
     behaviour_.CopyErrorInfo(out_params->errors, out_params->error_count);
 
-    const auto consumed_output_size{static_cast<u32>(sizeof(BehaviorInfo::OutStatus))};
-
-    output += consumed_output_size;
+    output = output.subspan(consumed_output_size);
     out_header->behaviour_size = consumed_output_size;
     out_header->size += consumed_output_size;
     return ResultSuccess;
 }
 
 Result InfoUpdater::UpdateSplitterInfo(SplitterContext& splitter_context) {
-    if (!splitter_context.Update(input)) {
+    if (in_header.splitter_size > input.size() ||
+        !splitter_context.Update(input.first(in_header.splitter_size))) {
         return Service::Audio::ResultInvalidUpdateInfo;
     }
 
-    input += in_header->splitter_size;
+    input = input.subspan(in_header.splitter_size);
 
     return ResultSuccess;
 }
@@ -644,12 +641,15 @@ Result InfoUpdater::UpdateRendererInfo(const u64 elapsed_frames) {
     };
     static_assert(sizeof(RenderInfo) == 0x10, "RenderInfo has the wrong size!");
 
-    auto out_params{reinterpret_cast<RenderInfo*>(output)};
+    const auto consumed_output_size{static_cast<u32>(sizeof(RenderInfo))};
+    if (!CanWriteSection(consumed_output_size)) {
+        return Service::Audio::ResultInvalidUpdateInfo;
+    }
+
+    auto out_params{reinterpret_cast<RenderInfo*>(output.data())};
     out_params->frames_elapsed = elapsed_frames;
 
-    const auto consumed_output_size{static_cast<u32>(sizeof(RenderInfo))};
-
-    output += consumed_output_size;
+    output = output.subspan(consumed_output_size);
     out_header->render_info_size = consumed_output_size;
     out_header->size += consumed_output_size;
 
@@ -657,9 +657,7 @@ Result InfoUpdater::UpdateRendererInfo(const u64 elapsed_frames) {
 }
 
 Result InfoUpdater::CheckConsumedSize() {
-    if (CpuAddr(input) - CpuAddr(input_origin.data()) != expected_input_size) {
-        return Service::Audio::ResultInvalidUpdateInfo;
-    } else if (CpuAddr(output) - CpuAddr(output_origin.data()) != expected_output_size) {
+    if (!input.empty() || !output.empty()) {
         return Service::Audio::ResultInvalidUpdateInfo;
     }
     return ResultSuccess;

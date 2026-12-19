@@ -52,9 +52,10 @@ constexpr u64 StoreR2 = 0xEED8000000000000ULL | (4ULL << 48) | (1ULL << 45) | PT
 
 class HandWrittenEnvironment final : public Shader::Environment {
 public:
-    HandWrittenEnvironment(const std::vector<u64>& instructions, u32 bound_buffer_)
+    HandWrittenEnvironment(const std::vector<u64>& instructions, u32 bound_buffer_,
+                             Shader::Stage stage_ = Shader::Stage::Compute)
         : bound_buffer{bound_buffer_} {
-        stage = Shader::Stage::Compute;
+        stage = stage_;
         start_address = 0;
         // A scheduling word wherever the decoder expects one.
         u32 address = 0;
@@ -122,8 +123,9 @@ struct Translated {
     std::optional<u32> highest_bank_read;
 };
 
-Translated Translate(const std::vector<u64>& instructions, u32 bound_buffer) {
-    HandWrittenEnvironment env{instructions, bound_buffer};
+Translated Translate(const std::vector<u64>& instructions, u32 bound_buffer,
+                       Shader::Stage stage = Shader::Stage::Compute) {
+    HandWrittenEnvironment env{instructions, bound_buffer, stage};
     Shader::ObjectPool<Shader::IR::Inst> inst_pool{8192};
     Shader::ObjectPool<Shader::IR::Block> block_pool{32};
     Shader::ObjectPool<Shader::Maxwell::Flow::Block> flow_pool{32};
@@ -134,6 +136,8 @@ Translated Translate(const std::vector<u64>& instructions, u32 bound_buffer) {
                                                             Shader::HostTranslateInfo{})
                               .info;
     } catch (const Shader::NotImplementedException& e) {
+        translated.refusal = e.what();
+    } catch (const Shader::RuntimeError& e) {
         translated.refusal = e.what();
     }
     translated.highest_bank_read = env.highest_bank_read;
@@ -176,7 +180,7 @@ TEST_CASE("A compute bindless handle from bank 9 is refused though the mask miss
     // The query reads its handle at translation. The compute environment refuses that read from
     // bank 9; this environment answers it as the pipeline cache's file environment does, from the
     // recorded words without a bank check.
-    const Translated translated{Translate({MovCbuf(9, 0x40), TxqBindless, StoreR2, Exit}, 0)};
+    const Translated translated{Translate({MovCbuf(9, 0x40), TxqBindless, StoreR2, Exit}, 0, Shader::Stage::Fragment)};
     REQUIRE(translated.refusal.empty());
     REQUIRE(translated.info.texture_descriptors.size() == 1);
     CHECK(translated.info.texture_descriptors[0].cbuf_index == 9);
@@ -216,7 +220,7 @@ TEST_CASE("A refusal of the bound-buffer register's bank is retried for a usable
 TEST_CASE("A refusal no register value changes is not retried",
           "[video_core][compute_handle_banks]") {
     // A bindless handle from bank 9: the register (0) is not the refused bank.
-    const Translated bindless{Translate({MovCbuf(9, 0x40), TxqBindless, StoreR2, Exit}, 0)};
+    const Translated bindless{Translate({MovCbuf(9, 0x40), TxqBindless, StoreR2, Exit}, 0, Shader::Stage::Fragment)};
     REQUIRE(bindless.refusal.empty());
     REQUIRE(Refused(bindless.info));
     const HandWrittenEnvironment bindless_env{{MovCbuf(9, 0x40), TxqBindless, StoreR2, Exit}, 0};

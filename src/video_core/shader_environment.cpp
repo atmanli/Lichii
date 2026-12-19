@@ -1162,6 +1162,7 @@ std::optional<u32> ComputeEnvironment::ReadTrapGuardConstant(u32 bank, u32 offse
 }
 
 u32 ComputeEnvironment::ReadCbufValue(u32 cbuf_index, u32 cbuf_offset) {
+    static_assert(Shader::Info::MAX_COMPUTE_CBUFS == Tegra::Engines::KeplerCompute::NumConstBuffers);
     const auto& qmd{kepler_compute->launch_description};
     if (cbuf_index >= qmd.const_buffer_config.size()) {
         throw Shader::RuntimeError("Compute program reads constant buffer {}", cbuf_index);

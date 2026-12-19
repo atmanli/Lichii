@@ -17,6 +17,7 @@ struct HostTranslateInfo;
 
 namespace Shader::Optimization {
 
+void ValidateConstantBufferBanks(const IR::Program& program);
 void CollectShaderInfoPass(Environment& env, IR::Program& program);
 void ConditionalBarrierPass(IR::Program& program, u32 max_shared_memory_size);
 void ConstantPropagationPass(Environment& env, IR::Program& program);

@@ -2206,6 +2206,8 @@ bool CollectStorageBuffers(IR::Block& block, IR::Inst& inst, StorageInfo& info, 
                 info.native_runtime_bounds = true;
                 if (all_bound) {
                     info.routed.push_back(std::move(routed));
+                } else if (IsGlobalMemoryWrite(inst)) {
+                    info.untracked_writes = true;
                 }
                 return true;
             }
@@ -2952,8 +2954,25 @@ void GlobalMemoryToStorageBufferPass(Environment& env, IR::Program& program,
             analysis->second.AddStore(*storage_inst.inst, extents[storage_inst.storage_buffer]);
         }
     }
+    for (RoutedAccess& routed : info.routed) {
+        // A dynamic index can reach slots past those searched, bound for other accesses
+        const bool is_write{IsGlobalMemoryWrite(*routed.inst)};
+        for (const PointerArray& array : routed.arrays) {
+            for (const StorageBufferAddr& buffer : info.set) {
+                if (buffer.index == array.first.index && buffer.indirect == array.first.indirect &&
+                    buffer.offset >= array.first.offset &&
+                    (buffer.offset - array.first.offset) % array.stride == 0) {
+                    routed.buffers.insert(buffer);
+                    if (is_write) {
+                        info.writes.insert(buffer);
+                    }
+                }
+            }
+        }
+    }
+    const bool mark_all_native_written{info.untracked_writes && program.info.native_global_bounds};
     for (const StorageBufferAddr& storage_buffer : info.set) {
-        const bool is_written{info.writes.contains(storage_buffer)};
+        const bool is_written{mark_all_native_written || info.writes.contains(storage_buffer)};
         const auto extent{extents.find(storage_buffer)};
         program.info.storage_buffers_descriptors.push_back({
             .cbuf_index = storage_buffer.index,
@@ -2970,16 +2989,6 @@ void GlobalMemoryToStorageBufferPass(Environment& env, IR::Program& program,
     // them, so the backend routes it among them alone (one routing function per distinct set).
     std::map<std::vector<u32>, u32> route_indices;
     for (RoutedAccess& routed : info.routed) {
-        // A dynamic index can reach slots past those searched, bound for other accesses
-        for (const PointerArray& array : routed.arrays) {
-            for (const StorageBufferAddr& buffer : info.set) {
-                if (buffer.index == array.first.index && buffer.indirect == array.first.indirect &&
-                    buffer.offset >= array.first.offset &&
-                    (buffer.offset - array.first.offset) % array.stride == 0) {
-                    routed.buffers.insert(buffer);
-                }
-            }
-        }
         if (routed.buffers.size() == info.set.size()) {
             continue;
         }

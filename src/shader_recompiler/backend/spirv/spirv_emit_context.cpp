@@ -847,8 +847,10 @@ void EmitContext::DefineLocalMemory(const IR::Program& program) {
 }
 
 void EmitContext::DefineSharedMemory(const IR::Program& program) {
+    // SPV_KHR_workgroup_memory_explicit_layout requires SPIR-V 1.4, but the Vulkan extension needs
+    // only Vulkan 1.1: a device without VK_KHR_spirv_1_4 can advertise it.
     uses_explicit_workgroup_layout =
-        profile.support_explicit_workgroup_layout &&
+        profile.support_explicit_workgroup_layout && profile.supported_spirv >= 0x00010400 &&
         (!program.info.uses_int8 || profile.support_workgroup_layout_8bit_access) &&
         (!program.info.uses_int16 || profile.support_workgroup_layout_16bit_access);
     if (program.shared_memory_size == 0) {

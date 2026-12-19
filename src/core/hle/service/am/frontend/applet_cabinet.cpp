@@ -50,8 +50,9 @@ void Cabinet::Initialize() {
     const auto applet_input_data = storage->GetData();
     ASSERT(applet_input_data.size() >= sizeof(StartParamForAmiiboSettings));
 
+    // A soft assert only logs: read no more than the storage holds.
     std::memcpy(&applet_input_common, applet_input_data.data(),
-                sizeof(StartParamForAmiiboSettings));
+                (std::min)(applet_input_data.size(), sizeof(StartParamForAmiiboSettings)));
 }
 
 Result Cabinet::GetStatus() const {

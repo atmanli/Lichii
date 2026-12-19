@@ -28,6 +28,10 @@ static constexpr std::size_t MaxActiveTouchInputs = 16;
 struct ConsoleMotionInfo {
     Common::Input::MotionStatus raw_status{};
     MotionInput emulated{};
+    // Whether `emulated` holds a device's sample, and whether that came from the virtual
+    // motion (Android's phone sensor), which feeds the slot whatever its mapping.
+    bool has_sample{};
+    bool virtual_sample{};
 };
 
 using ConsoleMotionDevices = std::array<std::unique_ptr<Common::Input::InputDevice>, 2>;
@@ -152,8 +156,9 @@ private:
     /**
      * Updates the motion status of the console
      * @param callback A CallbackStatus containing gyro and accelerometer data
+     * @param from_virtual whether the virtual motion sent it
      */
-    void SetMotion(const Common::Input::CallbackStatus& callback);
+    void SetMotion(const Common::Input::CallbackStatus& callback, bool from_virtual = false);
 
     /**
      * Updates the touch status of the console

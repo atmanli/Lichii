@@ -55,8 +55,10 @@ bool MixInfo::Update(EdgeMatrix& edge_matrix, const InParameter& in_params,
     for (u32 i = 0; i < count; i++) {
         const auto& info{effect_context.GetInfo(i)};
         if (mix_id == info.GetMixId()) {
+            // processing_order comes from the guest's effect parameters; keep it inside
+            // this mix's order buffer before indexing it.
             const auto processing_order{info.GetProcessingOrder()};
-            if (processing_order > effect_count) {
+            if (processing_order < 0 || processing_order >= effect_count) {
                 break;
             }
             effect_order_buffer[processing_order] = i;

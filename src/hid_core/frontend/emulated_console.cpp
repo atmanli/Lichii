@@ -84,23 +84,39 @@ void EmulatedConsole::ReloadInput() {
         if (!motion_devices[index]) {
             continue;
         }
+        // The second device is the virtual motion.
         motion_devices[index]->SetCallback({
             .on_change =
-                [this](const Common::Input::CallbackStatus& callback) { SetMotion(callback); },
+                [this, index](const Common::Input::CallbackStatus& callback) {
+                    SetMotion(callback, index == 1);
+                },
         });
     }
 
-    // Restore motion state
-    auto& emulated_motion = console.motion_values.emulated;
+    // Restore motion state. The motion devices' callbacks are already set, and SetMotion writes
+    // this state under `mutex`: a sample that arrives meanwhile lands before or after the restore.
+    std::unique_lock motion_lock{mutex};
+    auto& motion_info = console.motion_values;
+    auto& emulated_motion = motion_info.emulated;
     auto& motion = console.motion_state;
     emulated_motion.ResetRotations();
     emulated_motion.ResetQuaternion();
+    // As for a controller's motion slot: still without a sample, or with no motion device and
+    // no sample from the virtual motion.
+    if (motion_params[0].Get("engine", "null") == "null" && !motion_info.virtual_sample) {
+        motion_info.has_sample = false;
+    }
+    if (!motion_info.has_sample) {
+        emulated_motion.ResetToRest();
+    }
     motion.accel = emulated_motion.GetAcceleration();
     motion.gyro = emulated_motion.GetGyroscope();
     motion.rotation = emulated_motion.GetRotations();
     motion.orientation = emulated_motion.GetOrientation();
     motion.quaternion = emulated_motion.GetQuaternion();
+    motion.gyro_bias = emulated_motion.GetGyroBias();
     motion.is_at_rest = !emulated_motion.IsMoving(motion_sensitivity);
+    motion_lock.unlock();
 
     // Unique index for identifying touch device source
     std::size_t index = 0;
@@ -163,10 +179,12 @@ void EmulatedConsole::SetMotionParam(Common::ParamPackage param) {
     ReloadInput();
 }
 
-void EmulatedConsole::SetMotion(const Common::Input::CallbackStatus& callback) {
+void EmulatedConsole::SetMotion(const Common::Input::CallbackStatus& callback, bool from_virtual) {
     std::unique_lock lock{mutex};
     auto& raw_status = console.motion_values.raw_status;
     auto& emulated = console.motion_values.emulated;
+    console.motion_values.has_sample = true;
+    console.motion_values.virtual_sample = from_virtual;
 
     raw_status = TransformToMotion(callback);
     emulated.SetAcceleration(Common::Vec<f32, 3>{

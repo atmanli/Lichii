@@ -6190,6 +6190,17 @@ template <class P>
 ImageId TextureCache<P>::InsertImage(const ImageInfo& info, GPUVAddr gpu_addr,
                                      RelaxedOptions options) {
     const StutterTrace::SiteScope site{StutterTrace::Site::ImageCreate};
+    if (!IsImageSizeSupported(info)) {
+        // The image's true footprint exceeds the u32 domain staging, upload copies and the
+        // conversion passes address bytes in. Track nothing rather than process it wrapped.
+        LOG_ERROR(HW_GPU,
+                  "Dropping image at {:#x}: type={} format={} {}x{}x{} levels={} layers={} "
+                  "exceeds the processable size domain",
+                  gpu_addr, static_cast<u32>(info.type), static_cast<u32>(info.format),
+                  info.size.width, info.size.height, info.size.depth, info.resources.levels,
+                  info.resources.layers);
+        return ImageId{};
+    }
     std::optional<DAddr> cpu_addr = ImageCpuAddress(gpu_addr, CalculateGuestSizeInBytes(info));
     if (!cpu_addr) {
         const DAddr fake_addr = ~(1ULL << 40ULL) + virtual_invalid_space;

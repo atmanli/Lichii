@@ -130,8 +130,8 @@ struct ImageBase {
     ImageInfo info;
 
     u64 guest_size_bytes = 0;
-    u32 unswizzled_size_bytes = 0;
-    u32 converted_size_bytes = 0;
+    u64 unswizzled_size_bytes = 0;
+    u64 converted_size_bytes = 0;
     u32 scale_rating = 0;
     u32 host_level_offset = 0; ///< Guest mip level held by host mip 0 (see TrimmedLevels).
     /// Large layered images uploaded by layer: one bit per layer written since the last upload
@@ -184,14 +184,14 @@ struct ImageBase {
     size_t lru_index = SIZE_MAX;
     u64 last_lru_tick = ~u64{0};
 
-    std::array<u32, MAX_MIP_LEVELS> mip_level_offsets{};
+    std::array<u64, MAX_MIP_LEVELS> mip_level_offsets{};
 
     boost::container::small_vector<ImageViewInfo, 4> image_view_infos;
     boost::container::small_vector<ImageViewId, 4> image_view_ids;
     boost::container::small_vector<ImageViewInfo, 4> alternate_image_view_infos;
     boost::container::small_vector<ImageViewId, 4> alternate_image_view_ids;
 
-    boost::container::small_vector<u32, 16> slice_offsets;
+    boost::container::small_vector<u64, 16> slice_offsets;
     boost::container::small_vector<SubresourceBase, 16> slice_subresources;
 
     boost::container::small_vector<AliasedImage, 2> aliased_images;

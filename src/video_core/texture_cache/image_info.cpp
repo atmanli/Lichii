@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <limits>
 #include <vector>
 #include <fmt/ranges.h>
 
@@ -30,6 +31,14 @@ using VideoCore::Surface::SurfaceType;
 
 constexpr u32 RescaleHeightThreshold = 288;
 constexpr u32 DownscaleHeightThreshold = 512;
+
+// layer_stride is u32 while a descriptor's true stride can exceed 32 bits (array_pitch is a
+// full 32-bit register in 4-byte units, block-linear strides grow past 4 GiB). Saturate on
+// store: an over-range stride must look larger than any real one so IsImageSizeSupported
+// rejects the image, never wrap to a small value that aliases early layers.
+[[nodiscard]] u32 SaturateLayerStride(u64 stride) {
+    return static_cast<u32>((std::min)(stride, u64{std::numeric_limits<u32>::max()}));
+}
 
 namespace {
 
@@ -204,8 +213,8 @@ ImageInfo::ImageInfo(const TICEntry& config) noexcept {
     }
     if (type != ImageType::Linear) {
         // FIXME: Call this without passing *this
-        layer_stride = CalculateLayerStride(*this);
-        maybe_unaligned_layer_stride = CalculateLayerSize(*this);
+        layer_stride = SaturateLayerStride(CalculateLayerStride(*this));
+        maybe_unaligned_layer_stride = SaturateLayerStride(CalculateLayerSize(*this));
         rescaleable &= (block.depth == 0) && resources.levels == 1;
         rescaleable &= size.height > RescaleHeightThreshold ||
                            GetFormatType(format) != SurfaceType::ColorTexture;
@@ -234,7 +243,7 @@ ImageInfo::ImageInfo(const Maxwell3D::Regs::RenderTargetConfig& ct,
     }
     size.width = ct.width;
     size.height = ct.height;
-    layer_stride = ct.array_pitch * 4;
+    layer_stride = SaturateLayerStride(u64{ct.array_pitch} * 4);
     maybe_unaligned_layer_stride = layer_stride;
     num_samples = NumSamples(msaa_mode);
     block = Extent3D{
@@ -264,7 +273,7 @@ ImageInfo::ImageInfo(const Maxwell3D::Regs::Zeta& zt, const Maxwell3D::Regs::Zet
     size.height = zt_size.height;
     rescaleable = false;
     resources.levels = 1;
-    layer_stride = zt.array_pitch * 4;
+    layer_stride = SaturateLayerStride(u64{zt.array_pitch} * 4);
     maybe_unaligned_layer_stride = layer_stride;
     num_samples = NumSamples(msaa_mode);
     block = Extent3D{
@@ -368,8 +377,8 @@ ImageInfo::ImageInfo(const Tegra::DMA::ImageOperand& config) noexcept {
     tile_width_spacing = 0;
     resources.levels = 1;
     resources.layers = 1;
-    layer_stride = CalculateLayerStride(*this);
-    maybe_unaligned_layer_stride = CalculateLayerSize(*this);
+    layer_stride = SaturateLayerStride(CalculateLayerStride(*this));
+    maybe_unaligned_layer_stride = SaturateLayerStride(CalculateLayerSize(*this));
     rescaleable = block.depth == 0 && size.height > RescaleHeightThreshold;
     downscaleable = size.height > DownscaleHeightThreshold;
 }

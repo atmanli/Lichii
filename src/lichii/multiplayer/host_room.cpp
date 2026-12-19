@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <future>
+#include <span>
 #include <QColor>
 #include <QList>
 #include <QLocale>
@@ -12,15 +13,19 @@
 #include <QMetaType>
 #include <QTime>
 #include <QtConcurrentRun>
+#include "common/fs/path_util.h"
 #include "common/logging.h"
+#include "common/room_mod_manifest.h"
 #include "common/settings.h"
 #include "core/core.h"
+#include "core/file_sys/registered_cache.h"
 #include "core/internal_network/network_interface.h"
 #include "lichii/game/artwork_image.h"
 #include "lichii/game/common.h"
 #include "lichii/main_window.h"
 #include "lichii/multiplayer/host_room.h"
 #include "lichii/multiplayer/message.h"
+#include "lichii/multiplayer/mod_manifest.h"
 #include "lichii/multiplayer/state.h"
 #include "lichii/multiplayer/validation.h"
 #include "lichii/spotlight/theme.h"
@@ -184,12 +189,19 @@ void HostRoomWindow::Host() {
         if (ui->load_ban_list->isChecked()) {
             ban_list = UISettings::values.multiplayer_ban_list;
         }
+        std::vector<std::string> advertised_mods;
+        bool advertised_mods_truncated = false;
+        if (ui->share_mod_list->isChecked() && game.id != 0) {
+            advertised_mods = MultiplayerModManifest::CollectLocalGameMods(
+                &system, game.id, &advertised_mods_truncated, true);
+        }
         if (auto room = Network::GetRoom().lock()) {
             const bool created =
                 room->Create(ui->room_name->text().toStdString(),
                              ui->room_description->toPlainText().toStdString(), "", port, password,
                              ui->max_player->value(), Settings::values.eden_username.GetValue(),
-                             game, CreateVerifyBackend(is_public), ban_list);
+                             game, CreateVerifyBackend(is_public), ban_list, advertised_mods,
+                             advertised_mods_truncated);
             if (!created) {
                 NetworkMessage::ErrorManager::ShowError(
                     NetworkMessage::ErrorManager::COULD_NOT_CREATE_ROOM);

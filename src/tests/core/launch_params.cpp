@@ -261,6 +261,24 @@ TEST_CASE("Short-option cluster with -x exhausting argv does not crash",
     const auto double_x_cluster = Parse({"lichii", "-xxf", "foo"});
     CHECK(double_x_cluster.log_filter == "foo");
     CHECK_FALSE(double_x_cluster.fullscreen);
+
+    const auto game_x_then_cluster = Parse({"lichii", "-gx", "-xf"});
+    CHECK(game_x_then_cluster.filepath == "x");
+    CHECK(game_x_then_cluster.log_filter == "-xf");
+    CHECK_FALSE(game_x_then_cluster.fullscreen);
+
+    const auto trailing_filter = Parse({"lichii", "game.nsp", "-x", "*:Info"});
+    CHECK(trailing_filter.filepath == "game.nsp");
+    CHECK(trailing_filter.log_filter == "*:Info");
+
+    const auto trailing_long_filter = Parse({"lichii", "game.nsp", "--filter", "*:Info"});
+    CHECK(trailing_long_filter.filepath == "game.nsp");
+    CHECK(trailing_long_filter.log_filter == "*:Info");
+
+    const auto trailing_fx_filter = Parse({"lichii", "game.nsp", "-fx", "*:Info"});
+    CHECK(trailing_fx_filter.filepath == "game.nsp");
+    CHECK(trailing_fx_filter.fullscreen);
+    CHECK(trailing_fx_filter.log_filter == "*:Info");
 }
 
 #ifdef _WIN32

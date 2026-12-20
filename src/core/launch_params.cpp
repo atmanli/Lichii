@@ -182,11 +182,39 @@ LaunchParams Parse(Core::System* system, int argc, char *argv[], wchar_t *argv_w
     const int filtered_argc = static_cast<int>(filtered_argv.size());
     filtered_argv.push_back(nullptr);
 
+    const auto next_option_index = [&](int start) {
+        int i = std::max(start, 1);
+        while (i < filtered_argc &&
+               (filtered_argv[i][0] != '-' || filtered_argv[i][1] == '\0')) {
+            ++i;
+        }
+        return i;
+    };
+    const auto short_option_takes_arg = [&](int opt_char) {
+        if (opt_char <= 0 || opt_char > 127) {
+            return false;
+        }
+        const std::size_t pos = short_options.find(static_cast<char>(opt_char));
+        return pos != std::string_view::npos && pos + 1 < short_options.size() &&
+               short_options[pos + 1] == ':';
+    };
+
     int arg = 0;
     bool stop_getopt = false;
-    while (!stop_getopt &&
-           (arg = getopt_long(filtered_argc, filtered_argv.data(), short_options.data(),
-                              long_options, &option_index)) != -1) {
+    std::size_t pending_cluster_chars = 0;
+    while (!stop_getopt) {
+        const int token_idx = pending_cluster_chars == 0 ? next_option_index(optind) : -1;
+        arg = getopt_long(filtered_argc, filtered_argv.data(), short_options.data(),
+                          long_options, &option_index);
+        if (arg == -1) {
+            break;
+        }
+        if (pending_cluster_chars > 0) {
+            pending_cluster_chars = short_option_takes_arg(arg) ? 0 : pending_cluster_chars - 1;
+        } else if (token_idx < filtered_argc && optind == token_idx) {
+            // getopt_long only leaves optind on token_idx when short-option characters remain.
+            pending_cluster_chars = std::string_view{filtered_argv[token_idx]}.size() - 2;
+        }
         switch (arg) {
             case 'd': {
                 char* end = nullptr;
@@ -335,7 +363,7 @@ LaunchParams Parse(Core::System* system, int argc, char *argv[], wchar_t *argv_w
             if (optind < filtered_argc) {
                 p.log_filter = filtered_argv[optind];
                 ++optind;
-                if (optind >= filtered_argc) {
+                if (pending_cluster_chars > 0 && optind >= filtered_argc) {
                     stop_getopt = true;
                 }
             }

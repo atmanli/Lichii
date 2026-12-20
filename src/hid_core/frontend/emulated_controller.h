@@ -39,6 +39,9 @@ struct ControllerMotionInfo {
     // The slot's load generation of the mapped device that gave the last sample: a sample from
     // an earlier device is dropped at the next reload (see EmulatedController::LoadDevices).
     u32 sample_generation{};
+    // The newest load generation of a mapped device that has reported anything, an all-zero
+    // report included: a report from an older one is ignored.
+    u32 newest_generation{};
 };
 
 using ButtonDevices =

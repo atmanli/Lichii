@@ -36,6 +36,9 @@ struct ConsoleMotionInfo {
     // motion_load_generation of the mapped device that gave the last sample: a sample from an
     // earlier device is dropped at the next reload.
     u32 sample_generation{};
+    // The newest load generation of a mapped device that has reported anything, an all-zero
+    // report included: a report from an older one is ignored.
+    u32 newest_generation{};
 };
 
 using ConsoleMotionDevices = std::array<std::unique_ptr<Common::Input::InputDevice>, 2>;

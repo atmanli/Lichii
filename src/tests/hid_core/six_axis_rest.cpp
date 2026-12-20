@@ -571,6 +571,42 @@ TEST_CASE("The replaced device's late report leaves the virtual motion's sample 
     CHECK_FALSE(at_rest);
 }
 
+TEST_CASE("The replaced device's late report is ignored after the new device's zero report",
+          "[hid][six_axis]") {
+    // The new device's first report is all zero, then the virtual motion reports, then the
+    // replaced device: its report must not take the slot.
+    SixAxisHarness harness{TestMotion};
+    VirtualMotion virtual_motion;
+    Common::Input::RegisterInputFactory(HookEngine, std::make_shared<HookFactory>());
+    SCOPE_EXIT {
+        Common::Input::UnregisterInputFactory(HookEngine);
+    };
+    Settings::values.players.GetValue()[0].buttons[Settings::NativeButton::DRight] =
+        fmt::format("engine:{},button:0", HookEngine);
+    bool at_rest{true};
+    bool virtual_sample{};
+    const auto state = SampleOnce(at_rest, [&](Core::HID::EmulatedController& controller) {
+        REQUIRE(motions[0] != nullptr);
+        REQUIRE(player1_virtual_motions.size() >= 2);
+        auto* const old = motions[0];
+        auto* const left = player1_virtual_motions[player1_virtual_motions.size() - 2];
+        MapMotions(fmt::format("{},port:1", TestMotion));
+        on_battery_create = [old, left] {
+            REQUIRE(motions[0] != nullptr);
+            motions[0]->TriggerOnChange(ZeroSample());
+            left->TriggerOnChange(TiltedSample());
+            old->TriggerOnChange(StillSample());
+        };
+        controller.ReloadFromSettings();
+        REQUIRE_FALSE(on_battery_create);
+        virtual_sample = controller.GetMotionValues()[0].virtual_sample;
+    });
+    CHECK(virtual_sample);
+    CHECK(state.attribute.is_connected == 1);
+    CheckTilted(state.accel, state.gyro);
+    CHECK_FALSE(at_rest);
+}
+
 TEST_CASE("The replaced device's report during the reload is dropped", "[hid][six_axis]") {
     SixAxisHarness harness{TestMotion};
     bool at_rest{};

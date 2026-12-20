@@ -1230,13 +1230,16 @@ void EmulatedController::SetMotion(const Common::Input::CallbackStatus& callback
         return;
     }
     auto& motion_info = controller.motion_values[index];
-    if (!from_virtual && static_cast<s32>(generation - motion_info.sample_generation) < 0) {
-        // A report from a device older than the newest mapped device that has reported (load
-        // generations only grow, and the slot's current device has the newest): the replaced
-        // device, still in place while LoadDevices builds the rest, after the new one reported.
-        // It would replace the new device's sample, or the virtual motion's, with one the
-        // restore then drops.
-        return;
+    if (!from_virtual) {
+        if (static_cast<s32>(generation - motion_info.newest_generation) < 0) {
+            // A report from a device older than the newest mapped device that has reported
+            // anything, an all-zero report included (load generations only grow, and the slot's
+            // current device has the newest): the replaced device, still in place while
+            // LoadDevices builds the rest, after the new one reported. It would replace the new
+            // device's sample, or the virtual motion's, with one the restore then drops.
+            return;
+        }
+        motion_info.newest_generation = generation;
     }
     auto status = TransformToMotion(callback);
     // The virtual motion (a phone's sensor) is never gyro-only.

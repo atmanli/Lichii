@@ -203,8 +203,11 @@ void EmulatedConsole::SetMotion(const Common::Input::CallbackStatus& callback, b
     auto& motion_info = console.motion_values;
     // As in EmulatedController::SetMotion. The console's reload replaces its device before the
     // new one gets its callback, so this order cannot happen here today; kept for symmetry.
-    if (!from_virtual && static_cast<s32>(generation - motion_info.sample_generation) < 0) {
-        return;
+    if (!from_virtual) {
+        if (static_cast<s32>(generation - motion_info.newest_generation) < 0) {
+            return;
+        }
+        motion_info.newest_generation = generation;
     }
     auto status = TransformToMotion(callback);
     // As for a controller's motion slot (see EmulatedController::SetMotion).

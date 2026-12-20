@@ -6,6 +6,16 @@
 #include <openssl/err.h>
 #include <openssl/evp.h>
 
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <random>
+#include <vector>
+
+#include "common/alignment.h"
+#include "common/logging.h"
 #include "common/scope_exit.h"
 #include "core/hle/kernel/k_process.h"
 
@@ -628,6 +638,173 @@ private:
     NrrKind m_nrr_kind{};
 };
 
+// kaiHEN's ldr:ro: the homebrew loader hands a program an ldr:ro session that is already bound to
+// it, and LoadNro maps the NRO image the program prepared in its own memory. Unlike Atmosphere's
+// service above, there is no NRR hash to check and no RegisterProcessHandle call.
+class KaihenRoContext {
+public:
+    Result LoadNro(Kernel::KProcess* process, u64 nro_address, u64 nro_size, u64 bss_address,
+                   u64 bss_size, u64* out_base_address) {
+        R_UNLESS(process != nullptr, RO::ResultInvalidProcess);
+        R_UNLESS(nro_address != 0 && nro_size != 0, RO::ResultInvalidSize);
+        R_UNLESS(Common::IsAligned(nro_address, Core::Memory::LICHII_PAGESIZE),
+                 RO::ResultInvalidAddress);
+        R_UNLESS(Common::IsAligned(nro_size, Core::Memory::LICHII_PAGESIZE), RO::ResultInvalidSize);
+        R_UNLESS(nro_address < nro_address + nro_size, RO::ResultInvalidSize);
+        R_UNLESS(Common::IsAligned(bss_size, Core::Memory::LICHII_PAGESIZE), RO::ResultInvalidSize);
+        R_UNLESS(bss_size == 0 || Common::IsAligned(bss_address, Core::Memory::LICHII_PAGESIZE),
+                 RO::ResultInvalidAddress);
+        R_UNLESS(bss_size == 0 || bss_address < bss_address + bss_size, RO::ResultInvalidSize);
+
+        // Read and validate the image header exactly as kaiHEN's roGetImageLayout does.
+        std::array<u8, 0x80> header{};
+        process->GetMemory().ReadBlock(nro_address, header.data(), header.size());
+        const auto u32_at = [&header](size_t offset) {
+            u32 value{};
+            std::memcpy(&value, header.data() + offset, sizeof(value));
+            return u64{value};
+        };
+        const u64 magic = u32_at(0x10);
+        const u64 version = u32_at(0x14);
+        const u64 image_size = u32_at(0x18);
+        const u64 flags = u32_at(0x1c);
+        const u64 text_offset = u32_at(0x20);
+        const u64 text_size = u32_at(0x24);
+        const u64 ro_offset = u32_at(0x28);
+        const u64 ro_size = u32_at(0x2c);
+        const u64 data_offset = u32_at(0x30);
+        const u64 data_size = u32_at(0x34);
+        const u64 header_bss_size = u32_at(0x38);
+        const u64 reserved = u32_at(0x3c);
+
+        R_UNLESS(magic == NRO_HEADER_MAGIC, RO::ResultInvalidNro);
+        R_UNLESS(version == 0, RO::ResultInvalidNro);
+        R_UNLESS((flags & ~u64{1}) == 0, RO::ResultInvalidNro); // RoNroFlag_ReadOnlyHeader
+        R_UNLESS(reserved == 0, RO::ResultInvalidNro);
+        R_UNLESS(image_size == nro_size && header_bss_size == bss_size, RO::ResultInvalidNro);
+        R_UNLESS(text_size != 0 && ro_size != 0 && data_size != 0, RO::ResultInvalidNro);
+        R_UNLESS(Common::IsAligned(text_size, Core::Memory::LICHII_PAGESIZE) &&
+                     Common::IsAligned(ro_size, Core::Memory::LICHII_PAGESIZE) &&
+                     Common::IsAligned(data_size, Core::Memory::LICHII_PAGESIZE),
+                 RO::ResultInvalidNro);
+        R_UNLESS(text_offset == 0 && ro_offset == text_size && data_offset == ro_offset + ro_size &&
+                     image_size == data_offset + data_size,
+                 RO::ResultInvalidNro);
+
+        std::array<u8, 0x20> module_id{};
+        std::memcpy(module_id.data(), header.data() + 0x40, module_id.size());
+
+        std::scoped_lock lock{m_mutex};
+        for (const auto& image : m_images) {
+            R_UNLESS(image.module_id != module_id, RO::ResultAlreadyLoaded);
+        }
+
+        u64 base_address{};
+        R_TRY(MapNro(&base_address, process, nro_address, nro_size, bss_address, bss_size,
+                     m_generate_random));
+        ON_RESULT_FAILURE {
+            R_ASSERT(UnmapNro(process, base_address, nro_address, nro_size, bss_address, bss_size));
+        };
+        R_TRY(SetNroPerms(process, base_address, text_size, ro_size, data_size + bss_size));
+
+        m_images.push_back(LoadedImage{
+            .base_address = base_address,
+            .nro_address = nro_address,
+            .nro_size = nro_size,
+            .bss_address = bss_address,
+            .bss_size = bss_size,
+            .code_size = text_size + ro_size,
+            .rw_size = data_size,
+            .module_id = module_id,
+        });
+        LOG_INFO(Service_LDR, "[kaih:ro] LoadNro: mapped {:#x} at {:#x} ({} bytes, bss {} bytes)",
+                 nro_address, base_address, nro_size, bss_size);
+        *out_base_address = base_address;
+        R_SUCCEED();
+    }
+
+    Result UnloadNro(Kernel::KProcess* process, u64 base_address) {
+        R_UNLESS(process != nullptr, RO::ResultInvalidProcess);
+        std::scoped_lock lock{m_mutex};
+        const auto it = std::ranges::find_if(m_images, [base_address](const LoadedImage& image) {
+            return image.base_address == base_address;
+        });
+        R_UNLESS(it != m_images.end(), RO::ResultNotLoaded);
+        R_TRY(UnmapNro(process, it->base_address, it->nro_address, it->code_size + it->rw_size,
+                       it->bss_address, it->bss_size));
+        m_images.erase(it);
+        LOG_INFO(Service_LDR, "[kaih:ro] UnloadNro: unmapped {:#x}", base_address);
+        R_SUCCEED();
+    }
+
+private:
+    struct LoadedImage {
+        u64 base_address;
+        u64 nro_address;
+        u64 nro_size;
+        u64 bss_address;
+        u64 bss_size;
+        u64 code_size;
+        u64 rw_size;
+        std::array<u8, 0x20> module_id;
+    };
+
+    std::mutex m_mutex;
+    std::vector<LoadedImage> m_images;
+    std::mt19937_64 m_generate_random{std::random_device{}()};
+};
+
+class KaihenRoInterface final : public ServiceFramework<KaihenRoInterface> {
+public:
+    explicit KaihenRoInterface(Core::System& system_, std::shared_ptr<KaihenRoContext> ro)
+        : ServiceFramework{system_, "kaih:ro"}, m_ro(std::move(ro)) {
+        static const FunctionInfo functions[] = {
+            {0, C<&KaihenRoInterface::LoadNro>, "LoadNro"},
+            {1, C<&KaihenRoInterface::UnloadNro>, "UnloadNro"},
+            {2, C<&KaihenRoInterface::LoadNrr>, "LoadNrr"},
+            {3, C<&KaihenRoInterface::UnloadNrr>, "UnloadNrr"},
+            {4, C<&KaihenRoInterface::Initialize>, "Initialize"},
+        };
+        RegisterHandlers(functions);
+    }
+
+    Result HandleSyncRequest(Kernel::KServerSession& session, HLERequestContext& ctx) override {
+        m_caller_process = ctx.GetThread().GetOwnerProcess();
+        R_RETURN(ServiceFrameworkBase::HandleSyncRequest(session, ctx));
+    }
+
+private:
+    Result LoadNro(Out<u64> out_base_address, ClientProcessId client_pid, u64 nro_address,
+                   u64 nro_size, u64 bss_address, u64 bss_size) {
+        R_UNLESS(m_caller_process != nullptr && m_caller_process->GetProcessId() == *client_pid,
+                 RO::ResultInvalidProcess);
+        R_RETURN(m_ro->LoadNro(m_caller_process, nro_address, nro_size, bss_address, bss_size,
+                               out_base_address.Get()));
+    }
+
+    Result UnloadNro(ClientProcessId client_pid, u64 base_address) {
+        R_UNLESS(m_caller_process != nullptr && m_caller_process->GetProcessId() == *client_pid,
+                 RO::ResultInvalidProcess);
+        R_RETURN(m_ro->UnloadNro(m_caller_process, base_address));
+    }
+
+    Result LoadNrr(ClientProcessId client_pid, u64 nrr_address, u64 nrr_size) {
+        LOG_WARNING(Service_LDR, "[kaih:ro] LoadNrr: kaiHEN homebrew does not need an NRR");
+        R_SUCCEED();
+    }
+
+    Result UnloadNrr(ClientProcessId client_pid, u64 nrr_address) {
+        R_SUCCEED();
+    }
+
+    Result Initialize(ClientProcessId client_pid) {
+        R_SUCCEED();
+    }
+
+    std::shared_ptr<KaihenRoContext> m_ro;
+    Kernel::KProcess* m_caller_process{};
+};
+
 } // namespace
 
 
@@ -642,6 +819,11 @@ public:
         RegisterHandlers(functions);
     }
 };
+
+SessionRequestHandlerFactory MakeKaihenRoHandlerFactory(Core::System& system) {
+    auto kaihen_ro = std::make_shared<KaihenRoContext>();
+    return [&system, kaihen_ro] { return std::make_shared<KaihenRoInterface>(system, kaihen_ro); };
+}
 
 void LoopProcess(Core::System& system) {
     auto server_manager = std::make_unique<ServerManager>(system);

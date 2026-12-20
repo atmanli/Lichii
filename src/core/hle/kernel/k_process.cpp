@@ -4,11 +4,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <random>
+#include "common/logging.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "core/arm/dynarmic/arm_dynarmic.h"
 #include "core/arm/dynarmic/dynarmic_exclusive_monitor.h"
 #include "core/core.h"
+#include "core/hle/kernel/k_client_port.h"
+#include "core/hle/kernel/k_client_session.h"
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/kernel/k_scoped_resource_reservation.h"
 #include "core/hle/kernel/k_shared_memory.h"
@@ -16,6 +19,7 @@
 #include "core/hle/kernel/k_thread_local_page.h"
 #include "core/hle/kernel/k_thread_queue.h"
 #include "core/hle/kernel/k_worker_task_manager.h"
+#include "core/hle/service/sm/sm.h"
 
 #include "core/arm/dynarmic/arm_dynarmic_32.h"
 #include "core/arm/dynarmic/arm_dynarmic_64.h"
@@ -215,6 +219,7 @@ Result KProcess::Initialize(KernelCore& kernel, const Svc::CreateProcessParamete
     m_arg_pointer = 0;
     m_arg_return_address = 0;
     m_main_thread_handle_addr = 0;
+    m_kaihen_ro_handle_addr = 0;
     m_code_size = params.code_num_pages * PageSize;
     m_is_application = True(params.flags & Svc::CreateProcessFlag::IsApplication);
 
@@ -999,6 +1004,31 @@ Result KProcess::Run(KernelCore& kernel, s32 priority, size_t stack_size) {
     // Add the thread to our handle table.
     Handle thread_handle;
     R_TRY(m_handle_table.Add(kernel, std::addressof(thread_handle), main_thread));
+
+    // Hand a kaiHEN homebrew its pre-bound "ldr:ro" session now that the handle table exists.
+    if (GetInteger(m_kaihen_ro_handle_addr) != 0) {
+        Kernel::KClientPort* kaihen_ro_port{};
+        if (kernel.System().ServiceManager().GetServicePort(&kaihen_ro_port, "kaih:ro") !=
+            ResultSuccess) {
+            LOG_WARNING(Kernel, "kaiHEN ldr:ro: service not registered");
+        } else {
+            Kernel::KClientSession* kaihen_ro_session{};
+            if (kaihen_ro_port->CreateSession(kernel, &kaihen_ro_session) != ResultSuccess) {
+                LOG_WARNING(Kernel, "kaiHEN ldr:ro: failed to create a session");
+            } else {
+                Kernel::Handle kaihen_ro_handle{};
+                if (m_handle_table.Add(kernel, std::addressof(kaihen_ro_handle),
+                                       kaihen_ro_session) == ResultSuccess) {
+                    this->GetMemory().Write32(m_kaihen_ro_handle_addr, kaihen_ro_handle);
+                    LOG_INFO(Kernel, "kaiHEN ldr:ro override handle {:#x} written at {:#x}",
+                             kaihen_ro_handle, GetInteger(m_kaihen_ro_handle_addr));
+                } else {
+                    LOG_WARNING(Kernel, "kaiHEN ldr:ro: no room in the handle table");
+                }
+                kaihen_ro_session->Close(kernel);
+            }
+        }
+    }
 
     // Set the thread arguments. Two distinct entry conventions:
     //  * Kernel/NSO entry  (no homebrew ABI):  x0 = 0,                x1 = thread_handle

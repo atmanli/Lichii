@@ -279,6 +279,12 @@ TEST_CASE("Short-option cluster with -x exhausting argv does not crash",
     CHECK(trailing_fx_filter.filepath == "game.nsp");
     CHECK(trailing_fx_filter.fullscreen);
     CHECK(trailing_fx_filter.log_filter == "*:Info");
+
+    const auto cluster_long_fallback =
+        Parse({"lichii", "game.nsp", "-xfullscr", "--help", "-x", "*:Info"});
+    CHECK(cluster_long_fallback.filepath == "game.nsp");
+    CHECK(cluster_long_fallback.fullscreen);
+    CHECK(cluster_long_fallback.log_filter == "*:Info");
 }
 
 #ifdef _WIN32

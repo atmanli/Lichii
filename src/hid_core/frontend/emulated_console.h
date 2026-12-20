@@ -181,6 +181,9 @@ private:
     f32 motion_sensitivity{0.01f};
 
     ConsoleMotionParams motion_params;
+    // Whether motion_params[0] selects a gyro-only source (see IsGyroOnlyMotion). Guarded by
+    // `mutex`.
+    bool motion_gyro_only{};
     TouchParams touch_params;
 
     ConsoleMotionDevices motion_devices;

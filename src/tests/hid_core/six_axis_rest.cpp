@@ -22,6 +22,7 @@
 #include "core/hle/service/kernel_helpers.h"
 #include "hid_core/frontend/emulated_console.h"
 #include "hid_core/frontend/emulated_controller.h"
+#include "hid_core/frontend/input_converter.h"
 #include "hid_core/hid_core.h"
 #include "hid_core/hid_util.h"
 #include "hid_core/resources/applet_resource.h"
@@ -86,6 +87,8 @@ struct VirtualMotion {
 };
 
 const std::string TestMotion = fmt::format("engine:{}", Engine);
+// The same engine's device used as axis motion: a gyro-only source.
+const std::string TestAxisMotion = fmt::format("engine:{},axis_x:0,axis_y:1,axis_z:2", Engine);
 
 // Maps player 1's motions to `motion` (empty: no motion device), one device per slot.
 void MapMotions(const std::string& motion) {
@@ -110,6 +113,21 @@ Common::Input::CallbackStatus StillSample() {
     Common::Input::CallbackStatus sample{.type = Common::Input::InputType::Motion};
     sample.motion_status.accel.z.raw_value = -1.0f;
     sample.motion_status.gyro.x.raw_value = 0.002f;
+    sample.motion_status.delta_timestamp = 5000;
+    return sample;
+}
+
+// What a driver reports for a motion it resets (a disconnected or timed-out device) or for a
+// report without motion: an all-zero sample.
+Common::Input::CallbackStatus ZeroSample() {
+    return Common::Input::CallbackStatus{.type = Common::Input::InputType::Motion};
+}
+
+// A gyro-only source's sample (mouse motion, axes used as motion): turning about y, with no
+// accelerometer and so zero acceleration.
+Common::Input::CallbackStatus GyroOnlySample() {
+    Common::Input::CallbackStatus sample{.type = Common::Input::InputType::Motion};
+    sample.motion_status.gyro.y.raw_value = 0.5f;
     sample.motion_status.delta_timestamp = 5000;
     return sample;
 }
@@ -347,6 +365,339 @@ TEST_CASE("A slot remapped to no motion device reports six-axis at rest", "[hid]
     });
     CheckAtRest(state);
     CHECK(at_rest);
+}
+
+TEST_CASE("An all-zero motion report on a mapped slot reports six-axis at rest",
+          "[hid][six_axis]") {
+    // A device whose reports carry no motion (a sender with motion off, a pad without sensors):
+    // it never reports acceleration.
+    SixAxisHarness harness{TestMotion};
+    bool at_rest{};
+    const auto state = SampleOnce(at_rest, [](auto&) {
+        REQUIRE(motions[0] != nullptr);
+        motions[0]->TriggerOnChange(ZeroSample());
+        motions[0]->TriggerOnChange(ZeroSample());
+    });
+    CheckAtRest(state);
+    CHECK(at_rest);
+}
+
+TEST_CASE("An all-zero motion report after a sample returns the slot to rest", "[hid][six_axis]") {
+    // A device that disconnects or times out: its driver resets the motion to zero, once or on
+    // every report from then on.
+    SixAxisHarness harness{TestMotion};
+    bool at_rest{};
+    const auto state = SampleOnce(at_rest, [](Core::HID::EmulatedController& controller) {
+        REQUIRE(motions[0] != nullptr);
+        motions[0]->TriggerOnChange(StillSample());
+        motions[0]->TriggerOnChange(TiltedSample());
+        REQUIRE(controller.GetMotionValues()[0].emulated.GetGyroBias()[0] > 0.0f);
+        motions[0]->TriggerOnChange(ZeroSample());
+        CHECK_FALSE(controller.GetMotionValues()[0].has_sample);
+        CHECK(controller.GetMotionValues()[0].emulated.GetGyroBias()[0] == 0.0f);
+        motions[0]->TriggerOnChange(ZeroSample());
+    });
+    CheckAtRest(state);
+    CHECK(at_rest);
+}
+
+TEST_CASE("An all-zero motion report stays at rest across a reload", "[hid][six_axis]") {
+    SixAxisHarness harness{TestMotion};
+    bool at_rest{};
+    const auto state = SampleOnce(at_rest, [](Core::HID::EmulatedController& controller) {
+        REQUIRE(motions[0] != nullptr);
+        motions[0]->TriggerOnChange(TiltedSample());
+        motions[0]->TriggerOnChange(ZeroSample());
+        controller.ReloadFromSettings();
+    });
+    CheckAtRest(state);
+    CHECK(at_rest);
+}
+
+TEST_CASE("A sample after an all-zero motion report replaces the rest state", "[hid][six_axis]") {
+    // A device that comes back reports again.
+    SixAxisHarness harness{TestMotion};
+    bool at_rest{true};
+    const auto state = SampleOnce(at_rest, [](auto&) {
+        REQUIRE(motions[0] != nullptr);
+        motions[0]->TriggerOnChange(TiltedSample());
+        motions[0]->TriggerOnChange(ZeroSample());
+        motions[0]->TriggerOnChange(TiltedSample());
+    });
+    CHECK(state.attribute.is_connected == 1);
+    CheckTilted(state.accel, state.gyro);
+    CHECK_FALSE(at_rest);
+}
+
+// Turns player 1's first motion device as a gyro-only source, stops it with an all-zero report,
+// and checks the rotation turned so far stays.
+void CheckGyroOnlyStopKeepsRotation(Core::HID::EmulatedController& controller) {
+    REQUIRE(motions[0] != nullptr);
+    for (int report = 0; report < 4; ++report) {
+        motions[0]->TriggerOnChange(GyroOnlySample());
+    }
+    const auto turning = controller.GetMotions()[0].rotation;
+    REQUIRE(turning[1] > 0.0f);
+    motions[0]->TriggerOnChange(ZeroSample());
+    const auto stopped = controller.GetMotions()[0];
+    CHECK(controller.GetMotionValues()[0].has_sample);
+    CHECK(stopped.rotation[1] == turning[1]);
+    CHECK(stopped.gyro[1] == 0.0f);
+}
+
+TEST_CASE("Axes used as motion keep their rotation when they stop", "[hid][six_axis]") {
+    // A stick or axes mapped as motion: no accelerometer, and an all-zero report when centred.
+    SixAxisHarness harness{TestAxisMotion};
+    bool at_rest{};
+    SampleOnce(at_rest, [](Core::HID::EmulatedController& controller) {
+        CheckGyroOnlyStopKeepsRotation(controller);
+    });
+}
+
+TEST_CASE("A motion slot mapped to two axes reports six-axis at rest", "[hid][six_axis]") {
+    // Two axes are a stick device, not axis motion: its reports convert to all-zero motion.
+    SixAxisHarness harness{fmt::format("engine:{},axis_x:0,axis_y:1", Engine)};
+    bool at_rest{};
+    const auto state = SampleOnce(at_rest, [](auto&) {
+        REQUIRE(motions[0] != nullptr);
+        motions[0]->TriggerOnChange(ZeroSample());
+    });
+    CheckAtRest(state);
+    CHECK(at_rest);
+}
+
+TEST_CASE("Mouse motion keeps its rotation when it stops", "[hid][six_axis]") {
+    // The mouse engine's motion has no accelerometer, and reports all zero when the mouse stops.
+    SixAxisHarness harness{"engine:mouse,motion:0"};
+    Common::Input::RegisterInputFactory("mouse", std::make_shared<InputFactory>());
+    SCOPE_EXIT {
+        Common::Input::UnregisterInputFactory("mouse");
+    };
+    bool at_rest{};
+    SampleOnce(at_rest, [](Core::HID::EmulatedController& controller) {
+        CheckGyroOnlyStopKeepsRotation(controller);
+    });
+}
+
+TEST_CASE("A slot remapped from a device with acceleration to a gyro-only one keeps rotation",
+          "[hid][six_axis]") {
+    // The class of a slot's source comes from its mapping, set at the reload.
+    SixAxisHarness harness{TestMotion};
+    bool at_rest{};
+    SampleOnce(at_rest, [](Core::HID::EmulatedController& controller) {
+        REQUIRE(motions[0] != nullptr);
+        motions[0]->TriggerOnChange(TiltedSample());
+        MapMotions(TestAxisMotion);
+        controller.ReloadFromSettings();
+        CheckGyroOnlyStopKeepsRotation(controller);
+    });
+}
+
+TEST_CASE("Axes used as motion stay gyro-only across a reload", "[hid][six_axis]") {
+    SixAxisHarness harness{TestAxisMotion};
+    bool at_rest{};
+    SampleOnce(at_rest, [](Core::HID::EmulatedController& controller) {
+        // Checked after each of two reloads, so a class that changed from one load to the next
+        // would show.
+        for (int reload = 0; reload < 2; ++reload) {
+            controller.ReloadFromSettings();
+            CheckGyroOnlyStopKeepsRotation(controller);
+        }
+    });
+}
+
+TEST_CASE("A slot remapped from a gyro-only source to a device with acceleration rests on zero",
+          "[hid][six_axis]") {
+    SixAxisHarness harness{TestAxisMotion};
+    bool at_rest{};
+    const auto state = SampleOnce(at_rest, [](Core::HID::EmulatedController& controller) {
+        REQUIRE(motions[0] != nullptr);
+        motions[0]->TriggerOnChange(GyroOnlySample());
+        MapMotions(TestMotion);
+        controller.ReloadFromSettings();
+        REQUIRE(motions[0] != nullptr);
+        motions[0]->TriggerOnChange(TiltedSample());
+        motions[0]->TriggerOnChange(ZeroSample());
+    });
+    CheckAtRest(state);
+    CHECK(at_rest);
+}
+
+TEST_CASE("A mapped device's all-zero reports leave the virtual motion's sample alone",
+          "[hid][six_axis]") {
+    // The virtual motion (a phone's sensor) feeds the slot whatever its mapping. A mapped device
+    // without motion keeps sending all-zero reports; they have no sample of their own to
+    // withdraw.
+    SixAxisHarness harness{TestMotion};
+    VirtualMotion virtual_motion;
+    bool at_rest{true};
+    Common::Vec<f32, 3> rotation_before{};
+    Common::Vec<f32, 3> rotation_after{};
+    bool virtual_sample{};
+    const auto state = SampleOnce(at_rest, [&](Core::HID::EmulatedController& controller) {
+        REQUIRE(player1_virtual_motions.size() >= 2);
+        REQUIRE(motions[0] != nullptr);
+        auto* const left = player1_virtual_motions[player1_virtual_motions.size() - 2];
+        left->TriggerOnChange(TiltedSample());
+        left->TriggerOnChange(TiltedSample());
+        rotation_before = controller.GetMotions()[0].rotation;
+        motions[0]->TriggerOnChange(ZeroSample());
+        motions[0]->TriggerOnChange(ZeroSample());
+        rotation_after = controller.GetMotions()[0].rotation;
+        virtual_sample = controller.GetMotionValues()[0].virtual_sample;
+    });
+    REQUIRE(rotation_before[1] > 0.0f);
+    CHECK(rotation_after[1] == rotation_before[1]);
+    CHECK(virtual_sample);
+    CHECK(state.attribute.is_connected == 1);
+    CheckTilted(state.accel, state.gyro);
+    CHECK_FALSE(at_rest);
+}
+
+TEST_CASE("An all-zero report from the virtual motion returns the slot to rest",
+          "[hid][six_axis]") {
+    // The virtual motion has an accelerometer: an all-zero report from it is no motion.
+    SixAxisHarness harness{""};
+    VirtualMotion virtual_motion;
+    bool at_rest{};
+    const auto state = SampleOnce(at_rest, [](Core::HID::EmulatedController& controller) {
+        REQUIRE(player1_virtual_motions.size() >= 2);
+        auto* const left = player1_virtual_motions[player1_virtual_motions.size() - 2];
+        left->TriggerOnChange(TiltedSample());
+        left->TriggerOnChange(ZeroSample());
+        CHECK_FALSE(controller.GetMotionValues()[0].has_sample);
+    });
+    CheckAtRest(state);
+    CHECK(at_rest);
+}
+
+TEST_CASE("The virtual motion's all-zero report rests a slot whose mapping is gyro-only",
+          "[hid][six_axis]") {
+    // The virtual motion is never gyro-only, whatever the slot's own mapping.
+    SixAxisHarness harness{TestAxisMotion};
+    VirtualMotion virtual_motion;
+    bool at_rest{};
+    const auto state = SampleOnce(at_rest, [](auto&) {
+        REQUIRE(player1_virtual_motions.size() >= 2);
+        auto* const left = player1_virtual_motions[player1_virtual_motions.size() - 2];
+        left->TriggerOnChange(TiltedSample());
+        left->TriggerOnChange(ZeroSample());
+    });
+    CheckAtRest(state);
+    CHECK(at_rest);
+}
+
+TEST_CASE("Only a report with every motion axis at zero counts as all-zero", "[hid][six_axis]") {
+    CHECK(Core::HID::IsAllZeroMotion(Core::HID::TransformToMotion(ZeroSample())));
+    for (std::size_t axis = 0; axis < 6; ++axis) {
+        auto sample = ZeroSample();
+        auto& status = sample.motion_status;
+        std::array<Common::Input::AnalogStatus*, 6> axes{&status.accel.x, &status.accel.y,
+                                                         &status.accel.z, &status.gyro.x,
+                                                         &status.gyro.y,  &status.gyro.z};
+        axes[axis]->raw_value = 0.001f;
+        CHECK_FALSE(Core::HID::IsAllZeroMotion(Core::HID::TransformToMotion(sample)));
+    }
+}
+
+TEST_CASE("Gyro-only motion sources are told from their mapping", "[hid][six_axis]") {
+    using Common::ParamPackage;
+    using Core::HID::IsGyroOnlyMotion;
+    CHECK(IsGyroOnlyMotion(ParamPackage{"engine:mouse,motion:0"}));
+    CHECK(IsGyroOnlyMotion(ParamPackage{"engine:sdl,port:0,axis_x:0,axis_y:1,axis_z:2"}));
+    // One or two axes are an analog or stick device, not axis motion (see InputFactory::Create).
+    CHECK_FALSE(IsGyroOnlyMotion(ParamPackage{"engine:sdl,port:0,axis_x:0"}));
+    CHECK_FALSE(IsGyroOnlyMotion(ParamPackage{"engine:sdl,port:0,axis_y:1"}));
+    CHECK_FALSE(IsGyroOnlyMotion(ParamPackage{"engine:sdl,port:0,axis_z:2"}));
+    CHECK_FALSE(IsGyroOnlyMotion(ParamPackage{"engine:sdl,port:0,axis_x:0,axis_y:1"}));
+    CHECK_FALSE(IsGyroOnlyMotion(ParamPackage{"engine:sdl,port:0,axis_x:0,axis_z:2"}));
+    CHECK_FALSE(IsGyroOnlyMotion(ParamPackage{"engine:sdl,port:0,axis_y:1,axis_z:2"}));
+    CHECK_FALSE(IsGyroOnlyMotion(ParamPackage{"engine:sdl,port:0,motion:0"}));
+    CHECK_FALSE(
+        IsGyroOnlyMotion(ParamPackage{"engine:sdl,port:0,motion:0,axis_x:0,axis_y:1,axis_z:2"}));
+    CHECK_FALSE(IsGyroOnlyMotion(ParamPackage{"engine:joycon2link,port:0,motion:0"}));
+    CHECK_FALSE(IsGyroOnlyMotion(ParamPackage{"engine:cemuhookudp,port:0,pad:0,motion:0"}));
+    CHECK_FALSE(IsGyroOnlyMotion(ParamPackage{"engine:keyboard,code:65"}));
+    CHECK_FALSE(IsGyroOnlyMotion(ParamPackage{}));
+}
+
+TEST_CASE("The console sensor returns to rest on an all-zero motion report", "[hid][six_axis]") {
+    SixAxisHarness harness{TestMotion};
+    Core::HID::EmulatedConsole console;
+    console.ReloadFromSettings();
+    REQUIRE(motions[0] != nullptr);
+    motions[0]->TriggerOnChange(StillSample());
+    motions[0]->TriggerOnChange(TiltedSample());
+    auto motion = console.GetMotion();
+    CheckTilted(motion.accel, motion.gyro);
+    CHECK_FALSE(motion.is_at_rest);
+
+    motions[0]->TriggerOnChange(ZeroSample());
+    motion = console.GetMotion();
+    CheckAccelGyro(motion.accel, motion.gyro);
+    CHECK(motion.gyro_bias[0] == 0.0f);
+    CHECK(motion.is_at_rest);
+
+    console.ReloadFromSettings();
+    motion = console.GetMotion();
+    CheckAccelGyro(motion.accel, motion.gyro);
+    CHECK(motion.is_at_rest);
+}
+
+TEST_CASE("The console sensor keeps a gyro-only source's rotation when it stops",
+          "[hid][six_axis]") {
+    SixAxisHarness harness{TestAxisMotion};
+    Core::HID::EmulatedConsole console;
+    console.ReloadFromSettings();
+    REQUIRE(motions[0] != nullptr);
+    for (int report = 0; report < 4; ++report) {
+        motions[0]->TriggerOnChange(GyroOnlySample());
+    }
+    const auto turning = console.GetMotion();
+    REQUIRE(turning.rotation[1] > 0.0f);
+    motions[0]->TriggerOnChange(ZeroSample());
+    const auto stopped = console.GetMotion();
+    CHECK(stopped.rotation[1] == turning.rotation[1]);
+    CHECK(stopped.gyro[1] == 0.0f);
+}
+
+TEST_CASE("The console's virtual motion rests on zero with a gyro-only mapping",
+          "[hid][six_axis]") {
+    SixAxisHarness harness{TestAxisMotion};
+    VirtualMotion virtual_motion;
+    Core::HID::EmulatedConsole console;
+    console.ReloadFromSettings();
+    REQUIRE(console_virtual_motion != nullptr);
+    console_virtual_motion->TriggerOnChange(TiltedSample());
+    console_virtual_motion->TriggerOnChange(ZeroSample());
+    const auto motion = console.GetMotion();
+    CheckAccelGyro(motion.accel, motion.gyro);
+    CHECK(motion.is_at_rest);
+}
+
+TEST_CASE("A mapped device's all-zero reports leave the console's virtual motion alone",
+          "[hid][six_axis]") {
+    SixAxisHarness harness{TestMotion};
+    VirtualMotion virtual_motion;
+    Core::HID::EmulatedConsole console;
+    console.ReloadFromSettings();
+    REQUIRE(console_virtual_motion != nullptr);
+    REQUIRE(motions[0] != nullptr);
+    console_virtual_motion->TriggerOnChange(TiltedSample());
+    console_virtual_motion->TriggerOnChange(TiltedSample());
+    const auto before = console.GetMotion();
+    REQUIRE(before.rotation[1] > 0.0f);
+    motions[0]->TriggerOnChange(ZeroSample());
+    const auto after = console.GetMotion();
+    CHECK(after.rotation[1] == before.rotation[1]);
+    CheckTilted(after.accel, after.gyro);
+    CHECK_FALSE(after.is_at_rest);
+
+    // The virtual motion's own all-zero report is no motion.
+    console_virtual_motion->TriggerOnChange(ZeroSample());
+    const auto zeroed = console.GetMotion();
+    CheckAccelGyro(zeroed.accel, zeroed.gyro);
+    CHECK(zeroed.is_at_rest);
 }
 
 TEST_CASE("The console sensor reports at rest without samples and after a remap",

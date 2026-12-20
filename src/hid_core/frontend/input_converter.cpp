@@ -6,8 +6,9 @@
 #include <algorithm>
 #include <random>
 
-#include "common/random.h"
 #include "common/input.h"
+#include "common/param_package.h"
+#include "common/random.h"
 #include "hid_core/frontend/input_converter.h"
 
 namespace Core::HID {
@@ -148,6 +149,22 @@ Common::Input::MotionStatus TransformToMotion(const Common::Input::CallbackStatu
     SanitizeAnalog(status.gyro.z, false);
 
     return status;
+}
+
+bool IsAllZeroMotion(const Common::Input::MotionStatus& status) {
+    // Exact comparisons on purpose: a reset report holds literal zeros, while a real
+    // accelerometer's reading always carries gravity and noise.
+    return status.accel.x.raw_value == 0.0f && status.accel.y.raw_value == 0.0f &&
+           status.accel.z.raw_value == 0.0f && status.gyro.x.raw_value == 0.0f &&
+           status.gyro.y.raw_value == 0.0f && status.gyro.z.raw_value == 0.0f;
+}
+
+bool IsGyroOnlyMotion(const Common::ParamPackage& params) {
+    if (params.Get("engine", "") == "mouse") {
+        return true;
+    }
+    return !params.Has("motion") &&
+           (params.Has("axis_x") && params.Has("axis_y") && params.Has("axis_z"));
 }
 
 Common::Input::StickStatus TransformToStick(const Common::Input::CallbackStatus& callback) {

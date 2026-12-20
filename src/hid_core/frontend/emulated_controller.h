@@ -686,6 +686,10 @@ private:
     /// before any other lock of the controller or of an input engine. A controller callback must
     /// not load input: it would wait on this lock while its own loader holds it.
     std::mutex load_mutex;
+    /// Whether each motion slot's mapping selects a gyro-only source (see IsGyroOnlyMotion), set
+    /// by LoadDevices under load_mutex before the slot's new device exists. Read by SetMotion on
+    /// the drivers' threads.
+    std::array<std::atomic<bool>, Settings::NativeMotion::NumMotions> motion_gyro_only{};
     std::mutex input_reconnect_mutex;
     bool input_reconnect_blocked{};
     // A supported-style update skipped its reconnect while input_reconnect_blocked was set.

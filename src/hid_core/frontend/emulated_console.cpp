@@ -78,6 +78,11 @@ void EmulatedConsole::ReloadInput() {
     SetTouchParams();
 
     motion_params[1] = Common::ParamPackage{"engine:virtual_gamepad,port:8,motion:0"};
+    {
+        // Classified before the new device exists, so that its first report already sees it.
+        std::scoped_lock lock{mutex};
+        motion_gyro_only = IsGyroOnlyMotion(motion_params[0]);
+    }
 
     for (std::size_t index = 0; index < motion_devices.size(); ++index) {
         motion_devices[index] = Common::Input::CreateInputDevice(motion_params[index]);
@@ -181,24 +186,39 @@ void EmulatedConsole::SetMotionParam(Common::ParamPackage param) {
 
 void EmulatedConsole::SetMotion(const Common::Input::CallbackStatus& callback, bool from_virtual) {
     std::unique_lock lock{mutex};
-    auto& raw_status = console.motion_values.raw_status;
-    auto& emulated = console.motion_values.emulated;
-    console.motion_values.has_sample = true;
-    console.motion_values.virtual_sample = from_virtual;
+    auto& motion_info = console.motion_values;
+    auto status = TransformToMotion(callback);
+    // As for a controller's motion slot (see EmulatedController::SetMotion).
+    const bool no_motion = !(motion_gyro_only && !from_virtual) && IsAllZeroMotion(status);
+    if (no_motion && motion_info.has_sample && motion_info.virtual_sample != from_virtual) {
+        return;
+    }
+    auto& raw_status = motion_info.raw_status;
+    auto& emulated = motion_info.emulated;
+    raw_status = std::move(status);
 
-    raw_status = TransformToMotion(callback);
-    emulated.SetAcceleration(Common::Vec<f32, 3>{
-        raw_status.accel.x.value,
-        raw_status.accel.y.value,
-        raw_status.accel.z.value,
-    });
-    emulated.SetGyroscope(Common::Vec<f32, 3>{
-        raw_status.gyro.x.value,
-        raw_status.gyro.y.value,
-        raw_status.gyro.z.value,
-    });
-    emulated.UpdateRotation(raw_status.delta_timestamp);
-    emulated.UpdateOrientation(raw_status.delta_timestamp);
+    if (no_motion) {
+        motion_info.has_sample = false;
+        motion_info.virtual_sample = false;
+        emulated.ResetRotations();
+        emulated.ResetQuaternion();
+        emulated.ResetToRest();
+    } else {
+        motion_info.has_sample = true;
+        motion_info.virtual_sample = from_virtual;
+        emulated.SetAcceleration(Common::Vec<f32, 3>{
+            raw_status.accel.x.value,
+            raw_status.accel.y.value,
+            raw_status.accel.z.value,
+        });
+        emulated.SetGyroscope(Common::Vec<f32, 3>{
+            raw_status.gyro.x.value,
+            raw_status.gyro.y.value,
+            raw_status.gyro.z.value,
+        });
+        emulated.UpdateRotation(raw_status.delta_timestamp);
+        emulated.UpdateOrientation(raw_status.delta_timestamp);
+    }
 
     if (is_configuring) {
         lock.unlock();

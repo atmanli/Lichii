@@ -78,10 +78,18 @@ void EmulatedConsole::ReloadInput() {
     SetTouchParams();
 
     motion_params[1] = Common::ParamPackage{"engine:virtual_gamepad,port:8,motion:0"};
+    u32 generation{};
     {
-        // Classified before the new device exists, so that its first report already sees it.
+        // Classified, and a change of device counted, before the new device exists, so that its
+        // first report already sees both (see EmulatedController::LoadDevices).
         std::scoped_lock lock{mutex};
         motion_gyro_only = IsGyroOnlyMotion(motion_params[0]);
+        auto identity = MotionDeviceIdentity(motion_params[0]);
+        if (identity != loaded_motion_identity) {
+            loaded_motion_identity = std::move(identity);
+            ++motion_load_generation;
+        }
+        generation = motion_load_generation;
     }
 
     for (std::size_t index = 0; index < motion_devices.size(); ++index) {
@@ -92,28 +100,27 @@ void EmulatedConsole::ReloadInput() {
         // The second device is the virtual motion.
         motion_devices[index]->SetCallback({
             .on_change =
-                [this, index](const Common::Input::CallbackStatus& callback) {
-                    SetMotion(callback, index == 1);
+                [this, index, generation](const Common::Input::CallbackStatus& callback) {
+                    SetMotion(callback, index == 1, generation);
                 },
         });
     }
 
     // Restore motion state. The motion devices' callbacks are already set, and SetMotion writes
     // this state under `mutex`, so a sample from the new device can arrive before the restore.
-    // On a remap (a new or no motion device) the restore drops it: the sensor reads at rest, and
-    // the device's next report replaces that.
+    // It carries the current load generation and is kept; only a sample from an earlier device
+    // is dropped below.
     std::unique_lock motion_lock{mutex};
     auto& motion_info = console.motion_values;
     auto& emulated_motion = motion_info.emulated;
     auto& motion = console.motion_state;
     emulated_motion.ResetRotations();
     emulated_motion.ResetQuaternion();
-    // As for a controller's motion slot: still without a sample, or with no motion device or
-    // another one than before (see MotionDeviceIdentity) and no sample from the virtual motion.
-    auto identity = MotionDeviceIdentity(motion_params[0]);
-    const bool device_changed = identity != loaded_motion_identity;
-    loaded_motion_identity = std::move(identity);
-    if ((motion_params[0].Get("engine", "null") == "null" || device_changed) &&
+    // As for a controller's motion slot: still without a sample, or with no motion device or a
+    // sample from an earlier one (see MotionDeviceIdentity), and no sample from the virtual
+    // motion.
+    if ((motion_params[0].Get("engine", "null") == "null" ||
+         motion_info.sample_generation != motion_load_generation) &&
         !motion_info.virtual_sample) {
         motion_info.has_sample = false;
     }
@@ -190,7 +197,8 @@ void EmulatedConsole::SetMotionParam(Common::ParamPackage param) {
     ReloadInput();
 }
 
-void EmulatedConsole::SetMotion(const Common::Input::CallbackStatus& callback, bool from_virtual) {
+void EmulatedConsole::SetMotion(const Common::Input::CallbackStatus& callback, bool from_virtual,
+                                u32 generation) {
     std::unique_lock lock{mutex};
     auto& motion_info = console.motion_values;
     auto status = TransformToMotion(callback);
@@ -212,6 +220,9 @@ void EmulatedConsole::SetMotion(const Common::Input::CallbackStatus& callback, b
     } else {
         motion_info.has_sample = true;
         motion_info.virtual_sample = from_virtual;
+        if (!from_virtual) {
+            motion_info.sample_generation = generation;
+        }
         emulated.SetAcceleration(Common::Vec<f32, 3>{
             raw_status.accel.x.value,
             raw_status.accel.y.value,

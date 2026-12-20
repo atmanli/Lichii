@@ -36,6 +36,9 @@ struct ControllerMotionInfo {
     // motion (Android's phone sensor), which feeds the slot whatever its mapping.
     bool has_sample{};
     bool virtual_sample{};
+    // The slot's load generation of the mapped device that gave the last sample: a sample from
+    // an earlier device is dropped at the next reload (see EmulatedController::LoadDevices).
+    u32 sample_generation{};
 };
 
 using ButtonDevices =
@@ -588,9 +591,11 @@ private:
      * @param callback A CallbackStatus containing gyro and accelerometer data
      * @param index motion ID of the to be updated
      * @param from_virtual whether the virtual motion sent it
+     * @param generation the slot's load generation when the sending device was loaded (see
+     * motion_load_generations); only for the mapped device
      */
     void SetMotion(const Common::Input::CallbackStatus& callback, std::size_t index,
-                   bool from_virtual = false);
+                   bool from_virtual = false, u32 generation = 0);
 
     /**
      * Updates the color status of the controller
@@ -672,9 +677,13 @@ private:
     StickParams stick_params;
     ControllerMotionParams motion_params;
     // Each motion slot's MotionDeviceIdentity at the last input reload (empty before the first),
-    // to tell a reload of the same device from one that replaces it. Only used by
-    // ReloadInputLocked, under load_mutex.
+    // to tell a reload of the same device from one that replaces it. Only used by LoadDevices,
+    // under load_mutex.
     std::array<std::string, Settings::NativeMotion::NumMotions> loaded_motion_identities;
+    // Each motion slot's load generation: counts the loads that changed the slot's device. Set
+    // by LoadDevices before the new device exists, and read by the restore in
+    // ReloadInputLocked, both under load_mutex. The device's callback carries its own copy.
+    std::array<u32, Settings::NativeMotion::NumMotions> motion_load_generations{};
     TriggerParams trigger_params;
     BatteryParams battery_params;
     ColorParams color_params;

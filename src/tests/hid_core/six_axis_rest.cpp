@@ -3,9 +3,11 @@
 
 #include <array>
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
@@ -46,9 +48,17 @@ constexpr char OtherEngine[] = "six_axis_rest_test_other";
 std::array<Common::Input::InputDevice*, Settings::NativeMotion::NumMotions> motions{};
 int motions_created{};
 
+// Run once by the next device creation of InputFactory (before the new device takes its slot in
+// `motions`) or of VirtualFactory: a report that lands in the middle of an input reload.
+std::function<void()> on_next_create;
+std::function<void()> on_next_virtual_create;
+
 struct InputFactory final : Common::Input::Factory<Common::Input::InputDevice> {
     std::unique_ptr<Common::Input::InputDevice> Create(
         const Common::ParamPackage& params) override {
+        if (auto hook = std::exchange(on_next_create, nullptr)) {
+            hook();
+        }
         auto device = std::make_unique<Common::Input::InputDevice>();
         motions.at(static_cast<std::size_t>(params.Get("slot", 0))) = device.get();
         ++motions_created;
@@ -64,6 +74,9 @@ Common::Input::InputDevice* console_virtual_motion{};
 struct VirtualFactory final : Common::Input::Factory<Common::Input::InputDevice> {
     std::unique_ptr<Common::Input::InputDevice> Create(
         const Common::ParamPackage& params) override {
+        if (auto hook = std::exchange(on_next_virtual_create, nullptr)) {
+            hook();
+        }
         auto device = std::make_unique<Common::Input::InputDevice>();
         if (params.Has("motion")) {
             if (params.Get("port", -1) == 0) {
@@ -152,6 +165,8 @@ struct SixAxisHarness {
         Settings::values.motion_enabled.SetValue(saved_motion_enabled);
         Common::Input::UnregisterInputFactory(Engine);
         motions = {};
+        on_next_create = nullptr;
+        on_next_virtual_create = nullptr;
     }
 
     Settings::PlayerInput saved_player;
@@ -441,6 +456,48 @@ TEST_CASE("A motion device's identity counts missing pad keys as their defaults"
     CHECK(identity("engine:sdl,axis_x:0,axis_y:1,axis_z:2") !=
           identity("engine:sdl,axis_x:0,axis_y:1"));
     CHECK(identity("engine:sdl,motion:0") != identity("engine:sdl,motion:1"));
+}
+
+TEST_CASE("A new device's report during the reload replaces the rest state", "[hid][six_axis]") {
+    // A device can report as soon as its callback is set, before the reload's restore. Axis
+    // motion only reports on change, so that report may be the only one for a while.
+    SixAxisHarness harness{TestMotion};
+    VirtualMotion virtual_motion;
+    bool at_rest{true};
+    bool has_sample{};
+    const auto state = SampleOnce(at_rest, [&](Core::HID::EmulatedController& controller) {
+        REQUIRE(motions[0] != nullptr);
+        motions[0]->TriggerOnChange(StillSample());
+        MapMotions(fmt::format("{},port:1", TestMotion));
+        // The virtual devices are created after the mapped ones are in place.
+        on_next_virtual_create = [] {
+            REQUIRE(motions[0] != nullptr);
+            motions[0]->TriggerOnChange(TiltedSample());
+        };
+        controller.ReloadFromSettings();
+        REQUIRE_FALSE(on_next_virtual_create);
+        has_sample = controller.GetMotionValues()[0].has_sample;
+    });
+    CHECK(has_sample);
+    CHECK(state.attribute.is_connected == 1);
+    CheckTilted(state.accel, state.gyro);
+    CHECK_FALSE(at_rest);
+}
+
+TEST_CASE("The replaced device's report during the reload is dropped", "[hid][six_axis]") {
+    SixAxisHarness harness{TestMotion};
+    bool at_rest{};
+    const auto state = SampleOnce(at_rest, [](Core::HID::EmulatedController& controller) {
+        REQUIRE(motions[0] != nullptr);
+        MapMotions(fmt::format("{},port:1", TestMotion));
+        // Runs while the new device is created, when the old one is still in place.
+        on_next_create = [old = motions[0]] { old->TriggerOnChange(TiltedSample()); };
+        controller.ReloadFromSettings();
+        REQUIRE_FALSE(on_next_create);
+        CHECK_FALSE(controller.GetMotionValues()[0].has_sample);
+    });
+    CheckAtRest(state);
+    CHECK(at_rest);
 }
 
 TEST_CASE("A remapped slot's new device replaces the rest state", "[hid][six_axis]") {
@@ -938,6 +995,41 @@ TEST_CASE("The console sensor reports at rest when remapped to another pad", "[h
     motion = console.GetMotion();
     CheckAccelGyro(motion.accel, motion.gyro);
     CHECK(motion.gyro_bias[0] == 0.0f);
+    CHECK(motion.is_at_rest);
+}
+
+TEST_CASE("The console sensor keeps a new device's report during the reload", "[hid][six_axis]") {
+    SixAxisHarness harness{TestMotion};
+    VirtualMotion virtual_motion;
+    Core::HID::EmulatedConsole console;
+    console.ReloadFromSettings();
+    REQUIRE(motions[0] != nullptr);
+    motions[0]->TriggerOnChange(StillSample());
+    MapMotions(fmt::format("{},port:1", TestMotion));
+    // The virtual motion's device is created after the mapped one has its callback.
+    on_next_virtual_create = [] {
+        REQUIRE(motions[0] != nullptr);
+        motions[0]->TriggerOnChange(TiltedSample());
+    };
+    console.ReloadFromSettings();
+    REQUIRE_FALSE(on_next_virtual_create);
+    const auto motion = console.GetMotion();
+    CheckTilted(motion.accel, motion.gyro);
+    CHECK_FALSE(motion.is_at_rest);
+}
+
+TEST_CASE("The console sensor drops the replaced device's report during the reload",
+          "[hid][six_axis]") {
+    SixAxisHarness harness{TestMotion};
+    Core::HID::EmulatedConsole console;
+    console.ReloadFromSettings();
+    REQUIRE(motions[0] != nullptr);
+    MapMotions(fmt::format("{},port:1", TestMotion));
+    on_next_create = [old = motions[0]] { old->TriggerOnChange(TiltedSample()); };
+    console.ReloadFromSettings();
+    REQUIRE_FALSE(on_next_create);
+    const auto motion = console.GetMotion();
+    CheckAccelGyro(motion.accel, motion.gyro);
     CHECK(motion.is_at_rest);
 }
 

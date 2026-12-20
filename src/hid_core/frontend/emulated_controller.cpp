@@ -285,10 +285,20 @@ void EmulatedController::LoadDevices() {
 
     std::ranges::transform(button_params, button_devices.begin(), CreateButtonDevice);
     std::ranges::transform(stick_params, stick_devices.begin(), Common::Input::CreateInputDevice);
-    // Classified before the new devices exist, so that their first report already sees it.
+    // Classified, and a change of device counted, before the new devices exist, so that their
+    // first report already sees both. A slot whose identity changed (see MotionDeviceIdentity)
+    // starts a new load generation: its new device's samples carry it, and the restore in
+    // ReloadInputLocked drops only samples from an earlier one.
+    std::array<u32, Settings::NativeMotion::NumMotions> generations{};
     for (std::size_t index = 0; index < motion_params.size(); ++index) {
         motion_gyro_only[index].store(IsGyroOnlyMotion(motion_params[index]),
                                       std::memory_order_relaxed);
+        auto identity = MotionDeviceIdentity(motion_params[index]);
+        if (identity != loaded_motion_identities[index]) {
+            loaded_motion_identities[index] = std::move(identity);
+            ++motion_load_generations[index];
+        }
+        generations[index] = motion_load_generations[index];
     }
     ControllerMotionDevices new_motion_devices;
     std::ranges::transform(motion_params, new_motion_devices.begin(),
@@ -301,8 +311,9 @@ void EmulatedController::LoadDevices() {
         }
         new_motion_devices[index]->SetCallback({
             .on_change =
-                [this, index](const Common::Input::CallbackStatus& callback) {
-                    SetMotion(callback, index);
+                [this, index,
+                 generation = generations[index]](const Common::Input::CallbackStatus& callback) {
+                    SetMotion(callback, index, false, generation);
                 },
         });
     }
@@ -573,8 +584,8 @@ void EmulatedController::ReloadInputLocked() {
         }
 
         // Restore motion state. The device's callback was set in LoadDevices, so a sample from a
-        // new device can arrive before this restore. On a remap (a new or no motion device) the
-        // restore drops it: the slot reads at rest, and the device's next report replaces that.
+        // new device can arrive before this restore. It carries the slot's current load
+        // generation and is kept; only a sample from an earlier device is dropped below.
         auto& motion_info = controller.motion_values[index];
         auto& emulated_motion = motion_info.emulated;
         auto& motion = controller.motion_state[index];
@@ -584,14 +595,14 @@ void EmulatedController::ReloadInputLocked() {
         // zero acceleration is no state a real controller has. That is a slot with no motion
         // device (a pad without a motion sensor), whose last sample, if any, came from a device
         // it no longer has, a slot remapped to another device or another input on it (see
-        // MotionDeviceIdentity), whose last sample came from the one it replaced, and a key
-        // motion before its first press. A slot the virtual motion feeds keeps its last sample
-        // across the reload, and so does a slot that keeps its device (a reload with only a
-        // tuning value or the display label changed). A device's first sample replaces this.
-        auto identity = MotionDeviceIdentity(motion_params[index]);
-        const bool device_changed = identity != loaded_motion_identities[index];
-        loaded_motion_identities[index] = std::move(identity);
-        if ((motion_params[index].Get("engine", "null") == "null" || device_changed) &&
+        // MotionDeviceIdentity), whose last sample came from the one it replaced (an earlier
+        // load generation), and a key motion before its first press. A slot the virtual motion
+        // feeds keeps its last sample across the reload, and so does a slot that keeps its
+        // device (a reload with only a tuning value or the display label changed). A device's
+        // first sample replaces this.
+        const bool from_earlier_device =
+            motion_info.sample_generation != motion_load_generations[index];
+        if ((motion_params[index].Get("engine", "null") == "null" || from_earlier_device) &&
             !motion_info.virtual_sample) {
             motion_info.has_sample = false;
         }
@@ -1213,7 +1224,7 @@ void EmulatedController::SetTrigger(const Common::Input::CallbackStatus& callbac
 }
 
 void EmulatedController::SetMotion(const Common::Input::CallbackStatus& callback, std::size_t index,
-                                   bool from_virtual) {
+                                   bool from_virtual, u32 generation) {
     if (index >= controller.motion_values.size()) {
         return;
     }
@@ -1247,6 +1258,9 @@ void EmulatedController::SetMotion(const Common::Input::CallbackStatus& callback
     } else {
         motion_info.has_sample = true;
         motion_info.virtual_sample = from_virtual;
+        if (!from_virtual) {
+            motion_info.sample_generation = generation;
+        }
         emulated.SetAcceleration(Common::Vec<f32, 3>{
             raw_status.accel.x.value,
             raw_status.accel.y.value,

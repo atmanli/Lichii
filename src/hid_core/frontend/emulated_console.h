@@ -33,6 +33,9 @@ struct ConsoleMotionInfo {
     // motion (Android's phone sensor), which feeds the slot whatever its mapping.
     bool has_sample{};
     bool virtual_sample{};
+    // motion_load_generation of the mapped device that gave the last sample: a sample from an
+    // earlier device is dropped at the next reload.
+    u32 sample_generation{};
 };
 
 using ConsoleMotionDevices = std::array<std::unique_ptr<Common::Input::InputDevice>, 2>;
@@ -158,8 +161,11 @@ private:
      * Updates the motion status of the console
      * @param callback A CallbackStatus containing gyro and accelerometer data
      * @param from_virtual whether the virtual motion sent it
+     * @param generation motion_load_generation when the sending device was loaded; only for the
+     * mapped device
      */
-    void SetMotion(const Common::Input::CallbackStatus& callback, bool from_virtual = false);
+    void SetMotion(const Common::Input::CallbackStatus& callback, bool from_virtual = false,
+                   u32 generation = 0);
 
     /**
      * Updates the touch status of the console
@@ -188,6 +194,8 @@ private:
     // motion_params[0]'s MotionDeviceIdentity at the last input reload (empty before the first),
     // to tell a reload of the same device from one that replaces it. Guarded by `mutex`.
     std::string loaded_motion_identity;
+    // Counts the loads that changed motion_params[0]'s device. Guarded by `mutex`.
+    u32 motion_load_generation{};
     TouchParams touch_params;
 
     ConsoleMotionDevices motion_devices;

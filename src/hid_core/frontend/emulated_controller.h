@@ -592,10 +592,11 @@ private:
      * @param index motion ID of the to be updated
      * @param from_virtual whether the virtual motion sent it
      * @param generation the slot's load generation when the sending device was loaded (see
-     * motion_load_generations); only for the mapped device
+     * motion_load_generations). Required for the mapped device, whose samples are told apart
+     * from an earlier device's by it; the virtual motion passes 0
      */
     void SetMotion(const Common::Input::CallbackStatus& callback, std::size_t index,
-                   bool from_virtual = false, u32 generation = 0);
+                   bool from_virtual, u32 generation);
 
     /**
      * Updates the color status of the controller

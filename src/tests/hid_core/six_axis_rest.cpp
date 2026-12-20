@@ -53,6 +53,23 @@ int motions_created{};
 std::function<void()> on_next_create;
 std::function<void()> on_next_virtual_create;
 
+// A device engine for player 1's DRight button, whose battery device LoadDevices creates after
+// the new motion devices have their callbacks and before the old ones are replaced.
+constexpr char HookEngine[] = "six_axis_rest_hook";
+std::function<void()> on_battery_create;
+
+struct HookFactory final : Common::Input::Factory<Common::Input::InputDevice> {
+    std::unique_ptr<Common::Input::InputDevice> Create(
+        const Common::ParamPackage& params) override {
+        if (params.Has("battery")) {
+            if (auto hook = std::exchange(on_battery_create, nullptr)) {
+                hook();
+            }
+        }
+        return std::make_unique<Common::Input::InputDevice>();
+    }
+};
+
 struct InputFactory final : Common::Input::Factory<Common::Input::InputDevice> {
     std::unique_ptr<Common::Input::InputDevice> Create(
         const Common::ParamPackage& params) override {
@@ -167,6 +184,7 @@ struct SixAxisHarness {
         motions = {};
         on_next_create = nullptr;
         on_next_virtual_create = nullptr;
+        on_battery_create = nullptr;
     }
 
     Settings::PlayerInput saved_player;
@@ -479,6 +497,75 @@ TEST_CASE("A new device's report during the reload replaces the rest state", "[h
         has_sample = controller.GetMotionValues()[0].has_sample;
     });
     CHECK(has_sample);
+    CHECK(state.attribute.is_connected == 1);
+    CheckTilted(state.accel, state.gyro);
+    CHECK_FALSE(at_rest);
+}
+
+TEST_CASE("The replaced device's report after the new device's keeps the new sample",
+          "[hid][six_axis]") {
+    // While LoadDevices builds the rest, the new motion device can already report and the old
+    // one is still in place: a later report from the old one must not count.
+    SixAxisHarness harness{TestMotion};
+    Common::Input::RegisterInputFactory(HookEngine, std::make_shared<HookFactory>());
+    SCOPE_EXIT {
+        Common::Input::UnregisterInputFactory(HookEngine);
+    };
+    Settings::values.players.GetValue()[0].buttons[Settings::NativeButton::DRight] =
+        fmt::format("engine:{},button:0", HookEngine);
+    bool at_rest{true};
+    bool has_sample{};
+    const auto state = SampleOnce(at_rest, [&](Core::HID::EmulatedController& controller) {
+        REQUIRE(motions[0] != nullptr);
+        auto* const old = motions[0];
+        MapMotions(fmt::format("{},port:1", TestMotion));
+        on_battery_create = [old] {
+            REQUIRE(motions[0] != nullptr);
+            REQUIRE(motions[0] != old);
+            motions[0]->TriggerOnChange(TiltedSample());
+            old->TriggerOnChange(StillSample());
+        };
+        controller.ReloadFromSettings();
+        REQUIRE_FALSE(on_battery_create);
+        has_sample = controller.GetMotionValues()[0].has_sample;
+    });
+    CHECK(has_sample);
+    CHECK(state.attribute.is_connected == 1);
+    CheckTilted(state.accel, state.gyro);
+    CHECK_FALSE(at_rest);
+}
+
+TEST_CASE("The replaced device's late report leaves the virtual motion's sample alone",
+          "[hid][six_axis]") {
+    // The new device reported, then the virtual motion, then the replaced device.
+    SixAxisHarness harness{TestMotion};
+    VirtualMotion virtual_motion;
+    Common::Input::RegisterInputFactory(HookEngine, std::make_shared<HookFactory>());
+    SCOPE_EXIT {
+        Common::Input::UnregisterInputFactory(HookEngine);
+    };
+    Settings::values.players.GetValue()[0].buttons[Settings::NativeButton::DRight] =
+        fmt::format("engine:{},button:0", HookEngine);
+    bool at_rest{true};
+    bool virtual_sample{};
+    const auto state = SampleOnce(at_rest, [&](Core::HID::EmulatedController& controller) {
+        REQUIRE(motions[0] != nullptr);
+        REQUIRE(player1_virtual_motions.size() >= 2);
+        auto* const old = motions[0];
+        // Still in place during the hook: the virtual devices are replaced after the motion ones.
+        auto* const left = player1_virtual_motions[player1_virtual_motions.size() - 2];
+        MapMotions(fmt::format("{},port:1", TestMotion));
+        on_battery_create = [old, left] {
+            REQUIRE(motions[0] != nullptr);
+            motions[0]->TriggerOnChange(StillSample());
+            left->TriggerOnChange(TiltedSample());
+            old->TriggerOnChange(StillSample());
+        };
+        controller.ReloadFromSettings();
+        REQUIRE_FALSE(on_battery_create);
+        virtual_sample = controller.GetMotionValues()[0].virtual_sample;
+    });
+    CHECK(virtual_sample);
     CHECK(state.attribute.is_connected == 1);
     CheckTilted(state.accel, state.gyro);
     CHECK_FALSE(at_rest);

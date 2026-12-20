@@ -161,11 +161,12 @@ private:
      * Updates the motion status of the console
      * @param callback A CallbackStatus containing gyro and accelerometer data
      * @param from_virtual whether the virtual motion sent it
-     * @param generation motion_load_generation when the sending device was loaded; only for the
-     * mapped device
+     * @param generation motion_load_generation when the sending device was loaded. Required for
+     * the mapped device, whose samples are told apart from an earlier device's by it; ignored
+     * for the virtual motion
      */
-    void SetMotion(const Common::Input::CallbackStatus& callback, bool from_virtual = false,
-                   u32 generation = 0);
+    void SetMotion(const Common::Input::CallbackStatus& callback, bool from_virtual,
+                   u32 generation);
 
     /**
      * Updates the touch status of the console

@@ -161,6 +161,16 @@ bool IsAllZeroMotion(const Common::Input::MotionStatus& status) {
 }
 
 bool IsGyroOnlyMotion(const Common::ParamPackage& params) {
+    // InputFactory::Create builds these as other devices before it gets to motion: a battery,
+    // color, camera or NFC device, and with a button a trigger, touch or button device. None
+    // carries motion: their reports convert to all-zero motion, except a button's, which takes
+    // the key motion path. A key ("code") or hat mapping is a button device too, so its motion
+    // never reads all zero either, and its class makes no difference.
+    for (const char* const other_device : {"battery", "color", "camera", "nfc", "button"}) {
+        if (params.Has(other_device)) {
+            return false;
+        }
+    }
     if (params.Get("engine", "") == "mouse") {
         return true;
     }

@@ -584,6 +584,20 @@ TEST_CASE("A motion slot mapped to two axes reports six-axis at rest", "[hid][si
     CHECK(at_rest);
 }
 
+TEST_CASE("A motion slot mapped to a button and three axes reports six-axis at rest",
+          "[hid][six_axis]") {
+    // A button with axes is a touch device, not axis motion: its reports convert to all-zero
+    // motion.
+    SixAxisHarness harness{fmt::format("engine:{},button:0,axis_x:0,axis_y:1,axis_z:2", Engine)};
+    bool at_rest{};
+    const auto state = SampleOnce(at_rest, [](auto&) {
+        REQUIRE(motions[0] != nullptr);
+        motions[0]->TriggerOnChange(ZeroSample());
+    });
+    CheckAtRest(state);
+    CHECK(at_rest);
+}
+
 TEST_CASE("Mouse motion keeps its rotation when it stops", "[hid][six_axis]") {
     // The mouse engine's motion has no accelerometer, and reports all zero when the mouse stops.
     SixAxisHarness harness{"engine:mouse,motion:0"};
@@ -736,6 +750,17 @@ TEST_CASE("Gyro-only motion sources are told from their mapping", "[hid][six_axi
     CHECK_FALSE(IsGyroOnlyMotion(ParamPackage{"engine:joycon2link,port:0,motion:0"}));
     CHECK_FALSE(IsGyroOnlyMotion(ParamPackage{"engine:cemuhookudp,port:0,pad:0,motion:0"}));
     CHECK_FALSE(IsGyroOnlyMotion(ParamPackage{"engine:keyboard,code:65"}));
+    // Built as another device before axis motion or mouse motion (see InputFactory::Create).
+    CHECK_FALSE(
+        IsGyroOnlyMotion(ParamPackage{"engine:sdl,port:0,button:0,axis_x:0,axis_y:1,axis_z:2"}));
+    CHECK_FALSE(IsGyroOnlyMotion(ParamPackage{"engine:mouse,button:0"}));
+    CHECK_FALSE(IsGyroOnlyMotion(ParamPackage{"engine:mouse,motion:0,button:0"}));
+    for (const char* const other_device : {"battery", "color", "camera", "nfc"}) {
+        CHECK_FALSE(IsGyroOnlyMotion(ParamPackage{
+            fmt::format("engine:sdl,port:0,{}:0,axis_x:0,axis_y:1,axis_z:2", other_device)}));
+        CHECK_FALSE(IsGyroOnlyMotion(
+            ParamPackage{fmt::format("engine:mouse,motion:0,{}:0", other_device)}));
+    }
     CHECK_FALSE(IsGyroOnlyMotion(ParamPackage{}));
 }
 

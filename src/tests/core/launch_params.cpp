@@ -224,7 +224,99 @@ TEST_CASE("Legacy launch flag names as option values are not intercepted",
 
     const auto short_program_value = Parse({"lichii", "-p", "-qlaunch"});
     CHECK_FALSE(short_program_value.launch_qlaunch);
+
+    const auto short_program_two_values = Parse({"lichii", "-p", "ignored", "-setup"});
+    CHECK_FALSE(short_program_two_values.launch_setup);
+    CHECK(short_program_two_values.program_args == "-setup");
+
+    const auto attached_short_program = Parse({"lichii", "-pVAL", "-setup"});
+    CHECK_FALSE(attached_short_program.launch_setup);
+    CHECK(attached_short_program.program_args == "-setup");
+
+    const auto filter_cluster_game = Parse({"lichii", "-xg", "ignored", "-setup"});
+    CHECK_FALSE(filter_cluster_game.launch_setup);
+    CHECK(filter_cluster_game.log_filter == "-xg");
+    CHECK(filter_cluster_game.filepath == "-setup");
+
+    const auto long_program_eq = Parse({"lichii", "--program=VAL", "-setup"});
+    CHECK_FALSE(long_program_eq.launch_setup);
+    CHECK(long_program_eq.program_args == "-setup");
+
+    const auto filter_cluster_inline = Parse({"lichii", "-xgVAL", "-setup"});
+    CHECK_FALSE(filter_cluster_inline.launch_setup);
+    CHECK(filter_cluster_inline.log_filter == "-xgVAL");
+    CHECK(filter_cluster_inline.filepath == "VAL");
+
+    const auto long_filter_eq = Parse({"lichii", "--filter=ignored", "-setup"});
+    CHECK(long_filter_eq.launch_setup);
+    CHECK_FALSE(long_filter_eq.log_filter.has_value());
 }
+
+#ifdef _WIN32
+TEST_CASE("Windows argv_w positional lookup stays aligned after getopt_long permutation",
+          "[core][launch_params]") {
+    std::vector<std::string> args = {"lichii", "first.nsp", "-f", "-h"};
+    std::vector<std::wstring> args_w = {L"lichii", L"\u30b2\u30fc\u30e0.nsp", L"-f", L"-h"};
+    std::vector<char*> argv;
+    std::vector<wchar_t*> argv_w;
+    for (auto& arg : args) {
+        argv.push_back(arg.data());
+    }
+    for (auto& arg : args_w) {
+        argv_w.push_back(arg.data());
+    }
+    argv.push_back(nullptr);
+    argv_w.push_back(nullptr);
+
+    const auto params = Core::ParseLaunchParams(static_cast<int>(args.size()), argv.data(),
+                                                argv_w.data());
+    CHECK(params.fullscreen);
+    CHECK(params.print_help);
+    CHECK(params.filepath == "\xe3\x82\xb2\xe3\x83\xbc\xe3\x83\xa0.nsp");
+
+    // With a legacy flag stripped before getopt_long, the path must still resolve to argv_w[2].
+    std::vector<std::string> single_args = {"lichii", "-qlaunch", "first.nsp", "-f", "-h"};
+    std::vector<std::wstring> single_args_w = {L"lichii", L"-qlaunch", L"\u30b2\u30fc\u30e0.nsp",
+                                               L"-f", L"-h"};
+    std::vector<char*> single_argv;
+    std::vector<wchar_t*> single_argv_w;
+    for (auto& arg : single_args) {
+        single_argv.push_back(arg.data());
+    }
+    for (auto& arg : single_args_w) {
+        single_argv_w.push_back(arg.data());
+    }
+    single_argv.push_back(nullptr);
+    single_argv_w.push_back(nullptr);
+
+    const auto single_params = Core::ParseLaunchParams(
+        static_cast<int>(single_args.size()), single_argv.data(), single_argv_w.data());
+    CHECK(single_params.launch_qlaunch);
+    CHECK(single_params.fullscreen);
+    CHECK(single_params.print_help);
+    CHECK(single_params.filepath == "\xe3\x82\xb2\xe3\x83\xbc\xe3\x83\xa0.nsp");
+
+    // Two positionals separated by an option must not hang and must align with argv_w[3].
+    std::vector<std::string> two_args = {"lichii", "first.nsp", "-f", "second.nsp"};
+    std::vector<std::wstring> two_args_w = {L"lichii", L"\u30b2\u30fc\u30e01.nsp", L"-f",
+                                            L"\u30b2\u30fc\u30e02.nsp"};
+    std::vector<char*> two_argv;
+    std::vector<wchar_t*> two_argv_w;
+    for (auto& arg : two_args) {
+        two_argv.push_back(arg.data());
+    }
+    for (auto& arg : two_args_w) {
+        two_argv_w.push_back(arg.data());
+    }
+    two_argv.push_back(nullptr);
+    two_argv_w.push_back(nullptr);
+
+    const auto two_params = Core::ParseLaunchParams(static_cast<int>(two_args.size()),
+                                                    two_argv.data(), two_argv_w.data());
+    CHECK(two_params.fullscreen);
+    CHECK(two_params.filepath == "\xe3\x82\xb2\xe3\x83\xbc\xe3\x83\xa0" "2.nsp");
+}
+#endif
 
 TEST_CASE("Legacy launch flags preserve -h/-v and reset across repeated parses",
           "[core][launch_params]") {

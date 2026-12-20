@@ -129,3 +129,18 @@ TEST_CASE("Synthesized standard font draws the controller button icons", "[font]
     }
     CHECK_FALSE(GlyphIndex(font, 0xE0AF).has_value());
 }
+
+TEST_CASE("DecryptSharedFontToTTF rejects undersized inputs without reading them", "[font]") {
+    // A font file shorter than the two-word header must not be read past its
+    // end. The magic assert used to run before the size check and read
+    // input[0] of an empty vector.
+    std::vector<u8> out;
+
+    std::vector<u32> empty;
+    Service::NS::DecryptSharedFontToTTF(empty, out);
+    CHECK(out.empty());
+
+    std::vector<u32> one{0x12345678u};
+    Service::NS::DecryptSharedFontToTTF(one, out);
+    CHECK(out.empty());
+}

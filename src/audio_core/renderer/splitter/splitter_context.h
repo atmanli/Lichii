@@ -98,36 +98,8 @@ public:
     bool Initialize(const BehaviorInfo& behavior, const AudioRendererParameterInternal& params,
                     WorkbufferAllocator& allocator);
 
-    /**
-     * Update the context.
-     *
-     * @param input         - Input buffer with the new info,
-     *                        expected to point to a InParameterHeader.
-     */
-    bool Update(const u8* input);
-
-    /**
-     * Update the splitters.
-     *
-     * @param input          - Input buffer with the new info.
-     * @param offset         - Current offset within the input buffer,
-     *                         input + offset should point to a SplitterInfo::InParameter.
-     * @param splitter_count - Number of splitters in the input buffer.
-     * @return Number of bytes consumed in input.
-     */
-    u32 UpdateInfo(const u8* input, u32 offset, u32 splitter_count);
-
-    /**
-     * Update the splitters.
-     *
-     * @param input             - Input buffer with the new info.
-     * @param offset            - Current offset within the input buffer,
-     *                            input + offset should point to a
-     *                            SplitterDestinationData::InParameter.
-     * @param destination_count - Number of destinations in the input buffer.
-     * @return Number of bytes consumed in input.
-     */
-    u32 UpdateData(const u8* input, u32 offset, u32 destination_count);
+    /// Update from the bounded splitter section of a renderer request.
+    bool Update(std::span<const u8> input);
 
     /**
      * Update the state of all destinations in all splitters.
@@ -138,9 +110,9 @@ public:
      * Replace the given splitter's destinations with new ones.
      *
      * @param out_info    - Splitter to recompose.
-     * @param info_header - Input parameters containing new destination ids.
+     * @param destination_ids - Validated destination ids.
      */
-    void RecomposeDestination(SplitterInfo& out_info, const SplitterInfo::InParameter* info_header);
+    void RecomposeDestination(SplitterInfo& out_info, std::span<const u32> destination_ids);
 
     /**
      * Old calculation for destinations, this is the thing the splitter bug fixes.
@@ -161,6 +133,9 @@ public:
                                   const AudioRendererParameterInternal& params);
 
 private:
+    bool UpdateInfo(std::span<const u8>& input, u32 splitter_count);
+    bool UpdateData(std::span<const u8> input, u32 destination_count);
+
     /**
      * Setup the context.
      *

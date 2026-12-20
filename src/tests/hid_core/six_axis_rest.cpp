@@ -607,6 +607,122 @@ TEST_CASE("The replaced device's late report is ignored after the new device's z
     CHECK_FALSE(at_rest);
 }
 
+TEST_CASE("A new device's report during the reload starts without the old gyro bias",
+          "[hid][six_axis]") {
+    SixAxisHarness harness{TestMotion};
+    VirtualMotion virtual_motion;
+    bool at_rest{true};
+    Common::Vec<f32, 3> bias_before{};
+    Common::Vec<f32, 3> bias_after{};
+    Common::Vec<f32, 3> gyro_after{};
+    const auto state = SampleOnce(at_rest, [&](Core::HID::EmulatedController& controller) {
+        REQUIRE(motions[0] != nullptr);
+        motions[0]->TriggerOnChange(StillSample());
+        motions[0]->TriggerOnChange(TiltedSample());
+        bias_before = controller.GetMotionValues()[0].emulated.GetGyroBias();
+        MapMotions(fmt::format("{},port:1", TestMotion));
+        on_next_virtual_create = [] {
+            REQUIRE(motions[0] != nullptr);
+            motions[0]->TriggerOnChange(TiltedSample());
+        };
+        controller.ReloadFromSettings();
+        REQUIRE_FALSE(on_next_virtual_create);
+        bias_after = controller.GetMotionValues()[0].emulated.GetGyroBias();
+        gyro_after = controller.GetMotions()[0].gyro;
+    });
+    REQUIRE(bias_before[0] > 0.0f);
+    CHECK(bias_after[0] == 0.0f);
+    // The tilted sample's gyro x is 0: nothing subtracted from it.
+    CHECK(gyro_after[0] == 0.0f);
+    CheckTilted(state.accel, state.gyro);
+    CHECK_FALSE(at_rest);
+}
+
+TEST_CASE("A new device's first sample keeps a pending calibration", "[hid][six_axis]") {
+    SixAxisHarness harness{TestMotion};
+    bool at_rest{};
+    Common::Vec<f32, 3> bias{};
+    SampleOnce(at_rest, [&](Core::HID::EmulatedController& controller) {
+        REQUIRE(motions[0] != nullptr);
+        motions[0]->TriggerOnChange(StillSample());
+        MapMotions(fmt::format("{},port:1", TestMotion));
+        controller.ReloadFromSettings();
+        controller.StartMotionCalibration();
+        REQUIRE(motions[0] != nullptr);
+        // Moving: only a calibration learns a bias from it.
+        motions[0]->TriggerOnChange(TiltedSample());
+        bias = controller.GetMotionValues()[0].emulated.GetGyroBias();
+    });
+    CHECK(bias[1] > 0.0f);
+}
+
+TEST_CASE("The virtual motion's samples after a mapped device's keep integrating",
+          "[hid][six_axis]") {
+    // Only a newer mapped device's first sample starts the motion input afresh, not the
+    // virtual motion's samples.
+    SixAxisHarness harness{TestMotion};
+    VirtualMotion virtual_motion;
+    bool at_rest{};
+    Common::Vec<f32, 3> rotation_mapped{};
+    Common::Vec<f32, 3> rotation_virtual{};
+    SampleOnce(at_rest, [&](Core::HID::EmulatedController& controller) {
+        REQUIRE(player1_virtual_motions.size() >= 2);
+        REQUIRE(motions[0] != nullptr);
+        auto* const left = player1_virtual_motions[player1_virtual_motions.size() - 2];
+        motions[0]->TriggerOnChange(TiltedSample());
+        rotation_mapped = controller.GetMotions()[0].rotation;
+        left->TriggerOnChange(TiltedSample());
+        left->TriggerOnChange(TiltedSample());
+        rotation_virtual = controller.GetMotions()[0].rotation;
+    });
+    REQUIRE(rotation_mapped[1] > 0.0f);
+    // Three equal steps in all.
+    CHECK(rotation_virtual[1] > 2.5f * rotation_mapped[1]);
+}
+
+TEST_CASE("A mapped device's zero reports keep the virtual motion's gyro bias", "[hid][six_axis]") {
+    // They leave the phone's sample alone (see above), and with it what it learned.
+    SixAxisHarness harness{TestMotion};
+    VirtualMotion virtual_motion;
+    bool at_rest{};
+    Common::Vec<f32, 3> bias_before{};
+    Common::Vec<f32, 3> bias_after{};
+    SampleOnce(at_rest, [&](Core::HID::EmulatedController& controller) {
+        REQUIRE(player1_virtual_motions.size() >= 2);
+        REQUIRE(motions[0] != nullptr);
+        auto* const left = player1_virtual_motions[player1_virtual_motions.size() - 2];
+        left->TriggerOnChange(StillSample());
+        left->TriggerOnChange(TiltedSample());
+        bias_before = controller.GetMotionValues()[0].emulated.GetGyroBias();
+        motions[0]->TriggerOnChange(ZeroSample());
+        bias_after = controller.GetMotionValues()[0].emulated.GetGyroBias();
+    });
+    REQUIRE(bias_before[0] > 0.0f);
+    CHECK(bias_after[0] == bias_before[0]);
+}
+
+TEST_CASE("A mapped device's first sample does not take the virtual motion's gyro bias",
+          "[hid][six_axis]") {
+    // The phone's learned bias is its own sensor's: a mapped device that takes the slot starts
+    // without it.
+    SixAxisHarness harness{TestMotion};
+    VirtualMotion virtual_motion;
+    bool at_rest{};
+    Common::Vec<f32, 3> bias_before{};
+    Common::Vec<f32, 3> bias_after{};
+    SampleOnce(at_rest, [&](Core::HID::EmulatedController& controller) {
+        REQUIRE(player1_virtual_motions.size() >= 2);
+        REQUIRE(motions[0] != nullptr);
+        auto* const left = player1_virtual_motions[player1_virtual_motions.size() - 2];
+        left->TriggerOnChange(StillSample());
+        bias_before = controller.GetMotionValues()[0].emulated.GetGyroBias();
+        motions[0]->TriggerOnChange(TiltedSample());
+        bias_after = controller.GetMotionValues()[0].emulated.GetGyroBias();
+    });
+    REQUIRE(bias_before[0] > 0.0f);
+    CHECK(bias_after[0] == 0.0f);
+}
+
 TEST_CASE("The replaced device's report during the reload is dropped", "[hid][six_axis]") {
     SixAxisHarness harness{TestMotion};
     bool at_rest{};
@@ -1146,6 +1262,28 @@ TEST_CASE("The console sensor keeps a new device's report during the reload", "[
     const auto motion = console.GetMotion();
     CheckTilted(motion.accel, motion.gyro);
     CHECK_FALSE(motion.is_at_rest);
+}
+
+TEST_CASE("The console sensor's new device starts without the old gyro bias", "[hid][six_axis]") {
+    SixAxisHarness harness{TestMotion};
+    VirtualMotion virtual_motion;
+    Core::HID::EmulatedConsole console;
+    console.ReloadFromSettings();
+    REQUIRE(motions[0] != nullptr);
+    motions[0]->TriggerOnChange(StillSample());
+    motions[0]->TriggerOnChange(TiltedSample());
+    REQUIRE(console.GetMotion().gyro_bias[0] > 0.0f);
+    MapMotions(fmt::format("{},port:1", TestMotion));
+    on_next_virtual_create = [] {
+        REQUIRE(motions[0] != nullptr);
+        motions[0]->TriggerOnChange(TiltedSample());
+    };
+    console.ReloadFromSettings();
+    REQUIRE_FALSE(on_next_virtual_create);
+    const auto motion = console.GetMotion();
+    CHECK(motion.gyro_bias[0] == 0.0f);
+    CHECK(motion.gyro[0] == 0.0f);
+    CheckTilted(motion.accel, motion.gyro);
 }
 
 TEST_CASE("The console sensor drops the replaced device's report during the reload",

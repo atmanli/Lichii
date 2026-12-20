@@ -1268,6 +1268,15 @@ void EmulatedController::SetMotion(const Common::Input::CallbackStatus& callback
         emulated.ResetQuaternion();
         emulated.ResetToRest();
     } else {
+        if (!from_virtual && generation != motion_info.sample_generation) {
+            // The first sample of a newer mapped device. What the motion input learned before
+            // (the replaced device's, or the virtual motion's, gyro bias, rotation, orientation
+            // and filter state) is no state of this device's sensor, so start it as the reload
+            // does a slot without a sample. A pending calibration and the gyro thresholds stay.
+            emulated.ResetRotations();
+            emulated.ResetQuaternion();
+            emulated.ResetToRest();
+        }
         motion_info.has_sample = true;
         motion_info.virtual_sample = from_virtual;
         if (!from_virtual) {

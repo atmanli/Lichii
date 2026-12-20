@@ -226,6 +226,12 @@ void EmulatedConsole::SetMotion(const Common::Input::CallbackStatus& callback, b
         emulated.ResetQuaternion();
         emulated.ResetToRest();
     } else {
+        if (!from_virtual && generation != motion_info.sample_generation) {
+            // The first sample of a newer mapped device (see EmulatedController::SetMotion).
+            emulated.ResetRotations();
+            emulated.ResetQuaternion();
+            emulated.ResetToRest();
+        }
         motion_info.has_sample = true;
         motion_info.virtual_sample = from_virtual;
         if (!from_virtual) {

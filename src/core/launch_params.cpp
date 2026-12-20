@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <regex>
 #include <string_view>
+#include <vector>
 
 #include <fmt/format.h>
 
@@ -27,14 +28,76 @@
 
 namespace Core {
 namespace {
+const option* FindLongOption(std::string_view name, const option* long_options) {
+    if (name.empty()) {
+        return nullptr;
+    }
+    const option* prefix_match = nullptr;
+    bool ambiguous = false;
+    for (const option* opt = long_options; opt->name != nullptr; ++opt) {
+        const std::string_view opt_name{opt->name};
+        if (opt_name == name) {
+            return opt;
+        }
+        if (opt_name.starts_with(name)) {
+            if (prefix_match != nullptr) {
+                ambiguous = true;
+            } else {
+                prefix_match = opt;
+            }
+        }
+    }
+    return ambiguous ? nullptr : prefix_match;
+}
+
+bool OptionConsumesNextArg(std::string_view arg, std::string_view short_options,
+                           const option* long_options) {
+    if (arg.size() < 2 || arg[0] != '-') {
+        return false;
+    }
+    if (arg[1] == '-') {
+        const std::string_view rest = arg.substr(2);
+        const std::size_t eq = rest.find('=');
+        const bool has_inline_value = eq != std::string_view::npos;
+        const option* opt = FindLongOption(rest.substr(0, eq), long_options);
+        if (opt == nullptr) {
+            return false;
+        }
+        if (opt->has_arg == required_argument) {
+            return !has_inline_value;
+        }
+        // case 'p' and case 'x' unconditionally read argv[optind] when available.
+        return opt->val == 'p' || opt->val == 'x';
+    }
+    for (std::size_t i = 1; i < arg.size(); ++i) {
+        const std::size_t pos = short_options.find(arg[i]);
+        if (pos == std::string_view::npos || short_options[pos] == ':') {
+            continue;
+        }
+        if (pos + 1 < short_options.size() && short_options[pos + 1] == ':') {
+            // Remaining characters in the token satisfy the option argument unless
+            // case 'p' also consumes argv[optind].
+            return i + 1 == arg.size() || arg[i] == 'p';
+        }
+        if (arg[i] == 'x') {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Without a system -u is not looked up.
 LaunchParams Parse(Core::System* system, int argc, char *argv[], wchar_t *argv_w[]) noexcept {
     LaunchParams p{};
+    if (argc <= 0) {
+        return p;
+    }
     // 0 restarts getopt, so a second parse in the same process starts over.
     optind = 0;
 
+    static constexpr std::string_view short_options = "d:c:fhg:m:p:u:vi:nsx";
     int option_index = 0;
-    static struct option long_options[] = {
+    static const struct option long_options[] = {
         // clang-format off
         {"debug", required_argument, 0, 'd'},
         {"config", required_argument, 0, 'c'},
@@ -65,8 +128,67 @@ LaunchParams Parse(Core::System* system, int argc, char *argv[], wchar_t *argv_w
         // clang-format on
     };
 
-    while (optind < argc) {
-        if (int arg = getopt_long(argc, argv, "d:c:fhg:m:p:u:vi:nsx", long_options, &option_index); arg != -1) {
+    // Intercept single-dash Qt shortcut flags before getopt_long so they aren't parsed as
+    // clustered short options (e.g. "-qlaunch" -> "-q -l -a -u nch", "-hlaunch" -> "-h ...",
+    // "-setup" -> "-s ..."). Keep "--" and everything after it untouched for the positional path.
+    std::vector<char*> filtered_argv;
+    filtered_argv.reserve(static_cast<std::size_t>(argc) + 1);
+    std::vector<wchar_t*> filtered_argv_w;
+    if (argv_w != nullptr) {
+        filtered_argv_w.reserve(static_cast<std::size_t>(argc) + 1);
+    }
+    const auto push_arg = [&](int index) {
+        filtered_argv.push_back(argv[index]);
+        if (argv_w != nullptr) {
+            filtered_argv_w.push_back(argv_w[index]);
+        }
+    };
+
+    push_arg(0);
+    bool after_double_dash = false;
+    bool expect_option_value = false;
+    for (int i = 1; i < argc; ++i) {
+        if (expect_option_value) {
+            push_arg(i);
+            expect_option_value = false;
+            continue;
+        }
+        if (after_double_dash) {
+            push_arg(i);
+            continue;
+        }
+        const std::string_view arg{argv[i]};
+        if (arg == "--") {
+            push_arg(i);
+            after_double_dash = true;
+            continue;
+        }
+        if (arg == "-hlaunch") {
+            p.launch_hlaunch = true;
+            continue;
+        }
+        if (arg == "-qlaunch") {
+            p.launch_qlaunch = true;
+            continue;
+        }
+        if (arg == "-setup") {
+            p.launch_setup = true;
+            continue;
+        }
+        push_arg(i);
+        expect_option_value = OptionConsumesNextArg(arg, short_options, long_options);
+    }
+
+    const int filtered_argc = static_cast<int>(filtered_argv.size());
+    filtered_argv.push_back(nullptr);
+    if (argv_w != nullptr) {
+        filtered_argv_w.push_back(nullptr);
+    }
+
+    while (optind < filtered_argc) {
+        if (int arg = getopt_long(filtered_argc, filtered_argv.data(), short_options.data(),
+                                  long_options, &option_index);
+            arg != -1) {
             switch (arg) {
             case 'd': {
                 char* end = nullptr;
@@ -160,8 +282,8 @@ LaunchParams Parse(Core::System* system, int argc, char *argv[], wchar_t *argv_w
                 break;
             }
             case 'p':
-                if (optind < argc) {
-                    p.program_args = argv[optind];
+                if (optind < filtered_argc) {
+                    p.program_args = filtered_argv[optind];
                     ++optind;
                 }
                 break;
@@ -212,31 +334,31 @@ LaunchParams Parse(Core::System* system, int argc, char *argv[], wchar_t *argv_w
                 p.force_single_core = true;
                 break;
             case 'x':
-                if (optind < argc) {
-                    p.log_filter = argv[optind];
+                if (optind < filtered_argc) {
+                    p.log_filter = filtered_argv[optind];
                     ++optind;
                 }
                 break;
             }
         } else {
-            if (optind >= argc) {
+            if (optind >= filtered_argc) {
                 break;
             }
             // only kept due to shortcuts made by Qt frontend which use "-qlaunch"
-            if (strcmp(argv[optind], "-hlaunch") == 0) {
+            if (strcmp(filtered_argv[optind], "-hlaunch") == 0) {
                 p.launch_hlaunch = true;
-            } else if (strcmp(argv[optind], "-qlaunch") == 0) {
+            } else if (strcmp(filtered_argv[optind], "-qlaunch") == 0) {
                 p.launch_qlaunch = true;
-            } else if (strcmp(argv[optind], "-setup") == 0) {
+            } else if (strcmp(filtered_argv[optind], "-setup") == 0) {
                 p.launch_setup = true;
             } else {
                 // qt feeds utf8 data, sdl frontend feeds raw utf16 data
 #ifdef _WIN32
                 p.filepath = argv_w != nullptr
-                    ? Common::UTF16ToUTF8(argv_w[optind])
-                    : argv[optind];
+                    ? Common::UTF16ToUTF8(filtered_argv_w[optind])
+                    : filtered_argv[optind];
 #else
-                p.filepath = argv[optind];
+                p.filepath = filtered_argv[optind];
 #endif
             }
             optind++;

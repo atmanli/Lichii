@@ -92,10 +92,165 @@ TEST_CASE("LaunchInformationText leaves other launches to the frontend", "[core]
     CHECK_FALSE(Information({"lichii", "game.nsp"}).has_value());
     CHECK_FALSE(Information({"lichii", "-f", "-g", "game.nsp"}).has_value());
     CHECK_FALSE(Information({"lichii", "-qlaunch"}).has_value());
+    CHECK_FALSE(Information({"lichii", "-hlaunch"}).has_value());
+    CHECK_FALSE(Information({"lichii", "-setup"}).has_value());
     CHECK_FALSE(Information({"lichii", "--unknown-option"}).has_value());
     // --program and -x read the next argument, which a last option does not have.
     CHECK_FALSE(Information({"lichii", "--program"}).has_value());
     CHECK_FALSE(Information({"lichii", "-x"}).has_value());
     // Each parse starts over, after one that stopped part way.
     CHECK(Information({"lichii", "--help"}).has_value());
+}
+
+TEST_CASE("Legacy single-dash launch flags are not split as short options",
+          "[core][launch_params]") {
+    const auto qlaunch = Parse({"lichii", "-qlaunch"});
+    CHECK(qlaunch.launch_qlaunch);
+    CHECK_FALSE(qlaunch.launch_hlaunch);
+    CHECK_FALSE(qlaunch.launch_setup);
+    CHECK_FALSE(qlaunch.selected_user.has_value());
+    CHECK(qlaunch.selected_user_name.empty());
+    CHECK(qlaunch.filepath.empty());
+    CHECK(qlaunch.argv0 == "lichii");
+
+    const auto hlaunch = Parse({"lichii", "-hlaunch"});
+    CHECK(hlaunch.launch_hlaunch);
+    CHECK_FALSE(hlaunch.launch_qlaunch);
+    CHECK_FALSE(hlaunch.launch_setup);
+    CHECK_FALSE(hlaunch.print_help);
+    CHECK_FALSE(hlaunch.selected_user.has_value());
+    CHECK(hlaunch.selected_user_name.empty());
+
+    const auto setup = Parse({"lichii", "-setup"});
+    CHECK(setup.launch_setup);
+    CHECK_FALSE(setup.launch_qlaunch);
+    CHECK_FALSE(setup.launch_hlaunch);
+    CHECK_FALSE(setup.force_single_core);
+    CHECK_FALSE(setup.selected_user.has_value());
+    CHECK(setup.selected_user_name.empty());
+}
+
+TEST_CASE("Legacy launch flags combine cleanly with other options", "[core][launch_params]") {
+    const auto q_then_f = Parse({"lichii", "-qlaunch", "-f"});
+    CHECK(q_then_f.launch_qlaunch);
+    CHECK(q_then_f.fullscreen);
+    CHECK(q_then_f.selected_user_name.empty());
+
+    const auto f_then_q = Parse({"lichii", "-f", "-qlaunch"});
+    CHECK(f_then_q.launch_qlaunch);
+    CHECK(f_then_q.fullscreen);
+    CHECK(f_then_q.selected_user_name.empty());
+
+    const auto user_index = Parse({"lichii", "-u", "1", "-qlaunch"});
+    CHECK(user_index.launch_qlaunch);
+    CHECK(user_index.selected_user == 1);
+    CHECK(user_index.selected_user_name.empty());
+
+    const auto user_name = Parse({"lichii", "-u", "alice", "-qlaunch"});
+    CHECK(user_name.launch_qlaunch);
+    CHECK_FALSE(user_name.selected_user.has_value());
+    CHECK(user_name.selected_user_name == "alice");
+
+    const auto clustered_user = Parse({"lichii", "-fu", "2", "-qlaunch"});
+    CHECK(clustered_user.launch_qlaunch);
+    CHECK(clustered_user.fullscreen);
+    CHECK(clustered_user.selected_user == 2);
+
+    const auto inline_user = Parse({"lichii", "-u3", "-qlaunch"});
+    CHECK(inline_user.launch_qlaunch);
+    CHECK(inline_user.selected_user == 3);
+
+    const auto after_display = Parse({"lichii", "--display", "1", "-qlaunch"});
+    CHECK(after_display.launch_qlaunch);
+    CHECK(after_display.display_index == 1);
+
+    const auto after_display_eq = Parse({"lichii", "--display=2", "-qlaunch"});
+    CHECK(after_display_eq.launch_qlaunch);
+    CHECK(after_display_eq.display_index == 2);
+
+    const auto after_clear_nup = Parse({"lichii", "--clear-nup-name", "-qlaunch"});
+    CHECK(after_clear_nup.launch_qlaunch);
+    CHECK(after_clear_nup.edit_nup_name == std::string{});
+
+    const auto after_double_dash = Parse({"lichii", "--", "-qlaunch"});
+    CHECK(after_double_dash.launch_qlaunch);
+    CHECK(after_double_dash.filepath.empty());
+    CHECK(after_double_dash.selected_user_name.empty());
+
+    const auto hlaunch_after_dash = Parse({"lichii", "-qlaunch", "--", "-hlaunch"});
+    CHECK(hlaunch_after_dash.launch_qlaunch);
+    CHECK(hlaunch_after_dash.launch_hlaunch);
+    CHECK_FALSE(hlaunch_after_dash.print_help);
+}
+
+TEST_CASE("Legacy launch flag names as option values are not intercepted",
+          "[core][launch_params]") {
+    const auto game_value = Parse({"lichii", "-g", "-qlaunch"});
+    CHECK_FALSE(game_value.launch_qlaunch);
+    CHECK(game_value.filepath == "-qlaunch");
+
+    const auto long_game_value = Parse({"lichii", "--game", "-qlaunch"});
+    CHECK_FALSE(long_game_value.launch_qlaunch);
+    CHECK(long_game_value.filepath == "-qlaunch");
+
+    const auto config_value = Parse({"lichii", "-c", "-setup"});
+    CHECK_FALSE(config_value.launch_setup);
+    CHECK(config_value.config_path == "-setup");
+
+    const auto user_value = Parse({"lichii", "-u", "-hlaunch"});
+    CHECK_FALSE(user_value.launch_hlaunch);
+    CHECK_FALSE(user_value.print_help);
+    CHECK(user_value.selected_user_name == "-hlaunch");
+
+    const auto debug_value = Parse({"lichii", "-d", "-qlaunch"});
+    CHECK_FALSE(debug_value.launch_qlaunch);
+    CHECK_FALSE(debug_value.override_gdb_port.has_value());
+
+    const auto display_value = Parse({"lichii", "--display", "-qlaunch"});
+    CHECK_FALSE(display_value.launch_qlaunch);
+    CHECK(display_value.display_index == -1);
+
+    const auto nup_name_value = Parse({"lichii", "--nup-name", "-qlaunch"});
+    CHECK_FALSE(nup_name_value.launch_qlaunch);
+    CHECK(nup_name_value.edit_nup_name == "-qlaunch");
+
+    const auto filter_value = Parse({"lichii", "-x", "-qlaunch"});
+    CHECK_FALSE(filter_value.launch_qlaunch);
+    CHECK(filter_value.log_filter == "-qlaunch");
+
+    const auto program_value = Parse({"lichii", "--program", "-qlaunch"});
+    CHECK_FALSE(program_value.launch_qlaunch);
+    CHECK(program_value.program_args == "-qlaunch");
+
+    const auto short_program_value = Parse({"lichii", "-p", "-qlaunch"});
+    CHECK_FALSE(short_program_value.launch_qlaunch);
+}
+
+TEST_CASE("Legacy launch flags preserve -h/-v and reset across repeated parses",
+          "[core][launch_params]") {
+    const auto qlaunch_version = Information({"lichii", "-qlaunch", "-v"});
+    REQUIRE(qlaunch_version.has_value());
+    CHECK(qlaunch_version->starts_with("Lichii "));
+
+    const auto qlaunch_help = Information({"lichii", "-qlaunch", "-h"});
+    REQUIRE(qlaunch_help.has_value());
+    CHECK(qlaunch_help->starts_with("Usage: lichii"));
+
+    CHECK_FALSE(Information({"lichii", "-hlaunch"}).has_value());
+
+    const auto first = Parse({"lichii", "-qlaunch", "-f"});
+    CHECK(first.launch_qlaunch);
+    CHECK(first.fullscreen);
+
+    const auto second = Parse({"lichii", "-setup"});
+    CHECK(second.launch_setup);
+    CHECK_FALSE(second.launch_qlaunch);
+    CHECK_FALSE(second.fullscreen);
+    CHECK_FALSE(second.force_single_core);
+
+    const auto third = Parse({"lichii", "-u", "0", "-hlaunch"});
+    CHECK(third.launch_hlaunch);
+    CHECK_FALSE(third.launch_setup);
+    CHECK(third.selected_user == 0);
+    CHECK_FALSE(third.print_help);
 }

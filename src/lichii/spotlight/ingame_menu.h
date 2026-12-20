@@ -41,6 +41,8 @@ struct InGameControls {
     QMenu* session;
     QAction* rescan;
     QAction* performance_overlay;
+    QMenu* window_size = nullptr;
+    QAction* preserve_window_size = nullptr;
 };
 
 /// What the in-game panels show, refreshed by MainWindow.

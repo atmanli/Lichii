@@ -5,7 +5,9 @@
 #include <cmath>
 #include <limits>
 
+#include <QAbstractButton>
 #include <QAbstractItemView>
+#include <QAction>
 #include <QApplication>
 #include <QComboBox>
 #include <QFile>
@@ -13,14 +15,17 @@
 #include <QHoverEvent>
 #include <QImage>
 #include <QLineEdit>
+#include <QMenu>
 #include <QPainter>
 #include <QRegularExpression>
+#include <QScrollArea>
 #include <QScrollBar>
 #include <QStandardItemModel>
 #include <QTextStream>
 #include <QtTest/QtTest>
 
 #include "lichii/multiplayer/lobby_room_view.h"
+#include "lichii/spotlight/ingame_menu.h"
 #include "lichii/spotlight/menu.h"
 #include "lichii/spotlight/style.h"
 #include "lichii/spotlight/theme.h"
@@ -418,6 +423,134 @@ private slots:
 
             host.hide();
         }
+    }
+
+    void InGameMenuWindowSizeControls() {
+        ApplyTheme(false, 0);
+
+        QWidget host;
+        host.resize(1280, 720);
+        host.show();
+        QApplication::processEvents();
+
+        auto make_action = [&host](const QString& text, bool checkable = false) {
+            auto* action = new QAction(text, &host);
+            action->setCheckable(checkable);
+            return action;
+        };
+        auto make_menu = [&host](const QString& title) {
+            auto* menu = new QMenu(title, &host);
+            return menu;
+        };
+
+        auto* window_size_menu = make_menu(QStringLiteral("&Reset Window Size"));
+        auto* size_720 = make_action(QStringLiteral("Reset Window Size to &720p (1280×720)"));
+        auto* size_900 = make_action(QStringLiteral("Reset Window Size to &900p (1600×900)"));
+        auto* size_1080 = make_action(QStringLiteral("Reset Window Size to &1080p (1920×1080)"));
+        auto* size_1440 = make_action(QStringLiteral("Reset Window Size to &1440p (2560×1440)"));
+        window_size_menu->addActions({size_720, size_900, size_1080, size_1440});
+
+        auto* preserve = make_action(QStringLiteral("Preserve Window Size Across Sessions"), true);
+        int triggered_preset = 0;
+        connect(size_720, &QAction::triggered, &host, [&] { triggered_preset = 720; });
+        connect(size_900, &QAction::triggered, &host, [&] { triggered_preset = 900; });
+        connect(size_1080, &QAction::triggered, &host, [&] { triggered_preset = 1080; });
+        connect(size_1440, &QAction::triggered, &host, [&] { triggered_preset = 1440; });
+
+        Spotlight::InGameMenu menu(
+            {.pause = make_action(QStringLiteral("Pause")),
+             .restart = make_action(QStringLiteral("Restart")),
+             .stop = make_action(QStringLiteral("Stop")),
+             .capture = make_action(QStringLiteral("Capture")),
+             .fullscreen = make_action(QStringLiteral("Fullscreen")),
+             .frame_gen = nullptr,
+             .turbo = nullptr,
+             .effects = nullptr,
+             .controls = {.renderer = make_menu(QStringLiteral("Renderer")),
+                          .filter = make_menu(QStringLiteral("Filter")),
+                          .frame_gen = make_menu(QStringLiteral("Frame gen")),
+                          .accuracy = make_menu(QStringLiteral("Accuracy")),
+                          .anti_aliasing = make_menu(QStringLiteral("Anti-aliasing")),
+                          .effects = nullptr,
+                          .settings = make_action(QStringLiteral("Settings")),
+                          .decrease_volume = make_action(QStringLiteral("Volume down")),
+                          .increase_volume = make_action(QStringLiteral("Volume up")),
+                          .mute = make_action(QStringLiteral("Mute"), true),
+                          .reset_volume = make_action(QStringLiteral("Reset volume")),
+                          .audio = make_menu(QStringLiteral("Audio")),
+                          .speed = make_menu(QStringLiteral("Speed")),
+                          .session = make_menu(QStringLiteral("Session")),
+                          .rescan = make_action(QStringLiteral("Rescan library")),
+                          .performance_overlay =
+                              make_action(QStringLiteral("Performance overlay"), true),
+                          .window_size = window_size_menu,
+                          .preserve_window_size = preserve}},
+            &host);
+
+        auto find_button = [&menu](const QString& accessible_name) -> QAbstractButton* {
+            for (auto* button : menu.findChildren<QAbstractButton*>()) {
+                if (button->accessibleName() == accessible_name && button->isVisible()) {
+                    return button;
+                }
+            }
+            return nullptr;
+        };
+
+        // Open menu and switch to More controls at both normal and narrow widths.
+        for (const QSize size : {QSize(1280, 720), QSize(360, 640)}) {
+            host.resize(size);
+            QApplication::processEvents();
+            menu.Open(&host, QKeySequence(), QPixmap(), QStringLiteral("Test Game"), {}, false);
+            QApplication::processEvents();
+
+            auto* more_button = find_button(QStringLiteral("More controls"));
+            QVERIFY2(more_button != nullptr, "More controls button not found");
+            more_button->click();
+            QApplication::processEvents();
+
+            for (const QString& label : {QStringLiteral("Reset Window Size to 720p (1280×720)"),
+                                         QStringLiteral("Reset Window Size to 900p (1600×900)"),
+                                         QStringLiteral("Reset Window Size to 1080p (1920×1080)"),
+                                         QStringLiteral("Reset Window Size to 1440p (2560×1440)"),
+                                         QStringLiteral("Preserve Window Size Across Sessions")}) {
+                auto* row = find_button(label);
+                QVERIFY2(row != nullptr, qPrintable(QStringLiteral("Missing row: ") + label));
+                QVERIFY(row->isEnabled());
+            }
+
+            auto* scroll = menu.findChild<QScrollArea*>();
+            QVERIFY(scroll != nullptr);
+            QCOMPARE(scroll->horizontalScrollBar()->maximum(), 0);
+            for (auto* row : menu.findChildren<QAbstractButton*>()) {
+                if (row->isVisible() && scroll->widget()->isAncestorOf(row)) {
+                    QVERIFY2(row->width() <= scroll->viewport()->width(),
+                             qPrintable(QStringLiteral("Row overflows viewport: %1 (%2 > %3)")
+                                            .arg(row->accessibleName())
+                                            .arg(row->width())
+                                            .arg(scroll->viewport()->width())));
+                }
+            }
+
+            // Toggling Preserve Window Size keeps InGameMenu open.
+            auto* preserve_row =
+                find_button(QStringLiteral("Preserve Window Size Across Sessions"));
+            QVERIFY(preserve_row != nullptr);
+            const bool before = preserve->isChecked();
+            preserve_row->click();
+            QApplication::processEvents();
+            QCOMPARE(preserve->isChecked(), !before);
+            QVERIFY2(menu.isVisible(), "Preserve toggle should keep InGameMenu open");
+
+            // Clicking a preset triggers the action and closes InGameMenu.
+            triggered_preset = 0;
+            auto* row_1440 = find_button(QStringLiteral("Reset Window Size to 1440p (2560×1440)"));
+            QVERIFY(row_1440 != nullptr);
+            row_1440->click();
+            QApplication::processEvents();
+            QCOMPARE(triggered_preset, 1440);
+            QVERIFY2(!menu.isVisible(), "Window size preset should close InGameMenu");
+        }
+        host.hide();
     }
 };
 

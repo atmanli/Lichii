@@ -1712,7 +1712,10 @@ void MainWindow::InitializeWidgets() {
                                              .session = session,
                                              .rescan = refresh_action,
                                              .performance_overlay =
-                                                 ui->action_Show_Performance_Overlay};
+                                                 ui->action_Show_Performance_Overlay,
+                                             .window_size = ui->menu_Reset_Window_Size,
+                                             .preserve_window_size =
+                                                 ui->action_Preserve_Window_Size};
     ingame_menu = new Spotlight::InGameMenu({.pause = ui->action_Pause,
                                              .restart = ui->action_Restart,
                                              .stop = ui->action_Stop,
@@ -1759,8 +1762,13 @@ void MainWindow::InitializeWidgets() {
     running_title_bar->AddMenu(tr("Graphics"), graphics_menu);
     running_title_bar->AddMenu(tr("Audio"), audio);
     auto* view_menu = new Spotlight::Menu(this);
+    view_menu->setToolTipsVisible(true);
     view_menu->addActions(
         {ui->action_Show_Performance_Overlay, ingame_menu_action, ui->action_Show_Status_Bar});
+    view_menu->addSeparator();
+    view_menu->AddSharedMenu(ui->menu_Reset_Window_Size,
+                             Spotlight::Icon(u"monitor", Spotlight::Color::MenuInk, 16));
+    view_menu->addAction(ui->action_Preserve_Window_Size);
     view_menu->addSeparator();
     view_menu->addMenu(session);
     view_menu->addAction(refresh_action);
@@ -2355,9 +2363,10 @@ void MainWindow::ConnectMenuEvents() {
     connect_menu(ui->action_Reset_Window_Size_720, &MainWindow::ResetWindowSize720);
     connect_menu(ui->action_Reset_Window_Size_900, &MainWindow::ResetWindowSize900);
     connect_menu(ui->action_Reset_Window_Size_1080, &MainWindow::ResetWindowSize1080);
-    ui->menu_Reset_Window_Size->addActions({ui->action_Reset_Window_Size_720,
-                                            ui->action_Reset_Window_Size_900,
-                                            ui->action_Reset_Window_Size_1080});
+    connect_menu(ui->action_Reset_Window_Size_1440, &MainWindow::ResetWindowSize1440);
+    ui->menu_Reset_Window_Size->addActions(
+        {ui->action_Reset_Window_Size_720, ui->action_Reset_Window_Size_900,
+         ui->action_Reset_Window_Size_1080, ui->action_Reset_Window_Size_1440});
 
     connect_menu(ui->action_Grid_View, &MainWindow::SetGridView);
     connect_menu(ui->action_Tree_View, &MainWindow::SetTreeView);
@@ -5329,27 +5338,34 @@ void MainWindow::ResetWindowSize(u32 width, u32 height) {
             render_window->showNormal();
         }
     }
-    const auto status_bar_height = !single_window ? 0
+    QWidget* const target =
+        single_window ? static_cast<QWidget*>(this) : static_cast<QWidget*>(render_window);
+    const bool show_in_game_bar =
+        single_window && ((emulation_running && !ingame_fullscreen) || ingame_bar->isVisible());
+    const auto status_bar_height = !show_in_game_bar ? 0
                                    : ui->action_Show_Status_Bar->isChecked()
                                        ? Spotlight::InGameBar::Height
                                        : Spotlight::InGameBar::CollapsedHeight;
     const auto menu_bar_height = single_window && menuBar()->isVisible() ? menuBar()->height() : 0;
     const auto title_bar_height =
-        running_title_bar->isVisible() ? Spotlight::RunningTitleBar::Height : 0;
+        single_window && running_title_bar->isVisible() ? Spotlight::RunningTitleBar::Height : 0;
     const auto extra_height = menu_bar_height + title_bar_height + status_bar_height;
 
-    auto* current_screen = this->screen();
+    auto* current_screen = target->screen();
     if (!current_screen) {
         current_screen = QGuiApplication::primaryScreen();
     }
     const auto available = current_screen ? current_screen->availableGeometry() : QRect();
+    const QSize raw_margins = target->frameGeometry().size() - target->size();
+    const int margin_w = (std::max)(0, raw_margins.width());
+    const int margin_h = (std::max)(0, raw_margins.height());
 
     u32 target_h = height;
     u32 target_w = static_cast<u32>(std::round(height / aspect_ratio));
 
     if (!available.isEmpty()) {
-        const int max_w = available.width();
-        const int max_h = available.height() - extra_height;
+        const int max_w = available.width() - margin_w;
+        const int max_h = available.height() - margin_h - extra_height;
         if (max_w > 0 && max_h > 0 &&
             (target_w > static_cast<u32>(max_w) || target_h > static_cast<u32>(max_h))) {
             const float scale = (std::min)(float(max_w) / target_w, float(max_h) / target_h);
@@ -5377,6 +5393,10 @@ void MainWindow::ResetWindowSize900() {
 
 void MainWindow::ResetWindowSize1080() {
     ResetWindowSize(Layout::ScreenDocked::Width, Layout::ScreenDocked::Height);
+}
+
+void MainWindow::ResetWindowSize1440() {
+    ResetWindowSize(2560U, 1440U);
 }
 
 void MainWindow::SetGameListMode(Settings::GameListMode mode) {

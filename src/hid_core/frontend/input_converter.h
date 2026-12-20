@@ -61,7 +61,8 @@ bool IsAllZeroMotion(const Common::Input::MotionStatus& status);
 /**
  * Whether a motion mapping selects a gyro-only source, one with no accelerometer: axes used as
  * motion (axis_x, axis_y and axis_z with no "motion" key, which the input factory builds as an
- * InputFromAxisMotion), or mouse motion (the mouse engine, whose acceleration is always zero).
+ * InputFromAxisMotion), or mouse motion (the mouse engine with a "motion" key, as the input
+ * mapping writes it; its acceleration is always zero).
  * Every other motion source has an accelerometer, never reports all zero (a key motion), or
  * carries no motion at all, so it reads at rest: a mapping with only one or two axes is built as
  * an analog or stick device, and one with a battery, color, camera, nfc or button key as that

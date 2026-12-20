@@ -834,6 +834,13 @@ TEST_CASE("Gyro-only motion sources are told from their mapping", "[hid][six_axi
     using Common::ParamPackage;
     using Core::HID::IsGyroOnlyMotion;
     CHECK(IsGyroOnlyMotion(ParamPackage{"engine:mouse,motion:0"}));
+    // As the input mapping writes mouse motion.
+    CHECK(IsGyroOnlyMotion(ParamPackage{"engine:mouse,port:0,pad:1,motion:0,threshold:0.001"}));
+    CHECK(IsGyroOnlyMotion(ParamPackage{"engine:mouse,axis_x:0,axis_y:1,axis_z:2"}));
+    // A mouse mapping with one or two axes is an analog or stick device.
+    CHECK_FALSE(IsGyroOnlyMotion(ParamPackage{"engine:mouse,axis_x:0"}));
+    CHECK_FALSE(IsGyroOnlyMotion(ParamPackage{"engine:mouse,axis_x:0,axis_y:1"}));
+    CHECK_FALSE(IsGyroOnlyMotion(ParamPackage{"engine:mouse,port:1,pad:0"}));
     CHECK(IsGyroOnlyMotion(ParamPackage{"engine:sdl,port:0,axis_x:0,axis_y:1,axis_z:2"}));
     // One or two axes are an analog or stick device, not axis motion (see InputFactory::Create).
     CHECK_FALSE(IsGyroOnlyMotion(ParamPackage{"engine:sdl,port:0,axis_x:0"}));

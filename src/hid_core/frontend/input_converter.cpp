@@ -173,7 +173,8 @@ bool IsGyroOnlyMotion(const Common::ParamPackage& params) {
             return false;
         }
     }
-    if (params.Get("engine", "") == "mouse") {
+    // Mouse motion: the mouse engine's motion sensor (a mapping with axes takes the axis rule).
+    if (params.Get("engine", "") == "mouse" && params.Has("motion")) {
         return true;
     }
     return !params.Has("motion") &&

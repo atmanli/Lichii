@@ -39,7 +39,7 @@ class InfoUpdater {
         /* 0x20 */ u32 performance_buffer_size{};
         /* 0x24 */ u32 splitter_size{};
         /* 0x28 */ u32 render_info_size{};
-        /* 0x2C */ char unk2C[0x10];
+        /* 0x2C */ char unk2C[0x10]{};
         /* 0x3C */ u32 size{sizeof(UpdateDataHeader)};
     };
     static_assert(sizeof(UpdateDataHeader) == 0x40, "UpdateDataHeader has the wrong size!");
@@ -47,6 +47,8 @@ class InfoUpdater {
 public:
     explicit InfoUpdater(std::span<const u8> input, std::span<u8> output,
                          Kernel::KProcess* process_handle, BehaviorInfo& behaviour);
+
+    bool HasValidHeaders() const;
 
     /**
      * Update the voice channel resources.
@@ -186,22 +188,13 @@ private:
     Result UpdateEffectsVersion2(EffectContext& effect_context, bool renderer_active,
                                  std::span<MemoryPoolInfo> memory_pools, u32 memory_pool_count);
 
-    /// Input buffer
-    u8 const* input;
-    /// Input buffer start
-    std::span<const u8> input_origin;
-    /// Output buffer start
-    u8* output;
-    /// Output buffer start
-    std::span<u8> output_origin;
-    /// Input header
-    const UpdateDataHeader* in_header;
-    /// Output header
-    UpdateDataHeader* out_header;
-    /// Expected input size, see CheckConsumedSize
-    u64 expected_input_size;
-    /// Expected output size, see CheckConsumedSize
-    u64 expected_output_size;
+    bool CanReadSection(u32 declared_size, u64 required_size) const;
+    bool CanWriteSection(u64 required_size) const;
+
+    std::span<const u8> input;
+    std::span<u8> output;
+    UpdateDataHeader in_header{0};
+    UpdateDataHeader* out_header{};
     /// Unused
     Kernel::KProcess* process_handle;
     /// Behaviour

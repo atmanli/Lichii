@@ -244,6 +244,7 @@ struct DeviceDispatch : InstanceDispatch {
     PFN_vkCmdEndRenderPass vkCmdEndRenderPass{};
     PFN_vkCmdEndTransformFeedbackEXT vkCmdEndTransformFeedbackEXT{};
     PFN_vkCmdFillBuffer vkCmdFillBuffer{};
+    PFN_vkCmdWriteBufferMarkerAMD vkCmdWriteBufferMarkerAMD{};
     PFN_vkCmdUpdateBuffer vkCmdUpdateBuffer{};
     PFN_vkCmdPipelineBarrier vkCmdPipelineBarrier{};
     PFN_vkCmdPipelineBarrier2 vkCmdPipelineBarrier2{};
@@ -1606,6 +1607,11 @@ public:
     void FillBuffer(VkBuffer dst_buffer, VkDeviceSize dst_offset, VkDeviceSize size,
                     u32 data) const noexcept {
         dld->vkCmdFillBuffer(handle, dst_buffer, dst_offset, size, data);
+    }
+
+    void WriteBufferMarkerAMD(VkPipelineStageFlagBits stage, VkBuffer dst_buffer,
+                              VkDeviceSize dst_offset, u32 marker) const noexcept {
+        dld->vkCmdWriteBufferMarkerAMD(handle, stage, dst_buffer, dst_offset, marker);
     }
 
     void UpdateBuffer(VkBuffer dst_buffer, VkDeviceSize dst_offset, VkDeviceSize data_size,

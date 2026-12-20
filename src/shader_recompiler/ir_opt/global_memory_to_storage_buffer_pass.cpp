@@ -549,7 +549,6 @@ std::optional<StorageBufferAddr> TrackAddend(const IR::Value& value) {
     return ambiguous ? std::nullopt : result;
 }
 
-/// Returns the constant buffer word an instruction reads, including one half of a 64-bit read
 /// Identity instructions Resolve looked through in the pass, for tests
 thread_local u64 g_resolve_steps{};
 
@@ -563,6 +562,7 @@ IR::Value Resolve(IR::Value value) {
     return value;
 }
 
+/// Returns the constant buffer word an instruction reads, including one half of a 64-bit read
 std::optional<StorageBufferAddr> CbufWord(const IR::Inst* inst) {
     if (inst->GetOpcode() == IR::Opcode::CompositeExtractU32x2) {
         const IR::Value vector_value{Resolve(inst->Arg(0))};
@@ -1653,7 +1653,9 @@ bool CollectPointerSlots(const IR::Value& offset, small_vector<std::pair<u32, u3
 /// pointer is in one input of an addition (the others are offsets), in every input of a phi or
 /// select. `is_complete(arg)` answers for the instruction's argument at that position,
 /// `immediate(arg)` gives it when it is an immediate, and `source()` answers for any other
-/// instruction.
+/// opcode (NativeReach passes false: what it evaluates reaches no pointer source).
+/// NativePointerCandidates' sweep encodes the same rules and must agree with them: its leaves
+/// outside NativeReach take this function's answer, so a difference would make that skip unsound.
 template <typename IsComplete, typename ImmediateArg, typename Source>
 bool CombinedComplete(const IR::Inst& inst, IsComplete&& is_complete, ImmediateArg&& immediate,
                       Source&& source) {
@@ -2204,6 +2206,8 @@ NativeCandidates NativePointerCandidates(const IR::Inst* root, Environment& env,
                 value = scratch.outside[idx] == 2 ? u8{1} : u8{0};
             } else {
                 ++visits;
+                // The same rules as CombinedComplete, which answers for the leaves above: the two
+                // must agree, or skipping what NativeReach excludes changes the answer
                 switch (inst->GetOpcode()) {
                 case IR::Opcode::IAdd32:
                     for (u32 e = begin; e < end; ++e) {

@@ -247,6 +247,11 @@ Result SM::GetServiceImpl(Kernel::KClientSession** out_client_session, HLEReques
     IPC::RequestParser rp{ctx};
     std::string name(PopServiceName(rp));
 
+    // Guest account administration is only available with isolated, in-memory profiles.
+    if (name == "acc:su" && !system.GetScratchProfileManager()) {
+        return ResultNotAllowed;
+    }
+
     // An application's access control lists bsd:u, not the system or admin socket services. The
     // Switch 2 socket client tries bsd:s first and, given it, opens one session by default, so a
     // Poll that waits holds up every other socket call of the game (Mario Kart World's gRPC).

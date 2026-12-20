@@ -452,10 +452,15 @@ private slots:
 
         auto* preserve = make_action(QStringLiteral("Preserve Window Size Across Sessions"), true);
         int triggered_preset = 0;
+        bool hidden_before_trigger = false;
+        QWidget* menu_ptr = nullptr;
         connect(size_720, &QAction::triggered, &host, [&] { triggered_preset = 720; });
         connect(size_900, &QAction::triggered, &host, [&] { triggered_preset = 900; });
         connect(size_1080, &QAction::triggered, &host, [&] { triggered_preset = 1080; });
-        connect(size_1440, &QAction::triggered, &host, [&] { triggered_preset = 1440; });
+        connect(size_1440, &QAction::triggered, &host, [&] {
+            hidden_before_trigger = menu_ptr != nullptr && !menu_ptr->isVisible();
+            triggered_preset = 1440;
+        });
 
         Spotlight::InGameMenu menu(
             {.pause = make_action(QStringLiteral("Pause")),
@@ -486,6 +491,7 @@ private slots:
                           .window_size = window_size_menu,
                           .preserve_window_size = preserve}},
             &host);
+        menu_ptr = &menu;
 
         auto find_button = [&menu](const QString& accessible_name) -> QAbstractButton* {
             for (auto* button : menu.findChildren<QAbstractButton*>()) {
@@ -541,13 +547,16 @@ private slots:
             QCOMPARE(preserve->isChecked(), !before);
             QVERIFY2(menu.isVisible(), "Preserve toggle should keep InGameMenu open");
 
-            // Clicking a preset triggers the action and closes InGameMenu.
+            // Clicking a preset hides InGameMenu before triggering the action.
             triggered_preset = 0;
+            hidden_before_trigger = false;
             auto* row_1440 = find_button(QStringLiteral("Reset Window Size to 1440p (2560×1440)"));
             QVERIFY(row_1440 != nullptr);
             row_1440->click();
             QApplication::processEvents();
             QCOMPARE(triggered_preset, 1440);
+            QVERIFY2(hidden_before_trigger,
+                     "InGameMenu should hide before triggering window size preset");
             QVERIFY2(!menu.isVisible(), "Window size preset should close InGameMenu");
         }
         host.hide();

@@ -5324,6 +5324,10 @@ void MainWindow::ToggleWindowMode() {
 }
 
 void MainWindow::ResetWindowSize(u32 width, u32 height) {
+    if (ingame_fullscreen) {
+        ui->action_Fullscreen->setChecked(false);
+        HideFullscreen();
+    }
     const auto aspect_ratio = Layout::EmulationAspectRatio(Settings::values.aspect_ratio.GetValue(),
                                                            float(height) / width);
     const bool single_window = ui->action_Single_Window_Mode->isChecked();

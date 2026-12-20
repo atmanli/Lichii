@@ -244,6 +244,44 @@ Core::HID::SixAxisSensorState SampleOnce(bool& at_rest, BeforeUpdate&& before_up
     return entry.internal_state.sixaxis_fullkey_lifo.lifo.ReadCurrentEntry().state;
 }
 
+// Player 1's motions on another engine's device, registered for one test.
+struct OtherEngineMotion {
+    OtherEngineMotion() {
+        Common::Input::RegisterInputFactory(OtherEngine, std::make_shared<InputFactory>());
+    }
+    ~OtherEngineMotion() {
+        Common::Input::UnregisterInputFactory(OtherEngine);
+    }
+};
+
+// Remaps player 1's motions to `motion`, reloads, and checks the slot reads at rest right after.
+void RemapAndCheckAtRest(Core::HID::EmulatedController& controller, const std::string& motion) {
+    MapMotions(motion);
+    controller.ReloadFromSettings();
+    const auto values = controller.GetMotionValues();
+    CHECK_FALSE(values[0].has_sample);
+    CHECK(values[0].emulated.GetGyroBias()[0] == 0.0f);
+    const auto motions_now = controller.GetMotions();
+    CheckAccelGyro(motions_now[0].accel, motions_now[0].gyro);
+    CHECK(motions_now[0].is_at_rest);
+}
+
+// Turns player 1's first motion device as a gyro-only source, stops it with an all-zero report,
+// and checks the rotation turned so far stays.
+void CheckGyroOnlyStopKeepsRotation(Core::HID::EmulatedController& controller) {
+    REQUIRE(motions[0] != nullptr);
+    for (int report = 0; report < 4; ++report) {
+        motions[0]->TriggerOnChange(GyroOnlySample());
+    }
+    const auto turning = controller.GetMotions()[0].rotation;
+    REQUIRE(turning[1] > 0.0f);
+    motions[0]->TriggerOnChange(ZeroSample());
+    const auto stopped = controller.GetMotions()[0];
+    CHECK(controller.GetMotionValues()[0].has_sample);
+    CHECK(stopped.rotation[1] == turning[1]);
+    CHECK(stopped.gyro[1] == 0.0f);
+}
+
 } // Anonymous namespace
 
 TEST_CASE("A pad without a motion device reports six-axis at rest", "[hid][six_axis]") {
@@ -301,28 +339,6 @@ TEST_CASE("A motion device kept across a reload keeps its last sample", "[hid][s
     CHECK(state.attribute.is_connected == 1);
     CheckTilted(state.accel, state.gyro);
     CHECK_FALSE(at_rest);
-}
-
-// Player 1's motions on another engine's device, registered for one test.
-struct OtherEngineMotion {
-    OtherEngineMotion() {
-        Common::Input::RegisterInputFactory(OtherEngine, std::make_shared<InputFactory>());
-    }
-    ~OtherEngineMotion() {
-        Common::Input::UnregisterInputFactory(OtherEngine);
-    }
-};
-
-// Remaps player 1's motions to `motion`, reloads, and checks the slot reads at rest right after.
-void RemapAndCheckAtRest(Core::HID::EmulatedController& controller, const std::string& motion) {
-    MapMotions(motion);
-    controller.ReloadFromSettings();
-    const auto values = controller.GetMotionValues();
-    CHECK_FALSE(values[0].has_sample);
-    CHECK(values[0].emulated.GetGyroBias()[0] == 0.0f);
-    const auto motions_now = controller.GetMotions();
-    CheckAccelGyro(motions_now[0].accel, motions_now[0].gyro);
-    CHECK(motions_now[0].is_at_rest);
 }
 
 TEST_CASE("A slot remapped to another engine's device reports six-axis at rest",
@@ -545,22 +561,6 @@ TEST_CASE("A sample after an all-zero motion report replaces the rest state", "[
     CHECK(state.attribute.is_connected == 1);
     CheckTilted(state.accel, state.gyro);
     CHECK_FALSE(at_rest);
-}
-
-// Turns player 1's first motion device as a gyro-only source, stops it with an all-zero report,
-// and checks the rotation turned so far stays.
-void CheckGyroOnlyStopKeepsRotation(Core::HID::EmulatedController& controller) {
-    REQUIRE(motions[0] != nullptr);
-    for (int report = 0; report < 4; ++report) {
-        motions[0]->TriggerOnChange(GyroOnlySample());
-    }
-    const auto turning = controller.GetMotions()[0].rotation;
-    REQUIRE(turning[1] > 0.0f);
-    motions[0]->TriggerOnChange(ZeroSample());
-    const auto stopped = controller.GetMotions()[0];
-    CHECK(controller.GetMotionValues()[0].has_sample);
-    CHECK(stopped.rotation[1] == turning[1]);
-    CHECK(stopped.gyro[1] == 0.0f);
 }
 
 TEST_CASE("Axes used as motion keep their rotation when they stop", "[hid][six_axis]") {

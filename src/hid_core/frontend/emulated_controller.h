@@ -6,13 +6,14 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <string>
 #include <vector>
-#include <atomic>
 
 #include "common/container/unordered_map.h"
 
@@ -670,6 +671,10 @@ private:
     ButtonParams button_params;
     StickParams stick_params;
     ControllerMotionParams motion_params;
+    // Each motion slot's MotionDeviceIdentity at the last input reload (empty before the first),
+    // to tell a reload of the same device from one that replaces it. Only used by
+    // ReloadInputLocked, under load_mutex.
+    std::array<std::string, Settings::NativeMotion::NumMotions> loaded_motion_identities;
     TriggerParams trigger_params;
     BatteryParams battery_params;
     ColorParams color_params;

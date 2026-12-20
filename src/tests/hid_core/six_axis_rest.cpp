@@ -38,6 +38,8 @@ using Core::HID::NpadIdType;
 using Core::HID::NpadStyleIndex;
 
 constexpr char Engine[] = "six_axis_rest_test";
+// A second engine, for a slot remapped to another engine's device.
+constexpr char OtherEngine[] = "six_axis_rest_test_other";
 
 // Mapped motion devices that report only when the test triggers them, as a key motion does
 // before its first press, by motion slot. A Pro Controller's samples come from the first slot.
@@ -297,6 +299,122 @@ TEST_CASE("A motion device kept across a reload keeps its last sample", "[hid][s
         controller.ReloadFromSettings();
     });
     CHECK(state.attribute.is_connected == 1);
+    CheckTilted(state.accel, state.gyro);
+    CHECK_FALSE(at_rest);
+}
+
+// Player 1's motions on another engine's device, registered for one test.
+struct OtherEngineMotion {
+    OtherEngineMotion() {
+        Common::Input::RegisterInputFactory(OtherEngine, std::make_shared<InputFactory>());
+    }
+    ~OtherEngineMotion() {
+        Common::Input::UnregisterInputFactory(OtherEngine);
+    }
+};
+
+// Remaps player 1's motions to `motion`, reloads, and checks the slot reads at rest right after.
+void RemapAndCheckAtRest(Core::HID::EmulatedController& controller, const std::string& motion) {
+    MapMotions(motion);
+    controller.ReloadFromSettings();
+    const auto values = controller.GetMotionValues();
+    CHECK_FALSE(values[0].has_sample);
+    CHECK(values[0].emulated.GetGyroBias()[0] == 0.0f);
+    const auto motions_now = controller.GetMotions();
+    CheckAccelGyro(motions_now[0].accel, motions_now[0].gyro);
+    CHECK(motions_now[0].is_at_rest);
+}
+
+TEST_CASE("A slot remapped to another engine's device reports six-axis at rest",
+          "[hid][six_axis]") {
+    // The last sample came from the device the slot no longer has, as for a remap to no motion
+    // device.
+    SixAxisHarness harness{TestMotion};
+    OtherEngineMotion other;
+    bool at_rest{};
+    const auto state = SampleOnce(at_rest, [](Core::HID::EmulatedController& controller) {
+        REQUIRE(motions[0] != nullptr);
+        motions[0]->TriggerOnChange(StillSample());
+        motions[0]->TriggerOnChange(TiltedSample());
+        RemapAndCheckAtRest(controller, fmt::format("engine:{}", OtherEngine));
+    });
+    CheckAtRest(state);
+    CHECK(at_rest);
+}
+
+TEST_CASE("A slot remapped to another pad of the same engine reports six-axis at rest",
+          "[hid][six_axis]") {
+    // For example SDL pad A to pad B, or UDP pad 0 to pad 1.
+    SixAxisHarness harness{TestMotion};
+    bool at_rest{};
+    const auto state = SampleOnce(at_rest, [](Core::HID::EmulatedController& controller) {
+        REQUIRE(motions[0] != nullptr);
+        motions[0]->TriggerOnChange(StillSample());
+        motions[0]->TriggerOnChange(TiltedSample());
+        RemapAndCheckAtRest(controller, fmt::format("{},port:1", TestMotion));
+    });
+    CheckAtRest(state);
+    CHECK(at_rest);
+}
+
+TEST_CASE("A slot the virtual motion feeds keeps its sample when remapped to another device",
+          "[hid][six_axis]") {
+    // The virtual motion feeds the slot whatever its mapping, so a remap leaves its sample.
+    SixAxisHarness harness{TestMotion};
+    VirtualMotion virtual_motion;
+    bool at_rest{true};
+    Common::Vec<f32, 3> bias_before{};
+    Common::Vec<f32, 3> bias_after{};
+    bool has_sample{};
+    const auto state = SampleOnce(at_rest, [&](Core::HID::EmulatedController& controller) {
+        REQUIRE(player1_virtual_motions.size() >= 2);
+        auto* const left = player1_virtual_motions[player1_virtual_motions.size() - 2];
+        left->TriggerOnChange(StillSample());
+        left->TriggerOnChange(TiltedSample());
+        bias_before = controller.GetMotionValues()[0].emulated.GetGyroBias();
+        MapMotions(fmt::format("{},port:1", TestMotion));
+        controller.ReloadFromSettings();
+        const auto values = controller.GetMotionValues();
+        has_sample = values[0].has_sample;
+        bias_after = values[0].emulated.GetGyroBias();
+    });
+    CHECK(has_sample);
+    CHECK(bias_before[0] > 0.0f);
+    CHECK(bias_after[0] == bias_before[0]);
+    CHECK(state.attribute.is_connected == 1);
+    CheckTilted(state.accel, state.gyro);
+    CHECK_FALSE(at_rest);
+}
+
+TEST_CASE("A remapped slot's new device replaces the rest state", "[hid][six_axis]") {
+    SixAxisHarness harness{TestMotion};
+    OtherEngineMotion other;
+    bool at_rest{true};
+    const auto state = SampleOnce(at_rest, [](Core::HID::EmulatedController& controller) {
+        REQUIRE(motions[0] != nullptr);
+        motions[0]->TriggerOnChange(StillSample());
+        MapMotions(fmt::format("engine:{}", OtherEngine));
+        controller.ReloadFromSettings();
+        REQUIRE(motions[0] != nullptr);
+        motions[0]->TriggerOnChange(TiltedSample());
+    });
+    CHECK(state.attribute.is_connected == 1);
+    CheckTilted(state.accel, state.gyro);
+    CHECK_FALSE(at_rest);
+}
+
+TEST_CASE("A new display label keeps the device's sample", "[hid][six_axis]") {
+    // Assigning a controller relabels its mappings without changing the device.
+    SixAxisHarness harness{TestMotion};
+    bool at_rest{true};
+    const auto state = SampleOnce(at_rest, [](Core::HID::EmulatedController& controller) {
+        REQUIRE(motions[0] != nullptr);
+        motions[0]->TriggerOnChange(TiltedSample());
+        auto param = controller.GetMotionParam(0);
+        param.Set("display", "Pad");
+        controller.SetMotionParam(0, param);
+        CHECK(controller.GetMotionValues()[0].has_sample);
+    });
     CheckTilted(state.accel, state.gyro);
     CHECK_FALSE(at_rest);
 }
@@ -726,6 +844,30 @@ TEST_CASE("The console sensor reports at rest without samples and after a remap"
     CheckTilted(motion.accel, motion.gyro);
 
     MapMotions("");
+    console.ReloadFromSettings();
+    motion = console.GetMotion();
+    CheckAccelGyro(motion.accel, motion.gyro);
+    CHECK(motion.gyro_bias[0] == 0.0f);
+    CHECK(motion.is_at_rest);
+}
+
+TEST_CASE("The console sensor reports at rest when remapped to another pad", "[hid][six_axis]") {
+    SixAxisHarness harness{TestMotion};
+    Core::HID::EmulatedConsole console;
+    console.ReloadFromSettings();
+    REQUIRE(motions[0] != nullptr);
+    motions[0]->TriggerOnChange(StillSample());
+    motions[0]->TriggerOnChange(TiltedSample());
+
+    // A new threshold keeps the device, and its sample.
+    auto param = Common::ParamPackage{Settings::values.players.GetValue()[0].motions[0]};
+    param.Set("threshold", 0.01f);
+    Settings::values.players.GetValue()[0].motions[0] = param.Serialize();
+    console.ReloadFromSettings();
+    auto motion = console.GetMotion();
+    CheckTilted(motion.accel, motion.gyro);
+
+    MapMotions(fmt::format("{},port:1", TestMotion));
     console.ReloadFromSettings();
     motion = console.GetMotion();
     CheckAccelGyro(motion.accel, motion.gyro);

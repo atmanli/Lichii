@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <array>
 #include <random>
 
 #include "common/input.h"
@@ -165,6 +166,25 @@ bool IsGyroOnlyMotion(const Common::ParamPackage& params) {
     }
     return !params.Has("motion") &&
            (params.Has("axis_x") && params.Has("axis_y") && params.Has("axis_z"));
+}
+
+std::string MotionDeviceIdentity(const Common::ParamPackage& params) {
+    // The keys that pick the device (see InputFactory::CreateMotionDevice and the input
+    // factory's dispatch) and the input on it. Read one by one: a ParamPackage's own
+    // serialization follows its hash map, so equal mappings may serialize differently.
+    static constexpr std::array keys{"engine", "guid",   "port",     "pad",  "motion",
+                                     "axis_x", "axis_y", "axis_z",   "axis", "button",
+                                     "code",   "hat",    "direction"};
+    std::string identity;
+    for (const char* const key : keys) {
+        if (params.Has(key)) {
+            identity += key;
+            identity += '=';
+            identity += params.Get(key, "");
+            identity += ';';
+        }
+    }
+    return identity;
 }
 
 Common::Input::StickStatus TransformToStick(const Common::Input::CallbackStatus& callback) {

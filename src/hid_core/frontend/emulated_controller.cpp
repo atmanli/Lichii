@@ -572,7 +572,9 @@ void EmulatedController::ReloadInputLocked() {
             continue;
         }
 
-        // Restore motion state (the device's callback was set in LoadDevices)
+        // Restore motion state. The device's callback was set in LoadDevices, so a sample from a
+        // new device can arrive before this restore. On a remap (a new or no motion device) the
+        // restore drops it: the slot reads at rest, and the device's next report replaces that.
         auto& motion_info = controller.motion_values[index];
         auto& emulated_motion = motion_info.emulated;
         auto& motion = controller.motion_state[index];
@@ -581,10 +583,16 @@ void EmulatedController::ReloadInputLocked() {
         // A slot with no sample reads as a still pad, as the six-axis state with motion off:
         // zero acceleration is no state a real controller has. That is a slot with no motion
         // device (a pad without a motion sensor), whose last sample, if any, came from a device
-        // it no longer has, and a key motion before its first press. A slot the virtual motion
-        // feeds, and any other device, keeps its last sample across the reload, and a device's
-        // first sample replaces this.
-        if (motion_params[index].Get("engine", "null") == "null" && !motion_info.virtual_sample) {
+        // it no longer has, a slot remapped to another device or another input on it (see
+        // MotionDeviceIdentity), whose last sample came from the one it replaced, and a key
+        // motion before its first press. A slot the virtual motion feeds keeps its last sample
+        // across the reload, and so does a slot that keeps its device (a reload with only a
+        // tuning value or the display label changed). A device's first sample replaces this.
+        auto identity = MotionDeviceIdentity(motion_params[index]);
+        const bool device_changed = identity != loaded_motion_identities[index];
+        loaded_motion_identities[index] = std::move(identity);
+        if ((motion_params[index].Get("engine", "null") == "null" || device_changed) &&
+            !motion_info.virtual_sample) {
             motion_info.has_sample = false;
         }
         if (!motion_info.has_sample) {

@@ -10,6 +10,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
 #include "common/container/unordered_map.h"
 
 #include "common/common_funcs.h"
@@ -184,6 +185,9 @@ private:
     // Whether motion_params[0] selects a gyro-only source (see IsGyroOnlyMotion). Guarded by
     // `mutex`.
     bool motion_gyro_only{};
+    // motion_params[0]'s MotionDeviceIdentity at the last input reload (empty before the first),
+    // to tell a reload of the same device from one that replaces it. Guarded by `mutex`.
+    std::string loaded_motion_identity;
     TouchParams touch_params;
 
     ConsoleMotionDevices motion_devices;

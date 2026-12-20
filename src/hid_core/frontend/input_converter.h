@@ -2,6 +2,8 @@
 
 #pragma once
 
+#include <string>
+
 namespace Common {
 class ParamPackage;
 }
@@ -65,6 +67,14 @@ bool IsAllZeroMotion(const Common::Input::MotionStatus& status);
  * device, whose reports convert to all-zero motion, so it reads at rest.
  */
 bool IsGyroOnlyMotion(const Common::ParamPackage& params);
+
+/**
+ * Which device and input a motion mapping selects: its engine, the pad (guid, port, pad) and the
+ * input on it (motion sensor, axes, button, key or hat). Two mappings with the same identity
+ * load the same device; they differ at most in how its values are tuned (threshold, deadzone,
+ * range, offset, inversion, toggle, turbo) or labelled (display).
+ */
+std::string MotionDeviceIdentity(const Common::ParamPackage& params);
 
 /**
  * Converts raw input data into a valid stick status. Applies offset, deadzone, range and invert

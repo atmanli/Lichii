@@ -99,16 +99,22 @@ void EmulatedConsole::ReloadInput() {
     }
 
     // Restore motion state. The motion devices' callbacks are already set, and SetMotion writes
-    // this state under `mutex`: a sample that arrives meanwhile lands before or after the restore.
+    // this state under `mutex`, so a sample from the new device can arrive before the restore.
+    // On a remap (a new or no motion device) the restore drops it: the sensor reads at rest, and
+    // the device's next report replaces that.
     std::unique_lock motion_lock{mutex};
     auto& motion_info = console.motion_values;
     auto& emulated_motion = motion_info.emulated;
     auto& motion = console.motion_state;
     emulated_motion.ResetRotations();
     emulated_motion.ResetQuaternion();
-    // As for a controller's motion slot: still without a sample, or with no motion device and
-    // no sample from the virtual motion.
-    if (motion_params[0].Get("engine", "null") == "null" && !motion_info.virtual_sample) {
+    // As for a controller's motion slot: still without a sample, or with no motion device or
+    // another one than before (see MotionDeviceIdentity) and no sample from the virtual motion.
+    auto identity = MotionDeviceIdentity(motion_params[0]);
+    const bool device_changed = identity != loaded_motion_identity;
+    loaded_motion_identity = std::move(identity);
+    if ((motion_params[0].Get("engine", "null") == "null" || device_changed) &&
+        !motion_info.virtual_sample) {
         motion_info.has_sample = false;
     }
     if (!motion_info.has_sample) {

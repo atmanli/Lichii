@@ -19,6 +19,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "common/common_funcs.h"
 #include "common/hex_util.h"
 #include "common/scope_exit.h"
 #include "core/constants.h"
@@ -57,6 +58,7 @@
 #include "core/hle/service/set/settings.h"
 #include "core/hle/service/set/settings_server.h"
 #include "core/hle/service/set/system_settings_server.h"
+#include "core/hle/service/sm/sm.h"
 #include "core/hle/service/system_data_view.h"
 #include "core/loader/deconstructed_rom_directory.h"
 #include "core/reporter.h"
@@ -288,6 +290,57 @@ TEST_CASE("Scratch Core leaves the shared filesystem access log untouched",
     {
         Core::System ordinary;
         CHECK(read_log().empty());
+    }
+}
+
+TEST_CASE("SM denies guest account administration in shared mode", "[core][acc]") {
+    SysmixTests::Context context;
+    auto& kernel = context.system.Kernel();
+    Kernel::KThread client{kernel};
+    Kernel::KAutoObject::Create(&client);
+    REQUIRE(Kernel::KThread::InitializeDummyThread(context.system, &client, &*context.process)
+                .IsSuccess());
+    SCOPE_EXIT {
+        context.process->UnregisterThread(kernel, &client);
+        context.process->Close(kernel);
+        kernel.UnregisterKernelObject(&client);
+    };
+
+    Service::ServerManager server{context.system};
+    server.SkipLoop();
+    auto manager = std::make_shared<Service::SessionRequestManager>(kernel, server);
+    manager->SetIsInitializedForSm();
+    Service::SM::ServiceManager services{kernel};
+    Service::SM::SM sm{services, context.system};
+    constexpr Result not_allowed{ErrorModule::SM, 8};
+    constexpr char name[8] = "acc:su";
+
+    for (bool tipc : {false, true}) {
+        CAPTURE(tipc);
+        std::array<u32_le, IPC::COMMAND_BUFFER_LENGTH> words{};
+        IPC::CommandHeader header{};
+        header.type.Assign(tipc ? static_cast<IPC::CommandType>(
+                                     static_cast<u32>(IPC::CommandType::TIPC_CommandRegion) + 1)
+                                : IPC::CommandType::Request);
+        header.data_size.Assign(tipc ? 2 : 8);
+        std::memcpy(words.data(), &header, sizeof(header));
+        if (!tipc) {
+            words[4] = Common::MakeMagic('S', 'F', 'C', 'I');
+            words[6] = 1;
+        }
+        std::memcpy(words.data() + (tipc ? 2 : 8), name, sizeof(name));
+        Service::HLERequestContext request{kernel, context.Memory(), nullptr, &client};
+        request.SetSessionRequestManager(manager);
+        REQUIRE(request.PopulateFromIncomingCommandBuffer(words.data()).IsSuccess());
+        if (tipc) {
+            sm.InvokeRequestTipc(request);
+            CHECK(request.CommandBuffer()[3] == 0);
+            CHECK(request.CommandBuffer()[4] == not_allowed.raw);
+        } else {
+            sm.InvokeRequest(request);
+            CHECK(request.CommandBuffer()[6] == not_allowed.raw);
+        }
+        CHECK_FALSE(request.GetIsDeferred());
     }
 }
 

@@ -154,7 +154,7 @@ void FSR3::UploadImages(const Device& device, Scheduler& scheduler) {
 VkImageView FSR3::Draw(const Device& device, Scheduler& scheduler, size_t image_index,
                        VkImage source_image, VkImageView source_image_view,
                        VkExtent2D input_image_extent,
-                       const Common::Rectangle<f32>& crop_rect) {
+                       const Common::Rectangle<f32>& crop_rect, bool opaque_alpha) {
     Frame& frame = m_frames[image_index];
 
     VkImage easu_image = *m_dynamic_images[Easu];
@@ -184,6 +184,8 @@ VkImageView FSR3::Draw(const Device& device, Scheduler& scheduler, size_t image_
                      easu_con.data() + 12, viewport_width, viewport_height, input_image_width,
                      input_image_height, output_image_width, output_image_height, viewport_x,
                      viewport_y);
+    // Const3.w is unused by EASU. Opaque layers do not use source alpha.
+    easu_con[15] = opaque_alpha ? 1u : 0u;
 
     // FSR 3 uses a slightly reduced default sharpening compared to FSR 1
     // to avoid over-sharpening on temporally accumulated detail.

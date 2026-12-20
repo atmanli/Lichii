@@ -74,7 +74,8 @@ bool IsGyroOnlyMotion(const Common::ParamPackage& params);
  * Which device and input a motion mapping selects: its engine, the pad (guid, port, pad) and the
  * input on it (motion sensor, axes, button, key or hat). Two mappings with the same identity
  * load the same device; they differ at most in how its values are tuned (threshold, deadzone,
- * range, offset, inversion, toggle, turbo) or labelled (display).
+ * range, offset, inversion, toggle, turbo) or labelled (display). A missing engine, guid, port or
+ * pad counts as the factory's default for it ("null", none, 0, 0).
  */
 std::string MotionDeviceIdentity(const Common::ParamPackage& params);
 

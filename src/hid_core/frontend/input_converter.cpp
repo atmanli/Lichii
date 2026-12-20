@@ -7,6 +7,8 @@
 #include <array>
 #include <random>
 
+#include <fmt/format.h>
+
 #include "common/input.h"
 #include "common/param_package.h"
 #include "common/random.h"
@@ -182,10 +184,14 @@ std::string MotionDeviceIdentity(const Common::ParamPackage& params) {
     // The keys that pick the device (see InputFactory::CreateMotionDevice and the input
     // factory's dispatch) and the input on it. Read one by one: a ParamPackage's own
     // serialization follows its hash map, so equal mappings may serialize differently.
-    static constexpr std::array keys{"engine", "guid",   "port",     "pad",  "motion",
-                                     "axis_x", "axis_y", "axis_z",   "axis", "button",
-                                     "code",   "hat",    "direction"};
-    std::string identity;
+    // The engine and the pad (guid, port, pad) are always read with the defaults the factory
+    // uses for a missing key, so a missing port and "port:0" are the same device. The other
+    // keys count only when present, since which of them a mapping has selects the device type.
+    std::string identity =
+        fmt::format("engine={};guid={};port={};pad={};", params.Get("engine", "null"),
+                    params.Get("guid", ""), params.Get("port", 0), params.Get("pad", 0));
+    static constexpr std::array keys{"motion", "axis_x", "axis_y", "axis_z",   "axis",
+                                     "button", "code",   "hat",    "direction"};
     for (const char* const key : keys) {
         if (params.Has(key)) {
             identity += key;

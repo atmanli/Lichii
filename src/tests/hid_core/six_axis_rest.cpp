@@ -402,6 +402,47 @@ TEST_CASE("A slot the virtual motion feeds keeps its sample when remapped to ano
     CHECK_FALSE(at_rest);
 }
 
+TEST_CASE("A mapping that spells out the default port keeps the device's sample",
+          "[hid][six_axis]") {
+    // A missing port and "port:0" select the same device.
+    SixAxisHarness harness{TestMotion};
+    bool at_rest{true};
+    const auto state = SampleOnce(at_rest, [](Core::HID::EmulatedController& controller) {
+        REQUIRE(motions[0] != nullptr);
+        motions[0]->TriggerOnChange(TiltedSample());
+        MapMotions(fmt::format("{},port:0,pad:0", TestMotion));
+        controller.ReloadFromSettings();
+        CHECK(controller.GetMotionValues()[0].has_sample);
+    });
+    CheckTilted(state.accel, state.gyro);
+    CHECK_FALSE(at_rest);
+}
+
+TEST_CASE("A motion device's identity counts missing pad keys as their defaults",
+          "[hid][six_axis]") {
+    using Common::ParamPackage;
+    using Core::HID::MotionDeviceIdentity;
+    const auto identity = [](const char* params) {
+        return MotionDeviceIdentity(ParamPackage{params});
+    };
+    CHECK(identity("engine:sdl,motion:0") == identity("engine:sdl,port:0,motion:0"));
+    CHECK(identity("engine:sdl,motion:0") == identity("engine:sdl,pad:0,motion:0"));
+    // An empty guid is the factory's default (a nil UUID). A serialized "guid:" is no valid pair,
+    // so set it.
+    ParamPackage empty_guid{"engine:sdl,motion:0"};
+    empty_guid.Set("guid", std::string{});
+    CHECK(identity("engine:sdl,motion:0") == MotionDeviceIdentity(empty_guid));
+    CHECK(identity("motion:0") == identity("engine:null,motion:0"));
+    CHECK(identity("engine:sdl,motion:0") != identity("engine:sdl,port:1,motion:0"));
+    CHECK(identity("engine:sdl,motion:0") != identity("engine:sdl,pad:1,motion:0"));
+    CHECK(identity("engine:sdl,motion:0") != identity("engine:sdl,guid:abc,motion:0"));
+    CHECK(identity("engine:sdl,motion:0") != identity("engine:udp,motion:0"));
+    // Which of the other keys a mapping has selects the device type: no defaults for them.
+    CHECK(identity("engine:sdl,axis_x:0,axis_y:1,axis_z:2") !=
+          identity("engine:sdl,axis_x:0,axis_y:1"));
+    CHECK(identity("engine:sdl,motion:0") != identity("engine:sdl,motion:1"));
+}
+
 TEST_CASE("A remapped slot's new device replaces the rest state", "[hid][six_axis]") {
     SixAxisHarness harness{TestMotion};
     OtherEngineMotion other;

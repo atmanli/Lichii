@@ -12,11 +12,13 @@
 #include <array>
 #include <cstddef>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
+#include <fmt/format.h>
 
 #include "shader_recompiler/environment.h"
 #include "shader_recompiler/frontend/ir/basic_block.h"
@@ -337,11 +339,11 @@ namespace {
 
 class NativeEnvironment final : public Shader::Environment {
 public:
-    NativeEnvironment() {
+    explicit NativeEnvironment(bool native_ = true) : native{native_} {
         stage = Shader::Stage::Compute;
     }
     bool IsNativeProgram() const override {
-        return true;
+        return native;
     }
     bool IsCbufStorageBufferPointer(u32, u32 offset) override {
         return offset < 0x200;
@@ -383,11 +385,14 @@ public:
         return std::nullopt;
     }
     void Dump(u64, u64) override {}
+
+private:
+    bool native;
 };
 
 /// A native program of one block whose first global store takes the low address `make(ir, cycle)`
 /// builds; `cycle` is a phi at the top of the block whose only input is itself. A second store
-/// binds c0[0x110].
+/// binds c0[0x110]. With `native` false, the same program as a non-native one.
 struct NativeStore {
     Shader::ObjectPool<Shader::IR::Inst> pool;
     Shader::IR::Block block{pool};
@@ -398,7 +403,7 @@ struct NativeStore {
     u64 visits{};
 
     template <typename Make>
-    explicit NativeStore(Make&& make) {
+    explicit NativeStore(Make&& make, bool native = true) {
         namespace IR = Shader::IR;
         block.AppendNewInst(IR::Opcode::Phi, {});
         IR::Inst* const cycle{&block.back()};
@@ -424,7 +429,7 @@ struct NativeStore {
         Shader::HostTranslateInfo host{};
         host.min_ssbo_alignment = 16;
         host.support_int64 = true;
-        NativeEnvironment env;
+        NativeEnvironment env{native};
         Shader::Optimization::GlobalMemoryToStorageBufferPass(env, program, host);
         visits = Shader::Optimization::LastNativeCandidateVisits();
         for (const auto& descriptor : program.info.storage_buffers_descriptors) {
@@ -865,4 +870,220 @@ TEST_CASE("A native address's search reads only the operands its completeness de
     // The universe's build looks through the chain once; the search, never.
     CHECK(walked_steps == 0);
     CHECK(skipping_steps <= chain);
+}
+
+namespace {
+
+/// CheckBothWays, and the same program as a non-native one, whose answers come from the other
+/// searches: there the two ways must agree
+template <typename Make>
+void CheckBothWaysAt(bool native, const Make& make, const std::vector<u32>& bound,
+                     const std::vector<u32>& routed) {
+    const NativeStore walked{make, native};
+    if (native) {
+        CHECK(walked.bound == bound);
+        CHECK(walked.routed == routed);
+    }
+    const SkipAfter skip{0};
+    const NativeStore skipping{make, native};
+    CAPTURE(native, walked.bound, walked.routed, skipping.bound, skipping.routed);
+    CHECK((skipping.visits > 0) == native);
+    CHECK(skipping.bound == walked.bound);
+    CHECK(skipping.routed == walked.routed);
+}
+
+/// A buffer bound or routed among: its constant buffer offset, and the offset its pointer is
+/// loaded from in the memory that offset points to (~0 if none)
+using Buffer = std::pair<u32, u32>;
+
+std::string Show(const std::vector<Buffer>& buffers) {
+    std::string text;
+    for (const auto& [offset, indirect] : buffers) {
+        text += fmt::format("{}{:#x}", text.empty() ? "" : " ", offset);
+        if (indirect != ~0U) {
+            text += fmt::format("+[{:#x}]", indirect);
+        }
+    }
+    return text;
+}
+
+/// global_memory_routes' "A table pointer assigned under the access's predicate", with the access
+/// under the predicate that assigns the table pointer. The access's low address is a select of a
+/// phi cycle, which reaches no pointer source, and of the pointer loaded from the table (from this
+/// lane, or broadcast from another). The cycle comes first in the search, and in its walk for the
+/// table loads reached from another lane, whose table pointer the access's predicate says nothing
+/// about.
+struct TableThroughOutside {
+    std::vector<Buffer> bound;
+    std::vector<Buffer> routed; ///< Empty if the access is not routed
+
+    TableThroughOutside(bool native, bool broadcast) {
+        namespace IR = Shader::IR;
+        Shader::ObjectPool<IR::Inst> pool{256};
+        IR::Block entry{pool};
+        IR::Block definition{pool};
+        IR::Block merge{pool};
+        IR::Block access{pool};
+        IR::Block exit{pool};
+        IR::Program program;
+        program.stage = Shader::Stage::Compute;
+        program.workgroup_size = {1, 1, 1};
+        program.blocks = {&entry, &definition, &merge, &access, &exit};
+        program.post_order_blocks = {&exit, &access, &merge, &definition, &entry};
+        for (u32 index = 0; index < program.blocks.size(); ++index) {
+            program.blocks[index]->SetOrder(index);
+        }
+        entry.AddBranch(&definition);
+        entry.AddBranch(&merge);
+        definition.AddBranch(&merge);
+        merge.AddBranch(&access);
+        merge.AddBranch(&exit);
+        access.AddBranch(&exit);
+        const auto address = [](IR::IREmitter& ir, const IR::U32& low, const IR::U32& high) {
+            return IR::U64{ir.PackUint2x32(ir.CompositeConstruct(low, high))};
+        };
+        const auto phi = [](IR::Block& block) {
+            block.AppendNewInst(IR::Opcode::Phi, {});
+            IR::Inst* const inst{&block.back()};
+            inst->SetFlags(IR::Type::U32);
+            return inst;
+        };
+        IR::IREmitter start{entry};
+        start.WriteGlobal32(address(start, Word(start, 0x110), Word(start, 0x114)),
+                            start.Imm32(1));
+        const IR::U1 predicate{
+            start.ILessThan(start.LocalInvocationIdX(), start.Imm32(16), false)};
+        const IR::U1 update_guard{start.ConditionRef(predicate)};
+        // The register held a float (0.5) on the path that does not assign the table pointer.
+        IR::IREmitter update{definition};
+        const IR::U32 table_low{Word(update, 0x180)};
+        const IR::U32 table_high{Word(update, 0x184)};
+        IR::Inst* const low{phi(merge)};
+        IR::Inst* const high{phi(merge)};
+        low->AddPhiOperand(&entry, start.Imm32(0x3f000000));
+        low->AddPhiOperand(&definition, table_low);
+        high->AddPhiOperand(&entry, start.Imm32(0));
+        high->AddPhiOperand(&definition, table_high);
+        IR::IREmitter select{merge};
+        const IR::U1 access_guard{select.ConditionRef(predicate)};
+        IR::Inst* const cycle{phi(access)};
+        cycle->AddPhiOperand(&access, IR::Value{cycle});
+        IR::IREmitter load{access};
+        const IR::Value entry_words{load.LoadGlobal64(
+            IR::U64{load.IAdd(address(load, IR::U32{IR::Value{low}}, IR::U32{IR::Value{high}}),
+                              load.Imm64(u64{0x20}))})};
+        const IR::U32 loaded_low{load.CompositeExtract(entry_words, 0)};
+        const IR::U32 pointer_low{
+            broadcast ? load.ShuffleIndex(loaded_low, load.Imm32(0), load.Imm32(31), load.Imm32(0))
+                      : loaded_low};
+        const IR::U32 pointer_high{load.CompositeExtract(entry_words, 1)};
+        const IR::U32 access_low{load.Select(Flag(load, 0x200), IR::U32{IR::Value{cycle}},
+                                             load.IAdd(pointer_low, load.Imm32(16)))};
+        load.WriteGlobal32(address(load, access_low, pointer_high), load.Imm32(7));
+        IR::Inst* const store{&access.Instructions().back()};
+        program.syntax_list = {
+            {.data{.block = &entry}, .type = IR::AbstractSyntaxNode::Type::Block},
+            {.data{.if_node{update_guard, &definition, &merge}},
+             .type = IR::AbstractSyntaxNode::Type::If},
+            {.data{.block = &definition}, .type = IR::AbstractSyntaxNode::Type::Block},
+            {.data{.end_if{&merge}}, .type = IR::AbstractSyntaxNode::Type::EndIf},
+            {.data{.block = &merge}, .type = IR::AbstractSyntaxNode::Type::Block},
+            {.data{.if_node{access_guard, &access, &exit}},
+             .type = IR::AbstractSyntaxNode::Type::If},
+            {.data{.block = &access}, .type = IR::AbstractSyntaxNode::Type::Block},
+            {.data{.end_if{&exit}}, .type = IR::AbstractSyntaxNode::Type::EndIf},
+            {.data{.block = &exit}, .type = IR::AbstractSyntaxNode::Type::Block},
+            {{}, IR::AbstractSyntaxNode::Type::Return},
+        };
+        Shader::HostTranslateInfo host{};
+        host.min_ssbo_alignment = 16;
+        host.support_int64 = true;
+        NativeEnvironment env{native};
+        Shader::Optimization::GlobalMemoryToStorageBufferPass(env, program, host);
+        const auto& descriptors{program.info.storage_buffers_descriptors};
+        for (const auto& descriptor : descriptors) {
+            bound.emplace_back(descriptor.cbuf_offset, descriptor.indirect_offset);
+        }
+        if (program.global_memory_route.contains(store)) {
+            for (const u32 index :
+                 program.global_memory_routes.at(program.global_memory_route.at(store))) {
+                routed.emplace_back(descriptors[index].cbuf_offset,
+                                    descriptors[index].indirect_offset);
+            }
+        }
+    }
+};
+
+} // Anonymous namespace
+
+TEST_CASE("A table pointer behind what reaches no pointer is still loaded from another lane",
+          "[shader][storage_buffer][storage_buffer_word_reach]") {
+    // The cycle is skipped, with the sets, in the walk that marks table loads reached from
+    // another lane: what reaches no pointer source reaches no table load either. The walk goes on
+    // past it to the broadcast, whose table pointer may be the float on another lane: the access
+    // is not routed. Loaded on its own lane, under the predicate that assigns it, the table
+    // pointer routes the access among the one buffer it points into.
+    const bool native{GENERATE(false, true)};
+    const bool broadcast{GENERATE(false, true)};
+    const TableThroughOutside walked{native, broadcast};
+    const SkipAfter skip{0};
+    const TableThroughOutside skipping{native, broadcast};
+    CAPTURE(native, broadcast, Show(walked.bound), Show(walked.routed), Show(skipping.bound),
+            Show(skipping.routed));
+    if (native) {
+        CHECK(walked.routed == (broadcast ? std::vector<Buffer>{}
+                                          : std::vector<Buffer>{{0x180, 0x20}}));
+    }
+    CHECK(skipping.bound == walked.bound);
+    CHECK(skipping.routed == walked.routed);
+}
+
+TEST_CASE("A native address through a shuffle reaches its pointers and keeps its completeness",
+          "[shader][storage_buffer][storage_buffer_word_reach]") {
+    // A pointer made uniform (R2UR) on both sides of a select: one shuffles a select of two
+    // pointers, the search's way to them; the other shuffles the phi cycle, which reaches no
+    // pointer source and, as the walk's greatest fixed point, is complete. With the sets that
+    // shuffle takes the program's answer, through the shuffle's own rule.
+    const bool native{GENERATE(false, true)};
+    CheckBothWaysAt(
+        native,
+        [](Shader::IR::IREmitter& ir, const Shader::IR::U32& cycle) {
+            const auto broadcast = [&ir](const Shader::IR::U32& value) {
+                return ir.ShuffleIndex(value, ir.Imm32(0), ir.Imm32(31), ir.Imm32(0));
+            };
+            const Shader::IR::U32 both{
+                ir.Select(Flag(ir, 0x204), Word(ir, 0x100), Word(ir, 0x108))};
+            return Shader::IR::U32{ir.Select(Flag(ir, 0x200), broadcast(both), broadcast(cycle))};
+        },
+        {0x100, 0x108, 0x110}, {0x100, 0x108});
+}
+
+TEST_CASE("A native root peeled onto what reaches no pointer finds nothing, and one not peeled "
+          "finds its pointers",
+          "[shader][storage_buffer][storage_buffer_word_reach]") {
+    // A first store's address adds an offset (no pointer node) to the low word of a pair that is
+    // a phi of itself: its search starts from the pair, peeled from the addition and the extract,
+    // which reaches no pointer source. With the sets the search answers at once, without a walk;
+    // either way the store is left unbound. The routed store adds the phi cycle to a select of two
+    // pointers: both are pointer nodes, so its search starts from the addition, not from the
+    // cycle it could be peeled onto.
+    const bool native{GENERATE(false, true)};
+    CheckBothWaysAt(
+        native,
+        [](Shader::IR::IREmitter& ir, const Shader::IR::U32& cycle) {
+            namespace IR = Shader::IR;
+            IR::Block& block{*ir.block};
+            IR::Inst* const pair{&*block.PrependNewInst(block.begin(), IR::Opcode::Phi)};
+            pair->SetFlags(IR::Type::U32x2);
+            pair->AddPhiOperand(&block, IR::Value{pair});
+            const IR::U32 peeled{ir.IAdd(IR::U32{ir.CompositeExtract(IR::Value{pair}, 0)},
+                                         ir.IMul(ir.LocalInvocationIdX(), ir.Imm32(4)))};
+            ir.WriteGlobal32(
+                IR::U64{ir.PackUint2x32(ir.CompositeConstruct(peeled, Word(ir, 0x308)))},
+                ir.Imm32(3));
+            const IR::U32 both{
+                ir.Select(Flag(ir, 0x204), Word(ir, 0x100), Word(ir, 0x108))};
+            return ir.IAdd(cycle, both);
+        },
+        {0x100, 0x108, 0x110}, {0x100, 0x108});
 }

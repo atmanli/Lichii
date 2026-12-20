@@ -466,6 +466,7 @@ private slots:
     void ResetWindowSize720();
     void ResetWindowSize900();
     void ResetWindowSize1080();
+    void ResetWindowSize1440();
 
     void SetGameListMode(Settings::GameListMode mode);
     void SetGridView();

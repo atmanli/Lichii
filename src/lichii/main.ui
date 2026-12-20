@@ -120,26 +120,34 @@
     </widget>
     <action name="action_Reset_Window_Size_720">
      <property name="text">
-      <string>Reset Window Size to &amp;720p</string>
+      <string>Reset Window Size to &amp;720p (1280×720)</string>
      </property>
      <property name="iconText">
-      <string>Reset Window Size to 720p</string>
+      <string>Reset Window Size to 720p (1280×720)</string>
      </property>
     </action>
     <action name="action_Reset_Window_Size_900">
      <property name="text">
-      <string>Reset Window Size to &amp;900p</string>
+      <string>Reset Window Size to &amp;900p (1600×900)</string>
      </property>
      <property name="iconText">
-      <string>Reset Window Size to 900p</string>
+      <string>Reset Window Size to 900p (1600×900)</string>
      </property>
     </action>
     <action name="action_Reset_Window_Size_1080">
      <property name="text">
-      <string>Reset Window Size to &amp;1080p</string>
+      <string>Reset Window Size to &amp;1080p (1920×1080)</string>
      </property>
      <property name="iconText">
-      <string>Reset Window Size to 1080p</string>
+      <string>Reset Window Size to 1080p (1920×1080)</string>
+     </property>
+    </action>
+    <action name="action_Reset_Window_Size_1440">
+     <property name="text">
+      <string>Reset Window Size to &amp;1440p (2560×1440)</string>
+     </property>
+     <property name="iconText">
+      <string>Reset Window Size to 1440p (2560×1440)</string>
      </property>
     </action>
     <addaction name="action_Fullscreen"/>

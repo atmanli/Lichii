@@ -78,29 +78,63 @@ void EmulatedConsole::ReloadInput() {
     SetTouchParams();
 
     motion_params[1] = Common::ParamPackage{"engine:virtual_gamepad,port:8,motion:0"};
+    u32 generation{};
+    {
+        // Classified, and a change of device counted, before the new device exists, so that its
+        // first report already sees both (see EmulatedController::LoadDevices).
+        std::scoped_lock lock{mutex};
+        motion_gyro_only = IsGyroOnlyMotion(motion_params[0]);
+        auto identity = MotionDeviceIdentity(motion_params[0]);
+        if (identity != loaded_motion_identity) {
+            loaded_motion_identity = std::move(identity);
+            ++motion_load_generation;
+        }
+        generation = motion_load_generation;
+    }
 
     for (std::size_t index = 0; index < motion_devices.size(); ++index) {
         motion_devices[index] = Common::Input::CreateInputDevice(motion_params[index]);
         if (!motion_devices[index]) {
             continue;
         }
+        // The second device is the virtual motion.
         motion_devices[index]->SetCallback({
             .on_change =
-                [this](const Common::Input::CallbackStatus& callback) { SetMotion(callback); },
+                [this, index, generation](const Common::Input::CallbackStatus& callback) {
+                    SetMotion(callback, index == 1, generation);
+                },
         });
     }
 
-    // Restore motion state
-    auto& emulated_motion = console.motion_values.emulated;
+    // Restore motion state. The motion devices' callbacks are already set, and SetMotion writes
+    // this state under `mutex`, so a sample from the new device can arrive before the restore.
+    // It carries the current load generation and is kept; only a sample from an earlier device
+    // is dropped below.
+    std::unique_lock motion_lock{mutex};
+    auto& motion_info = console.motion_values;
+    auto& emulated_motion = motion_info.emulated;
     auto& motion = console.motion_state;
     emulated_motion.ResetRotations();
     emulated_motion.ResetQuaternion();
+    // As for a controller's motion slot: still without a sample, or with no motion device or a
+    // sample from an earlier one (see MotionDeviceIdentity), and no sample from the virtual
+    // motion.
+    if ((motion_params[0].Get("engine", "null") == "null" ||
+         motion_info.sample_generation != motion_load_generation) &&
+        !motion_info.virtual_sample) {
+        motion_info.has_sample = false;
+    }
+    if (!motion_info.has_sample) {
+        emulated_motion.ResetToRest();
+    }
     motion.accel = emulated_motion.GetAcceleration();
     motion.gyro = emulated_motion.GetGyroscope();
     motion.rotation = emulated_motion.GetRotations();
     motion.orientation = emulated_motion.GetOrientation();
     motion.quaternion = emulated_motion.GetQuaternion();
+    motion.gyro_bias = emulated_motion.GetGyroBias();
     motion.is_at_rest = !emulated_motion.IsMoving(motion_sensitivity);
+    motion_lock.unlock();
 
     // Unique index for identifying touch device source
     std::size_t index = 0;
@@ -163,24 +197,59 @@ void EmulatedConsole::SetMotionParam(Common::ParamPackage param) {
     ReloadInput();
 }
 
-void EmulatedConsole::SetMotion(const Common::Input::CallbackStatus& callback) {
+void EmulatedConsole::SetMotion(const Common::Input::CallbackStatus& callback, bool from_virtual,
+                                u32 generation) {
     std::unique_lock lock{mutex};
-    auto& raw_status = console.motion_values.raw_status;
-    auto& emulated = console.motion_values.emulated;
+    auto& motion_info = console.motion_values;
+    // As in EmulatedController::SetMotion. The console's reload replaces its device before the
+    // new one gets its callback, so this order cannot happen here today; kept for symmetry.
+    if (!from_virtual) {
+        if (static_cast<s32>(generation - motion_info.newest_generation) < 0) {
+            return;
+        }
+        motion_info.newest_generation = generation;
+    }
+    auto status = TransformToMotion(callback);
+    // As for a controller's motion slot (see EmulatedController::SetMotion).
+    const bool no_motion = !(motion_gyro_only && !from_virtual) && IsAllZeroMotion(status);
+    if (no_motion && motion_info.has_sample && motion_info.virtual_sample != from_virtual) {
+        return;
+    }
+    auto& raw_status = motion_info.raw_status;
+    auto& emulated = motion_info.emulated;
+    raw_status = std::move(status);
 
-    raw_status = TransformToMotion(callback);
-    emulated.SetAcceleration(Common::Vec<f32, 3>{
-        raw_status.accel.x.value,
-        raw_status.accel.y.value,
-        raw_status.accel.z.value,
-    });
-    emulated.SetGyroscope(Common::Vec<f32, 3>{
-        raw_status.gyro.x.value,
-        raw_status.gyro.y.value,
-        raw_status.gyro.z.value,
-    });
-    emulated.UpdateRotation(raw_status.delta_timestamp);
-    emulated.UpdateOrientation(raw_status.delta_timestamp);
+    if (no_motion) {
+        motion_info.has_sample = false;
+        motion_info.virtual_sample = false;
+        emulated.ResetRotations();
+        emulated.ResetQuaternion();
+        emulated.ResetToRest();
+    } else {
+        if (!from_virtual && generation != motion_info.sample_generation) {
+            // The first sample of a newer mapped device (see EmulatedController::SetMotion).
+            emulated.ResetRotations();
+            emulated.ResetQuaternion();
+            emulated.ResetToRest();
+        }
+        motion_info.has_sample = true;
+        motion_info.virtual_sample = from_virtual;
+        if (!from_virtual) {
+            motion_info.sample_generation = generation;
+        }
+        emulated.SetAcceleration(Common::Vec<f32, 3>{
+            raw_status.accel.x.value,
+            raw_status.accel.y.value,
+            raw_status.accel.z.value,
+        });
+        emulated.SetGyroscope(Common::Vec<f32, 3>{
+            raw_status.gyro.x.value,
+            raw_status.gyro.y.value,
+            raw_status.gyro.z.value,
+        });
+        emulated.UpdateRotation(raw_status.delta_timestamp);
+        emulated.UpdateOrientation(raw_status.delta_timestamp);
+    }
 
     if (is_configuring) {
         lock.unlock();

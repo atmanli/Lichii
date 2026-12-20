@@ -183,7 +183,9 @@ LaunchParams Parse(Core::System* system, int argc, char *argv[], wchar_t *argv_w
     filtered_argv.push_back(nullptr);
 
     int arg = 0;
-    while ((arg = getopt_long(filtered_argc, filtered_argv.data(), short_options.data(),
+    bool stop_getopt = false;
+    while (!stop_getopt &&
+           (arg = getopt_long(filtered_argc, filtered_argv.data(), short_options.data(),
                               long_options, &option_index)) != -1) {
         switch (arg) {
             case 'd': {
@@ -333,6 +335,9 @@ LaunchParams Parse(Core::System* system, int argc, char *argv[], wchar_t *argv_w
             if (optind < filtered_argc) {
                 p.log_filter = filtered_argv[optind];
                 ++optind;
+                if (optind >= filtered_argc) {
+                    stop_getopt = true;
+                }
             }
             break;
         }

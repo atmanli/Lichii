@@ -252,6 +252,17 @@ TEST_CASE("Legacy launch flag names as option values are not intercepted",
     CHECK_FALSE(long_filter_eq.log_filter.has_value());
 }
 
+TEST_CASE("Short-option cluster with -x exhausting argv does not crash",
+          "[core][launch_params]") {
+    const auto trailing_cluster = Parse({"lichii", "-xf"});
+    CHECK(trailing_cluster.log_filter == "-xf");
+    CHECK_FALSE(trailing_cluster.fullscreen);
+
+    const auto double_x_cluster = Parse({"lichii", "-xxf", "foo"});
+    CHECK(double_x_cluster.log_filter == "foo");
+    CHECK_FALSE(double_x_cluster.fullscreen);
+}
+
 #ifdef _WIN32
 TEST_CASE("Windows argv_w positional lookup stays aligned after getopt_long permutation",
           "[core][launch_params]") {

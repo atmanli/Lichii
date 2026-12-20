@@ -285,6 +285,21 @@ void EmulatedController::LoadDevices() {
 
     std::ranges::transform(button_params, button_devices.begin(), CreateButtonDevice);
     std::ranges::transform(stick_params, stick_devices.begin(), Common::Input::CreateInputDevice);
+    // Classified, and a change of device counted, before the new devices exist, so that their
+    // first report already sees both. A slot whose identity changed (see MotionDeviceIdentity)
+    // starts a new load generation: its new device's samples carry it, and the restore in
+    // ReloadInputLocked drops only samples from an earlier one.
+    std::array<u32, Settings::NativeMotion::NumMotions> generations{};
+    for (std::size_t index = 0; index < motion_params.size(); ++index) {
+        motion_gyro_only[index].store(IsGyroOnlyMotion(motion_params[index]),
+                                      std::memory_order_relaxed);
+        auto identity = MotionDeviceIdentity(motion_params[index]);
+        if (identity != loaded_motion_identities[index]) {
+            loaded_motion_identities[index] = std::move(identity);
+            ++motion_load_generations[index];
+        }
+        generations[index] = motion_load_generations[index];
+    }
     ControllerMotionDevices new_motion_devices;
     std::ranges::transform(motion_params, new_motion_devices.begin(),
                            Common::Input::CreateInputDevice);
@@ -296,8 +311,9 @@ void EmulatedController::LoadDevices() {
         }
         new_motion_devices[index]->SetCallback({
             .on_change =
-                [this, index](const Common::Input::CallbackStatus& callback) {
-                    SetMotion(callback, index);
+                [this, index,
+                 generation = generations[index]](const Common::Input::CallbackStatus& callback) {
+                    SetMotion(callback, index, false, generation);
                 },
         });
     }
@@ -567,11 +583,32 @@ void EmulatedController::ReloadInputLocked() {
             continue;
         }
 
-        // Restore motion state (the device's callback was set in LoadDevices)
-        auto& emulated_motion = controller.motion_values[index].emulated;
+        // Restore motion state. The device's callback was set in LoadDevices, so a sample from a
+        // new device can arrive before this restore. It carries the slot's current load
+        // generation and is kept; only a sample from an earlier device is dropped below.
+        auto& motion_info = controller.motion_values[index];
+        auto& emulated_motion = motion_info.emulated;
         auto& motion = controller.motion_state[index];
         emulated_motion.ResetRotations();
         emulated_motion.ResetQuaternion();
+        // A slot with no sample reads as a still pad, as the six-axis state with motion off:
+        // zero acceleration is no state a real controller has. That is a slot with no motion
+        // device (a pad without a motion sensor), whose last sample, if any, came from a device
+        // it no longer has, a slot remapped to another device or another input on it (see
+        // MotionDeviceIdentity), whose last sample came from the one it replaced (an earlier
+        // load generation), and a key motion before its first press. A slot the virtual motion
+        // feeds keeps its last sample across the reload, and so does a slot that keeps its
+        // device (a reload with only a tuning value or the display label changed). A device's
+        // first sample replaces this.
+        const bool from_earlier_device =
+            motion_info.sample_generation != motion_load_generations[index];
+        if ((motion_params[index].Get("engine", "null") == "null" || from_earlier_device) &&
+            !motion_info.virtual_sample) {
+            motion_info.has_sample = false;
+        }
+        if (!motion_info.has_sample) {
+            emulated_motion.ResetToRest();
+        }
         motion.accel = emulated_motion.GetAcceleration();
         motion.gyro = emulated_motion.GetGyroscope();
         motion.rotation = emulated_motion.GetRotations();
@@ -670,7 +707,8 @@ void EmulatedController::ReloadInputLocked() {
         virtual_motion_devices[index]->SetCallback({
             .on_change =
                 [this, index](const Common::Input::CallbackStatus& callback) {
-                    SetMotion(callback, index);
+                    // The virtual motion has no load generation.
+                    SetMotion(callback, index, true, 0);
                 },
         });
     }
@@ -1186,31 +1224,66 @@ void EmulatedController::SetTrigger(const Common::Input::CallbackStatus& callbac
     }
 }
 
-void EmulatedController::SetMotion(const Common::Input::CallbackStatus& callback,
-                                   std::size_t index) {
+void EmulatedController::SetMotion(const Common::Input::CallbackStatus& callback, std::size_t index,
+                                   bool from_virtual, u32 generation) {
     if (index >= controller.motion_values.size()) {
+        return;
+    }
+    auto& motion_info = controller.motion_values[index];
+    if (!from_virtual && static_cast<s32>(generation - motion_info.sample_generation) < 0) {
+        // A report from a device older than the newest mapped device that has reported (load
+        // generations only grow, and the slot's current device has the newest): the replaced
+        // device, still in place while LoadDevices builds the rest, after the new one reported.
+        // It would replace the new device's sample, or the virtual motion's, with one the
+        // restore then drops.
+        return;
+    }
+    auto status = TransformToMotion(callback);
+    // The virtual motion (a phone's sensor) is never gyro-only.
+    const bool gyro_only = !from_virtual && motion_gyro_only[index].load(std::memory_order_relaxed);
+    const bool no_motion = !gyro_only && IsAllZeroMotion(status);
+    if (no_motion && motion_info.has_sample && motion_info.virtual_sample != from_virtual) {
+        // The slot's sample is the other source's (the mapped device's or the virtual motion's):
+        // this source has no sample to withdraw, and leaves that one alone.
         return;
     }
     SCOPE_EXIT {
         TriggerOnChange(ControllerTriggerType::Motion, !is_configuring);
     };
-    auto& raw_status = controller.motion_values[index].raw_status;
-    auto& emulated = controller.motion_values[index].emulated;
+    auto& raw_status = motion_info.raw_status;
+    auto& emulated = motion_info.emulated;
+    raw_status = std::move(status);
 
-    raw_status = TransformToMotion(callback);
-    emulated.SetAcceleration(Common::Vec<f32, 3>{
-        raw_status.accel.x.value,
-        raw_status.accel.y.value,
-        raw_status.accel.z.value,
-    });
-    emulated.SetGyroscope(Common::Vec<f32, 3>{
-        raw_status.gyro.x.value,
-        raw_status.gyro.y.value,
-        raw_status.gyro.z.value,
-    });
-    emulated.SetUserGyroThreshold(raw_status.gyro.x.properties.threshold);
-    emulated.UpdateRotation(raw_status.delta_timestamp);
-    emulated.UpdateOrientation(raw_status.delta_timestamp);
+    if (no_motion) {
+        // An all-zero report from a source with an accelerometer: no motion (a driver reset, a
+        // disconnected device or a report without motion). The slot has no sample, and reads as
+        // a still pad, as before the source's first sample. From a gyro-only source it is a
+        // sample like any other: the source stopped turning.
+        motion_info.has_sample = false;
+        motion_info.virtual_sample = false;
+        emulated.ResetRotations();
+        emulated.ResetQuaternion();
+        emulated.ResetToRest();
+    } else {
+        motion_info.has_sample = true;
+        motion_info.virtual_sample = from_virtual;
+        if (!from_virtual) {
+            motion_info.sample_generation = generation;
+        }
+        emulated.SetAcceleration(Common::Vec<f32, 3>{
+            raw_status.accel.x.value,
+            raw_status.accel.y.value,
+            raw_status.accel.z.value,
+        });
+        emulated.SetGyroscope(Common::Vec<f32, 3>{
+            raw_status.gyro.x.value,
+            raw_status.gyro.y.value,
+            raw_status.gyro.z.value,
+        });
+        emulated.SetUserGyroThreshold(raw_status.gyro.x.properties.threshold);
+        emulated.UpdateRotation(raw_status.delta_timestamp);
+        emulated.UpdateOrientation(raw_status.delta_timestamp);
+    }
 
     auto& motion = controller.motion_state[index];
     motion.accel = emulated.GetAcceleration();

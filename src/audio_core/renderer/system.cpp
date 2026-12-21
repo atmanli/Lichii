@@ -598,6 +598,7 @@ void System::SendCommandToDsp() {
             // looped ones droned for as long as the applet was open.
             if (remaining_command_count == 0 && process_handle->IsSuspended()) {
                 audio_renderer.SetSuspended(session_id);
+                adsp_rendered_event->Signal(core.Kernel());
                 return;
             }
             u64 command_size{0};

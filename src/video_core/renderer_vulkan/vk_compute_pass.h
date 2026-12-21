@@ -212,15 +212,21 @@ public:
 
     /// Encodes every layer of one level (`source` is its RGBA8 storage view) into `buffer`,
     /// `out_offset` bytes past `buffer_offset`; blocks are row-major, layer after layer.
+    /// A source of another size (source_width/height, 0 = width/height) is resampled bilinearly,
+    /// in linear light when it holds sRGB colour (srgb).
     void Encode(VkImageView source, u32 width, u32 height, u32 layers, bool bc3, VkBuffer buffer,
-                VkDeviceSize buffer_offset, VkDeviceSize buffer_size, VkDeviceSize out_offset);
+                VkDeviceSize buffer_offset, VkDeviceSize buffer_size, VkDeviceSize out_offset,
+                u32 source_width = 0, u32 source_height = 0, bool srgb = false);
 
     /// Batched version of Encode across all mip levels of one layer batch, binding the compute
-    /// pipeline once and recording a single command-buffer closure.
+    /// pipeline once and recording a single command-buffer closure. base_width and base_height
+    /// are the output's level 0; a non-zero source size is the sampled image's level 0, as in
+    /// Encode.
     void EncodeLevels(std::span<const vk::ImageView> level_views, u32 base_width, u32 base_height,
                       u32 levels, u32 layers, bool bc3, VkBuffer buffer, VkDeviceSize buffer_offset,
                       VkDeviceSize buffer_size, std::span<const u64> level_offsets,
-                      std::span<const u64> layer_bytes, u32 base_layer);
+                      std::span<const u64> layer_bytes, u32 base_layer, u32 source_width = 0,
+                      u32 source_height = 0, bool srgb = false);
 
 private:
     Scheduler& scheduler;
@@ -246,8 +252,8 @@ private:
 /// Decodes the ASTC array `info` in `map` into `decode` (RGBA8 with `batch` layers, one storage
 /// view per level) and encodes it into `output`, `batch` layers at a time. Each level's blocks
 /// start at `level_offsets` and take `layer_bytes` a layer. The last batch's decode submits.
-/// `decode_in_use`: `decode` may still be read by an earlier transcode's encode in flight, so the
-/// first batch's decode waits for it too.
+/// A nonzero `host_width`/`host_height` encodes each level resampled to that size from the
+/// decode at the guest size. `decode_in_use` marks a `decode` an encode in flight may still read.
 void TranscodeAstcBatches(ASTCDecoderPass& decoder, BcEncoderPass& encoder,
                           const VideoCommon::ImageInfo& info, size_t guest_size_bytes,
                           const StagingBufferRef& map,
@@ -255,7 +261,8 @@ void TranscodeAstcBatches(ASTCDecoderPass& decoder, BcEncoderPass& encoder,
                           std::span<const vk::ImageView> level_views, u32 batch, bool bc3,
                           VkBuffer output, VkDeviceSize output_offset, VkDeviceSize output_size,
                           std::span<const u64> level_offsets, std::span<const u64> layer_bytes,
-                          bool decode_in_use = false);
+                          bool decode_in_use = false, u32 host_width = 0, u32 host_height = 0,
+                          bool srgb = false);
 
 class BlockLinearUnswizzle3DPass final : public ComputePass {
 public:

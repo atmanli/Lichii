@@ -44,6 +44,7 @@ public:
     int BigPictureCarouselTileSize() const;
     int BigPictureCarouselRestingTileSize() const;
     int BigPictureCarouselGap() const;
+    int BigPictureCarouselBadgeRow() const;
     QSize sizeHint(const QStyleOptionViewItem& option, const QModelIndex& index) const override;
     QSize UpdateSize(QSize available, bool carousel);
 

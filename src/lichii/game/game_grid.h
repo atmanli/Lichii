@@ -31,6 +31,7 @@ public:
     void SetFormFactor(Spotlight::BigPictureFormFactor factor, qreal tv_scale = 1.0);
     [[nodiscard]] int BigPictureCarouselGlowPad() const;
     [[nodiscard]] int BigPictureCarouselTileSize() const;
+    [[nodiscard]] int BigPictureCarouselBadgeRow() const;
 
     void setModel(QAbstractItemModel* model) override;
     QModelIndex indexAt(const QPoint& point) const override;

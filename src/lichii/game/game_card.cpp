@@ -107,6 +107,10 @@ int GameCard::BigPictureCarouselGap() const {
     return form_factor == BigPictureFormFactor::TV ? qRound(30.0 * tv_scale) : 20;
 }
 
+int GameCard::BigPictureCarouselBadgeRow() const {
+    return BadgeBelow() ? BadgeRow : 0;
+}
+
 QSize GameCard::UpdateSize(QSize available, bool carousel) {
     carousel_mode = carousel;
     const auto setting = UISettings::values.game_cover_size.GetValue();
@@ -129,7 +133,8 @@ QSize GameCard::UpdateSize(QSize available, bool carousel) {
         const int frame_pad = tv ? qRound(12.0 * tv_scale) : 8;
         tile_size = BigPictureCarouselTileSize();
         icon_size = std::max(48, tile_size - frame_pad);
-        cell_size = {tile_size + BigPictureCarouselGap(), tile_size + glow * 2};
+        cell_size = {tile_size + BigPictureCarouselGap(),
+                     tile_size + glow * 2 + BigPictureCarouselBadgeRow()};
         return cell_size;
     }
     // Automatic artwork keeps one size, like the chrome around it, so a larger window shows more
@@ -187,7 +192,7 @@ QSize GameCard::sizeHint(const QStyleOptionViewItem&, const QModelIndex& index) 
         const bool is_last = index.isValid() && index.model() != nullptr &&
                              index.row() + 1 == index.model()->rowCount(index.parent());
         const int tail_glow = is_last ? std::max(0, glow * 2 - gap) : 0;
-        return {side + gap + tail_glow, focused + glow * 2};
+        return {side + gap + tail_glow, focused + glow * 2 + BigPictureCarouselBadgeRow()};
     }
     return cell_size;
 }
@@ -243,8 +248,11 @@ QRect GameCard::FolderBadgeRect(const QRect& cell, const QModelIndex& index, boo
     const QRect play = hover ? PlayRect(cell, index) : QRect{};
     const int left = tile.x() + 10;
     const int right = play.isEmpty() ? tile.right() - 10 : play.left() - 6;
-    // Above the title that artwork-less tiles show at their bottom when names are off.
-    const bool lifted = !show_name && !index.data(GameListItemPath::HasIconRole).toBool();
+    // Above the title that artwork-less tiles show at their bottom when captions are off.
+    const bool caption_suppressed =
+        !show_name || (form_factor != BigPictureFormFactor::Desktop && carousel_mode &&
+                       form_factor != BigPictureFormFactor::Phone);
+    const bool lifted = caption_suppressed && !index.data(GameListItemPath::HasIconRole).toBool();
     return {left, tile.bottom() - 9 - FolderBadge::Height - (lifted ? 26 : 0),
             FolderBadge::Width(name, right - left + 1), FolderBadge::Height};
 }
@@ -330,6 +338,9 @@ void GameCard::paint(QPainter* painter, const QStyleOptionViewItem& option,
         painter->drawRoundedRect(tile, radius, radius);
     }
 
+    const bool show_caption =
+        (!big_picture || !carousel_mode || form_factor == BigPictureFormFactor::Phone) &&
+        (show_name || icon_size == 0);
     const QString title = index.data(Qt::DisplayRole).toString();
     if (icon_size > 0) {
         const int inset = selected && big_picture && form_factor == BigPictureFormFactor::TV
@@ -346,7 +357,7 @@ void GameCard::paint(QPainter* painter, const QStyleOptionViewItem& option,
                                     art_radius);
         } else {
             ArtworkImage::PaintMissingArt(*painter, art, art_radius);
-            if (!show_name && !hover) {
+            if (!show_caption && !hover) {
                 painter->setFont(Font(12, 600));
                 painter->setPen(Color::TextSecondary());
                 const QRect label = art.adjusted(8, art.height() - 30, -8, -8);
@@ -371,9 +382,6 @@ void GameCard::paint(QPainter* painter, const QStyleOptionViewItem& option,
     PaintOnlineBadge(*painter, online, program_id);
     FolderBadge::Paint(*painter, FolderBadgeRect(option.rect, index, hover),
                        FolderBadge::Name(index));
-    const bool show_caption =
-        (!big_picture || !carousel_mode || form_factor == BigPictureFormFactor::Phone) &&
-        (show_name || icon_size == 0);
     painter->setFont(Font(12));
     if (show_caption) {
         const QRect name = icon_size > 0 ? QRect(tile.x(), tile.bottom() + 4, tile.width(), 20)

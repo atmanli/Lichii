@@ -6,6 +6,8 @@
 #include <QListView>
 #include <QPersistentModelIndex>
 
+#include "lichii/spotlight/big_picture.h"
+
 class GameCard;
 
 class GameGrid : public QListView {
@@ -23,6 +25,8 @@ public:
     void UpdateIconSize();
     /// Keeps a row under small tiles for the library folder badge. Call UpdateIconSize after.
     void SetFolderRow(bool shown);
+    /// Adapts tile sizing and wrapping for Big Picture TV / Tablet / Phone layouts.
+    void SetFormFactor(Spotlight::BigPictureFormFactor factor);
 
     QModelIndex indexAt(const QPoint& point) const override;
     void scrollTo(const QModelIndex& index, ScrollHint hint = EnsureVisible) override;
@@ -51,4 +55,5 @@ private:
     QPersistentModelIndex pending_play;
     QPersistentModelIndex hovered;
     Mode mode;
+    Spotlight::BigPictureFormFactor form_factor = Spotlight::BigPictureFormFactor::Desktop;
 };

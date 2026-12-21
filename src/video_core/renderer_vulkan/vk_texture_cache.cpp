@@ -6461,6 +6461,7 @@ void Framebuffer::CreateFramebuffer(TextureCacheRuntime& runtime,
     // the depth buffer out, as for a depth buffer that can't be a render target.
     const bool depth_samples_differ = depth_buffer && depth_buffer->RenderTarget() &&
                                       num_colors > 0 && depth_buffer->Samples() != samples;
+    leaves_out_depth = depth_samples_differ;
     if (depth_samples_differ) {
         static std::atomic<u32> logged{};
         if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {

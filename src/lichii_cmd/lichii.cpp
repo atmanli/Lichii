@@ -31,6 +31,7 @@
 
 #include <fmt/ostream.h>
 
+#include "common/display_hdr.h"
 #include "common/fs/fs_util.h"
 #include "common/fs/path_util.h"
 #include "common/literals.h"
@@ -631,6 +632,11 @@ extern "C" SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
     if (lp.print_help || lp.print_version) {
         return SDL_APP_SUCCESS;
     }
+
+#ifdef _WIN32
+    Common::DisplayHdrMonitor::RecoverPendingHdrRestore(
+        Common::FS::GetEdenPath(Common::FS::EdenPath::ConfigDir) / "hdr_restore_state.txt");
+#endif
 
     if (lp.pack_nup_source) {
         return PackNup(*lp.pack_nup_source, lp.filepath) ? SDL_APP_SUCCESS : SDL_APP_FAILURE;

@@ -564,10 +564,11 @@ void Puller::ProcessSemaphoreTriggerMethod(DmaPusher& dma_pusher) {
         const u32 payload = regs.semaphore_sequence;
         // RELEASE_SIZE (bit 24) set means a 4-byte release without the timestamp; writing 16
         // bytes there clobbers the words next to it (Switch 2 packs semaphores tightly).
-        const auto properties = g_nx2_ampere && (regs.semaphore_trigger & (1U << 24)) != 0
+        const bool ampere = dma_pusher.channel_state.UsesAmpere();
+        const auto properties = ampere && (regs.semaphore_trigger & (1U << 24)) != 0
                                     ? VideoCommon::QueryPropertiesFlags::IsAFence
                                     : VideoCommon::QueryPropertiesFlags::HasTimeout;
-        const GPUVAddr mirror = g_nx2_ampere ? Nx2SemaphoreMirror(sequence_address) : 0;
+        const GPUVAddr mirror = ampere ? Nx2SemaphoreMirror(sequence_address) : 0;
         if (mirror != 0) {
             LOG_DEBUG(HW_GPU, "Switch 2 semaphore {:#x}={:#x} mirrored to {:#x}", sequence_address, payload, mirror);
         }
@@ -841,13 +842,13 @@ void Puller::CallPullerMethod(DmaPusher& dma_pusher, const MethodCall& method_ca
     }
     case BufferMethods::SemaphoreAcquire: {
         // On Ampere host classes 0x17..0x1A are SEM_ADDR_LO/HI and SEM_PAYLOAD_LO/HI.
-        if (!g_nx2_ampere) {
+        if (!dma_pusher.channel_state.UsesAmpere()) {
             ProcessSemaphoreAcquire(dma_pusher);
         }
         break;
     }
     case BufferMethods::SemaphoreRelease: {
-        if (g_nx2_ampere) {
+        if (dma_pusher.channel_state.UsesAmpere()) {
             ProcessSemaphoreExecute(dma_pusher, method_call.argument);
         } else {
             ProcessSemaphoreRelease(dma_pusher);

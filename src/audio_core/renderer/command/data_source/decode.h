@@ -40,7 +40,7 @@ struct DecodeArg {
     u32 start_offset;
     u32 end_offset;
     s8 channel_count;
-    std::array<s16, 16> coefficients;
+    AdpcmCoefficients coefficients;
     VoiceState::AdpcmContext* adpcm_context;
     s8 target_channel;
     u32 offset;

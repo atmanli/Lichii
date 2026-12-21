@@ -142,6 +142,16 @@ TEST_CASE("NVMap shares guest pages until the last handle owner releases them",
         check_shares(1);
         release(other);
     }
+    SECTION("the session closes with imported references left") {
+        nvmap::IocFromIdParams import{};
+        import.id = id;
+        REQUIRE(device.IocFromId(import) == NvResult::Success);
+        REQUIRE(device.IocFromId(import) == NvResult::Success);
+        graphic.reset();
+        const auto released = file.UnmapAllHandles(session);
+        CHECK(released.size() == 1);
+        check_shares(1);
+    }
     CHECK_FALSE(file.GetHandle(id));
     check_shares(0);
 }

@@ -319,21 +319,28 @@ std::optional<NvMap::FreeInfo> NvMap::FreeHandle(Handle::Id handle, bool interna
     return std::nullopt;
 }
 
-void NvMap::UnmapAllHandles(NvCore::SessionId session_id) {
+std::vector<std::shared_ptr<NvMap::Handle>> NvMap::UnmapAllHandles(NvCore::SessionId session_id) {
     auto handles_copy = [&] {
         std::scoped_lock lk{handles_lock};
         return handles;
     }();
 
+    std::vector<std::shared_ptr<Handle>> released;
     for (auto& [id, handle] : handles_copy) {
         {
             std::scoped_lock lk{handle->mutex};
             if (handle->session_id.id != session_id.id || handle->dupes <= 0) {
                 continue;
             }
+            // The process is gone, and with it the references it took with FromId and never freed
+            // (a library applet exits with the system shared buffer's imported). One left here
+            // kept the handle, its process and all of the process's memory for good.
+            handle->dupes = 1;
         }
         FreeHandle(id, false);
+        released.push_back(std::move(handle));
     }
+    return released;
 }
 
 } // namespace Service::Nvidia::NvCore

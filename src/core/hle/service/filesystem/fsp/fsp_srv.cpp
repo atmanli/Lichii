@@ -209,7 +209,9 @@ Result FSP_SRV::OpenFileSystemWithPatch(OutInterface<IFileSystem> out_interface,
     ASSERT(type == FileSystemProxyType::Manual);
     constexpr auto manual_type = FileSys::ContentRecordType::HtmlDocument;
     auto manual_romfs = romfs_controller->OpenPatchedRomFS(open_program_id, manual_type);
-    if (manual_romfs == nullptr) {
+    if (manual_romfs == nullptr &&
+        FileSys::GetBaseTitleID(open_program_id) ==
+            FileSys::GetBaseTitleID(system.GetApplicationProcessProgramID())) {
         // The application's own container, when the content provider does not list it.
         system.GetAppLoader().ReadManualRomFS(manual_romfs);
     }

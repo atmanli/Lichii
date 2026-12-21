@@ -9,13 +9,19 @@
 #include <QVariantAnimation>
 #include <QWidget>
 
+#include "lichii/game/common.h"
+#include "lichii/spotlight/big_picture.h"
+
 class QAction;
 class GameList;
 class GameListPlaceholder;
+class QLineEdit;
 class QMainWindow;
 class QMenu;
 class QModelIndex;
+class QHBoxLayout;
 class QStackedLayout;
+class QVBoxLayout;
 
 namespace PlayTime {
 class PlayTimeManager;
@@ -23,9 +29,14 @@ class PlayTimeManager;
 
 namespace Spotlight {
 
+class BigPictureBootOverlay;
+class BigPictureCueBar;
+class BigPictureMenuOverlay;
+class CircleButton;
 class Hero;
 class LibraryHeader;
 class RunningTitleBar;
+class TopBar;
 
 struct LauncherActions {
     QAction* load_file;
@@ -39,6 +50,7 @@ struct LauncherActions {
     QMenu* tools;
     QMenu* multiplayer;
     QMenu* help;
+    QAction* big_picture = nullptr;
 };
 
 class Launcher final : public QWidget {
@@ -55,8 +67,35 @@ public:
     void SetInlineFullscreen(bool fullscreen);
     void UpdateBannerVisibility();
 
+    void SetBigPictureMode(bool enabled);
+    void UpdateLibraryLayout();
+    [[nodiscard]] bool IsBigPictureMode() const {
+        return big_picture;
+    }
+    [[nodiscard]] BigPictureFormFactor FormFactor() const {
+        return form_factor;
+    }
+    [[nodiscard]] BigPictureCueBar* CueBar() const {
+        return cue_bar;
+    }
+    void SetPlatform(Lichii::LibraryPlatform platform);
+    void CyclePlatform(int delta);
+    void ToggleBigPictureMenu();
+    void ShowBigPictureMenu(bool show);
+    [[nodiscard]] bool IsBigPictureMenuOpen() const;
+    void OpenBigPictureSearch();
+    void CloseBigPictureSearch(bool clear_filter = false);
+    [[nodiscard]] bool IsBigPictureSearchOpen() const;
+    void PlayBigPictureBoot();
+    bool SkipBigPictureBoot();
+    [[nodiscard]] bool IsBigPictureBootRunning() const;
+
 signals:
     void RescanRequested();
+    void BigPictureBootFinished();
+    void BigPictureMenuDismissed();
+    void ExitBigPictureRequested();
+    void FormFactorChanged(Spotlight::BigPictureFormFactor factor);
 
 protected:
     void changeEvent(QEvent* event) override;
@@ -67,6 +106,9 @@ protected:
 
 private:
     void UpdateChrome();
+    void UpdateFormFactor();
+    void LayoutBigPictureOverlays();
+    void SyncBootDock();
     void LayoutHero();
     int BannerLimit() const;
     void SetBannerHeight(int height);
@@ -82,16 +124,34 @@ private:
     GameList* games;
     RunningTitleBar* running_title;
     const PlayTime::PlayTimeManager& playtime;
+    TopBar* top = nullptr;
     Hero* hero;
+    QVBoxLayout* root_column = nullptr;
     LibraryHeader* library;
+    QWidget* library_container = nullptr;
     QStackedLayout* library_stack;
+    QVBoxLayout* library_body = nullptr;
+    QWidget* nextendo_bar = nullptr;
+    QWidget* bp_footer = nullptr;
+    QHBoxLayout* bp_footer_row = nullptr;
+    BigPictureCueBar* cue_bar = nullptr;
+    BigPictureBootOverlay* boot_overlay = nullptr;
+    BigPictureMenuOverlay* bp_menu = nullptr;
+    CircleButton* bp_menu_trigger = nullptr;
+    QWidget* bp_search_pill = nullptr;
+    QLineEdit* bp_search_input = nullptr;
     QWidget* edges = nullptr;
     QAction* pin_menu;
+    QAction* bp_exit_separator = nullptr;
+    QAction* bp_exit_action = nullptr;
     bool library_available = false;
     int library_count = 0;
     bool showing_game = false;
     bool inline_emulation = false;
     bool inline_fullscreen = false;
+    bool big_picture = false;
+    BigPictureFormFactor form_factor = BigPictureFormFactor::Desktop;
+    qreal tv_scale = 1.0;
     bool alt_pressed = false;
     bool temporary_menu = false;
 

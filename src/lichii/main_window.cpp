@@ -5470,6 +5470,9 @@ void MainWindow::SetBigPictureMode(bool enabled, bool play_boot) {
         }
         if (emulation_running) {
             if (!ingame_fullscreen) {
+                if (!ui->action_Single_Window_Mode->isChecked() && render_window != nullptr) {
+                    UISettings::values.renderwindow_geometry = render_window->saveGeometry();
+                }
                 ShowFullscreen();
             } else {
                 OnToggleStatusBar();
@@ -6829,7 +6832,9 @@ bool MainWindow::ReplaceSettingsFiles(const std::function<bool()>& replace) {
 
 void MainWindow::OnFocusLibrarySearch() {
     if (big_picture_active && launcher != nullptr) {
-        launcher->OpenBigPictureSearch();
+        if (!emulation_running) {
+            launcher->OpenBigPictureSearch();
+        }
         return;
     }
     game_list->SetFilterFocus();

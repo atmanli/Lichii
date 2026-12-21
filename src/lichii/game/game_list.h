@@ -25,6 +25,7 @@
 #include "core/core.h"
 #include "frontend_common/play_time_manager.h"
 #include "lichii/game/common.h"
+#include "lichii/spotlight/big_picture.h"
 #include "qt_common/config/uisettings.h"
 #include "qt_common/game_list/model.h"
 #include "qt_common/util/game.h"
@@ -112,6 +113,22 @@ public:
     void UnloadController();
 
     void ResetViewMode();
+    void SetBigPictureViewOverride(bool enabled);
+    void SetFormFactor(Spotlight::BigPictureFormFactor factor);
+    [[nodiscard]] Lichii::LibraryPlatform CurrentPlatform() const {
+        return platform;
+    }
+    QAbstractItemView* CurrentView() const {
+        return m_currentView;
+    }
+    ControllerNavigation* Navigation() const {
+        return controller_navigation;
+    }
+    struct BootGameItem {
+        QString title;
+        QPixmap icon;
+    };
+    QList<BootGameItem> BootGames(int max_items = 4096) const;
 
 public slots:
     void SetNupConversionRunning(bool running);
@@ -213,6 +230,7 @@ private:
     GameListModel* item_model = nullptr;
     GameListViewModel* library_model = nullptr;
     Settings::GameListMode game_list_mode;
+    bool big_picture_view_override = false;
 
     ControllerNavigation* controller_navigation = nullptr;
 

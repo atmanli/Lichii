@@ -194,6 +194,9 @@ GameList::GameList(FileSys::VirtualFilesystem vfs_, FileSys::ManualContentProvid
 
     connect(controller_navigation, &ControllerNavigation::TriggerKeyboardEvent, this,
             [this](Qt::Key key) {
+                if (Spotlight::IsBigPictureActive()) {
+                    return;
+                }
                 if (system.IsPoweredOn()) {
                     return;
                 }
@@ -471,8 +474,46 @@ void GameList::UnloadController() {
     controller_navigation->UnloadController();
 }
 
+void GameList::SetFormFactor(Spotlight::BigPictureFormFactor factor) {
+    grid_view->SetFormFactor(factor);
+    carousel_view->SetFormFactor(factor);
+}
+
+QList<GameList::BootGameItem> GameList::BootGames(int max_items) const {
+    QList<BootGameItem> result;
+    if (library_model == nullptr || max_items <= 0) {
+        return result;
+    }
+    const int count = std::min(library_model->rowCount(), max_items);
+    result.reserve(count);
+    for (int row = 0; row < count; ++row) {
+        const QModelIndex idx = library_model->index(row, 0);
+        if (idx.data(GameListItem::TypeRole).value<GameListItemType>() != GameListItemType::Game) {
+            continue;
+        }
+        QString title = idx.data(GameListItemPath::TitleRole).toString();
+        if (title.isEmpty()) {
+            title = QFileInfo(idx.data(GameListItemPath::FullPathRole).toString()).completeBaseName();
+        }
+        const QPixmap icon = idx.data(GameListItemPath::HasIconRole).toBool()
+                                 ? idx.data(Qt::DecorationRole).value<QPixmap>()
+                                 : QPixmap{};
+        result.push_back({std::move(title), icon});
+    }
+    return result;
+}
+
+void GameList::SetBigPictureViewOverride(bool enabled) {
+    if (big_picture_view_override == enabled) {
+        return;
+    }
+    big_picture_view_override = enabled;
+    ResetViewMode();
+}
+
 void GameList::ResetViewMode() {
-    const auto mode = UISettings::values.game_list_mode.GetValue();
+    const auto mode = big_picture_view_override ? Settings::GameListMode::CarouselView
+                                                : UISettings::values.game_list_mode.GetValue();
     game_list_mode = mode;
     const bool view_focused = m_currentView && m_currentView->hasFocus();
     const QModelIndex selected = SelectedGame();

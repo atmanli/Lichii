@@ -117,6 +117,8 @@ QString GetButtonName(Common::Input::ButtonNames button_name) {
         return QObject::tr("GL");
     case Common::Input::ButtonNames::ButtonGR:
         return QObject::tr("GR");
+    case Common::Input::ButtonNames::ButtonC:
+        return QObject::tr("C");
     case Common::Input::ButtonNames::ButtonCapture:
         return QObject::tr("Capture");
     case Common::Input::ButtonNames::L1:
@@ -2196,6 +2198,30 @@ bool ConfigureInputPlayer::UsesDirectJoyCon() const {
     });
 }
 
+int ConfigureInputPlayer::BleJoyConDeviceIndex(int pad) const {
+    const auto it = std::find_if(input_devices.begin(), input_devices.end(),
+                                 [pad](const auto& device) {
+        return device.Get("engine", "") == "joycon2ble" && device.Get("pad", -1) == pad;
+    });
+    return it == input_devices.end() ? -1 : static_cast<int>(it - input_devices.begin());
+}
+
+bool ConfigureInputPlayer::SelectBleJoyCon(int pad) {
+    UpdateInputDeviceCombobox();
+    const int dev_index = BleJoyConDeviceIndex(pad);
+    int style_index = GetIndexFromControllerType(DirectJoyConStyle(pad));
+    if (pad == 2 && style_index < 0) {
+        style_index = GetIndexFromControllerType(Core::HID::NpadStyleIndex::Fullkey);
+    }
+    if (dev_index < 0 || style_index < 0) {
+        return false;
+    }
+    ui->comboDevices->setCurrentIndex(dev_index);
+    UpdateMappingWithDefaults();
+    ConnectPlayer(true);
+    return true;
+}
+
 InputCommon::JoyCon2LinkBindings ConfigureInputPlayer::CurrentBindings() const {
     InputCommon::JoyCon2LinkBindings bindings;
     for (std::size_t i = 0; i < bindings.buttons.size(); ++i) {
@@ -2251,7 +2277,8 @@ void ConfigureInputPlayer::UpdateMappingWithDefaults() {
     // A copy: changing the controller type below runs signal handlers that may refresh
     // input_devices.
     const auto device = input_devices[ui->comboDevices->currentIndex()];
-    if (device.Get("engine", "") == "joycon2link") {
+    const auto engine = device.Get("engine", "");
+    if (engine == "joycon2link" || engine == "joycon2ble") {
         const int pad = device.Get("pad", -1);
         if (pad < 0 || pad > 2) {
             UpdateUI();

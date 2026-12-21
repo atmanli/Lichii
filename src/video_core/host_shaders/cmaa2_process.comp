@@ -1,0 +1,245 @@
+// Based on CMAA2 by Intel Corporation and the ReShade port by Pascal Gilcher.
+// CMAA2 is licensed under Apache-2.0; see cmaa2_license.txt.
+// Modified for Lichii's GLSL presentation pass.
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+layout(binding = 0) uniform sampler2D colorInput;
+layout(binding = 1) uniform sampler2D workingEdges;
+layout(rgba16f, binding = 2) writeonly uniform image2D deferredItems0;
+layout(rgba16f, binding = 3) writeonly uniform image2D deferredItems1;
+layout(rgba16f, binding = 4) writeonly uniform image2D deferredItems2;
+layout(rgba16f, binding = 5) writeonly uniform image2D deferredItems3;
+
+const float EdgeThreshold = 0.1;
+const float LocalContrastAdaptation = 0.10;
+const float SimpleShapeBluriness = 0.10;
+const float SymmetryCorrectionOffset = 0.22;
+const float DampeningEffect = 0.15;
+const int MaxLineLength = 86;
+
+ivec2 ImageExtent() {
+    return textureSize(colorInput, 0);
+}
+
+vec3 LoadSourceColor(ivec2 pixelPos) {
+    return texelFetch(colorInput, clamp(pixelPos, ivec2(0), ImageExtent() - 1), 0).rgb;
+}
+
+uint LoadEdge(ivec2 pixelPos, ivec2 offset) {
+    ivec2 coord = clamp(pixelPos + offset, ivec2(0), ImageExtent() - 1);
+    return uint(texelFetch(workingEdges, coord, 0).r * 255.0 + 0.5);
+}
+
+vec4 UnpackEdgesFlt(uint value) {
+    return vec4((value & 0x01u) != 0u, (value & 0x02u) != 0u,
+                (value & 0x04u) != 0u, (value & 0x08u) != 0u);
+}
+
+void StoreColorSample(ivec2 pixelPos, vec3 color, bool complexShape, inout uint sampleIndex) {
+    if (any(lessThan(pixelPos, ivec2(0))) || any(greaterThanEqual(pixelPos, ImageExtent()))) {
+        return;
+    }
+
+    vec4 value = vec4(color, complexShape ? 1.0 : 0.0);
+    if (complexShape) {
+        sampleIndex++;
+        uint target = sampleIndex & 3u;
+        if (target == 0u) {
+            imageStore(deferredItems0, pixelPos, value);
+        } else if (target == 1u) {
+            imageStore(deferredItems1, pixelPos, value);
+        } else if (target == 2u) {
+            imageStore(deferredItems2, pixelPos, value);
+        } else {
+            imageStore(deferredItems3, pixelPos, value);
+        }
+    } else {
+        imageStore(deferredItems0, pixelPos, value);
+        imageStore(deferredItems1, pixelPos, value);
+        imageStore(deferredItems2, pixelPos, value);
+        imageStore(deferredItems3, pixelPos, value);
+    }
+}
+
+vec4 ComputeSimpleShapeBlendValues(vec4 edges, vec4 edgesLeft, vec4 edgesRight,
+                                   vec4 edgesTop, vec4 edgesBottom) {
+    float fromRight = edges.r;
+    float fromBelow = edges.g;
+    float fromLeft = edges.b;
+    float fromAbove = edges.a;
+    float blurCoeff = SimpleShapeBluriness;
+    float numberOfEdges = dot(edges, vec4(1.0));
+    float numberOfEdgesAllAround =
+        dot(edgesLeft.bga + edgesRight.rga + edgesTop.rba + edgesBottom.rgb, vec3(1.0));
+
+    if (numberOfEdges == 1.0) {
+        blurCoeff = 0.0;
+    }
+    if (numberOfEdges == 2.0) {
+        blurCoeff *= (1.0 - fromBelow * fromAbove) * (1.0 - fromRight * fromLeft);
+        float k = 0.9;
+        fromRight += k * (edges.g * edgesTop.r * (1.0 - edgesLeft.g) +
+                          edges.a * edgesBottom.r * (1.0 - edgesLeft.a));
+        fromBelow += k * (edges.b * edgesRight.g * (1.0 - edgesTop.b) +
+                          edges.r * edgesLeft.g * (1.0 - edgesTop.r));
+        fromLeft += k * (edges.a * edgesBottom.b * (1.0 - edgesRight.a) +
+                         edges.g * edgesTop.b * (1.0 - edgesRight.g));
+        fromAbove += k * (edges.r * edgesLeft.a * (1.0 - edgesBottom.r) +
+                          edges.b * edgesRight.a * (1.0 - edgesBottom.b));
+        blurCoeff *= 0.75;
+    }
+
+    blurCoeff *= clamp(1.30 - numberOfEdgesAllAround / 10.0, 0.0, 1.0);
+    return vec4(fromLeft, fromAbove, fromRight, fromBelow) * blurCoeff;
+}
+
+void DetectZsHorizontal(vec4 edges, vec4 edgesM1P0, vec4 edgesP1P0, vec4 edgesP2P0,
+                        out float invertedZScore, out float normalZScore) {
+    invertedZScore = edges.r * edges.g * edgesP1P0.a;
+    invertedZScore *= 2.0 + (edgesM1P0.g + edgesP2P0.a) - (edges.a + edgesP1P0.g) -
+                      0.7 * (edgesP2P0.g + edgesM1P0.a + edges.b + edgesP1P0.r);
+    normalZScore = edges.r * edges.a * edgesP1P0.g;
+    normalZScore *= 2.0 + (edgesM1P0.a + edgesP2P0.g) - (edges.g + edgesP1P0.a) -
+                    0.7 * (edgesP2P0.a + edgesM1P0.g + edges.b + edgesP1P0.r);
+}
+
+void FindZLineLengths(out float lineLengthLeft, out float lineLengthRight, ivec2 screenPos,
+                      bool horizontal, bool invertedZShape, ivec2 stepRight) {
+    uint maskTraceLeft = horizontal ? 0x08u : 0x04u;
+    uint maskTraceRight = horizontal ? 0x02u : 0x01u;
+    if (invertedZShape) {
+        uint temp = maskTraceLeft;
+        maskTraceLeft = maskTraceRight;
+        maskTraceRight = temp;
+    }
+
+    bool continueLeft = true;
+    bool continueRight = true;
+    lineLengthLeft = 1.0;
+    lineLengthRight = 1.0;
+    for (int j = 0; j < 255; ++j) {
+        uint edgeLeft =
+            LoadEdge(screenPos - stepRight * int(lineLengthLeft), ivec2(0));
+        uint edgeRight =
+            LoadEdge(screenPos + stepRight * (int(lineLengthRight) + 1), ivec2(0));
+        continueLeft = continueLeft && ((edgeLeft & maskTraceLeft) == maskTraceLeft);
+        continueRight = continueRight && ((edgeRight & maskTraceRight) == maskTraceRight);
+        lineLengthLeft += continueLeft ? 1.0 : 0.0;
+        lineLengthRight += continueRight ? 1.0 : 0.0;
+
+        float maxLength = max(lineLengthRight, lineLengthLeft);
+        if (!continueLeft && !continueRight) {
+            maxLength = float(MaxLineLength);
+        }
+        if (maxLength >= min(float(MaxLineLength),
+                             1.25 * min(lineLengthRight, lineLengthLeft) - 0.25)) {
+            break;
+        }
+    }
+}
+
+void BlendZs(ivec2 screenPos, bool horizontal, bool invertedZShape, float shapeQualityScore,
+             float lineLengthLeft, float lineLengthRight, ivec2 stepRight,
+             inout uint sampleIndex) {
+    ivec2 blendDir = horizontal ? ivec2(0, -1) : ivec2(-1, 0);
+    if (invertedZShape) {
+        blendDir = -blendDir;
+    }
+
+    float leftOdd = SymmetryCorrectionOffset * mod(lineLengthLeft, 2.0);
+    float rightOdd = SymmetryCorrectionOffset * mod(lineLengthRight, 2.0);
+    float dampen = clamp((lineLengthLeft + lineLengthRight - shapeQualityScore) *
+                             DampeningEffect,
+                         0.0, 1.0);
+    float loopFrom = -floor((lineLengthLeft + 1.0) / 2.0) + 1.0;
+    float loopTo = floor((lineLengthRight + 1.0) / 2.0);
+    float totalLength = loopTo - loopFrom + 1.0 - leftOdd - rightOdd;
+    float lerpStep = 1.0 / totalLength;
+    float lerpFromK = (0.5 - leftOdd - loopFrom) * lerpStep;
+
+    for (float i = loopFrom; i <= loopTo; i += 1.0) {
+        float secondPart = i > 0.0 ? 1.0 : 0.0;
+        float srcOffset = 1.0 - secondPart * 2.0;
+        float lerpK = (lerpStep * i + lerpFromK) * srcOffset + secondPart;
+        lerpK *= dampen;
+
+        ivec2 pixelPos = screenPos + stepRight * int(i);
+        vec3 colorCenter = LoadSourceColor(pixelPos);
+        vec3 colorFrom = LoadSourceColor(pixelPos + blendDir * int(srcOffset));
+        StoreColorSample(pixelPos, mix(colorCenter, colorFrom, lerpK), true, sampleIndex);
+    }
+}
+
+void main() {
+    ivec2 pixelPos = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(pixelPos, ImageExtent()))) {
+        return;
+    }
+
+    uint sampleIndex = 0u;
+    vec4 edges = UnpackEdgesFlt(LoadEdge(pixelPos, ivec2(0)));
+    vec4 edgesLeft = UnpackEdgesFlt(LoadEdge(pixelPos, ivec2(-1, 0)));
+    vec4 edgesRight = UnpackEdgesFlt(LoadEdge(pixelPos, ivec2(1, 0)));
+    vec4 edgesBottom = UnpackEdgesFlt(LoadEdge(pixelPos, ivec2(0, 1)));
+    vec4 edgesTop = UnpackEdgesFlt(LoadEdge(pixelPos, ivec2(0, -1)));
+
+    vec4 blendVal =
+        ComputeSimpleShapeBlendValues(edges, edgesLeft, edgesRight, edgesTop, edgesBottom);
+    float centerWeight = 1.0 - dot(blendVal, vec4(1.0));
+    vec3 outColor = LoadSourceColor(pixelPos) * centerWeight;
+    if (blendVal.x > 0.0) {
+        outColor += blendVal.x * LoadSourceColor(pixelPos + ivec2(-1, 0));
+    }
+    if (blendVal.y > 0.0) {
+        outColor += blendVal.y * LoadSourceColor(pixelPos + ivec2(0, -1));
+    }
+    if (blendVal.z > 0.0) {
+        outColor += blendVal.z * LoadSourceColor(pixelPos + ivec2(1, 0));
+    }
+    if (blendVal.w > 0.0) {
+        outColor += blendVal.w * LoadSourceColor(pixelPos + ivec2(0, 1));
+    }
+    StoreColorSample(pixelPos, outColor, false, sampleIndex);
+
+    float invertedZScore;
+    float normalZScore;
+    float maxScore;
+    bool horizontal = true;
+    bool invertedZ = false;
+
+    vec4 edgesP2P0 = UnpackEdgesFlt(LoadEdge(pixelPos, ivec2(2, 0)));
+    DetectZsHorizontal(edges, edgesLeft, edgesRight, edgesP2P0, invertedZScore, normalZScore);
+    maxScore = max(invertedZScore, normalZScore);
+    if (maxScore > 0.0) {
+        invertedZ = invertedZScore > normalZScore;
+    }
+
+    vec4 edgesRotated = edges.wxyz;
+    vec4 edgesM1P0Rotated = edgesBottom.wxyz;
+    vec4 edgesP1P0Rotated = edgesTop.wxyz;
+    vec4 edgesP2P0Rotated = UnpackEdgesFlt(LoadEdge(pixelPos, ivec2(0, -2))).wxyz;
+    DetectZsHorizontal(edgesRotated, edgesM1P0Rotated, edgesP1P0Rotated, edgesP2P0Rotated,
+                       invertedZScore, normalZScore);
+    float verticalScore = max(invertedZScore, normalZScore);
+    if (verticalScore > maxScore) {
+        maxScore = verticalScore;
+        horizontal = false;
+        invertedZ = invertedZScore > normalZScore;
+    }
+
+    if (maxScore > 0.0) {
+        float shapeQualityScore = floor(clamp(4.0 - maxScore, 0.0, 3.0));
+        ivec2 stepRight = horizontal ? ivec2(1, 0) : ivec2(0, -1);
+        float lineLengthLeft;
+        float lineLengthRight;
+        FindZLineLengths(lineLengthLeft, lineLengthRight, pixelPos, horizontal, invertedZ,
+                         stepRight);
+        lineLengthLeft -= shapeQualityScore;
+        lineLengthRight -= shapeQualityScore;
+        if (lineLengthLeft + lineLengthRight >= 5.0) {
+            BlendZs(pixelPos, horizontal, invertedZ, shapeQualityScore, lineLengthLeft,
+                    lineLengthRight, stepRight, sampleIndex);
+        }
+    }
+}

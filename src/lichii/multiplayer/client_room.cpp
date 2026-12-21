@@ -10,6 +10,7 @@
 #include <QList>
 #include <QLocale>
 #include <QMetaType>
+#include <QShowEvent>
 #include <QStringList>
 #include <QTime>
 #include <QtConcurrentRun>
@@ -93,6 +94,8 @@ void ClientRoomWindow::OnRoomUpdate(const Network::RoomInformation& info) {
 }
 
 void ClientRoomWindow::OnStateChange(const Network::RoomMember::State& state) {
+    cached_mod_game_id.reset();
+    cached_local_mods.clear();
     if (state == Network::RoomMember::State::Joined ||
         state == Network::RoomMember::State::Moderator) {
         ui->chat->Clear();
@@ -100,6 +103,37 @@ void ClientRoomWindow::OnStateChange(const Network::RoomMember::State& state) {
         SetModPerms(state == Network::RoomMember::State::Moderator);
     }
     UpdateView();
+}
+
+void ClientRoomWindow::showEvent(QShowEvent* event) {
+    Spotlight::Dialog::showEvent(event);
+    if (!event->spontaneous()) {
+        cached_mod_game_id.reset();
+        cached_local_mods.clear();
+        if (auto member = Network::GetRoomMember().lock(); member && member->IsConnected()) {
+            UpdateView();
+        }
+    }
+}
+
+void ClientRoomWindow::InvalidateModCache() {
+    cached_mod_game_id.reset();
+    cached_local_mods.clear();
+    if (isVisible()) {
+        if (auto member = Network::GetRoomMember().lock(); member && member->IsConnected()) {
+            UpdateView();
+        }
+    }
+}
+
+const std::vector<std::string>& ClientRoomWindow::GetCachedLocalMods(u64 game_id) {
+    if (!cached_mod_game_id.has_value() || *cached_mod_game_id != game_id) {
+        const auto* mp_state = qobject_cast<MultiplayerState*>(parentWidget());
+        cached_local_mods = MultiplayerModManifest::CollectLocalGameMods(
+            mp_state ? &mp_state->GetSystem() : nullptr, game_id);
+        cached_mod_game_id = game_id;
+    }
+    return cached_local_mods;
 }
 
 void ClientRoomWindow::Disconnect() {
@@ -115,7 +149,7 @@ void ClientRoomWindow::UpdateView() {
         if (member->IsConnected()) {
             ui->chat->Enable();
             ui->disconnect->setEnabled(true);
-            auto memberlist = member->GetMemberInformation();
+            auto memberlist = member->GetMemberInformationSnapshot();
             ui->chat->SetPlayerList(memberlist);
             const auto information = member->GetRoomInformation();
             setWindowTitle(
@@ -125,20 +159,23 @@ void ClientRoomWindow::UpdateView() {
                                    .arg(memberlist.size())
                                    .arg(information.member_slots);
             QString mod_tooltip;
-            if (!information.mod_list.empty() || information.mod_list_truncated) {
-                const auto* mp_state = qobject_cast<MultiplayerState*>(parentWidget());
-                const auto local_mods = MultiplayerModManifest::CollectLocalGameMods(
-                    mp_state ? &mp_state->GetSystem() : nullptr, information.preferred_game.id);
+            if (information.has_mod_manifest || !information.mod_list.empty() ||
+                information.mod_list_truncated) {
+                const auto& local_mods = GetCachedLocalMods(information.preferred_game.id);
                 const auto diff = Common::RoomModManifest::CompareMods(
-                    information.mod_list, local_mods, information.mod_list_truncated, false);
+                    information.mod_list, local_mods, information.mod_list_truncated, false,
+                    information.has_mod_manifest);
+                const QString room_mods_label =
+                    information.mod_list.empty()
+                        ? tr("None (vanilla)")
+                        : MultiplayerModManifest::JoinModNames(information.mod_list);
 
                 switch (diff.status) {
                 case Common::RoomModManifest::CompatibilityStatus::NoModsAdvertised:
                     break;
                 case Common::RoomModManifest::CompatibilityStatus::Compatible:
                     subtitle += tr(" · Mods match (%1)").arg(diff.matched.size());
-                    mod_tooltip = tr("Active room mods: %1")
-                                      .arg(MultiplayerModManifest::JoinModNames(information.mod_list));
+                    mod_tooltip = tr("Active room mods: %1").arg(room_mods_label);
                     break;
                 case Common::RoomModManifest::CompatibilityStatus::Incomplete:
                     subtitle += tr(" · Mods incomplete (>%1 mods)")
@@ -148,7 +185,7 @@ void ClientRoomWindow::UpdateView() {
                            "full compatibility.")
                             .arg(information.mod_list.size())
                             .arg(information.mod_list_truncated ? QStringLiteral("+") : QString())
-                            .arg(MultiplayerModManifest::JoinModNames(information.mod_list))
+                            .arg(room_mods_label)
                             .arg(Common::RoomModManifest::kMaxRoomMods);
                     break;
                 case Common::RoomModManifest::CompatibilityStatus::Mismatch: {
@@ -160,7 +197,7 @@ void ClientRoomWindow::UpdateView() {
                                    .arg(information.mod_list.size())
                                    .arg(information.mod_list_truncated ? QStringLiteral("+")
                                                                        : QString())
-                                   .arg(MultiplayerModManifest::JoinModNames(information.mod_list));
+                                   .arg(room_mods_label);
                     if (!diff.missing.empty()) {
                         details << tr("Missing locally: %1")
                                        .arg(MultiplayerModManifest::JoinModNames(diff.missing));

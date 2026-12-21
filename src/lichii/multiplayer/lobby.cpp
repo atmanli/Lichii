@@ -397,7 +397,8 @@ void Lobby::OnRefreshLobby() {
             first_item->appendRow(
                 new LobbyItemDescription(QString::fromStdString(room.information.description)));
         }
-        if (!room.information.mod_list.empty() || room.information.mod_list_truncated) {
+        if (room.information.has_mod_manifest || !room.information.mod_list.empty() ||
+            room.information.mod_list_truncated) {
             const u64 game_id = room.information.preferred_game.id;
             auto [cache_it, inserted] = local_mods_cache.try_emplace(game_id);
             if (inserted) {
@@ -405,7 +406,8 @@ void Lobby::OnRefreshLobby() {
             }
             const auto& local_mods = cache_it->second;
             const auto diff = Common::RoomModManifest::CompareMods(
-                room.information.mod_list, local_mods, room.information.mod_list_truncated, false);
+                room.information.mod_list, local_mods, room.information.mod_list_truncated, false,
+                room.information.has_mod_manifest);
 
             const bool compatible =
                 diff.status == Common::RoomModManifest::CompatibilityStatus::Compatible;
@@ -438,12 +440,15 @@ void Lobby::OnRefreshLobby() {
             }
             }
             if (diff.status != Common::RoomModManifest::CompatibilityStatus::NoModsAdvertised) {
+                const QString room_mods_label =
+                    room.information.mod_list.empty()
+                        ? tr("None (vanilla)")
+                        : MultiplayerModManifest::JoinModNames(room.information.mod_list);
                 const QString tooltip =
                     tr("Room mods (%1%2): %3\n%4")
                         .arg(room.information.mod_list.size())
                         .arg(room.information.mod_list_truncated ? QStringLiteral("+") : QString())
-                        .arg(MultiplayerModManifest::JoinModNames(room.information.mod_list),
-                             summary);
+                        .arg(room_mods_label, summary);
                 name_item->setToolTip(tooltip);
                 first_item->appendRow(new LobbyItemModCompatibility(summary, compatible, tooltip));
             }

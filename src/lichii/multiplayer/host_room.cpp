@@ -191,7 +191,8 @@ void HostRoomWindow::Host() {
         }
         std::vector<std::string> advertised_mods;
         bool advertised_mods_truncated = false;
-        if (ui->share_mod_list->isChecked() && game.id != 0) {
+        const bool share_mod_manifest = ui->share_mod_list->isChecked() && game.id != 0;
+        if (share_mod_manifest) {
             advertised_mods = MultiplayerModManifest::CollectLocalGameMods(
                 &system, game.id, &advertised_mods_truncated, true);
         }
@@ -201,7 +202,7 @@ void HostRoomWindow::Host() {
                              ui->room_description->toPlainText().toStdString(), "", port, password,
                              ui->max_player->value(), Settings::values.eden_username.GetValue(),
                              game, CreateVerifyBackend(is_public), ban_list, advertised_mods,
-                             advertised_mods_truncated);
+                             advertised_mods_truncated, share_mod_manifest);
             if (!created) {
                 NetworkMessage::ErrorManager::ShowError(
                     NetworkMessage::ErrorManager::COULD_NOT_CREATE_ROOM);
@@ -225,6 +226,7 @@ void HostRoomWindow::Host() {
                             QString::fromStdString(result.result_string),
                         QMessageBox::Ok);
                     ui->host->setEnabled(true);
+                    session->Stop();
                     if (auto room = Network::GetRoom().lock()) {
                         room->Destroy();
                     }

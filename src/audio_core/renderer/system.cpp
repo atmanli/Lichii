@@ -594,6 +594,12 @@ void System::SendCommandToDsp() {
         if (active) {
             terminate_event.Reset();
             const auto remaining_command_count{audio_renderer.GetRemainCommandCount(session_id)};
+            // Suspended under a library applet: its voices hold where they are. Rendering on,
+            // looped ones droned for as long as the applet was open.
+            if (remaining_command_count == 0 && process_handle->IsSuspended()) {
+                audio_renderer.SetSuspended(session_id);
+                return;
+            }
             u64 command_size{0};
 
             if (remaining_command_count) {

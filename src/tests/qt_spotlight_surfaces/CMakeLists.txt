@@ -18,6 +18,8 @@ add_executable(qt_spotlight_surfaces_tests
     ../../lichii/multiplayer/lobby_room_view.h
     ../../lichii/spotlight/dialog.cpp
     ../../lichii/spotlight/dialog.h
+    ../../lichii/spotlight/ingame_menu.cpp
+    ../../lichii/spotlight/ingame_menu.h
     ../../lichii/spotlight/menu.cpp
     ../../lichii/spotlight/menu.h
     ../../lichii/spotlight/style.cpp
@@ -46,4 +48,9 @@ set_tests_properties(qt_spotlight_surfaces PROPERTIES
 add_test(NAME qt_spotlight_surfaces_fractional COMMAND qt_spotlight_surfaces_tests)
 set_tests_properties(qt_spotlight_surfaces_fractional PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_SCALE_FACTOR=1.5"
+)
+
+add_test(NAME qt_spotlight_surfaces_high_dpr COMMAND qt_spotlight_surfaces_tests)
+set_tests_properties(qt_spotlight_surfaces_high_dpr PROPERTIES
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_SCALE_FACTOR=3"
 )

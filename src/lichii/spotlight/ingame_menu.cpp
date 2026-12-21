@@ -4,6 +4,7 @@
 #include "lichii/spotlight/ingame_menu.h"
 
 #include <algorithm>
+#include <cmath>
 #include <iterator>
 #include <QAbstractSlider>
 #include <QAction>
@@ -25,6 +26,54 @@
 #include "lichii/spotlight/widgets.h"
 
 namespace Spotlight {
+
+QSize ComputePresetWindowSize(QSize physical_render_size, qreal device_pixel_ratio,
+                              int extra_height, QSize available_size, QSize frame_margins) {
+    const qreal dpr = std::max(device_pixel_ratio, qreal{1.0});
+    int render_w = std::max(1, static_cast<int>(std::lround(physical_render_size.width() / dpr)));
+    int render_h = std::max(1, static_cast<int>(std::lround(physical_render_size.height() / dpr)));
+    const int chrome_h = std::max(0, extra_height);
+
+    if (available_size.isValid() && !available_size.isEmpty()) {
+        const int margin_w = std::max(0, frame_margins.width());
+        const int margin_h = std::max(0, frame_margins.height());
+        const int max_w = available_size.width() - margin_w;
+        const int max_h = available_size.height() - margin_h - chrome_h;
+        if (max_w > 0 && max_h > 0 && (render_w > max_w || render_h > max_h)) {
+            const double scale = std::min(static_cast<double>(max_w) / render_w,
+                                          static_cast<double>(max_h) / render_h);
+            render_w = std::clamp(static_cast<int>(std::lround(render_w * scale)), 1, max_w);
+            render_h = std::clamp(static_cast<int>(std::lround(render_h * scale)), 1, max_h);
+        }
+    }
+    return {render_w, render_h + chrome_h};
+}
+
+QSize ComputePresetMinimumSize(QSize physical_min_size, qreal device_pixel_ratio,
+                               QSize logical_floor) {
+    const qreal dpr = std::max(device_pixel_ratio, qreal{1.0});
+    const int max_w = std::max(1, physical_min_size.width());
+    const int max_h = std::max(1, physical_min_size.height());
+    const int floor_w = std::min(std::max(1, logical_floor.width()), max_w);
+    const int floor_h = std::min(std::max(1, logical_floor.height()), max_h);
+    const int scaled_w = static_cast<int>(std::lround(physical_min_size.width() / dpr));
+    const int scaled_h = static_cast<int>(std::lround(physical_min_size.height() / dpr));
+    return {
+        std::clamp(scaled_w, floor_w, max_w),
+        std::clamp(scaled_h, floor_h, max_h),
+    };
+}
+
+bool IsPresetCompatibleWithMinimumSize(QSize physical_render_size, qreal device_pixel_ratio,
+                                       QSize logical_render_minimum) {
+    if (!logical_render_minimum.isValid() || logical_render_minimum.isEmpty()) {
+        return true;
+    }
+    const QSize logical_render = ComputePresetWindowSize(physical_render_size, device_pixel_ratio, 0);
+    return logical_render.width() >= logical_render_minimum.width() &&
+           logical_render.height() >= logical_render_minimum.height();
+}
+
 namespace {
 
 constexpr auto PopupFlags = Qt::Popup | Qt::FramelessWindowHint | Qt::NoDropShadowWindowHint;
@@ -536,7 +585,10 @@ public:
     void Sync() {
         setVisible(action->isVisible());
         setEnabled(action->isEnabled());
-        setAccessibleName(Name());
+        const QString name = Name();
+        setAccessibleName(name);
+        const QString tip = action->toolTip();
+        setToolTip(tip == name ? QString{} : tip);
         setFixedHeight((action->isCheckable() ? 26 : !Key().isEmpty() ? 24 : 17) + 9);
         update();
     }
@@ -938,7 +990,8 @@ void InGameMenu::ShowMoreControls(bool show) {
         BuildMoreControls();
     }
     if (show) {
-        for (QMenu* menu : {controls.effects, controls.audio, controls.speed, controls.session}) {
+        for (QMenu* menu :
+             {controls.effects, controls.audio, controls.speed, controls.window_size, controls.session}) {
             if (menu) {
                 emit menu->aboutToShow();
             }
@@ -1019,6 +1072,10 @@ void InGameMenu::BuildMoreControls() {
     section(tr("Post-processing"), controls.effects, true);
     section(tr("Audio"), controls.audio, true);
     section(tr("Emulation speed"), controls.speed, true);
+    section(tr("Window size"), controls.window_size, false);
+    if (controls.preserve_window_size) {
+        add_row(controls.preserve_window_size, true);
+    }
     add_row(controls.rescan, false);
     add_row(controls.performance_overlay, true);
     section(tr("Session status"), controls.session, false);

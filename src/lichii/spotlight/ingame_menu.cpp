@@ -1054,6 +1054,10 @@ void InGameMenu::BuildMoreControls() {
     section(tr("Post-processing"), controls.effects, true);
     section(tr("Audio"), controls.audio, true);
     section(tr("Emulation speed"), controls.speed, true);
+    section(tr("Window size"), controls.window_size, false);
+    if (controls.preserve_window_size) {
+        add_row(controls.preserve_window_size, true);
+    }
     add_row(controls.rescan, false);
     add_row(controls.performance_overlay, true);
     section(tr("Session status"), controls.session, false);

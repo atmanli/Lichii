@@ -88,6 +88,7 @@ private:
     KProcessAddress m_arg_pointer{};
     KProcessAddress m_arg_return_address{};
     KProcessAddress m_main_thread_handle_addr{};
+    KProcessAddress m_kaihen_ro_handle_addr{};
     KHandleTable m_handle_table;
     KProcessAddress m_plr_address{};
     ThreadList m_thread_list{};
@@ -280,7 +281,12 @@ public:
     void SetMainThreadHandleAddr(KProcessAddress addr) {
         m_main_thread_handle_addr = addr;
     }
-
+    void SetKaihenRoHandleAddr(KProcessAddress addr) {
+        m_kaihen_ro_handle_addr = addr;
+    }
+    KProcessAddress GetKaihenRoHandleAddr() const {
+        return m_kaihen_ro_handle_addr;
+    }
     size_t GetMainStackSize() const {
         return m_main_thread_stack_size;
     }

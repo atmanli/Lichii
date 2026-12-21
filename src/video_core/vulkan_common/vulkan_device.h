@@ -8,6 +8,7 @@
 #include <array>
 #include <atomic>
 #include <cstdlib>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -303,6 +304,12 @@ enum class NvidiaArchitecture {
     Arch_AmpereOrNewer,
 };
 
+/// EDEN_NX2_HANG_MARKERS: the rasterizer's report of the work a device loss left unfinished,
+/// called by Device::ReportLoss. Set and cleared under the mutex, which ReportLoss holds while it
+/// runs the report, so the rasterizer can't free the markers while a report reads them.
+inline std::mutex g_hang_marker_report_mutex;
+inline std::function<void()> g_hang_marker_report;
+
 /// The flags Device creates its VMA allocator with. Never
 /// VMA_ALLOCATOR_CREATE_EXTERNALLY_SYNCHRONIZED_BIT: with the render thread on, the GPU back
 /// (buffer cache) and GPURender (texture cache) allocate at once, under different locks, so VMA
@@ -338,6 +345,11 @@ public:
     /// Ends the process when submitted GPU work stopped making progress without the driver
     /// reporting a loss (EDEN_NX2_GPU_WATCHDOG). Makes no Vulkan calls.
     [[noreturn]] void ReportUnresponsive() const;
+
+    /// Whether EDEN_NX2_HANG_MARKERS loaded VK_AMD_buffer_marker.
+    bool HasBufferMarker() const {
+        return has_buffer_marker;
+    }
 
     /// Logs what VK_EXT_device_fault reports about a device loss.
     void ReportDeviceFault() const;
@@ -1610,6 +1622,7 @@ private:
 
     VkPhysicalDeviceFeatures2 features2{};
     VkPhysicalDeviceFaultFeaturesEXT device_fault_features{};
+    bool has_buffer_marker{};
     VkPhysicalDeviceAddressBindingReportFeaturesEXT address_binding_report_features{};
     bool address_binding_report{};
     VkPhysicalDevicePresentIdFeaturesKHR present_id_features{};

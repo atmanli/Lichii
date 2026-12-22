@@ -250,9 +250,10 @@ enum class HostNumericType { Float, Uint, Sint };
 /// format (on a mutable image), then the image's own format, then on a mutable image one of its
 /// view format list, of the same numeric type where there is one. A mutable image has storage usage
 /// where any listed format supports it, and a view inherits that usage, so a view in a format
-/// without storage support (an sRGB view of an image created linear) is one Vulkan forbids. A
-/// listed format of another layout or numeric type gives the access undefined values, as a refused
-/// access has anyway. With none, TypelessStorageViewFormat's format is kept, as before.
+/// without storage support (an sRGB view of an image created linear) is one Vulkan forbids. In a
+/// listed format of the same numeric type but another layout, the access takes the texel's bits in
+/// that layout: the wrong channels or values. One of another numeric type gives it undefined
+/// values. With none, TypelessStorageViewFormat's format is kept, as before.
 template <typename SupportsStorage>
 [[nodiscard]] constexpr VkFormat TypelessStorageFormat(const StorageViewImage& image,
                                                        VkFormat view_format, bool format_lists,

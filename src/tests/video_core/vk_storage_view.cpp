@@ -290,6 +290,15 @@ TEST_CASE("Without storage in the view's or the image's format, a listed one is 
         // One of the same numeric type goes first, wherever it is on the list
         CHECK(choose(image, {VK_FORMAT_R32_UINT, VK_FORMAT_A8B8G8R8_UNORM_PACK32}) ==
               VK_FORMAT_A8B8G8R8_UNORM_PACK32);
+        // For an integer view, that is the integer one, though the float one is listed first
+        constexpr std::array mixed{VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32_SINT, VK_FORMAT_R32_UINT,
+                                   VK_FORMAT_A8B8G8R8_UINT_PACK32};
+        const StorageViewImage integer{.created_format = VK_FORMAT_A8B8G8R8_UINT_PACK32,
+                                       .texel_bytes = 4,
+                                       .view_formats = mixed};
+        CHECK(TypelessStorageFormat(integer, VK_FORMAT_A8B8G8R8_UINT_PACK32, lists,
+                                    supports({VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32_SINT,
+                                              VK_FORMAT_R32_UINT})) == VK_FORMAT_R32_UINT);
         // Never one of another texel size
         CHECK(choose(image, {VK_FORMAT_R8_UNORM}) == VK_FORMAT_B8G8R8A8_SRGB);
         CHECK(choose(image, {VK_FORMAT_R8_UNORM, VK_FORMAT_R32_UINT}) == VK_FORMAT_R32_UINT);

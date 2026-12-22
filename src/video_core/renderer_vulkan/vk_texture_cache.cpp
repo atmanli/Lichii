@@ -5994,14 +5994,32 @@ VkFormat ImageView::TypelessStorageFormat() const {
     // refused (TypelessStorageViewFormat). Nor one without storage support, whose view would
     // inherit the image's storage usage, as long as the image can be viewed in one with it
     // (Vulkan::TypelessStorageFormat). Where no listed format has it, the list gave the image no
-    // storage usage (MakeImage). Opaque ASTC re-compressed to BC1 is created with that usage all
-    // the same, and has no format to replace its own.
-    return Vulkan::TypelessStorageFormat(
-        storage_image, view_format, device->IsKhrImageFormatListSupported(),
-        [this](VkFormat candidate) {
+    // storage usage (MakeImage), but its own format may have: MakeImageCreateInfo asks for that
+    // usage from SurfaceFormat's table or for an ASTC override, not from what the device supports.
+    // Such an image (opaque ASTC re-compressed to BC1, for example) has no format to take instead.
+    const bool format_lists = device->IsKhrImageFormatListSupported();
+    const VkFormat chosen = Vulkan::TypelessStorageFormat(
+        storage_image, view_format, format_lists, [this](VkFormat candidate) {
             return device->IsFormatSupported(candidate, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT,
                                              FormatType::Optimal);
         });
+    const VkFormat wanted = TypelessStorageViewFormat(storage_image, view_format, format_lists);
+    if (chosen != wanted && chosen != LinearFormat(wanted) &&
+        chosen != storage_image.created_format) {
+        // Only the list's last resort is left: its texels may read or write wrong.
+        static std::mutex logged_mutex;
+        static std::set<std::pair<VkFormat, VkFormat>> logged;
+        std::scoped_lock lock{logged_mutex};
+        if (logged.emplace(wanted, chosen).second) {
+            LOG_WARNING(Render_Vulkan,
+                        "Typeless storage view of a {} view at 0x{:x}: no storage support in "
+                        "VkFormat {} (image created as VkFormat {}); using VkFormat {} from the "
+                        "image's view formats",
+                        format, gpu_addr, static_cast<u32>(wanted),
+                        static_cast<u32>(storage_image.created_format), static_cast<u32>(chosen));
+        }
+    }
+    return chosen;
 }
 
 VkImageView ImageView::TypelessStorageView(Shader::TextureType texture_type) {

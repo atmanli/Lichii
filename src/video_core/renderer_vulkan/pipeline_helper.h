@@ -598,6 +598,9 @@ inline void PushImageDescriptors(TextureCache& texture_cache,
                 IsUncomparable(*image_view, desc.handle_program != ~0U)) {
                 image_view = &texture_cache.GetImageView(VideoCommon::NULL_IMAGE_VIEW_ID);
             }
+            if (desc.uses_texel_size) {
+                texture_cache.NoteTexelSizeUse(*image_view);
+            }
             VkImageView vk_image_view{image_view->Handle(desc.type)};
             if (vk_image_view == VK_NULL_HANDLE) {
                 const VkImageView null_image_view{
@@ -620,8 +623,11 @@ inline void PushImageDescriptors(TextureCache& texture_cache,
             static thread_local std::unordered_map<u64, KeptArrayDescriptors> kept_arrays;
             static thread_local std::unordered_map<u64, std::pair<u64, u64>> kept_by_fill;
             static std::atomic<u64> next_serial{};
-            const u64 kind = (u64{static_cast<u32>(desc.type)} << 2) | (desc.is_depth ? 1 : 0) |
-                             (desc.handle_program != ~0U ? 2 : 0);
+            // Arrays read in texels (uses_texel_size) are kept apart: their first fill resolves
+            // every view, which notes the re-compressed images (NoteTexelSizeUse).
+            const u64 kind = (u64{static_cast<u32>(desc.type)} << 3) |
+                             (desc.uses_texel_size ? 4 : 0) | (desc.handle_program != ~0U ? 2 : 0) |
+                             (desc.is_depth ? 1 : 0);
             const u64 fill_key =
                 separate != nullptr && separate->next_key < separate->keys.size()
                     ? separate->keys[separate->next_key++]

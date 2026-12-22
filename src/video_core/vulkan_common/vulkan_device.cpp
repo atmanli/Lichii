@@ -2406,6 +2406,14 @@ void Device::RemoveUnsuitableExtensions() {
         // Intel Xe2 only has 8x16x16: each HMMA is one transposed product.
         cooperative_hmma_8x16x16 =
             usable && has_shape(8, 16) && IsGuestWarpSizeSupported(VK_SHADER_STAGE_COMPUTE_BIT);
+        // EDEN_NX2_NO_COOPMAT=1: keep the guest's HMMA in the software path (workaround for the
+        // AMDVLK/LLPC crash of Ocarina of Time's anti-aliasing network output pass, #3643).
+        if (std::getenv("EDEN_NX2_NO_COOPMAT") != nullptr) {
+            LOG_WARNING(Render_Vulkan,
+                        "EDEN_NX2_NO_COOPMAT: cooperative matrices for HMMA disabled");
+            cooperative_hmma_16x8x16 = cooperative_hmma_16x16x16 = cooperative_hmma_8x8x8 =
+                cooperative_hmma_8x16x16 = false;
+        }
         extensions.cooperative_matrix = cooperative_hmma_16x8x16 || cooperative_hmma_16x16x16 ||
                                         cooperative_hmma_8x8x8 || cooperative_hmma_8x16x16;
         features.cooperative_matrix.cooperativeMatrixRobustBufferAccess = VK_FALSE;

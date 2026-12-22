@@ -17,6 +17,7 @@
 
 #include "common/assert.h"
 #include "common/cityhash.h"
+#include "common/settings.h"
 #include "shader_recompiler/exception.h"
 #include "shader_recompiler/frontend/ampere/trap_guards.h"
 #include "shader_recompiler/frontend/maxwell/control_flow.h"
@@ -592,7 +593,8 @@ const ShaderInfo* ShaderCache::ComputeShader() {
                                                    key != FireEmblemUpscale::FastFusionOutputProgramKey);
     }
     if (kepler_compute->IsNativeMode() && shader->lowered_native &&
-        kepler_compute->BypassOotNetwork(program_id, shader->lowered_native->native_program_key)) {
+        kepler_compute->BypassOotNetwork(Settings::GetCurrentProgramID(),
+                                         shader->lowered_native->native_program_key)) {
         throw FireEmblemUpscale::DispatchReplaced{};
     }
     if (kepler_compute->IsNativeMode() && shader->lowered_native &&
@@ -616,10 +618,13 @@ bool ShaderCache::KnownComputeShaderChecks(const ShaderInfo* shader) {
     const u64 key = shader->lowered_native->native_program_key;
     if (kepler_compute->IsNativeMode()) {
         using namespace OotNetwork;
+        // nx2-relink NROs run with application-process program id 0, while the title id is in
+        // Settings::GetCurrentProgramID(); the channel's program_id would never match.
         const bool network_pass =
-            BypassEnabled(program_id) &&
+            BypassEnabled(Settings::GetCurrentProgramID()) &&
             (key == PrepassProgramKey || key == UnusedDispatchProgramKey ||
              key == NetworkProgramKey || key == OutputProgramKey ||
+             key == 0x6f9367bd41dc0b58ULL /* OoT Switch 2 2.0.1 output pass */ ||
              std::ranges::find(BaseOutputPrograms, key, &BaseOutputProgram::key) !=
                  BaseOutputPrograms.end());
         if (network_pass || ScarletUpscale::Matches(program_id, key) ||
@@ -636,7 +641,8 @@ bool ShaderCache::KnownComputeShaderChecks(const ShaderInfo* shader) {
         throw Shader::Ampere::TrapGuardError{};
     }
     // Any other program: the bypass notes the first one after the network, nothing else.
-    if (kepler_compute->IsNativeMode() && kepler_compute->BypassOotNetwork(program_id, key)) {
+    if (kepler_compute->IsNativeMode() &&
+        kepler_compute->BypassOotNetwork(Settings::GetCurrentProgramID(), key)) {
         throw FireEmblemUpscale::DispatchReplaced{};
     }
     return true;

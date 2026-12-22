@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <qdebug.h>
+#include "common/settings.h"
 #include "core/core.h"
 #include "core/cpu_manager.h"
 #include "emu_thread.h"
@@ -28,8 +29,15 @@ void EmuThread::run() {
 
     emit LoadProgress(VideoCore::LoadCallbackStage::Prepare, 0, 0);
     if (Settings::values.use_disk_shader_cache.GetValue()) {
+        // nx2-relink homebrew NROs run with program id 0 in the application process; the Switch 2
+        // title id the port was built from is what Settings::SetCurrentProgramID() was given.
+        // Without this fallback LoadDiskResources(0) returns at once and no shader cache is used.
+        u64 cache_title{QtCommon::system->GetApplicationProcessProgramID()};
+        if (cache_title == 0) {
+            cache_title = Settings::GetCurrentProgramID();
+        }
         QtCommon::system->Renderer().ReadRasterizer()->LoadDiskResources(
-            QtCommon::system->GetApplicationProcessProgramID(), stop_token,
+            cache_title, stop_token,
             [this](VideoCore::LoadCallbackStage stage, std::size_t value, std::size_t total) {
                 emit LoadProgress(stage, value, total);
             });

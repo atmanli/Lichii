@@ -56,6 +56,10 @@ constexpr bool ColorWritesHaveHistory(u32 count, Map&& map, Writes&& writes,
     return writes_any;
 }
 
+constexpr bool NativeMeshAllowsSkip(bool emulated_mesh, bool writes_storage, bool counts_samples) {
+    return !emulated_mesh && !writes_storage && !counts_samples;
+}
+
 /// How a native draw with an unbuilt pipeline is handled (the native_async_draws setting).
 enum class NativePendingMode { Wait, Bounded, Skip };
 
@@ -87,13 +91,15 @@ constexpr NativeDrawAction DecideNativePending(NativePendingMode mode, bool can_
 /// @param used_us        Adds the time spent, for the log.
 /// @param wait_for       Waits up to the given time for the build; true once it is built.
 /// @return True when the pipeline is built.
-template <typename WaitFor>
+template <typename Clock = std::chrono::steady_clock, typename WaitFor>
 bool WaitWithinBudget(s64& budget_left_us, s64& used_us, WaitFor&& wait_for) {
-    const auto begin = std::chrono::steady_clock::now();
+    if (budget_left_us <= 0) {
+        return false;
+    }
+    const auto begin = Clock::now();
     const bool built = wait_for(std::chrono::microseconds{budget_left_us});
-    const s64 spent = std::chrono::duration_cast<std::chrono::microseconds>(
-                          std::chrono::steady_clock::now() - begin)
-                          .count();
+    const s64 spent =
+        std::chrono::ceil<std::chrono::microseconds>(Clock::now() - begin).count();
     budget_left_us -= spent;
     used_us += spent;
     return built;

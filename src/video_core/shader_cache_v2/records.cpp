@@ -9,6 +9,7 @@
 #include <xxhash.h>
 
 #include "shader_recompiler/frontend/ampere/lower_to_maxwell.h"
+#include "shader_recompiler/frontend/ampere/program_capture.h"
 #include "shader_recompiler/frontend/ampere/program_override.h"
 #include "shader_recompiler/program_header.h"
 #include "shader_recompiler/stage.h"
@@ -110,11 +111,28 @@ std::optional<ProgramRecord> RelowerProgramRecord(const ProgramRecord& record) {
     if (record.native.empty()) {
         return std::nullopt;
     }
-    const auto lowered = RelowerProgram(record);
+    ProgramRecord relowered = record;
+    Shader::Ampere::ProgramCaptureState capture;
+    for (u32 index = 0; index < relowered.native.size(); ++index) {
+        const auto status = capture.Observe(relowered.native[index], index);
+        if (status == Shader::Ampere::ProgramCaptureState::Result::InvalidTarget) {
+            return std::nullopt;
+        }
+        if (status == Shader::Ampere::ProgramCaptureState::Result::Complete) {
+            relowered.native.resize(index + 1);
+            break;
+        }
+    }
+    if (relowered.native.size() != record.native.size()) {
+        relowered.verified_traps = NativeTrapOffsets(relowered.native);
+        if (!LoadsProgramCounter(relowered.native, relowered.geometry)) {
+            relowered.native_code_address = 0;
+        }
+    }
+    const auto lowered = RelowerProgram(relowered);
     if (!lowered) {
         return std::nullopt;
     }
-    ProgramRecord relowered = record;
     relowered.lowering_stamp = LoweringStamp();
     relowered.lowered_code = lowered->code;
     relowered.texture_bound = lowered->texture_bound;
@@ -251,11 +269,18 @@ std::optional<ProgramIdentity> ReadProgramIdentity(std::span<const u8> payload) 
     return identity;
 }
 
+constexpr u64 UsedComputeTailMagic = 0x434f4d5055544531ULL; // "COMPUTE1"
+
 std::vector<u8> EncodeUsed(const UsedRecord& record) {
     PayloadWriter out;
     out.Put(record.session_time);
     out.Put(static_cast<u64>(record.pipelines.size()));
     out.PutSpan(std::span<const u64>{record.pipelines});
+    if (!record.compute_pipelines.empty()) {
+        out.Put(UsedComputeTailMagic);
+        out.Put(static_cast<u64>(record.compute_pipelines.size()));
+        out.PutSpan(std::span<const u64>{record.compute_pipelines});
+    }
     return out.Take();
 }
 
@@ -263,8 +288,16 @@ std::optional<UsedRecord> DecodeUsed(std::span<const u8> payload) {
     PayloadReader in{payload};
     UsedRecord record;
     u64 count{};
-    if (!in.Get(record.session_time) || !in.Get(count) || !in.GetVector(record.pipelines, count) ||
-        !in.AtEnd()) {
+    if (!in.Get(record.session_time) || !in.Get(count) || !in.GetVector(record.pipelines, count)) {
+        return std::nullopt;
+    }
+    if (in.AtEnd()) {
+        return record;
+    }
+    u64 magic{};
+    u64 compute_count{};
+    if (!in.Get(magic) || magic != UsedComputeTailMagic || !in.Get(compute_count) ||
+        !in.GetVector(record.compute_pipelines, compute_count) || !in.AtEnd()) {
         return std::nullopt;
     }
     return record;

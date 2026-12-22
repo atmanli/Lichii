@@ -29,6 +29,7 @@
 #include <android/api-level.h>
 #include <android/native_window_jni.h>
 #include <common/fs/fs.h>
+#include <core/file_sys/common_funcs.h>
 #include <core/file_sys/patch_manager.h>
 #include <core/file_sys/savedata_factory.h>
 #include <core/loader/nro.h>
@@ -216,6 +217,11 @@ void EmulationSession::SurfaceChanged() {
     m_window->OnSurfaceChanged(m_native_window);
 }
 
+std::string EmulationSession::GetGpuDriver() {
+    std::scoped_lock lock(m_mutex);
+    return IsRunning() ? m_system.GPU().Renderer().GetDeviceVendor() : std::string{};
+}
+
 void EmulationSession::ConfigureFilesystemProvider(const std::string& filepath) {
     const auto file = m_system.GetFilesystem()->OpenFile(filepath, FileSys::OpenMode::Read);
     if (!file) {
@@ -238,7 +244,8 @@ void EmulationSession::ConfigureFilesystemProvider(const std::string& filepath) 
 
     u64 program_id = 0;
     const auto res2 = loader->ReadProgramId(program_id);
-    if (res2 == Loader::ResultStatus::Success && file_type == Loader::FileType::NCA) {
+    if (res2 == Loader::ResultStatus::Success && file_type == Loader::FileType::NCA &&
+        FileSys::IsBaseApplicationTitleID(program_id)) {
         m_manual_provider->AddEntry(FileSys::TitleType::Application,
                                     FileSys::GetCRTypeFromNCAType(FileSys::NCA{file}.GetType()),
                                     program_id, file);
@@ -338,7 +345,14 @@ Core::SystemResultStatus EmulationSession::InitializeEmulation(const std::string
     // Complete initialization.
     m_system.GPU().Start();
     m_system.GetCpuManager().OnGpuReady();
-    m_system.RegisterExitCallback([&] { HaltEmulation(); });
+    m_system.RegisterExitCallback([&] {
+        if (m_system.GPU().HasSyncRequestFailed()) {
+            m_is_running = false;
+            m_cv.notify_one();
+            return;
+        }
+        HaltEmulation();
+    });
 
     m_system.RegisterApplicationChangedCallback(
         [&](u64 changed_program_id) { RequestDiskShaderCacheReload(changed_program_id); });
@@ -350,6 +364,10 @@ Core::SystemResultStatus EmulationSession::InitializeEmulation(const std::string
         EmulationSession::GetInstance().HaltEmulation();
     });
 
+    m_is_running = true;
+    if (m_is_paused) {
+        m_system.Pause();
+    }
     OnEmulationStarted();
     return Core::SystemResultStatus::Success;
 }
@@ -363,6 +381,9 @@ void EmulationSession::ShutdownEmulation() {
     }
 
     m_is_running = false;
+    m_is_paused = false;
+    m_ready_to_run = false;
+    m_applet_id = static_cast<int>(Service::AM::AppletId::Application);
 
     // Unload user input.
     m_system.HIDCore().UnloadInputDevices();
@@ -372,11 +393,14 @@ void EmulationSession::ShutdownEmulation() {
 
     // Shutdown the main emulated process
     if (m_load_result == Core::SystemResultStatus::Success) {
+        const auto result = m_system.GPU().HasSyncRequestFailed()
+                                ? Core::SystemResultStatus::ErrorVideoCore
+                                : Core::SystemResultStatus::Success;
         m_system.DetachDebugger();
         m_system.ShutdownMainProcess();
         m_load_result = Core::SystemResultStatus::ErrorNotInitialized;
         m_window.reset();
-        OnEmulationStopped(Core::SystemResultStatus::Success);
+        OnEmulationStopped(result);
         return;
     }
 
@@ -386,14 +410,18 @@ void EmulationSession::ShutdownEmulation() {
 
 void EmulationSession::PauseEmulation() {
     std::scoped_lock lock(m_mutex);
-    m_system.Pause();
+    if (m_is_running) {
+        m_system.Pause();
+    }
     m_is_paused = true;
 }
 
 void EmulationSession::UnPauseEmulation() {
     std::scoped_lock lock(m_mutex);
-    m_system.Run();
     m_is_paused = false;
+    if (m_is_running && m_ready_to_run) {
+        m_system.Run();
+    }
 }
 
 void EmulationSession::HaltEmulation() {
@@ -403,11 +431,6 @@ void EmulationSession::HaltEmulation() {
 }
 
 void EmulationSession::RunEmulation() {
-    {
-        std::scoped_lock lock(m_mutex);
-        m_is_running = true;
-    }
-
     // Load the disk shader cache.
     if (Settings::values.use_disk_shader_cache.GetValue()) {
         LoadDiskCacheProgress(VideoCore::LoadCallbackStage::Prepare, 0, 0);
@@ -416,7 +439,16 @@ void EmulationSession::RunEmulation() {
         LoadDiskCacheProgress(VideoCore::LoadCallbackStage::Complete, 0, 0);
     }
 
-    void(m_system.Run());
+    {
+        std::scoped_lock lock(m_mutex);
+        if (!m_is_running) {
+            return;
+        }
+        m_ready_to_run = true;
+        if (!m_is_paused) {
+            m_system.Run();
+        }
+    }
 
     if (m_system.DebuggerEnabled()) {
         m_system.InitializeDebugger();
@@ -439,9 +471,6 @@ void EmulationSession::RunEmulation() {
         if (reload_title.has_value())
             ReloadDiskShaderCache(*reload_title);
     }
-
-    // Reset current applet ID.
-    m_applet_id = static_cast<int>(Service::AM::AppletId::Application);
 }
 
 void EmulationSession::RequestDiskShaderCacheReload(u64 program_id) {
@@ -458,10 +487,14 @@ void EmulationSession::ReloadDiskShaderCache(u64 program_id) {
 
     LOG_INFO(Frontend, "Reloading disk shader cache for {:016X}", program_id);
 
-    const bool was_paused = m_is_paused;
-
-    m_system.Pause();
-    m_system.GPU().WaitForIdle();
+    {
+        std::scoped_lock lock(m_mutex);
+        m_ready_to_run = false;
+        m_system.Pause();
+    }
+    if (!m_system.GPU().WaitForIdle()) {
+        return;
+    }
     m_system.GPU().ObtainContext();
 
     LoadDiskCacheProgress(VideoCore::LoadCallbackStage::Prepare, 0, 0);
@@ -471,8 +504,11 @@ void EmulationSession::ReloadDiskShaderCache(u64 program_id) {
 
     m_system.GPU().ReleaseContext();
 
-    if (!was_paused)
+    std::scoped_lock lock(m_mutex);
+    m_ready_to_run = true;
+    if (m_is_running && !m_is_paused) {
         m_system.Run();
+    }
 }
 
 Common::Android::SoftwareKeyboard::AndroidKeyboard* EmulationSession::SoftwareKeyboard() {
@@ -1035,8 +1071,7 @@ jboolean Java_io_github_zortos293_lichii_NativeLibrary_isNceSupported(JNIEnv*, j
 }
 
 jstring Java_io_github_zortos293_lichii_NativeLibrary_getGpuDriver(JNIEnv* env, jobject jobj) {
-    return Common::Android::ToJString(
-        env, EmulationSession::GetInstance().System().GPU().Renderer().GetDeviceVendor());
+    return Common::Android::ToJString(env, EmulationSession::GetInstance().GetGpuDriver());
 }
 
 jstring Java_io_github_zortos293_lichii_NativeLibrary_getCpuSummary(JNIEnv* env, jobject /*jobj*/) {
@@ -1321,7 +1356,6 @@ jboolean Java_io_github_zortos293_lichii_NativeLibrary_GetDebugKnobAt(JNIEnv* en
 
 void Java_io_github_zortos293_lichii_NativeLibrary_setTurboSpeedLimit(JNIEnv *env, jobject jobj, jboolean enabled) {
     if (enabled) {
-        Settings::values.use_speed_limit.SetValue(true);
         Settings::SetSpeedMode(Settings::SpeedMode::Turbo);
     } else {
         Settings::SetSpeedMode(Settings::SpeedMode::Standard);
@@ -1330,7 +1364,6 @@ void Java_io_github_zortos293_lichii_NativeLibrary_setTurboSpeedLimit(JNIEnv *en
 
 void Java_io_github_zortos293_lichii_NativeLibrary_setSlowSpeedLimit(JNIEnv *env, jobject jobj, jboolean enabled) {
     if (enabled) {
-        Settings::values.use_speed_limit.SetValue(true);
         Settings::SetSpeedMode(Settings::SpeedMode::Slow);
     } else {
         Settings::SetSpeedMode(Settings::SpeedMode::Standard);
@@ -1338,18 +1371,20 @@ void Java_io_github_zortos293_lichii_NativeLibrary_setSlowSpeedLimit(JNIEnv *env
 }
 
 void Java_io_github_zortos293_lichii_NativeLibrary_setStandardSpeedLimit(JNIEnv *env, jobject jobj, jboolean enabled) {
-    Settings::values.use_speed_limit.SetValue(enabled);
+    Settings::SetSpeedLimitEnabled(enabled);
     if (enabled) {
         Settings::SetSpeedMode(Settings::SpeedMode::Standard);
     }
 }
 
 jboolean Java_io_github_zortos293_lichii_NativeLibrary_isTurboMode(JNIEnv *env, jobject jobj) {
-    return Settings::values.current_speed_mode.GetValue() == Settings::SpeedMode::Turbo;
+    return !Settings::OnlineSpeedLocked() &&
+           Settings::values.current_speed_mode.GetValue() == Settings::SpeedMode::Turbo;
 }
 
 jboolean Java_io_github_zortos293_lichii_NativeLibrary_isSlowMode(JNIEnv *env, jobject jobj) {
-    return Settings::values.current_speed_mode.GetValue() == Settings::SpeedMode::Slow;
+    return !Settings::OnlineSpeedLocked() &&
+           Settings::values.current_speed_mode.GetValue() == Settings::SpeedMode::Slow;
 }
 
 void Java_io_github_zortos293_lichii_NativeLibrary_run(JNIEnv* env, jobject jobj, jstring j_path,
@@ -1497,8 +1532,8 @@ jstring Java_io_github_zortos293_lichii_NativeLibrary_firmwareVersion(JNIEnv* en
         return Common::Android::ToJString(env, "N/A");
     }
 
-    const std::string display_version(firmware_data.display_version.data());
-    const std::string display_title(firmware_data.display_title.data());
+    const std::string display_version = firmware_data.DisplayVersion();
+    const std::string display_title = firmware_data.DisplayTitle();
 
     LOG_INFO(Frontend, "Installed firmware: {}", display_title);
 
@@ -2209,6 +2244,10 @@ static std::vector<uint8_t> DecompressYaz0(const FileSys::VirtualFile& file) {
     file->ReadObject(&decoded_length, 4);
     decoded_length = Common::swap32(decoded_length);
 
+    if (file->GetSize() < 16) {
+        return std::vector<uint8_t>();
+    }
+
     std::size_t input_size = file->GetSize() - 16;
     std::vector<uint8_t> input(input_size);
     file->ReadBytes(input.data(), input_size, 16);
@@ -2238,6 +2277,9 @@ static std::vector<uint8_t> DecompressYaz0(const FileSys::VirtualFile& file) {
             uint8_t byte2 = input[input_offset++];
 
             uint32_t dist = ((byte1 & 0xF) << 8) | byte2;
+            if (dist + 1 > output_offset) {
+                return std::vector<uint8_t>();
+            }
             uint32_t position = output_offset - (dist + 1);
 
             uint32_t length = byte1 >> 4;

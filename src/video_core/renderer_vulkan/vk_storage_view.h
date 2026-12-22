@@ -211,13 +211,48 @@ struct StorageViewImage {
     }
 }
 
+/// The numeric type a shader accesses a host format an image can be created with as.
+enum class HostNumericType { Float, Uint, Sint };
+
+[[nodiscard]] constexpr HostNumericType NumericType(VkFormat format) {
+    switch (format) {
+    case VK_FORMAT_R8_UINT:
+    case VK_FORMAT_R8G8_UINT:
+    case VK_FORMAT_R8G8B8A8_UINT:
+    case VK_FORMAT_A8B8G8R8_UINT_PACK32:
+    case VK_FORMAT_A2B10G10R10_UINT_PACK32:
+    case VK_FORMAT_R16_UINT:
+    case VK_FORMAT_R16G16_UINT:
+    case VK_FORMAT_R16G16B16A16_UINT:
+    case VK_FORMAT_R32_UINT:
+    case VK_FORMAT_R32G32_UINT:
+    case VK_FORMAT_R32G32B32A32_UINT:
+        return HostNumericType::Uint;
+    case VK_FORMAT_R8_SINT:
+    case VK_FORMAT_R8G8_SINT:
+    case VK_FORMAT_R8G8B8A8_SINT:
+    case VK_FORMAT_A8B8G8R8_SINT_PACK32:
+    case VK_FORMAT_R16_SINT:
+    case VK_FORMAT_R16G16_SINT:
+    case VK_FORMAT_R16G16B16A16_SINT:
+    case VK_FORMAT_R32_SINT:
+    case VK_FORMAT_R32G32_SINT:
+    case VK_FORMAT_R32G32B32A32_SINT:
+        return HostNumericType::Sint;
+    default:
+        return HostNumericType::Float;
+    }
+}
+
 /// The format a typeless storage access, or a refused sized one, gets its storage view of `image`
 /// in: TypelessStorageViewFormat's, where the device supports storage images in it
 /// (`supports_storage`). Otherwise the first the image can be viewed in that does: its linear
-/// format (on a mutable image), then the image's own format. A mutable image has storage usage
+/// format (on a mutable image), then the image's own format, then on a mutable image one of its
+/// view format list, of the same numeric type where there is one. A mutable image has storage usage
 /// where any listed format supports it, and a view inherits that usage, so a view in a format
-/// without storage support (an sRGB view of an image created linear) is one Vulkan forbids. With
-/// none, TypelessStorageViewFormat's format is kept, as before.
+/// without storage support (an sRGB view of an image created linear) is one Vulkan forbids. A
+/// listed format of another layout or numeric type gives the access undefined values, as a refused
+/// access has anyway. With none, TypelessStorageViewFormat's format is kept, as before.
 template <typename SupportsStorage>
 [[nodiscard]] constexpr VkFormat TypelessStorageFormat(const StorageViewImage& image,
                                                        VkFormat view_format, bool format_lists,
@@ -235,6 +270,25 @@ template <typename SupportsStorage>
     if (image.created_format != VK_FORMAT_UNDEFINED && image.created_format != format &&
         supports_storage(image.created_format)) {
         return image.created_format;
+    }
+    if (image.has_color && image.created_format != VK_FORMAT_UNDEFINED &&
+        image.view_formats.size() > 1) {
+        VkFormat other_type = VK_FORMAT_UNDEFINED;
+        for (const VkFormat listed : image.view_formats) {
+            if (TypelessStorageViewFormat(image, listed, format_lists) != listed ||
+                !supports_storage(listed)) {
+                continue;
+            }
+            if (NumericType(listed) == NumericType(format)) {
+                return listed;
+            }
+            if (other_type == VK_FORMAT_UNDEFINED) {
+                other_type = listed;
+            }
+        }
+        if (other_type != VK_FORMAT_UNDEFINED) {
+            return other_type;
+        }
     }
     return format;
 }

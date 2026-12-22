@@ -2251,8 +2251,9 @@ public:
                 return (GPUVAddr{start_addr_high} << 32) | GPUVAddr{start_addr_low};
             }
 
+            /// One past the last byte: the limit registers hold the last byte's address.
             GPUVAddr EndAddress() const {
-                return (GPUVAddr{limit_addr_high} << 32) | GPUVAddr{limit_addr_low};
+                return ((GPUVAddr{limit_addr_high} << 32) | GPUVAddr{limit_addr_low}) + 1;
             }
 
             /// Adjust the index buffer offset so it points to the first desired index.

@@ -3301,10 +3301,14 @@ TEST_CASE("Native channels take the index buffer size from its registers", "[buf
 TEST_CASE("Older channels take the index buffer size from its limit address", "[buffer_ports]") {
     IndexFixture f{false};
     f.SetNativeSize(0x20);
-    f.SetLimit(u64{IndexFixture::Start} + 0x40);
+    // The limit is the address of the buffer's last byte
+    f.SetLimit(u64{IndexFixture::Start} + 0x3f);
     CHECK(f.BoundSize() == 0x40);
-    f.SetLimit(u64{IndexFixture::Start} + 0x4000);
+    f.SetLimit(u64{IndexFixture::Start} + 0x3fff);
     CHECK(f.BoundSize() == IndexFixture::DrawSize);
+    // A buffer without a byte ends before its start
+    f.SetLimit(u64{IndexFixture::Start} - 1);
+    CHECK(f.BoundSize() == 0);
 }
 
 TEST_CASE("Index buffer size estimates follow the native size registers", "[buffer_ports]") {

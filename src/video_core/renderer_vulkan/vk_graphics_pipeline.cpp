@@ -2064,8 +2064,10 @@ bool GraphicsPipeline::ConfigureRender(BackHalf& half,
             }
         }
         rescaling.Assign(hit_entry->rescaling);
-        buffer_cache.runtime.Arena().PlayCollected(half.commands, half.stamp,
-                                                   half.ensure_vertex_mask);
+        if (!buffer_cache.runtime.Arena().PlayCollected(half.commands, half.stamp,
+                                                       half.ensure_vertex_mask)) {
+            return false;
+        }
         view_span = std::span<const VideoCommon::ImageViewInOut>{hit_entry->views.data(),
                                                                  hit_entry->views.size()};
     } else {
@@ -2219,8 +2221,10 @@ bool GraphicsPipeline::ConfigureRender(BackHalf& half,
                 }
             }
         }
-        buffer_cache.runtime.Arena().PlayCollected(half.commands, half.stamp,
-                                                   half.ensure_vertex_mask);
+        if (!buffer_cache.runtime.Arena().PlayCollected(half.commands, half.stamp,
+                                                       half.ensure_vertex_mask)) {
+            return false;
+        }
         if (!BindSeparateSet(render_separate_refs)) {
             return false;
         }

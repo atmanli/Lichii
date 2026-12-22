@@ -5992,7 +5992,10 @@ VkFormat ImageView::TypelessStorageFormat() const {
             : MaxwellToVK::SurfaceFormat(*device, FormatType::Optimal, true, format).format;
     // Never a format the image can't be viewed in: that would be the view a refused access was
     // refused (TypelessStorageViewFormat). Nor one without storage support, whose view would
-    // inherit the image's storage usage (Vulkan::TypelessStorageFormat).
+    // inherit the image's storage usage, as long as the image can be viewed in one with it
+    // (Vulkan::TypelessStorageFormat). Where no listed format has it, the list gave the image no
+    // storage usage (MakeImage). Opaque ASTC re-compressed to BC1 is created with that usage all
+    // the same, and has no format to replace its own.
     return Vulkan::TypelessStorageFormat(
         storage_image, view_format, device->IsKhrImageFormatListSupported(),
         [this](VkFormat candidate) {

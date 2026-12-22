@@ -6,13 +6,14 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <string>
 #include <vector>
-#include <atomic>
 
 #include "common/container/unordered_map.h"
 
@@ -31,6 +32,16 @@ const std::size_t output_devices_size = 5;
 struct ControllerMotionInfo {
     Common::Input::MotionStatus raw_status{};
     MotionInput emulated{};
+    // Whether `emulated` holds a device's sample, and whether that came from the virtual
+    // motion (Android's phone sensor), which feeds the slot whatever its mapping.
+    bool has_sample{};
+    bool virtual_sample{};
+    // The slot's load generation of the mapped device that gave the last sample: a sample from
+    // an earlier device is dropped at the next reload (see EmulatedController::LoadDevices).
+    u32 sample_generation{};
+    // The newest load generation of a mapped device that has reported anything, an all-zero
+    // report included: a report from an older one is ignored.
+    u32 newest_generation{};
 };
 
 using ButtonDevices =
@@ -587,8 +598,13 @@ private:
      * Updates the motion status of the controller
      * @param callback A CallbackStatus containing gyro and accelerometer data
      * @param index motion ID of the to be updated
+     * @param from_virtual whether the virtual motion sent it
+     * @param generation the slot's load generation when the sending device was loaded (see
+     * motion_load_generations). Required for the mapped device, whose samples are told apart
+     * from an earlier device's by it; the virtual motion passes 0
      */
-    void SetMotion(const Common::Input::CallbackStatus& callback, std::size_t index);
+    void SetMotion(const Common::Input::CallbackStatus& callback, std::size_t index,
+                   bool from_virtual, u32 generation);
 
     /**
      * Updates the color status of the controller
@@ -669,6 +685,14 @@ private:
     ButtonParams button_params;
     StickParams stick_params;
     ControllerMotionParams motion_params;
+    // Each motion slot's MotionDeviceIdentity at the last input reload (empty before the first),
+    // to tell a reload of the same device from one that replaces it. Only used by LoadDevices,
+    // under load_mutex.
+    std::array<std::string, Settings::NativeMotion::NumMotions> loaded_motion_identities;
+    // Each motion slot's load generation: counts the loads that changed the slot's device. Set
+    // by LoadDevices before the new device exists, and read by the restore in
+    // ReloadInputLocked, both under load_mutex. The device's callback carries its own copy.
+    std::array<u32, Settings::NativeMotion::NumMotions> motion_load_generations{};
     TriggerParams trigger_params;
     BatteryParams battery_params;
     ColorParams color_params;
@@ -685,6 +709,10 @@ private:
     /// before any other lock of the controller or of an input engine. A controller callback must
     /// not load input: it would wait on this lock while its own loader holds it.
     std::mutex load_mutex;
+    /// Whether each motion slot's mapping selects a gyro-only source (see IsGyroOnlyMotion), set
+    /// by LoadDevices under load_mutex before the slot's new device exists. Read by SetMotion on
+    /// the drivers' threads.
+    std::array<std::atomic<bool>, Settings::NativeMotion::NumMotions> motion_gyro_only{};
     std::mutex input_reconnect_mutex;
     bool input_reconnect_blocked{};
     // A supported-style update skipped its reconnect while input_reconnect_blocked was set.

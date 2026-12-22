@@ -257,6 +257,7 @@ add_executable(tests
     hid_core/npad_assignment.cpp
     hid_core/second_button_binding.cpp
     hid_core/sensor_info.cpp
+    hid_core/six_axis_rest.cpp
     hid_core/joycon2link_reconnect_replay.cpp
     common/flat_allocator.cpp
     common/paged_scalar.cpp

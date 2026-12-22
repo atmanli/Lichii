@@ -10,6 +10,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
 #include "common/container/unordered_map.h"
 
 #include "common/common_funcs.h"
@@ -28,6 +29,16 @@ static constexpr std::size_t MaxActiveTouchInputs = 16;
 struct ConsoleMotionInfo {
     Common::Input::MotionStatus raw_status{};
     MotionInput emulated{};
+    // Whether `emulated` holds a device's sample, and whether that came from the virtual
+    // motion (Android's phone sensor), which feeds the slot whatever its mapping.
+    bool has_sample{};
+    bool virtual_sample{};
+    // motion_load_generation of the mapped device that gave the last sample: a sample from an
+    // earlier device is dropped at the next reload.
+    u32 sample_generation{};
+    // The newest load generation of a mapped device that has reported anything, an all-zero
+    // report included: a report from an older one is ignored.
+    u32 newest_generation{};
 };
 
 using ConsoleMotionDevices = std::array<std::unique_ptr<Common::Input::InputDevice>, 2>;
@@ -152,8 +163,13 @@ private:
     /**
      * Updates the motion status of the console
      * @param callback A CallbackStatus containing gyro and accelerometer data
+     * @param from_virtual whether the virtual motion sent it
+     * @param generation motion_load_generation when the sending device was loaded. Required for
+     * the mapped device, whose samples are told apart from an earlier device's by it; ignored
+     * for the virtual motion
      */
-    void SetMotion(const Common::Input::CallbackStatus& callback);
+    void SetMotion(const Common::Input::CallbackStatus& callback, bool from_virtual,
+                   u32 generation);
 
     /**
      * Updates the touch status of the console
@@ -176,6 +192,14 @@ private:
     f32 motion_sensitivity{0.01f};
 
     ConsoleMotionParams motion_params;
+    // Whether motion_params[0] selects a gyro-only source (see IsGyroOnlyMotion). Guarded by
+    // `mutex`.
+    bool motion_gyro_only{};
+    // motion_params[0]'s MotionDeviceIdentity at the last input reload (empty before the first),
+    // to tell a reload of the same device from one that replaces it. Guarded by `mutex`.
+    std::string loaded_motion_identity;
+    // Counts the loads that changed motion_params[0]'s device. Guarded by `mutex`.
+    u32 motion_load_generation{};
     TouchParams touch_params;
 
     ConsoleMotionDevices motion_devices;

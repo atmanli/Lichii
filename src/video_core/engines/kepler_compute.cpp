@@ -838,6 +838,9 @@ bool KeplerCompute::DispatchNativeCompute(const NativeQmdScheduler::Descriptor& 
     if (BypassOotBaseNetwork()) {
         return true;
     }
+    if (!dlss_chain.active && ProcessOutputMotionChain()) {
+        return true;
+    }
     bool dispatched = true;
     try {
         rasterizer->DispatchCompute();
@@ -1842,6 +1845,214 @@ void KeplerCompute::TryLegendsZAUpscale() {
         UpscaleSurface(*output, RenderTargetFormat::B10G11R11_FLOAT),
         UpscaleSurface(*motion, RenderTargetFormat::R16G16_FLOAT), nullptr, jitter->offset,
         ZA::MotionScale(jitter->width, jitter->height), true, region);
+}
+
+namespace {
+bool OutputMotionReplacementEnabled() {
+    // Use the built-in temporal upscaler for this layout even when the game's own DLSS option
+    // is on: the guest network's 2x2 feature grid softens the image and costs more than the rest
+    // of the frame. The explicit native override still restores the guest network.
+    static const char* const mode = std::getenv("EDEN_NX2_DLSS_REPLACEMENT");
+    return !(mode && std::string_view{mode} == "native");
+}
+} // Anonymous namespace
+
+std::optional<KeplerCompute::OutputMotionPass> KeplerCompute::DecodeOutputMotionPass() const {
+    using VideoCore::Surface::PixelFormat;
+    constexpr u32 output_offset = 0x26c;
+    // The replacement pass is a full-viewport 16x16 dispatch with one z group.
+    if (launch_description.block_dim_x != 16 || launch_description.block_dim_y != 16 ||
+        launch_description.block_dim_z != 1 || launch_description.grid_dim_z != 1 ||
+        !OutputMotionReplacementEnabled()) {
+        return std::nullopt;
+    }
+    const auto& cb = launch_description.const_buffer_config[0];
+    if (!(launch_description.const_buffer_enable_mask & 1) || cb.size.Value() < output_offset + 4 ||
+        !memory_manager.IsFullyMappedRange(cb.Address(), output_offset + 4)) {
+        return std::nullopt;
+    }
+    const auto word = [&](u32 offset) { return memory_manager.Read<u32>(cb.Address() + offset); };
+    // Require a full-frame 2x reconstruction with no viewport or crop offset.
+    if (word(0x198) != 0x40000000 || word(0x19c) != 0x40000000 || word(0x1c0) ||
+        word(0x1c4) || word(0x1d0) || word(0x1d4) || word(0x1e0) || word(0x1e4)) {
+        return std::nullopt;
+    }
+    const u32 width = word(0x1e8);
+    const u32 height = word(0x1ec);
+    const auto params = VideoCommon::DlssContract::DecodeOutputMotion(
+        {launch_description.grid_dim_x.Value(), launch_description.grid_dim_y.Value()},
+        {word(0x1c8), word(0x1cc)}, {word(0x1d8), word(0x1dc)}, {width, height},
+        {std::bit_cast<float>(word(0x170)), std::bit_cast<float>(word(0x174))});
+    if (!params) {
+        return std::nullopt;
+    }
+    const auto input = ConstBuffer0Image(0x220);
+    const auto motion = ConstBuffer0Image(0x240);
+    const auto depth = ConstBuffer0Image(0x244);
+    const auto output = ConstBuffer0Image(output_offset);
+    const auto valid = [](const std::optional<Texture::TICEntry>& image, PixelFormat format,
+                          u32 w, u32 h) {
+        return image && VideoCommon::FireEmblemUpscale::PlainImage(*image) &&
+               image->Width() == w && image->Height() == h &&
+               VideoCommon::TryPixelFormatFromTextureInfo(
+                   image->format, image->r_type, image->g_type, image->b_type, image->a_type,
+                   image->srgb_conversion != 0) == format;
+    };
+    if (!valid(input, PixelFormat::B10G11R11_FLOAT, width / 2, height / 2) ||
+        !valid(depth, PixelFormat::D24_UNORM_S8_UINT, width / 2, height / 2) ||
+        !valid(motion, PixelFormat::R16G16_FLOAT, width, height) ||
+        !valid(output, PixelFormat::R16G16B16A16_FLOAT, width, height) ||
+        output->Address() == input->Address() || output->Address() == motion->Address() ||
+        output->Address() == depth->Address()) {
+        return std::nullopt;
+    }
+    return OutputMotionPass{
+        .jitter = params->jitter,
+        .scale = params->scale,
+        .input = *input,
+        .motion = *motion,
+        .output = *output,
+        .width = width,
+        .height = height,
+    };
+}
+
+bool KeplerCompute::TryOutputMotionUpscale(const OutputMotionPass& pass) {
+    // Use the built-in temporal upscale for this layout: no guest DLSS network and no host
+    // NVIDIA DLSS/FSR pass. The network's 2x2 feature grid softens the image and its dispatches
+    // cost more than the rest of the frame.
+    const bool done = rasterizer->AccelerateTemporalUpscale(
+        UpscaleSurface(pass.input, RenderTargetFormat::B10G11R11_FLOAT),
+        UpscaleSurface(pass.output, RenderTargetFormat::R16G16B16A16_FLOAT),
+        UpscaleSurface(pass.motion, RenderTargetFormat::R16G16_FLOAT), nullptr, pass.jitter,
+        pass.scale, true);
+    static bool logged{};
+    if (!logged) {
+        LOG_INFO(HW_GPU, "Output-resolution motion upscale {}x{} to {}x{}: {}", pass.width / 2,
+                 pass.height / 2, pass.width, pass.height,
+                 done ? "applied" : "retained guest output");
+        logged = true;
+    }
+    return done;
+}
+
+void KeplerCompute::LearnOutputMotionChain(const OutputMotionDispatch& output) {
+    output_motion_chain.clear();
+    std::vector<OutputMotionDispatch> chain;
+    bool bounded{};
+    for (u32 i = 0; i < output_motion_recent_count && chain.size() < OutputMotionHistory; ++i) {
+        const u32 index = static_cast<u32>(
+            (output_motion_recent_head + OutputMotionHistory - 1 - i) % OutputMotionHistory);
+        const auto& recent = output_motion_recent[index];
+        if (recent.program == output.program && recent.grid == output.grid &&
+            recent.block == output.block) {
+            break;
+        }
+        const auto& handles = NativeImageHandles(recent.program);
+        if (!handles.second.empty()) {
+            bounded = true;
+            break;
+        }
+        chain.push_back(recent);
+    }
+    if (!bounded || chain.empty()) {
+        static bool warned = false;
+        if (!std::exchange(warned, true)) {
+            LOG_WARNING(HW_GPU,
+                        "Output-resolution motion upscale: no bounded network before the output "
+                        "pass; running the guest network");
+        }
+        return;
+    }
+    std::reverse(chain.begin(), chain.end());
+    const bool changed = chain != output_motion_chain;
+    output_motion_chain = std::move(chain);
+    if (changed) {
+        LOG_INFO(HW_GPU,
+                 "Output-resolution motion upscale: learned the {}-pass network before the "
+                 "output pass",
+                 output_motion_chain.size());
+    }
+}
+
+bool KeplerCompute::ProcessOutputMotionChain() {
+    const OutputMotionDispatch current{
+        .program = regs.code_loc.Address() + launch_description.program_start,
+        .grid = {launch_description.grid_dim_x.Value(), launch_description.grid_dim_y.Value(),
+                 launch_description.grid_dim_z.Value()},
+        .block = {launch_description.block_dim_x.Value(), launch_description.block_dim_y.Value(),
+                  launch_description.block_dim_z.Value()},
+    };
+    const auto record = [&] {
+        output_motion_recent[output_motion_recent_head] = current;
+        output_motion_recent_head = (output_motion_recent_head + 1) % OutputMotionHistory;
+        output_motion_recent_count =
+            (std::min)(output_motion_recent_count + 1, static_cast<u32>(OutputMotionHistory));
+    };
+    if (!OutputMotionReplacementEnabled()) {
+        output_motion_chain_ready = false;
+        output_motion_skip_next = 0;
+        record();
+        return false;
+    }
+    if (const auto pass = DecodeOutputMotionPass()) {
+        const bool done = TryOutputMotionUpscale(*pass);
+        if (done) {
+            const bool chain_complete = !output_motion_chain.empty() &&
+                                        output_motion_skip_next == output_motion_chain.size();
+            if (output_motion_chain.empty() || output_motion_skip_next == 0) {
+                // No pass of the learned chain ran this frame, so the recent list holds a full
+                // copy of the current chain (the title and gameplay can use different programs).
+                LearnOutputMotionChain(current);
+                output_motion_chain_ready = !output_motion_chain.empty();
+            } else if (!chain_complete) {
+                // A partial skip leaves no complete chain in the recent list. Record one full
+                // frame without skipping so the next output pass can learn the current chain.
+                output_motion_chain_ready = false;
+            } else {
+                output_motion_chain_ready = true;
+            }
+            output_motion_skip_next = 0;
+            record();
+            return true;
+        }
+        output_motion_chain_ready = false;
+        output_motion_skip_next = 0;
+        record();
+        return false;
+    }
+    bool skip{};
+    if (output_motion_chain_ready && !output_motion_chain.empty() && !indirect_compute &&
+        !indirect_list_slot) {
+        const auto matches = [&](const OutputMotionDispatch& entry) {
+            return entry.program == current.program && entry.grid == current.grid &&
+                   entry.block == current.block;
+        };
+        if (output_motion_skip_next < output_motion_chain.size() &&
+            matches(output_motion_chain[output_motion_skip_next])) {
+            ++output_motion_skip_next;
+            skip = true;
+        } else if (matches(output_motion_chain.front())) {
+            output_motion_skip_next = 1;
+            skip = true;
+        } else {
+            output_motion_skip_next = 0;
+        }
+    } else {
+        output_motion_skip_next = 0;
+    }
+    record();
+    if (skip) {
+        static bool logged{};
+        if (!std::exchange(logged, true)) {
+            LOG_INFO(HW_GPU,
+                     "Output-resolution motion upscale: skipping the {}-pass reconstruction "
+                     "network",
+                     output_motion_chain.size());
+        }
+        return true;
+    }
+    return false;
 }
 
 bool KeplerCompute::TryScarletUpscale() {

@@ -341,6 +341,12 @@ template <typename Traits>
 void DeviceMemoryManager<Traits>::Map(DAddr address, VAddr virtual_address, size_t size, Asid asid,
                                       bool track) {
     Core::Memory::Memory* process_memory = registered_processes[asid.id];
+    if (process_memory == nullptr) {
+        // The process exited (UnregisterProcess), its address space not yet: nothing to map.
+        LOG_WARNING(HW_Memory, "Map of {:#x}+{:#x} for process {}, which has exited: left out",
+                    address, size, asid.id);
+        return;
+    }
     size_t start_page_d = address >> Memory::LICHII_PAGEBITS;
     size_t num_pages = Common::AlignUp(size, Memory::LICHII_PAGESIZE) >> Memory::LICHII_PAGEBITS;
     std::scoped_lock lk(kept_mutex, mapping_guard);
@@ -452,6 +458,9 @@ template <typename Traits>
 void DeviceMemoryManager<Traits>::TrackContinuityImpl(DAddr address, VAddr virtual_address,
                                                       size_t size, Asid asid) {
     Core::Memory::Memory* process_memory = registered_processes[asid.id];
+    if (process_memory == nullptr) {
+        return;
+    }
     size_t start_page_d = address >> Memory::LICHII_PAGEBITS;
     size_t num_pages = Common::AlignUp(size, Memory::LICHII_PAGESIZE) >> Memory::LICHII_PAGEBITS;
     uintptr_t last_ptr = 0;

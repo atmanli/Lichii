@@ -149,7 +149,12 @@ NvResult nvhost_as_gpu::Ioctl1(DeviceFD fd, Ioctl command, std::span<const u8> i
             return WrapFixed(this, &nvhost_as_gpu::GetVARegions1, input, output);
         case 0x9: {
             const auto result = WrapFixed(this, &nvhost_as_gpu::AllocAsEx, input, output);
-            if (result == NvResult::Success && g_nx2_driver) {
+            // Only for Switch 2 processes. A Switch 1 library applet over the game maps its own
+            // memory; hearing of the game's, it recorded every range at a device address of its
+            // own, where presentation then looked for the game's images (black after the applet).
+            const auto* const session = container.GetSession(nx2_session);
+            if (result == NvResult::Success && g_nx2_driver &&
+                (session->process == nullptr || session->process->IsSwitch2())) {
                 Nx2GpuMemoryRegistry::Get().AddListener(
                     this,
                     [this](u64 gpu_address, u64 cpu_address, u64 size) {
@@ -228,6 +233,9 @@ void nvhost_as_gpu::Nx2Map(u64 gpu_address, u64 cpu_address, u64 size, bool imag
     {
         std::scoped_lock lock(mutex);
         auto* session = container.GetSession(nx2_session);
+        if (session != nullptr && !session->is_active) {
+            return; // the process exited; its address space hears of mappings until it's closed
+        }
         if (!gmmu || session == nullptr) {
             LOG_ERROR(Service_NVDRV, "Switch 2 GPU mapping {:#x}+{:#x}: no address space or session",
                       gpu_address, size);
@@ -434,7 +442,9 @@ void nvhost_as_gpu::Nx2BackSparse(u64 gpu_address, u64 cpu_address, u64 size) {
     std::scoped_lock lock(sparse_mutex);
     auto it = nx2_sparse_ranges.upper_bound(gpu_address);
     auto* session = container.GetSession(nx2_session);
-    if (it == nx2_sparse_ranges.begin() || session == nullptr) {
+    // Every address space hears of each block, also a library applet's whose process has just
+    // exited: that one has no memory left to map.
+    if (it == nx2_sparse_ranges.begin() || session == nullptr || !session->is_active) {
         return;
     }
     --it;
@@ -459,7 +469,7 @@ void nvhost_as_gpu::Nx2SparseTile(u64 gpu_address, u64 cpu_address, u64 size, bo
         std::scoped_lock lock(sparse_mutex);
         auto it = nx2_sparse_ranges.upper_bound(gpu_address);
         auto* session = container.GetSession(nx2_session);
-        if (it == nx2_sparse_ranges.begin() || session == nullptr) {
+        if (it == nx2_sparse_ranges.begin() || session == nullptr || !session->is_active) {
             return;
         }
         --it;

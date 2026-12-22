@@ -1215,6 +1215,13 @@ void Module::Interface::CompleteUserRegistration(HLERequestContext& ctx) {
 }
 
 void Module::Interface::DeleteUser(HLERequestContext& ctx) {
+    // Shared profile deletion is a host frontend operation.
+    if (!profile_manager->IsScratch()) {
+        IPC::ResponseBuilder rb{ctx, 2};
+        rb.Push(ResultInvalidApplication);
+        return;
+    }
+
     IPC::RequestParser rp{ctx};
     Common::UUID user_id = rp.PopRaw<Common::UUID>();
     LOG_INFO(Service_ACC, "called, uuid={}", user_id.FormattedString());

@@ -6368,10 +6368,12 @@ ImageId TextureCache<P>::JoinImages(const ImageInfo& info, GPUVAddr gpu_addr, DA
     }
 
     if (!gpu_memory->IsContinuousRange(new_image.gpu_addr, new_image.guest_size_bytes)) {
-        new_image.flags |= ImageFlagBits::NonContiguous;
-        if (new_info.is_sparse) {
-            new_image.flags |= ImageFlagBits::Sparse;
-        }
+        // Its guest memory is the pieces its GPU range maps, not the range at cpu_addr (the first
+        // piece's): register, track and write it back by those pieces, as a sparse image's.
+        // Registered as one range from cpu_addr, it claimed memory of other resources, whose
+        // reads then downloaded it (Monster Hunter Stories 3's shadow map, 9 pieces, downloaded
+        // whole with a wait for the host GPU each frame when a DMA copy read the next piece).
+        new_image.flags |= ImageFlagBits::NonContiguous | ImageFlagBits::Sparse;
     }
 
     for (const ImageId overlap_id : join_ignore_textures) {

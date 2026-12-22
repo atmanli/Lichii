@@ -946,6 +946,53 @@ bool BuildHandleNode(const IR::Value& value, std::vector<u32>& code, int& budget
             code.push_back(binding.U32());
             return true;
         }
+        case IR::Opcode::LoadGlobal32:
+        case IR::Opcode::LoadGlobal64:
+        case IR::Opcode::LoadGlobal128: {
+            // A word read through a 64-bit address (an Ampere bindless constant buffer read,
+            // cx[URa][offset], and the descriptor tables it chases): the address's two words,
+            // then the read with the constant offsets added to it folded in.
+            IR::Value pointer{source->Arg(0)};
+            u64 offset{extra};
+            for (int step = 0; step < 8 && !pointer.IsImmediate(); ++step) {
+                const IR::Inst* const add{pointer.InstRecursive()};
+                if (add->GetOpcode() != IR::Opcode::IAdd64) break;
+                if (add->Arg(1).IsImmediate()) {
+                    offset += add->Arg(1).U64();
+                    pointer = add->Arg(0);
+                } else if (add->Arg(0).IsImmediate()) {
+                    offset += add->Arg(0).U64();
+                    pointer = add->Arg(1);
+                } else {
+                    break;
+                }
+            }
+            const s64 signed_offset{static_cast<s64>(offset)};
+            if (signed_offset < std::numeric_limits<s32>::min() ||
+                signed_offset > std::numeric_limits<s32>::max()) {
+                return false;
+            }
+            if (pointer.IsImmediate()) {
+                const u64 constant{pointer.U64()};
+                emit(Op::Immediate);
+                code.push_back(static_cast<u32>(constant));
+                emit(Op::Immediate);
+                code.push_back(static_cast<u32>(constant >> 32));
+            } else {
+                const IR::Inst* const pack{pointer.InstRecursive()};
+                if (pack->GetOpcode() != IR::Opcode::PackUint2x32 || pack->Arg(0).IsImmediate() ||
+                    pack->Arg(0).InstRecursive()->GetOpcode() !=
+                        IR::Opcode::CompositeConstructU32x2) {
+                    g_handle_failure = pack->GetOpcode();
+                    return false;
+                }
+                const IR::Inst* const halves{pack->Arg(0).InstRecursive()};
+                if (!address(halves->Arg(0)) || !address(halves->Arg(1))) return index_word();
+            }
+            emit(Op::Global);
+            code.push_back(static_cast<u32>(offset));
+            return true;
+        }
         default:
             return false;
         }
@@ -959,6 +1006,7 @@ bool BuildHandleNode(const IR::Value& value, std::vector<u32>& code, int& budget
         return build(0);
     case IR::Opcode::GetCbufU32:
     case IR::Opcode::LoadStorage32:
+    case IR::Opcode::LoadGlobal32:
         return load_word(inst, 0);
     case IR::Opcode::CompositeExtractU32x2:
     case IR::Opcode::CompositeExtractU32x3:
@@ -1194,6 +1242,7 @@ size_t HandleOperands(HandleOp op) {
     case HandleOp::Storage:
     case HandleOp::Tee:
     case HandleOp::Load:
+    case HandleOp::Global:
         return 1;
     default:
         return 0;

@@ -507,6 +507,7 @@ ComputePipeline::ConfigureResult ComputePipeline::Configure(
     size_t ssbo_index{};
     for (const auto& desc : info.storage_buffers_descriptors) {
         ASSERT(desc.count == 1);
+        VideoCommon::g_binding_compute_shader = shader_hash;
         buffer_cache.BindComputeStorageBuffer(ssbo_index, desc.cbuf_index, desc.cbuf_offset,
                                               desc.is_written, desc.indirect_offset,
 
@@ -783,6 +784,7 @@ void ComputePipeline::ConfigureBack(Tegra::Engines::KeplerCompute& kepler_comput
     size_t ssbo_index{};
     for (const auto& desc : info.storage_buffers_descriptors) {
         ASSERT(desc.count == 1);
+        VideoCommon::g_binding_compute_shader = shader_hash;
         buffer_cache.BindComputeStorageBuffer(ssbo_index, desc.cbuf_index, desc.cbuf_offset,
                                               desc.is_written, desc.indirect_offset,
                                               desc.write_extent);

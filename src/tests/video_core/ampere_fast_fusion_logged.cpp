@@ -1961,12 +1961,18 @@ TEST_CASE("Fast Fusion logged opcode support keeps nearby unsupported modes reje
          {CapturedCarry, CapturedTwoCarries, CapturedExtendedCarry, CapturedExtendedTwoCarries}) {
         for (u32 bit : {8U, 9U, 11U, 12U})
             reject(instruction, bit);
-        // A UPn guard is taken by the carry-in forms only (their carries are saved apart from it);
-        // the carry-out forms still reject it.
+        // A UPn guard is taken by the carry-in forms (their carries are saved apart from it), and
+        // by a low half with a single carry out in another UPn than its guard; the other
+        // carry-out forms still reject it.
         auto guarded = instruction;
         guarded.words[0] &= ~0xf000U;
         const bool carry_in = instruction.Bits(74, 1) != 0;
-        CHECK(static_cast<bool>(LowerToMaxwell(std::array{guarded, Exit})) == carry_in);
+        const bool single_carry_out = !carry_in && instruction.Bits(81, 3) != 7 &&
+                                      instruction.Bits(84, 3) == 7 &&
+                                      instruction.Bits(77, 4) == 15 &&
+                                      instruction.Bits(87, 4) == 15 && instruction.Bits(81, 3) != 0;
+        CHECK(static_cast<bool>(LowerToMaxwell(std::array{guarded, Exit})) ==
+              (carry_in || single_carry_out));
         auto modified = instruction;
         modified.words[1] |= 1U << 31;
         CHECK_FALSE(LowerToMaxwell(std::array{modified, Exit}));

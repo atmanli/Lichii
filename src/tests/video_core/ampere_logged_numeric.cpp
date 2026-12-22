@@ -195,9 +195,11 @@ TEST_CASE("Logged Pokopia F2I preserves guards and rejects unrelated modifiers",
     auto invalid = LoggedF2I;
     invalid.words[0] |= 1U << 24;
     CHECK_FALSE(LowerToMaxwell(std::array{invalid, Exit}));
+    // Bit 91 is a bindless constant buffer source (cx[UR0][offset]): it is read into a register.
+    auto bindless = LoggedF2I;
+    bindless.words[2] |= 1U << 27;
+    CHECK(LowerToMaxwell(std::array{bindless, Exit}));
     invalid = LoggedF2I;
-    invalid.words[2] |= 1U << 27;
-    CHECK_FALSE(LowerToMaxwell(std::array{invalid, Exit}));
     invalid.words = {0x00157b05, 0x00400440, 0x0021e100, 0x0001e400};
     CHECK_FALSE(LowerToMaxwell(std::array{invalid, Exit}));
 }

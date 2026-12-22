@@ -84,6 +84,73 @@ TEST_CASE("Ampere register SGXT clamps the full bit count before extraction", "[
 }
 
 /// Checks emitted F2F fields for conversion to double, including source selection and modifiers.
+/// Checks register BMSK against its clamped and wrapped definitions, with Rd aliasing Ra or Rb.
+TEST_CASE("Ampere register BMSK builds the bit mask from a position and a width", "[video_core][ampere]") {
+    using Shader::Maxwell::Opcode;
+    const auto reference = [](u32 position, u32 width, bool wrap) -> u32 {
+        if (wrap) {
+            position &= 31;
+            width &= 31;
+        }
+        if (position >= 32) return 0;
+        const u32 ones = width >= 32 ? ~0U : (1U << width) - 1;
+        return ones << position;
+    };
+    // From Monster Hunter Stories 3: BMSK R15, R15, R22 (0x0f0f721b) and BMSK R7, R7, R8.
+    struct Case {
+        u32 dest, position, width;
+    };
+    for (const Case form : {Case{15, 15, 22}, Case{7, 7, 8}, Case{52, 7, 52}, Case{16, 21, 22}}) {
+        for (const bool wrap : {false, true}) {
+            for (const u32 predicate : {7U, 0U}) {
+                const Instruction mask{{0x21bU | (predicate << 12) | (form.dest << 16) |
+                                            (form.position << 24),
+                                        form.width, wrap ? 0x800U : 0U, 0x000fc800U}};
+                const auto lowered = LowerToMaxwell(std::array{mask, EXIT});
+                REQUIRE(static_cast<bool>(lowered));
+                for (const u32 position : {0U, 1U, 15U, 31U, 32U, 33U, 40U}) {
+                    for (const u32 width : {0U, 1U, 5U, 17U, 31U, 32U, 33U, 0xffffffffU}) {
+                        std::array<u32, 256> registers{};
+                        registers[form.dest] = 0x12345678U;
+                        registers[form.position] = position;
+                        registers[form.width] = width;
+                        const u32 position_value = registers[form.position];
+                        const u32 width_value = registers[form.width];
+                        for (const u64 word : lowered.instructions) {
+                            const auto opcode = Shader::Maxwell::Decode(word);
+                            if (opcode == Opcode::EXIT) break;
+                            REQUIRE(((word >> 16) & 15) == predicate);
+                            const u32 dest = word & 255;
+                            const u32 a = registers[(word >> 8) & 255];
+                            const u32 b = registers[(word >> 20) & 255];
+                            switch (opcode) {
+                            case Opcode::MOV32I:
+                                registers[dest] = static_cast<u32>(word >> 20);
+                                break;
+                            case Opcode::SHL_reg: {
+                                const bool w = ((word >> 39) & 1) != 0;
+                                registers[dest] = w ? a << (b & 31) : b >= 32 ? 0 : a << b;
+                                break;
+                            }
+                            case Opcode::LOP_reg:
+                                REQUIRE(((word >> 41) & 3) == 3); // PASS_B
+                                REQUIRE(((word >> 39) & 1) == 0);
+                                registers[dest] = ((word >> 40) & 1) ? ~b : b;
+                                break;
+                            default:
+                                FAIL("Unexpected instruction in register BMSK");
+                            }
+                            registers[255] = 0;
+                        }
+                        INFO("position " << position << " width " << width << " wrap " << wrap);
+                        CHECK(registers[form.dest] == reference(position_value, width_value, wrap));
+                    }
+                }
+            }
+        }
+    }
+}
+
 TEST_CASE("Ampere float-to-double conversion preserves its source and modifiers", "[video_core][ampere]") {
     for (const u32 source : {2U, 44U, 255U}) {
         for (const u32 modifiers : {0U, 0x40000000U, 0x80000000U, 0xc0000000U}) {
@@ -612,6 +679,68 @@ TEST_CASE("Ampere REDUX.AND starts from and fills inactive lanes with all ones",
     // Inactive lanes OR in the inverted lane mask, then R223 &= R251 once per lane.
     CHECK(CountMaxwell(lowered, 0x5c4703000fc7fbfbULL, 0) == 32);
     CHECK(CountMaxwell(lowered, 0x5c4700000fb7dfdfULL, 0) == 32);
+}
+
+TEST_CASE("Ampere predicated REDUX reduces over the lanes whose predicate holds",
+          "[video_core][ampere]") {
+    // Monster Hunter Stories 3: @!P0 REDUX.MIN UR4, R8.
+    const std::array<Instruction, 2> code{{
+        {{0x080483c4, 0, 0x00010000, 0x000e2400}},
+        EXIT,
+    }};
+    const auto lowered = LowerToMaxwell(code);
+    INFO(lowered.error);
+    REQUIRE(static_cast<bool>(lowered));
+    // The ballot reads !P0; every instruction runs unpredicated so all lanes get the result.
+    const u64 vote = FindMaxwell(lowered, 0x50d, 52);
+    CHECK(((vote >> 39) & 7) == 0);
+    CHECK(((vote >> 42) & 1) == 1);
+    CHECK(std::all_of(lowered.instructions.begin(), lowered.instructions.end(),
+                      [](u64 word) { return ((word >> 16) & 15) == 7; }));
+}
+
+TEST_CASE("Ampere bindless half gather packs its taps", "[video_core][ampere]") {
+    // Monster Hunter Stories 3 compute: TLD4.B.F16 with the handle in UR4, three taps.
+    const std::array<Instruction, 2> code{{
+        {{0x020d7f63, 0x30000403, 0x081e870c, 0x000f4200}},
+        EXIT,
+    }};
+    const auto lowered = LowerToMaxwell(code);
+    INFO(lowered.error);
+    REQUIRE(static_cast<bool>(lowered));
+    // Taps 0 and 1 pack into R13, tap 2 with zero into R12.
+    CHECK(CountMaxwell(lowered, 0x5c1808000f67f70dULL, 0) == 1);
+    CHECK(CountMaxwell(lowered, 0x5c1808000f67f70cULL, 0) == 1);
+}
+
+TEST_CASE("Ampere bindless half gather with an offset packs its taps", "[video_core][ampere]") {
+    // Monster Hunter Stories 3 compute: TLD4.B.AOFFI.F16, handle UR4, offset in R6, taps 0, 1, 3.
+    const std::array<Instruction, 2> code{{
+        {{0x12147f63, 0x30000406, 0x081e9b16, 0x000f4200}},
+        EXIT,
+    }};
+    const auto lowered = LowerToMaxwell(code);
+    INFO(lowered.error);
+    REQUIRE(static_cast<bool>(lowered));
+    CHECK(CountMaxwell(lowered, 0x5c980780006700f7ULL, 0) == 1); // The offset into R247.
+    CHECK(CountMaxwell(lowered, 0x5c1808000f67f714ULL, 0) == 1);
+    CHECK(CountMaxwell(lowered, 0x5c1808000f67f716ULL, 0) == 1);
+}
+
+TEST_CASE("Ampere half FRND keeps the source negation", "[video_core][ampere]") {
+    // Monster Hunter Stories 3 compute: FRND.F16 R8, -R4.H1.
+    const std::array<Instruction, 2> code{{
+        {{0x00087307, 0x90000004, 0x00100800, 0x000e6200}},
+        EXIT,
+    }};
+    const auto lowered = LowerToMaxwell(code);
+    INFO(lowered.error);
+    REQUIRE(static_cast<bool>(lowered));
+    const u64 round = lowered.instructions.front();
+    CHECK((round >> 51) == (0x5ca8ULL >> 3));
+    CHECK(((round >> 41) & 1) == 1); // Upper half.
+    CHECK(((round >> 45) & 1) == 1); // Negated.
+    CHECK(((round >> 49) & 1) == 0);
 }
 
 TEST_CASE("Ampere SHFL with a register lane keeps its mode", "[video_core][ampere]") {

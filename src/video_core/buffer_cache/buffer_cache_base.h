@@ -59,6 +59,9 @@
 
 namespace VideoCommon {
 
+/// The compute shader whose storage buffers are being bound on this thread.
+inline thread_local u64 g_binding_compute_shader = 0;
+
 using BufferId = Common::SlotId;
 
 struct Nx2ListCopyStamp {
@@ -167,6 +170,10 @@ struct Binding {
     u32 segment_first{};
     u16 segment_count{};
     bool known_single_range{};
+    /// A written native compute pointer cut short at a mapping gap: the size it asked for. Bound
+    /// as one sparse buffer over the device ranges behind it when the host can; `size` stays the
+    /// first contiguous range, which everything else (and the fallback binding) uses.
+    u32 sparse_size{};
 };
 
 struct MultiRangeSegment {

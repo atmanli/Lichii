@@ -72,6 +72,21 @@ struct SeparateArraySet {
 };
 
 namespace {
+/// The binding of constant bank `cbuf` for handle programs: the bound buffer, or NVN2's root
+/// tables (held by Maxwell3D) for bank 17 when no buffer is bound there and they were loaded.
+template <typename Cbufs>
+VideoCommon::CbufBinding RootTableAware(const Cbufs& cbufs, u32 cbuf,
+                                        const Tegra::Engines::Maxwell3D& maxwell3d) {
+    if (cbuf < cbufs.size() && cbufs[cbuf].enabled) {
+        return VideoCommon::CbufBinding{cbufs[cbuf].address, cbufs[cbuf].size};
+    }
+    if (cbuf == 17 && maxwell3d.root_tables.loaded) {
+        const auto& tables{maxwell3d.root_tables.tables};
+        return VideoCommon::CbufBinding{0, static_cast<u32>(sizeof(tables)), tables[0].data()};
+    }
+    return VideoCommon::CbufBinding{};
+}
+
 
 /// Large texture handle arrays in constant buffers (Kirby Air Riders binds four 1,024-entry tables
 /// of the whole texture set to every draw). Resolving each element costs a guest memory read and a
@@ -1418,6 +1433,31 @@ void GraphicsPipeline::ConfigureBack(bool is_indexed, BackHalf& half,
         bool can_defer_handles = !handle_has_indirect_ssbo_ptr && handle_ssbo_stages_mask == 0 &&
                                  buffer_cache.runtime.HasRenderUniformPool();
         static constexpr u32 MaxInlineHandleCbufBytes = 4096;
+        // Handles in a constant buffer that is not bound (NVN2's root tables, bank 17, live in
+        // Maxwell3D::root_tables) are read here, where the engine state is current.
+        for (size_t stage = 0; stage < NUM_STAGES && can_defer_handles; ++stage) {
+            if (!stages_present[stage]) {
+                continue;
+            }
+            const auto& cbufs = maxwell3d->state.shader_stages[stage].const_buffers;
+            const auto unbound = [&](u32 index) { return index >= cbufs.size() || !cbufs[index].enabled; };
+            for (const auto& desc : stage_infos[stage].texture_descriptors) {
+                if (desc.handle_program == ~0U &&
+                    (unbound(desc.cbuf_index) || (desc.has_secondary && unbound(desc.secondary_cbuf_index)))) {
+                    can_defer_handles = false;
+                }
+            }
+            // Handle programs may read the root tables (bank 17), which only the front has.
+            if (!stage_infos[stage].handle_programs.empty() && unbound(17) &&
+                maxwell3d->root_tables.loaded) {
+                can_defer_handles = false;
+            }
+            for (const auto& desc : stage_infos[stage].image_descriptors) {
+                if (desc.handle_program == ~0U && unbound(desc.cbuf_index)) {
+                    can_defer_handles = false;
+                }
+            }
+        }
         if (can_defer_handles) {
             for (u32 sm = handle_cbuf_stages_mask; sm != 0 && can_defer_handles; sm &= sm - 1) {
                 const size_t stage = static_cast<size_t>(std::countr_zero(sm));
@@ -1574,27 +1614,21 @@ void GraphicsPipeline::ConfigureBack(bool is_indexed, BackHalf& half,
             }
             const Shader::Info& info{stage_infos[stage]};
             const auto& cbufs{maxwell3d->state.shader_stages[stage].const_buffers};
-            const auto cbuf_address{[&cbufs](u32 cbuf) -> VideoCommon::CbufBinding {
-                return cbuf < cbufs.size() && cbufs[cbuf].enabled
-                           ? VideoCommon::CbufBinding{cbufs[cbuf].address, cbufs[cbuf].size}
-                           : VideoCommon::CbufBinding{};
+            const auto cbuf_address{[&cbufs, this](u32 cbuf) -> VideoCommon::CbufBinding {
+                return RootTableAware(cbufs, cbuf, *maxwell3d);
             }};
             const auto storage_base{[&](u32 binding) -> GPUVAddr {
                 if (binding >= info.storage_buffers_descriptors.size()) {
                     return 0;
                 }
                 const auto& desc = info.storage_buffers_descriptors[binding];
-                const GPUVAddr descriptor_addr = VideoCommon::ResolveCbufWordAddress(
-                    cbuf_address, desc.cbuf_index, desc.cbuf_offset, sizeof(u64));
-                if (descriptor_addr == 0) {
-                    return 0;
-                }
                 if (const GPUVAddr bound =
                         buffer_cache.GraphicsStorageBufferGpuAddr(stage, binding);
                     bound != 0) [[likely]] {
                     return bound;
                 }
-                GPUVAddr base = read_u64(descriptor_addr);
+                GPUVAddr base = VideoCommon::ReadCbufAddress(cbuf_address, desc.cbuf_index,
+                                                             desc.cbuf_offset, read_u32);
                 if (base != 0 && desc.indirect_offset != ~0U) {
                     base = read_u64(base + desc.indirect_offset);
                 }
@@ -1605,19 +1639,32 @@ void GraphicsPipeline::ConfigureBack(bool is_indexed, BackHalf& half,
                     return VideoCommon::EvaluateTextureHandleCached(
                         info, desc.handle_program, cbuf_address, read_u32, storage_base, index);
                 }
-                ASSERT(cbufs[desc.cbuf_index].enabled);
-                const GPUVAddr addr{cbufs[desc.cbuf_index].address + desc.cbuf_offset +
-                                    (index << desc.size_shift)};
+                // NVN2's root tables (bank 17 when it is not bound) come from Maxwell3D.
+                const auto read_cbuf_word{[&](u32 cbuf_index, u32 offset) -> u32 {
+                    if (cbuf_index < cbufs.size() && cbufs[cbuf_index].enabled) {
+                        return read_u32(cbufs[cbuf_index].address + offset);
+                    }
+                    const auto& tables{maxwell3d->root_tables.tables};
+                    if (cbuf_index == 17 && maxwell3d->root_tables.loaded && offset % 4 == 0 &&
+                        offset < sizeof(tables)) {
+                        return tables[offset / 256][(offset % 256) / 4];
+                    }
+                    static std::atomic<u32> logged{};
+                    if (logged.fetch_add(1, std::memory_order_relaxed) < 32) {
+                        LOG_ERROR(Render_Vulkan, "Texture handle in unbound constant buffer {} at 0x{:x}",
+                                  cbuf_index, offset);
+                    }
+                    return 0;
+                }};
+                const u32 offset{desc.cbuf_offset + (index << desc.size_shift)};
                 if constexpr (std::is_same_v<decltype(desc), const Shader::TextureDescriptor&>) {
                     if (desc.has_secondary) {
-                        ASSERT(cbufs[desc.secondary_cbuf_index].enabled);
-                        const GPUVAddr separate_addr{cbufs[desc.secondary_cbuf_index].address +
-                                                     desc.secondary_cbuf_offset};
-                        return (read_u32(addr) << desc.shift_left) |
-                               (read_u32(separate_addr) << desc.secondary_shift_left);
+                        return (read_cbuf_word(desc.cbuf_index, offset) << desc.shift_left) |
+                               (read_cbuf_word(desc.secondary_cbuf_index, desc.secondary_cbuf_offset)
+                                << desc.secondary_shift_left);
                     }
                 }
-                return read_u32(addr);
+                return read_cbuf_word(desc.cbuf_index, offset);
             }};
             u32 ptr_idx = stage_texture_ptr_base[stage];
             for (const auto& desc : info.texture_descriptors) {
@@ -2367,10 +2414,8 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
             }
         }
         const auto& cbufs{maxwell3d->state.shader_stages[stage].const_buffers};
-        const auto cbuf_address{[&cbufs](u32 cbuf) -> VideoCommon::CbufBinding {
-            return cbuf < cbufs.size() && cbufs[cbuf].enabled
-                       ? VideoCommon::CbufBinding{cbufs[cbuf].address, cbufs[cbuf].size}
-                       : VideoCommon::CbufBinding{};
+        const auto cbuf_address{[&cbufs, this](u32 cbuf) -> VideoCommon::CbufBinding {
+            return RootTableAware(cbufs, cbuf, *maxwell3d);
         }};
         // Records each handle computed at draw time (ComputedHandlesChanged evaluates them again):
         // one entry per descriptor, and its elements' values in order.
@@ -3144,11 +3189,7 @@ bool GraphicsPipeline::ComputedHandlesChanged() const {
         bool changed{};
         VideoCommon::EvaluateTextureHandles(
             info, program, *gpu_memory,
-            [&](u32 cbuf) -> VideoCommon::CbufBinding {
-                return cbuf < cbufs.size() && cbufs[cbuf].enabled
-                           ? VideoCommon::CbufBinding{cbufs[cbuf].address, cbufs[cbuf].size}
-                           : VideoCommon::CbufBinding{};
-            },
+            [&](u32 cbuf) -> VideoCommon::CbufBinding { return RootTableAware(cbufs, cbuf, *maxwell3d); },
             device.GetStorageBufferAlignment(), handle.count, [&](u32 element, u32 value) {
                 changed |= value != delta_computed_values[handle.first_value + element];
             });

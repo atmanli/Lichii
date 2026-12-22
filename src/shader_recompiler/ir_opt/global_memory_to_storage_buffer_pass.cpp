@@ -157,6 +157,15 @@ struct StorageInfo {
     /// from table_budget, which they were left out of.
     StorageBufferSet counted;
     small_vector<StorageBufferAddr, 8> table_candidates;
+    /// Slots of a pointer array read at a dynamic offset whose value, when the program is
+    /// translated, is no mapped address. Each dispatch can fill the array with other records:
+    /// Monster Hunter Stories 3 copies its UI vertices and indices with a kernel that reads
+    /// {destination, source, size, kind} records by workgroup, and a fill record holds its fill
+    /// value where a copy holds its source. Translated during a dispatch of fills, the program
+    /// bound no source and every copy read zeros. They are bound in a second pass, when the
+    /// program has bindings left for them.
+    bool unmapped_slots_enabled{};
+    bool unmapped_slots_seen{};
     /// Buffers a store or atomic that stayed global may write to (at run time, at any offset)
     StorageBufferSet unbounded_writes;
     /// A store or atomic stayed global without a buffer: it may land in any written buffer
@@ -1277,6 +1286,27 @@ bool CollectPointerSlots(const IR::Value& offset, small_vector<std::pair<u32, u3
         const bool lhs{CollectPointerSlots(inst->Arg(1), slots, visited)};
         return CollectPointerSlots(inst->Arg(2), slots, visited) && lhs;
     }
+    case IR::Opcode::IAdd32: {
+        // A field past the record's start, added after the phi or select of the record offset:
+        // MHS3's copy kernel reads its destination at c3[i * 32] and its source at
+        // c3[phi(i * 32) + 8].
+        for (size_t arg = 0; arg < 2; ++arg) {
+            if (!inst->Arg(arg ^ 1).IsImmediate() || inst->Arg(arg).IsImmediate()) {
+                continue;
+            }
+            const u32 field{inst->Arg(arg ^ 1).U32()};
+            small_vector<std::pair<u32, u32>, 4> record_slots;
+            const bool complete{CollectPointerSlots(inst->Arg(arg), record_slots, visited)};
+            for (const auto& [first, stride] : record_slots) {
+                const std::pair<u32, u32> slot{first + field, stride};
+                if (std::ranges::find(slots, slot) == slots.end()) {
+                    slots.push_back(slot);
+                }
+            }
+            return complete;
+        }
+        return false;
+    }
     default:
         return false;
     }
@@ -1393,11 +1423,21 @@ NativeCandidates NativePointerCandidates(const IR::Inst* root, Environment& env,
                     for (u32 slot = 0; slot < (stride ? max_slots : 1U); ++slot) {
                         const StorageBufferAddr pointer{.index = index.U32(),
                                                         .offset = first + slot * stride};
-                        if (Common::IsAligned(pointer.offset, 8) &&
-                            !ContainsAddr(candidates, pointer) &&
-                            env.IsCbufStorageBufferPointer(pointer.index, pointer.offset)) {
+                        if (!Common::IsAligned(pointer.offset, 8) ||
+                            ContainsAddr(candidates, pointer)) {
+                            continue;
+                        }
+                        if (env.IsCbufStorageBufferPointer(pointer.index, pointer.offset)) {
                             candidates.push_back(pointer);
                             dynamic = true;
+                        } else if (stride != 0) {
+                            // A slot of an array holds what the dispatch that got the program
+                            // translated left there, see StorageInfo::unmapped_slots_enabled.
+                            info.unmapped_slots_seen = true;
+                            if (info.unmapped_slots_enabled) {
+                                candidates.push_back(pointer);
+                                dynamic = true;
+                            }
                         }
                     }
                 }
@@ -2532,6 +2572,22 @@ void GlobalMemoryToStorageBufferPass(Environment& env, IR::Program& program,
         if (info.set.size() > max_ssbos) {
             // Never more storage buffers than a stage binds: without the table entries, then.
             info = std::move(with_tables);
+        }
+    }
+    if (info.unmapped_slots_seen && info.set.size() < max_ssbos) {
+        // Again with the array slots that held no pointer, if they fit.
+        StorageInfo relaxed;
+        relaxed.iterator_words = info.iterator_words;
+        relaxed.atomic_pointers = info.atomic_pointers;
+        relaxed.bind_competing_loaded = info.bind_competing_loaded;
+        relaxed.tables_enabled = info.tables_enabled;
+        relaxed.table_budget = info.table_budget;
+        relaxed.counted = info.counted;
+        relaxed.unmapped_slots_enabled = true;
+        std::swap(info, relaxed);
+        collect();
+        if (info.set.size() > max_ssbos) {
+            info = std::move(relaxed);
         }
     }
     if (info.set.size() > max_ssbos) {

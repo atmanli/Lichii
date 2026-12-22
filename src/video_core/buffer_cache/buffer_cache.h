@@ -2623,7 +2623,13 @@ void BufferCache<P>::BindComputeStorageBuffer(size_t ssbo_index, u32 cbuf_index,
 
     const auto& launch_desc = kepler_compute->launch_description;
     if (((launch_desc.const_buffer_enable_mask >> cbuf_index) & 1) == 0) {
-        LOG_WARNING(HW_GPU, "Skipped binding SSBO: cbuf index {} is not enabled", cbuf_index);
+        // Once per constant buffer: Monster Hunter Stories 3's copy kernel has pointer slots in
+        // c4 that most of its dispatches leave disabled, and logging each one filled the log.
+        static std::array<std::atomic<bool>, 32> logged{};
+        if (cbuf_index < logged.size() && !logged[cbuf_index].exchange(true)) {
+            LOG_WARNING(HW_GPU, "Skipped binding SSBO: cbuf index {} is not enabled (logged once)",
+                        cbuf_index);
+        }
         return;
     }
     ASSERT(((launch_desc.const_buffer_enable_mask >> cbuf_index) & 1) != 0);
@@ -2660,8 +2666,28 @@ void BufferCache<P>::BindComputeStorageBuffer(size_t ssbo_index, u32 cbuf_index,
     // How much of the binding the dispatch marks GPU-written. A native pointer has no size, so the
     // binding is up to 8 MiB past it, and marking all of it defers the CPU's later writes to those
     // pages until the next fence and has fences copy the over-marked range back.
-    u64 mark = binding.size;
-    if (native_pointer && is_written && binding.size != 0) {
+    // A sparse pool binding (sparse_size) marks as far as it reaches; its fallback binding clamps
+    // the mark to its own size.
+    const u64 full_size = (std::max)(binding.size, binding.sparse_size);
+    u64 mark = full_size;
+    // Monster Hunter Stories 3's copy kernel: each workgroup copies or fills one 32-byte record
+    // {destination, source, count of 16 bytes, flags} of c3 (c4 past 0x800 records), and its
+    // destinations are bare pointers. Marking 8 MiB from each (0x70 bytes to its character
+    // material table A) covered the material table B 64 KiB above, which the CPU fills: fences
+    // copied the GPU's zeros back over it and the characters had no color. Mark what the record
+    // writes.
+    constexpr u64 CopyKernelHash = 0xd6888957fabd7a0dULL;
+    bool copy_record = false;
+    if (native_pointer && is_written && !table_pointer && binding.size != 0 &&
+        g_binding_compute_shader == CopyKernelHash && (cbuf_index == 3 || cbuf_index == 4) &&
+        cbuf_offset % 32 == 0 && cbuf_offset + 24 <= cbufs[cbuf_index].size.Value()) {
+        const u32 count = gpu_memory->Read<u32>(ssbo_addr + 16);
+        const GPUVAddr pointer = gpu_memory->Read<u64>(ssbo_addr);
+        const u64 pad = pointer >= binding.gpu_addr ? pointer - binding.gpu_addr : 0;
+        mark = (std::min)(full_size, pad + u64{count} * 16);
+        copy_record = true;
+    }
+    if (native_pointer && is_written && binding.size != 0 && !copy_record) {
         switch (Settings::values.native_compute_write_mark.GetValue()) {
         case Settings::NativeComputeWriteMark::Auto: {
             const auto& qmd = launch_desc;
@@ -2672,7 +2698,7 @@ void BufferCache<P>::BindComputeStorageBuffer(size_t ssbo_index, u32 cbuf_index,
                 // The extent counts from the pointer, the binding from the pointer aligned down.
                 const GPUVAddr pointer = gpu_memory->Read<u64>(ssbo_addr);
                 const u64 pad = pointer >= binding.gpu_addr ? pointer - binding.gpu_addr : 0;
-                mark = std::min<u64>(binding.size, pad + *extent);
+                mark = std::min<u64>(full_size, pad + *extent);
             }
             break;
         }
@@ -3894,8 +3920,9 @@ void BufferCache<P>::ResolveMultiRangeStorage(Binding& binding, bool is_written,
         if (binding.gpu_addr == 0 || binding.size == 0) {
             return;
         }
+        const u32 range_size = (std::max)(binding.size, binding.sparse_size);
         // A range contained within a single 4 KiB GPU page can never span multiple segments.
-        if (binding.size <= Core::DEVICE_PAGESIZE - (binding.gpu_addr & Core::DEVICE_PAGEMASK))
+        if (range_size <= Core::DEVICE_PAGESIZE - (binding.gpu_addr & Core::DEVICE_PAGEMASK))
             [[likely]] {
             return;
         }
@@ -3909,22 +3936,22 @@ void BufferCache<P>::ResolveMultiRangeStorage(Binding& binding, bool is_written,
             ((binding.gpu_addr >> 8) * 0x9E3779B97F4A7C15ULL) >> 54);
         SingleRangeMemo& memo = single_ranges[sr_idx];
         const bool memo_hit = memo.memory == gpu_memory && memo.map_serial == map_serial &&
-                              memo.gpu_addr == binding.gpu_addr && binding.size <= memo.size;
+                              memo.gpu_addr == binding.gpu_addr && range_size <= memo.size;
         if (memo_hit && !Nx2Perf::Verify()) {
             return;
         }
         const VirtualSegments* found =
-            virtual_ranges.Query(*gpu_memory, binding.gpu_addr, binding.size);
+            virtual_ranges.Query(*gpu_memory, binding.gpu_addr, range_size);
         if (!found || found->size() < 2) {
             // No segments also means a gap: a shorter range at the address may still be split.
             if (found && found->size() == 1) {
-                memo = {gpu_memory, map_serial, binding.gpu_addr, binding.size};
+                memo = {gpu_memory, map_serial, binding.gpu_addr, range_size};
             }
             return;
         }
         if (memo_hit) {
             LOG_ERROR(HW_GPU, "Nx2Perf storage range: {:#x}+{:#x} remembered in one segment, has {}",
-                      binding.gpu_addr, binding.size, found->size());
+                      binding.gpu_addr, range_size, found->size());
         }
         const VirtualSegments& segments = *found;
         const u32 first = static_cast<u32>(pool.size());
@@ -4255,7 +4282,23 @@ void BufferCache<P>::BindHostComputeStorageBuffers() {
             ((channel_state->native_compute_storage_buffers >> index) & 1) != 0;
         const u64 write_mark_limit =
             native ? u64{channel_state->compute_storage_write_marks[index]} : ~u64{0};
-        if (BindMultiRangeStorage(binding, is_written, compute_segments, write_mark_limit)) {
+        const bool multi_range =
+            BindMultiRangeStorage(binding, is_written, compute_segments, write_mark_limit);
+        if (binding.sparse_size != 0) {
+            static std::atomic<u32> bound{}, fell_back{};
+            auto& count = multi_range ? bound : fell_back;
+            const u32 seen = count.fetch_add(1, std::memory_order_relaxed);
+            if (seen < 3 || (seen & (seen - 1)) == 0) {
+                LOG_INFO(HW_GPU,
+                         "Written native pool {:#x}+{:#x} past a mapping gap ({} segments): {} "
+                         "({} times)",
+                         binding.gpu_addr, binding.sparse_size, binding.segment_count,
+                         multi_range ? "bound as one sparse buffer"
+                                     : "bound only to its first range",
+                         seen + 1);
+            }
+        }
+        if (multi_range) {
             return;
         }
         Buffer& buffer = slot_buffers[binding.buffer_id];
@@ -6238,6 +6281,8 @@ Binding BufferCache<P>::StorageBufferBinding(GPUVAddr ssbo_addr, u32 cbuf_index,
             return hit;
         }
     }
+    u32 sparse_wanted = 0;
+    bool sized_by_word = false;
     const Binding binding = [&]() -> Binding {
         u32 size = [&]() {
             const u32 memory_layout_size = static_cast<u32>((std::min)(
@@ -6265,6 +6310,7 @@ Binding BufferCache<P>::StorageBufferBinding(GPUVAddr ssbo_addr, u32 cbuf_index,
                 // A declared size only extends the binding: a smaller one keeps the bare range, as
                 // the word after a bare pointer is not always a size.
                 if (sized && next_qword_is_size && packed_size > bare) {
+                    sized_by_word = true;
                     return (std::min)(packed_size, limit);
                 }
                 // Mario Kart World's lighting passes read past 8 MiB from theirs, inside the size
@@ -6274,6 +6320,7 @@ Binding BufferCache<P>::StorageBufferBinding(GPUVAddr ssbo_addr, u32 cbuf_index,
                 // Binding to the end of the mapping instead spanned Ocarina of Time's ~1 GiB heap
                 // and backed it with a 1 GiB buffer.
                 if (compute && next_qword_is_size && packed_size > bare) {
+                    sized_by_word = true;
                     return (std::min)(packed_size, limit);
                 }
                 return bare;
@@ -6288,6 +6335,12 @@ Binding BufferCache<P>::StorageBufferBinding(GPUVAddr ssbo_addr, u32 cbuf_index,
             // a written one isn't split into separate ranges without sparse sources.
             const u32 wanted = size;
             size = static_cast<u32>(gpu_memory->MaxContinuousRange(gpu_addr, size));
+            if constexpr (requires { runtime.PrefersSparseSources(); }) {
+                if (native_pointer && compute && is_written && sized_by_word && size < wanted &&
+                    runtime.PrefersSparseSources()) {
+                    sparse_wanted = wanted;
+                }
+            }
             if (native_pointer && (compute || sized)) {
                 struct Counts {
                     std::atomic<u64> computed, past_cap, at_gap, logged;
@@ -6353,12 +6406,21 @@ Binding BufferCache<P>::StorageBufferBinding(GPUVAddr ssbo_addr, u32 cbuf_index,
         const bool known_single =
             (native_pointer || table_pointer) &&
             (gpu_addr >> Core::DEVICE_PAGEBITS) == (aligned_gpu_addr >> Core::DEVICE_PAGEBITS);
+        // Monster Hunter Stories 3 builds its material texture tables with a compute program
+        // that writes a 32 MiB pool through one pointer, over 64 KiB pages the game maps from
+        // its own memory one by one: cut at the first page, the tables past it stayed zero and
+        // characters drew with fallback textures (pale, colourless).
+        const u32 sparse_size =
+            sparse_wanted > size
+                ? static_cast<u32>(gpu_addr - aligned_gpu_addr) + sparse_wanted
+                : 0U;
         return Binding{
             .device_addr = *aligned_device_addr,
             .gpu_addr = aligned_gpu_addr,
             .size = binding_size,
             .buffer_id = BufferId{},
-            .known_single_range = known_single,
+            .known_single_range = known_single && sparse_size == 0,
+            .sparse_size = sparse_size,
         };
     }();
     std::rotate(set.begin(), set.end() - 1, set.end());

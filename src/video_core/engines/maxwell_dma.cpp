@@ -505,6 +505,30 @@ void MaxwellDMA::CopyBlockLinearToBlockLinear() {
     const size_t dst_size = CalculateSize(true, bytes_per_pixel, dst_width, dst.height, dst.depth,
                                           dst.block_size.height, dst.block_size.depth);
 
+    // Whole surfaces of the same shape and tiling on both sides: the swizzled bytes are the same,
+    // so copy them as they are instead of unswizzling and swizzling every element. Monster Hunter
+    // Stories 3 copies a 2048x2048 depth surface so every frame, which took its GPU thread ~30 ms.
+    if (!is_remapping && src.width == dst.width && src.height == dst.height &&
+        src.depth == dst.depth && src.layer == 0 && dst.layer == 0 &&
+        src.block_size.height == dst.block_size.height &&
+        src.block_size.depth == dst.block_size.depth && src.block_size.width == 0 &&
+        dst.block_size.width == 0 && src_x_offset == 0 && dst_x_offset == 0 &&
+        src.origin.y == 0 && dst.origin.y == 0 && x_elements >= src_width &&
+        regs.line_count >= src.height && src.depth <= 1 && src_size == dst_size &&
+        NativeTilingAt(regs.offset_in, src_size) == NativeTilingAt(regs.offset_out, dst_size)) {
+        const bool dst_native = NativeTilingAt(regs.offset_out, dst_size);
+        {
+            Tegra::Memory::GpuGuestMemory<u8, Tegra::Memory::GuestMemoryFlags::SafeRead>
+                tmp_read_buffer(memory_manager, regs.offset_in, src_size, &read_buffer);
+            memory_manager.WriteBlockCached(regs.offset_out, tmp_read_buffer.data(), dst_size);
+        }
+        if (dst_native) {
+            memory_manager.FlushCaching();
+            rasterizer->AccessAccelerateDMA().MarkNativeLayout(regs.offset_out, dst_size);
+        }
+        return;
+    }
+
     const u32 pitch = x_elements * bytes_per_pixel;
     const size_t mid_buffer_size = pitch * regs.line_count;
 
@@ -513,21 +537,39 @@ void MaxwellDMA::CopyBlockLinearToBlockLinear() {
     // Before the views below, which can flush GPU-written images and clear what this checks.
     const bool src_native = NativeTilingAt(regs.offset_in, src_size);
     const bool dst_native = NativeTilingAt(regs.offset_out, dst_size);
+    // A copy over the whole destination surface writes every byte of it: as in
+    // CopyPitchToBlockLinear, the destination is not read first, so a GPU-written image there is
+    // not downloaded (with a wait for the host GPU) only to be overwritten. Monster Hunter Stories
+    // 3 copies a 2048x2048 depth surface over its shadow map so every frame.
+    const bool covers_full_surface = dst_x_offset == 0 && dst.origin.y == 0 &&
+                                     x_elements >= dst_width && regs.line_count >= dst.height &&
+                                     dst.depth <= 1;
     {
         Tegra::Memory::GpuGuestMemory<u8, Tegra::Memory::GuestMemoryFlags::SafeRead>
             tmp_read_buffer(memory_manager, regs.offset_in, src_size, &read_buffer);
-        Tegra::Memory::GpuGuestMemoryScoped<u8,
-                                            Tegra::Memory::GuestMemoryFlags::SafeReadCachedWrite>
-            tmp_write_buffer(memory_manager, regs.offset_out, dst_size, &write_buffer);
 
         UnswizzleSubrect(intermediate_buffer, tmp_read_buffer, bytes_per_pixel, src_width,
                          src.height, src.depth, src_x_offset, src.origin.y, x_elements,
                          regs.line_count, src.block_size.height, src.block_size.depth, pitch,
                          src_native);
 
-        SwizzleSubrect(tmp_write_buffer, intermediate_buffer, bytes_per_pixel, dst_width, dst.height,
-                       dst.depth, dst_x_offset, dst.origin.y, x_elements, regs.line_count,
-                       dst.block_size.height, dst.block_size.depth, pitch, dst_native);
+        const auto swizzle = [&](auto& tmp_write_buffer) {
+            SwizzleSubrect(tmp_write_buffer, intermediate_buffer, bytes_per_pixel, dst_width,
+                           dst.height, dst.depth, dst_x_offset, dst.origin.y, x_elements,
+                           regs.line_count, dst.block_size.height, dst.block_size.depth, pitch,
+                           dst_native);
+        };
+        if (covers_full_surface) {
+            Tegra::Memory::GpuGuestMemoryScoped<
+                u8, Tegra::Memory::GuestMemoryFlags::UnsafeReadCachedWrite>
+                tmp_write_buffer(memory_manager, regs.offset_out, dst_size, &write_buffer);
+            swizzle(tmp_write_buffer);
+        } else {
+            Tegra::Memory::GpuGuestMemoryScoped<
+                u8, Tegra::Memory::GuestMemoryFlags::SafeReadCachedWrite>
+                tmp_write_buffer(memory_manager, regs.offset_out, dst_size, &write_buffer);
+            swizzle(tmp_write_buffer);
+        }
     }
     if (dst_native) {
         memory_manager.FlushCaching();

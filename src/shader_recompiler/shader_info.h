@@ -475,14 +475,23 @@ enum class HandleOp : u32 {
     Tee,    ///< slot: keeps the top value in the slot (shared subexpressions)
     Load,   ///< slot: the value kept there
     Index,  ///< the element of the descriptor array being computed (see TextureDescriptor)
+    Global, ///< offset: the GPU memory word at the popped address (low word, then high) + offset
+};
+
+/// Handle programs without global reads: those read zero.
+struct NoGlobalReads {
+    u32 operator()(u64) const noexcept {
+        return 0;
+    }
 };
 
 /// Runs a handle program; read_cbuf(index, offset) and read_storage(binding, offset) return the
 /// words it reads, and element is the descriptor array element computed (HandleOp::Index).
 /// Returns nothing for a malformed program.
-template <typename ReadCbuf, typename ReadStorage>
+template <typename ReadCbuf, typename ReadStorage, typename ReadGlobal = NoGlobalReads>
 std::optional<u32> EvaluateHandleProgram(std::span<const u32> code, ReadCbuf&& read_cbuf,
-                                         ReadStorage&& read_storage, u32 element = 0) {
+                                         ReadStorage&& read_storage, u32 element = 0,
+                                         ReadGlobal&& read_global = ReadGlobal{}) {
     std::array<u32, 64> stack;
     std::array<u32, 256> slots;
     std::array<u64, 4> written_slots{};
@@ -537,6 +546,14 @@ std::optional<u32> EvaluateHandleProgram(std::span<const u32> code, ReadCbuf&& r
             push(element);
             continue;
         }
+        if (op == HandleOp::Global) {
+            const u32 offset = operand();
+            const u32 high = pop(), low = pop();
+            const u64 address = ((u64{high} << 32) | low) +
+                                static_cast<u64>(static_cast<s64>(static_cast<s32>(offset)));
+            push(read_global(address));
+            continue;
+        }
         if (op == HandleOp::Select) {
             const u32 false_value = pop(), true_value = pop(), condition = pop();
             push(condition != 0 ? true_value : false_value);
@@ -589,6 +606,7 @@ inline void ForEachHandleProgramCbuf(std::span<const u32> code, OnCbuf&& on_cbuf
         case HandleOp::Storage:
         case HandleOp::Tee:
         case HandleOp::Load:
+        case HandleOp::Global:
             ++pc;
             break;
         case HandleOp::Cbuf:
@@ -626,6 +644,11 @@ inline void ForEachHandleProgramStorage(std::span<const u32> code, OnStorage&& o
             if (pc < code.size()) {
                 on_storage(code[pc]);
             }
+            ++pc;
+            break;
+        case HandleOp::Global:
+            // Memory no binding names: reported as an unknown binding, read for every draw.
+            on_storage(~0U);
             ++pc;
             break;
         case HandleOp::Cbuf:

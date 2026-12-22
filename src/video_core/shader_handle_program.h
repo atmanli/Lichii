@@ -25,6 +25,61 @@ namespace VideoCommon {
 struct CbufBinding {
     GPUVAddr address{};
     u32 size{};
+    /// Words held by the host instead of guest memory (NVN2's root tables, Maxwell3D::root_tables,
+    /// for bank 17 when no buffer is bound there); size is then their size in bytes.
+    const u32* host{};
+};
+
+/// The pages handle programs read storage words from. Handles are computed on the CPU from guest
+/// memory, but a game can have the GPU write its handle tables (Monster Hunter Stories 3 copies its
+/// material tables with a compute kernel): guest memory then reads zero, every draw samples the
+/// default texture, and the characters show no color. The rasterizer downloads the pages the host
+/// GPU wrote once a frame (DownloadHandlePages), so the next frame's handles see the tables.
+/// Words read through a 64-bit pointer (HandleOp::Global) count too: the same game reads its
+/// material texture indices through pointers into a GPU-written heap.
+class HandleReadPages {
+public:
+    static void Note(GPUVAddr address) {
+        thread_local GPUVAddr last_page = ~GPUVAddr{};
+        const GPUVAddr page = address >> PageBits;
+        if (page == last_page || address == 0) {
+            return;
+        }
+        last_page = page;
+        std::scoped_lock lock{mutex};
+        if (pages.size() < MaxPages &&
+            std::find(pages.begin(), pages.end(), page) == pages.end()) {
+            pages.push_back(page);
+            pending.store(true, std::memory_order_relaxed);
+        }
+    }
+
+    [[nodiscard]] static bool Pending() noexcept {
+        return pending.load(std::memory_order_relaxed);
+    }
+
+    /// The page addresses noted since the last call, sorted.
+    static std::vector<GPUVAddr> Take() {
+        std::vector<GPUVAddr> taken;
+        {
+            std::scoped_lock lock{mutex};
+            taken.swap(pages);
+            pending.store(false, std::memory_order_relaxed);
+        }
+        std::sort(taken.begin(), taken.end());
+        for (GPUVAddr& page : taken) {
+            page <<= PageBits;
+        }
+        return taken;
+    }
+
+    static constexpr u32 PageBits = 12;
+
+private:
+    static constexpr size_t MaxPages = 512;
+    static inline std::mutex mutex;
+    static inline std::vector<GPUVAddr> pages;
+    static inline std::atomic<bool> pending{};
 };
 
 template <typename CbufAddress>
@@ -41,6 +96,36 @@ GPUVAddr ResolveCbufWordAddress(CbufAddress&& cbuf_address, u32 index, u32 offse
     }
 }
 
+/// The constant buffer word at `offset` of bank `index`: from the host words of a CbufBinding
+/// that has them, else read_u32 at its address; 0 when nothing is bound there.
+template <typename CbufAddress, typename ReadU32>
+u32 ReadCbufWord(CbufAddress&& cbuf_address, u32 index, u32 offset, ReadU32&& read_u32) {
+    if constexpr (std::is_same_v<std::decay_t<decltype(cbuf_address(index))>, CbufBinding>) {
+        const CbufBinding binding{cbuf_address(index)};
+        if (binding.host != nullptr) {
+            return offset % 4 == 0 && offset < binding.size && binding.size - offset >= 4
+                       ? binding.host[offset / 4]
+                       : 0U;
+        }
+    }
+    const GPUVAddr addr{ResolveCbufWordAddress(cbuf_address, index, offset)};
+    return addr != 0 ? read_u32(addr) : 0U;
+}
+
+/// The 64-bit address a storage buffer descriptor at `offset` of bank `index` holds, as
+/// ReadCbufWord reads words; 0 when nothing is bound there.
+template <typename CbufAddress, typename ReadU32>
+GPUVAddr ReadCbufAddress(CbufAddress&& cbuf_address, u32 index, u32 offset, ReadU32&& read_u32) {
+    if constexpr (std::is_same_v<std::decay_t<decltype(cbuf_address(index))>, CbufBinding>) {
+        if (cbuf_address(index).host != nullptr) {
+            return GPUVAddr{ReadCbufWord(cbuf_address, index, offset, read_u32)} |
+                   (GPUVAddr{ReadCbufWord(cbuf_address, index, offset + 4, read_u32)} << 32);
+        }
+    }
+    const GPUVAddr addr{ResolveCbufWordAddress(cbuf_address, index, offset, sizeof(u64))};
+    return addr != 0 ? (GPUVAddr{read_u32(addr)} | (GPUVAddr{read_u32(addr + 4)} << 32)) : 0;
+}
+
 /// The address of storage buffer `binding` of a shader as its descriptor in a constant buffer gives
 /// it; 0 when it has none. storage_alignment is the host storage buffer offset alignment: storage
 /// offsets in a handle program are relative to the buffer address aligned down to it
@@ -52,12 +137,8 @@ GPUVAddr StorageBufferBase(const Shader::Info& info, u32 binding, Memory& gpu_me
         return 0;
     }
     const auto& descriptor{info.storage_buffers_descriptors[binding]};
-    const GPUVAddr descriptor_addr{ResolveCbufWordAddress(
-        cbuf_address, descriptor.cbuf_index, descriptor.cbuf_offset, sizeof(u64))};
-    if (descriptor_addr == 0) {
-        return 0;
-    }
-    GPUVAddr base{gpu_memory.template Read<u64>(descriptor_addr)};
+    GPUVAddr base{ReadCbufAddress(cbuf_address, descriptor.cbuf_index, descriptor.cbuf_offset,
+                                  [&](GPUVAddr addr) { return gpu_memory.template Read<u32>(addr); })};
     if (base != 0 && descriptor.indirect_offset != ~0U) {
         // The table entry is read at its exact address. Only the buffer address it holds is
         // aligned down, as the shader does.
@@ -77,15 +158,21 @@ u32 EvaluateTextureHandle(const Shader::Info& info, u32 program, Memory& gpu_mem
     return Shader::EvaluateHandleProgram(
                info.handle_programs[program],
                [&](u32 index, u32 offset) -> u32 {
-                   const GPUVAddr addr{ResolveCbufWordAddress(cbuf_address, index, offset)};
-                   return addr != 0 ? gpu_memory.template Read<u32>(addr) : 0U;
+                   return ReadCbufWord(cbuf_address, index, offset, [&](GPUVAddr addr) {
+                       return gpu_memory.template Read<u32>(addr);
+                   });
                },
                [&](u32 binding, u32 offset) -> u32 {
                    const GPUVAddr base{StorageBufferBase(info, binding, gpu_memory, cbuf_address,
                                                          storage_alignment)};
+                   HandleReadPages::Note(base != 0 ? base + offset : 0);
                    return base != 0 ? gpu_memory.template Read<u32>(base + offset) : 0U;
                },
-               element)
+               element,
+               [&](u64 address) -> u32 {
+                   HandleReadPages::Note(address);
+                   return address != 0 ? gpu_memory.template Read<u32>(address) : 0U;
+               })
         .value_or(0U);
 }
 
@@ -114,8 +201,9 @@ void EvaluateTextureHandles(const Shader::Info& info, u32 program, Memory& gpu_m
                 return words[word].value;
             }
         }
-        const GPUVAddr addr{ResolveCbufWordAddress(cbuf_address, index, offset)};
-        const u32 value{addr != 0 ? gpu_memory.template Read<u32>(addr) : 0U};
+        const u32 value{ReadCbufWord(cbuf_address, index, offset, [&](GPUVAddr addr) {
+            return gpu_memory.template Read<u32>(addr);
+        })};
         if (num_words < words.size()) {
             words[num_words++] = {index, offset, value};
         }
@@ -130,12 +218,20 @@ void EvaluateTextureHandles(const Shader::Info& info, u32 program, Memory& gpu_m
                 StorageBufferBase(info, binding, gpu_memory, cbuf_address, storage_alignment);
             known_bases |= u64{1} << binding;
         }
+        HandleReadPages::Note(bases[binding] != 0 ? bases[binding] + offset : 0);
         return bases[binding] != 0 ? gpu_memory.template Read<u32>(bases[binding] + offset) : 0U;
     };
     for (u32 element = 0; element < count; ++element) {
-        output(element, Shader::EvaluateHandleProgram(info.handle_programs[program], read_cbuf,
-                                                      read_storage, element)
-                            .value_or(0U));
+        output(element,
+               Shader::EvaluateHandleProgram(info.handle_programs[program], read_cbuf,
+                                             read_storage, element,
+                                             [&](u64 address) -> u32 {
+                                                 HandleReadPages::Note(address);
+                                                 return address != 0
+                                                            ? gpu_memory.template Read<u32>(address)
+                                                            : 0U;
+                                             })
+                   .value_or(0U));
     }
 }
 
@@ -147,14 +243,18 @@ u32 EvaluateTextureHandleCached(const Shader::Info& info, u32 program, CbufAddre
     return Shader::EvaluateHandleProgram(
                info.handle_programs[program],
                [&](u32 index, u32 offset) -> u32 {
-                   const GPUVAddr addr{ResolveCbufWordAddress(cbuf_address, index, offset)};
-                   return addr != 0 ? read_u32(addr) : 0U;
+                   return ReadCbufWord(cbuf_address, index, offset, read_u32);
                },
                [&](u32 binding, u32 offset) -> u32 {
                    const GPUVAddr base{storage_base(binding)};
+                   HandleReadPages::Note(base != 0 ? base + offset : 0);
                    return base != 0 ? read_u32(base + offset) : 0U;
                },
-               element)
+               element,
+               [&](u64 address) -> u32 {
+                   HandleReadPages::Note(address);
+                   return address != 0 ? read_u32(address) : 0U;
+               })
         .value_or(0U);
 }
 
@@ -178,8 +278,7 @@ void EvaluateTextureHandlesCached(const Shader::Info& info, u32 program, CbufAdd
                 return words[word].value;
             }
         }
-        const GPUVAddr addr{ResolveCbufWordAddress(cbuf_address, index, offset)};
-        const u32 value{addr != 0 ? read_u32(addr) : 0U};
+        const u32 value{ReadCbufWord(cbuf_address, index, offset, read_u32)};
         if (num_words < words.size()) {
             words[num_words++] = {index, offset, value};
         }
@@ -193,12 +292,18 @@ void EvaluateTextureHandlesCached(const Shader::Info& info, u32 program, CbufAdd
             bases[binding] = storage_base(binding);
             known_bases |= u64{1} << binding;
         }
+        HandleReadPages::Note(bases[binding] != 0 ? bases[binding] + offset : 0);
         return bases[binding] != 0 ? read_u32(bases[binding] + offset) : 0U;
     };
     for (u32 element = 0; element < count; ++element) {
-        output(element, Shader::EvaluateHandleProgram(info.handle_programs[program], read_cbuf,
-                                                      read_storage, element)
-                            .value_or(0U));
+        output(element,
+               Shader::EvaluateHandleProgram(
+                   info.handle_programs[program], read_cbuf, read_storage, element,
+                   [&](u64 address) -> u32 {
+                       HandleReadPages::Note(address);
+                       return address != 0 ? read_u32(address) : 0U;
+                   })
+                   .value_or(0U));
     }
 }
 

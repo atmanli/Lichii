@@ -3672,6 +3672,84 @@ struct RasterizerVulkan::UnlentDispatch {
     }
 };
 
+namespace {
+/// Monster Hunter Stories 3's copy kernel, and the records it binds pointers for.
+constexpr u64 CopyKernelKey = 0x84bcf29bcefc5e2fULL;
+constexpr u32 CopyKernelRecordsPerPart = 16;
+} // Anonymous namespace
+
+bool RasterizerVulkan::SplitRecordDispatch() {
+    // Monster Hunter Stories 3 copies and fills buffers (its UI vertices and indices among them)
+    // with a kernel whose workgroup i reads a 32-byte {destination, source, size, kind} record at
+    // c3[i * 32], or at c4[(i - 0x800) * 32] past 0x800 records. Its pointers are read at a
+    // dynamic offset, and the storage buffer pass binds the first 16 records' pointers: the
+    // copies of the others are lost (up to 296 records a dispatch). Run it as dispatches of 16
+    // records each, with c3 moved to their first record: workgroup i of a part is record
+    // first + i. A part past 0x800 records moves c4's records into c3, as its workgroups stay
+    // below 0x800. The kernel uses its workgroup index for nothing else.
+    static constexpr u32 RecordsPerPart = CopyKernelRecordsPerPart;
+    static constexpr u32 RecordSize = 32;
+    static constexpr u32 RecordBank = 3;
+    static constexpr u32 HighRecordBank = 4;
+    static constexpr u32 HighRecordsFirst = 0x800;
+    auto& qmd = kepler_compute->launch_description;
+    const u32 records = qmd.grid_dim_x.Value();
+    if (records <= RecordsPerPart) {
+        return false;
+    }
+    u64 native_key{};
+    if (pipeline_cache.CurrentComputePipeline(native_key) == nullptr ||
+        native_key != CopyKernelKey) {
+        return false;
+    }
+    const auto bank_enabled = [&qmd](u32 bank) {
+        return ((qmd.const_buffer_enable_mask >> bank) & 1) != 0;
+    };
+    if (qmd.grid_dim_y.Value() != 1 || qmd.grid_dim_z.Value() != 1 || !bank_enabled(RecordBank) ||
+        (records > HighRecordsFirst && !bank_enabled(HighRecordBank)) ||
+        kepler_compute->GetIndirectComputeAddress() || kepler_compute->GetIndirectListSlot()) {
+        static std::atomic<u32> logged{};
+        if (logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+            LOG_WARNING(HW_GPU,
+                        "Copy kernel dispatch of {}x{}x{} records (cbufs {:#x}) is not split: "
+                        "records past the first 16 are not copied",
+                        records, qmd.grid_dim_y.Value(), qmd.grid_dim_z.Value(),
+                        qmd.const_buffer_enable_mask.Value());
+        }
+        return false;
+    }
+    auto& cbuf = qmd.const_buffer_config[RecordBank];
+    const auto saved = qmd;
+    splitting_record_dispatch = true;
+    SCOPE_EXIT {
+        qmd = saved;
+        splitting_record_dispatch = false;
+    };
+    for (u32 first = 0; first < records;) {
+        const bool high = first >= HighRecordsFirst;
+        const auto& bank = saved.const_buffer_config[high ? HighRecordBank : RecordBank];
+        const u32 index = high ? first - HighRecordsFirst : first;
+        const u32 bank_size = bank.size.Value();
+        if (index * RecordSize >= bank_size) {
+            if (high) {
+                break;
+            }
+            first = HighRecordsFirst;
+            continue;
+        }
+        const u32 bank_end = high ? records : (std::min)(records, HighRecordsFirst);
+        const u32 count = (std::min)(RecordsPerPart, bank_end - first);
+        const GPUVAddr address = bank.Address() + index * RecordSize;
+        cbuf.address_low = static_cast<u32>(address);
+        cbuf.address_high.Assign(static_cast<u32>(address >> 32));
+        cbuf.size.Assign(bank_size - index * RecordSize);
+        qmd.grid_dim_x.Assign(count);
+        DispatchCompute();
+        first += count;
+    }
+    return true;
+}
+
 bool RasterizerVulkan::TryUnlendDispatch() {
     using Lent = VideoCommon::GpuSplit::DispatchLent;
     namespace Profile = VideoCommon::Nx2Profile;
@@ -3719,6 +3797,12 @@ bool RasterizerVulkan::TryUnlendDispatch() {
     }
     if (!pipeline->CanUnlend()) {
         return lend(Lent::NotBuilt);
+    }
+    // Monster Hunter Stories 3's copy kernel binds the pointers of its first 16 records only:
+    // a dispatch of more is split into parts (SplitRecordDispatch), which runs lent. Unlent, the
+    // copies of its records past the 16th were lost (the character editor's texture tables).
+    if (native_key == CopyKernelKey && qmd.grid_dim_x.Value() > CopyKernelRecordsPerPart) {
+        return lend(Lent::Hook);
     }
     // Ocarina of Time's hooks read the dispatch's registers and GPURender's state together.
     if (OcarinaTemporalMayRun() &&
@@ -3988,6 +4072,9 @@ void RasterizerVulkan::DispatchCompute() {
             return;
         }
         VideoCommon::GpuSplit::Get().LendRender([&] { DispatchCompute(); });
+        return;
+    }
+    if (!splitting_record_dispatch && SplitRecordDispatch()) {
         return;
     }
     VideoCommon::Nx2Profile::Scope profile_scope{VideoCommon::Nx2Profile::Zone::Compute};
@@ -6535,11 +6622,56 @@ void RasterizerVulkan::OnBackFrameBoundary() {
     oot_back_actor_captured = false;
 }
 
+void RasterizerVulkan::DownloadHandlePages() {
+    // See VideoCommon::HandleReadPages.
+    const std::vector<GPUVAddr> pages = VideoCommon::HandleReadPages::Take();
+    if (pages.empty() || gpu_memory == nullptr) {
+        return;
+    }
+    constexpr u64 page_size = u64{1} << VideoCommon::HandleReadPages::PageBits;
+    std::vector<std::pair<DAddr, u64>> ranges;
+    {
+        std::scoped_lock lock{buffer_cache.mutex};
+        for (const GPUVAddr page : pages) {
+            const auto device = gpu_memory->GpuToCpuAddress(page, page_size);
+            if (!device || !buffer_cache.IsRegionGpuModified(*device, page_size)) {
+                continue;
+            }
+            if (!ranges.empty() && ranges.back().first + ranges.back().second == *device) {
+                ranges.back().second += page_size;
+            } else {
+                ranges.emplace_back(*device, page_size);
+            }
+        }
+        for (const auto& [device, size] : ranges) {
+            buffer_cache.DownloadMemory(device, size);
+        }
+    }
+    static std::atomic<u64> downloaded{};
+    static std::atomic<s64> last_log{};
+    u64 bytes{};
+    for (const auto& range : ranges) {
+        bytes += range.second;
+    }
+    downloaded.fetch_add(bytes, std::memory_order_relaxed);
+    const s64 now = std::chrono::duration_cast<std::chrono::seconds>(
+                        std::chrono::steady_clock::now().time_since_epoch())
+                        .count();
+    if (s64 last = last_log.load(std::memory_order_relaxed);
+        now - last >= 10 && last_log.compare_exchange_strong(last, now)) {
+        LOG_INFO(HW_GPU,
+                 "Handle tables: {} pages read this frame, {} GPU-written ranges downloaded "
+                 "({} KiB in all so far)",
+                 pages.size(), ranges.size(), downloaded.load(std::memory_order_relaxed) >> 10);
+    }
+}
+
 void RasterizerVulkan::TickFrameBackFull() {
     OnBackFrameBoundary();
     VideoCommon::GpuSplit::CheckParked(VideoCommon::GpuSplit::Unparked::FrameTick);
     buffer_cache_runtime.Nx2Slots().LandDone(
         std::bind_front(&RasterizerVulkan::Nx2LandOwedWord, this));
+    DownloadHandlePages();
     if (VideoCore::Nx2Debug::HasRequests()) {
         if (auto capture = VideoCore::Nx2Debug::TakeCapture()) {
             frame_dump.Arm(std::move(*capture));
@@ -6583,7 +6715,8 @@ void RasterizerVulkan::TickFrameBackLight() {
     OnBackFrameBoundary();
     buffer_cache_runtime.Nx2Slots().LandDone(
         std::bind_front(&RasterizerVulkan::Nx2LandOwedWord, this));
-    bool need_full = VideoCore::Nx2Debug::HasRequests();
+    bool need_full =
+        VideoCore::Nx2Debug::HasRequests() || VideoCommon::HandleReadPages::Pending();
     if (!need_full) {
         std::scoped_lock lock{buffer_cache.mutex};
         need_full = buffer_cache.NeedsFullFrameTick();

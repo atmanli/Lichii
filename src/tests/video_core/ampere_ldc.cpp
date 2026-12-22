@@ -62,3 +62,25 @@ TEST_CASE("Ampere uniform constant loads retain narrow sizes", "[video_core][amp
     load.words[1] |= 1U << 6;
     REQUIRE_FALSE(static_cast<bool>(LowerToMaxwell(std::array{load, exit})));
 }
+
+TEST_CASE("Ampere bindless uniform constant loads take the handle pair from bits 24-29",
+          "[video_core][ampere]") {
+    using Shader::Ampere::Instruction;
+    using Shader::Ampere::LowerToMaxwell;
+    const Instruction exit{{0x0000794d, 0, 0x03800000, 0}};
+    // Monster Hunter Stories 3: ULDC UR12, cx[UR10][0x98]. Bits 32-37 are zero.
+    const Instruction load{{0x0a0c7ab9, 0x00002600, 0x08000800, 0x000fe400}};
+    const auto lowered = LowerToMaxwell(std::array{load, exit});
+    REQUIRE(static_cast<bool>(lowered));
+    // The pair is UR10:UR11 (R226:R227): SHL R247, R227, 4 and SHR.U32 R246, R226, 28 build the
+    // address, not UR0:UR1 (R216:R217).
+    const auto has = [&](u64 opcode, u32 dest, u32 source) {
+        return std::ranges::any_of(lowered.instructions, [&](u64 word) {
+            return (word >> 48) == (opcode >> 48) && (word & 0xff) == dest &&
+                   ((word >> 8) & 0xff) == source;
+        });
+    };
+    REQUIRE(has(0x3848000000000000ULL, 247, 227));
+    REQUIRE(has(0x3828000000000000ULL, 246, 226));
+    REQUIRE_FALSE(has(0x3848000000000000ULL, 247, 217));
+}

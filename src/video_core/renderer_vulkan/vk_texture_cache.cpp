@@ -5900,7 +5900,8 @@ VkImageView ImageView::StorageView(Shader::TextureType texture_type,
             auto& view{storage_views->typeless[size_t(texture_type)]};
             if (!view) {
                 auto info = MaxwellToVK::SurfaceFormat(*device, FormatType::Optimal, true, format);
-                view = MakeView(info.format, VK_IMAGE_ASPECT_COLOR_BIT, texture_type);
+                view = MakeView(SwapRedBlueStorageFormat(info.format), VK_IMAGE_ASPECT_COLOR_BIT,
+                                texture_type);
             }
             return *view;
         }
@@ -5909,10 +5910,29 @@ VkImageView ImageView::StorageView(Shader::TextureType texture_type,
         auto& views{storage_views->formats[static_cast<size_t>(image_format)]};
         auto& view{views[size_t(texture_type)]};
         if (!view)
-            view = MakeView(Format(image_format), VK_IMAGE_ASPECT_COLOR_BIT, texture_type);
+            view = MakeView(SwapRedBlueStorageFormat(Format(image_format)),
+                            VK_IMAGE_ASPECT_COLOR_BIT, texture_type);
         return *view;
     }
     return VK_NULL_HANDLE;
+}
+
+VkFormat ImageView::SwapRedBlueStorageFormat(VkFormat vk_format) const {
+    // A guest descriptor's swizzle applies to the image's stores too, but a Vulkan storage view
+    // ignores its component mapping. An 8-bit RGBA descriptor swapping red and blue (Monster
+    // Hunter Stories 3 composes its present image through one, over BGRA-drawn memory, and
+    // samples it back with the same swizzle) then stored RGBA bytes where BGRA ones belong, and
+    // the screen showed red and blue swapped. A BGRA view stores the same bytes the guest does.
+    const bool swaps_red_blue = swizzle_mapping.r == VK_COMPONENT_SWIZZLE_B &&
+                                swizzle_mapping.g == VK_COMPONENT_SWIZZLE_G &&
+                                swizzle_mapping.b == VK_COMPONENT_SWIZZLE_R &&
+                                (swizzle_mapping.a == VK_COMPONENT_SWIZZLE_A ||
+                                 swizzle_mapping.a == VK_COMPONENT_SWIZZLE_ONE);
+    if (swaps_red_blue && (vk_format == VK_FORMAT_A8B8G8R8_UNORM_PACK32 ||
+                           vk_format == VK_FORMAT_R8G8B8A8_UNORM)) {
+        return VK_FORMAT_B8G8R8A8_UNORM;
+    }
+    return vk_format;
 }
 
 VkImageView ImageView::TypelessReadView(Shader::TextureType texture_type,

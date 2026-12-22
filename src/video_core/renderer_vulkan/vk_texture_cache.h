@@ -1079,6 +1079,7 @@ private:
     VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
     u32 buffer_size = 0;
 
+    [[nodiscard]] VkFormat SwapRedBlueStorageFormat(VkFormat vk_format) const;
     VkComponentMapping swizzle_mapping{};
     VkFormat view_vk_format = VK_FORMAT_UNDEFINED;
     VkImageUsageFlags view_clamped_usage = 0;

@@ -246,6 +246,11 @@ private:
     /// EDEN_NX2_RENDER_UNLEND_DISPATCH, on the back: resolves a dispatch's pipeline and buffer
     /// half and posts the rest to GPURender. False when it has to be lent instead.
     bool TryUnlendDispatch();
+    /// Runs a dispatch of Monster Hunter Stories 3's copy kernel as dispatches of at most as many
+    /// records as the kernel binds pointers for. False when the dispatch is not one to split.
+    bool SplitRecordDispatch();
+    /// A split dispatch is running its parts.
+    bool splitting_record_dispatch{};
     /// GPURender: records an unlent dispatch.
     void PlayUnlentDispatch(UnlentDispatch& dispatch);
     /// The clear itself, from the engine's registers or GPURender's view of them.
@@ -677,6 +682,8 @@ private:
                           VideoCommon::CommandArena* collect_arena = nullptr);
     void TickFrameRender();
     void TickFrameBackFull();
+    /// Downloads the GPU-written pages handle programs read this frame (HandleReadPages).
+    void DownloadHandlePages();
     void TickFrameBackLight();
     void TraceInlineToMemory(GPUVAddr address, size_t copy_size, std::span<const u8> memory,
                              std::optional<DAddr> cpu_addr);

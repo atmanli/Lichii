@@ -28,12 +28,14 @@
 #include "configuration/addon/mod_select_dialog.h"
 #include "core/core.h"
 #include "core/file_sys/patch_manager.h"
+#include "core/file_sys/registered_cache.h"
 #include "core/loader/loader.h"
 #include "frontend_common/mod_manager.h"
 #include "qt_common/abstract/frontend.h"
 #include "qt_common/config/uisettings.h"
 #include "qt_common/util/mod.h"
 #include "ui_configure_per_game_addons.h"
+#include "lichii/cheats/cheat_browser_dialog.h"
 #include "lichii/configuration/configure_input.h"
 #include "lichii/configuration/configure_per_game_addons.h"
 
@@ -82,6 +84,8 @@ ConfigurePerGameAddons::ConfigurePerGameAddons(Core::System& system_, QWidget* p
     connect(ui->zip, &QAbstractButton::clicked, this, &ConfigurePerGameAddons::InstallModZip);
     connect(ui->browse_mods, &QAbstractButton::clicked, this,
             &ConfigurePerGameAddons::BrowseModsRequested);
+    connect(ui->browse_cheats, &QAbstractButton::clicked, this,
+            &ConfigurePerGameAddons::OpenCheatBrowser);
 
     connect(tree_view, &QTreeView::customContextMenuRequested, this,
             &ConfigurePerGameAddons::showContextMenu);
@@ -165,6 +169,7 @@ void ConfigurePerGameAddons::SetFile(FileSys::VirtualFile file_) {
 void ConfigurePerGameAddons::SetTitleId(u64 id) {
     title_id = id;
     ui->browse_mods->setEnabled(id != 0 && !system.IsPoweredOn());
+    ui->browse_cheats->setEnabled(id != 0 && !system.IsPoweredOn());
 }
 
 void ConfigurePerGameAddons::ReloadAfterModStore(const QSet<QString>& store_toggled) {
@@ -250,6 +255,46 @@ void ConfigurePerGameAddons::InstallModZip() {
     const QString extracted = QtCommon::Mod::ExtractMod(path);
     if (!extracted.isEmpty())
         InstallModPath(extracted, QFileInfo(path).baseName());
+}
+
+void ConfigurePerGameAddons::OpenCheatBrowser() {
+    if (title_id == 0 || system.IsPoweredOn()) {
+        return;
+    }
+
+    QString build_id;
+    const bool has_pending_update_change = std::any_of(
+        update_items.cbegin(), update_items.cend(), [](const QStandardItem* item) {
+            return item != nullptr &&
+                   item->checkState() != item->data(LOADED_CHECK_STATE).toInt();
+        });
+    if (!has_pending_update_change && file != nullptr) {
+        if (const auto loader = Loader::GetLoader(system, file, title_id)) {
+            if (const auto hex = loader->ReadMainBuildIdHex(system); hex && !hex->empty()) {
+                build_id = QString::fromStdString(*hex);
+            }
+        }
+    }
+
+    const u64 parent_title_id =
+        system.GetContentProvider().GetParentApplicationId(title_id).value_or(0);
+
+    // Snapshot pending unchecked add-ons so the VM opcode budget reflects unsaved UI edits
+    // without mutating Settings::values.disabled_addons.
+    std::vector<std::string> pending_disabled;
+    for (const auto& row : list_items) {
+        if (!row.empty() && row.front()->checkState() == Qt::Unchecked) {
+            pending_disabled.push_back(AddonKey(*row.front()).toStdString());
+        }
+    }
+
+    CheatBrowserDialog dialog(title_id, build_id, std::move(pending_disabled), parent_title_id,
+                              isVisible() ? static_cast<QWidget*>(this) : window());
+    dialog.exec();
+    if (dialog.InstalledCheats()) {
+        ReloadAfterModStore({});
+        UISettings::values.is_game_list_reload_pending.exchange(true);
+    }
 }
 
 void ConfigurePerGameAddons::AddonDeleteRequested(QList<QModelIndex> selected) {

@@ -7,6 +7,7 @@
 #include <limits>
 
 #include "common/atomic_ref.h"
+#include "common/joycon2_optical_trace.h"
 #include "common/joycon2link_optical.h"
 #include "common/logging.h"
 #include "common/settings.h"
@@ -229,8 +230,8 @@ std::optional<Core::HID::NpadButton> Jcms::Update(u64 aruid, bool pair_active, s
     const bool other_contact = active && buttons.middle != 0;
     // Every started hand reads its optical stream below, so each one needs its own request.
     for (std::size_t hand = 0; hand < JcmsHandCount; ++hand) {
-        if (active && p1_started[hand]) {
-            Common::JoyCon2LinkOptical::Request(hand);
+        if (pair_active && p1_started[hand]) {
+            Common::JoyCon2LinkOptical::Request(hand, active);
         }
     }
     const bool relative = active && (width <= 0 || height <= 0);
@@ -273,8 +274,8 @@ std::optional<Core::HID::NpadButton> Jcms::Update(u64 aruid, bool pair_active, s
         for (std::size_t hand = 0; hand < JcmsHandCount; ++hand) {
             auto& input = inputs[0][hand];
             auto& cursor = session.optical_cursor[hand];
-            const auto optical = active && p1_started[hand]
-                                     ? Common::JoyCon2LinkOptical::Read(hand, cursor)
+            const auto optical = pair_active && p1_started[hand]
+                                     ? Common::JoyCon2LinkOptical::Read(hand, cursor, active)
                                      : std::nullopt;
             if (optical) {
                 physical_optical[hand] = true;
@@ -356,6 +357,11 @@ std::optional<Core::HID::NpadButton> Jcms::Update(u64 aruid, bool pair_active, s
             }
         } else {
             session.paired_contact_since_ns.reset();
+        }
+        if (auto* trace = Common::JoyCon2OpticalTrace::Get()) {
+            const auto overlap = now_ns - session.paired_contact_since_ns.value_or(now_ns);
+            trace->Guest(session.optical_cursor, p1_started[0] && inputs[0][0].on_surface,
+                         p1_started[1] && inputs[0][1].on_surface, overlap / 1'000'000);
         }
         session.last_sample_ns = now_ns;
         session.pair_active = pair_active;

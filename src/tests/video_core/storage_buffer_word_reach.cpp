@@ -9,6 +9,7 @@
 // encodings: calls to the next instruction (each inlined at every call, so the tail is copied 2^n
 // times), then a loop around a global atomic that overwrites the register its address is read from.
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <optional>
@@ -131,6 +132,7 @@ private:
 
 struct Translated {
     std::vector<u32> storage_buffer_offsets;
+    std::vector<u32> bindless_offsets; ///< Those that hold a bindless constant buffer descriptor
     std::size_t blocks{};
     u64 visits{};
     u64 atomic_high_visits{};
@@ -154,6 +156,9 @@ Translated Translate(std::vector<u64> words, bool native) {
                       .native_visits = Shader::Optimization::LastNativeCandidateVisits()};
     for (const auto& descriptor : program.info.storage_buffers_descriptors) {
         result.storage_buffer_offsets.push_back(descriptor.cbuf_offset);
+        if (descriptor.is_bindless_cbuf) {
+            result.bindless_offsets.push_back(descriptor.cbuf_offset);
+        }
     }
     return result;
 }
@@ -235,6 +240,8 @@ TEST_CASE("Address walks still find the constant buffer pointer through the same
     CHECK((translated.native_visits > 0) == native);
     CHECK(translated.storage_buffer_offsets == std::vector<u32>{0x110});
     CHECK(walked.storage_buffer_offsets == translated.storage_buffer_offsets);
+    CHECK(walked.bindless_offsets.empty());
+    CHECK(translated.bindless_offsets.empty());
 }
 
 namespace {
@@ -398,7 +405,8 @@ struct NativeStore {
     Shader::IR::Block block{pool};
     Shader::IR::Program program;
     Shader::IR::Inst* store{};
-    std::vector<u32> bound;  ///< Bound constant buffer offsets, in binding order
+    std::vector<u32> bound;    ///< Bound constant buffer offsets, in binding order
+    std::vector<u32> bindless; ///< Those that hold a bindless constant buffer descriptor
     std::vector<u32> routed; ///< The store's route, as constant buffer offsets; empty if none
     u64 visits{};
 
@@ -434,6 +442,9 @@ struct NativeStore {
         visits = Shader::Optimization::LastNativeCandidateVisits();
         for (const auto& descriptor : program.info.storage_buffers_descriptors) {
             bound.push_back(descriptor.cbuf_offset);
+            if (descriptor.is_bindless_cbuf) {
+                bindless.push_back(descriptor.cbuf_offset);
+            }
         }
         if (program.global_memory_route.contains(store)) {
             for (const u32 index :
@@ -533,12 +544,14 @@ void CheckBothWays(const Make& make, const std::vector<u32>& bound,
     {
         const NativeStore walked{make};
         CHECK(walked.bound == bound);
+        CHECK(walked.bindless.empty());
         CHECK(walked.routed == routed);
     }
     const SkipAfter skip{0};
     const NativeStore skipping{make};
     CHECK(skipping.visits > 0);
     CHECK(skipping.bound == bound);
+    CHECK(skipping.bindless.empty());
     CHECK(skipping.routed == routed);
 }
 
@@ -889,19 +902,30 @@ void CheckBothWaysAt(bool native, const Make& make, const std::vector<u32>& boun
     CAPTURE(native, walked.bound, walked.routed, skipping.bound, skipping.routed);
     CHECK((skipping.visits > 0) == native);
     CHECK(skipping.bound == walked.bound);
+    CHECK(skipping.bindless == walked.bindless);
     CHECK(skipping.routed == walked.routed);
 }
 
-/// A buffer bound or routed among: its constant buffer offset, and the offset its pointer is
-/// loaded from in the memory that offset points to (~0 if none)
-using Buffer = std::pair<u32, u32>;
+/// A buffer bound or routed among: its constant buffer offset, the offset its pointer is loaded
+/// from in the memory that offset points to (~0 if none), and whether the constant buffer holds a
+/// bindless constant buffer descriptor there instead of a pointer
+struct Buffer {
+    u32 offset{};
+    u32 indirect{~0U};
+    bool bindless{};
+
+    bool operator==(const Buffer&) const = default;
+};
 
 std::string Show(const std::vector<Buffer>& buffers) {
     std::string text;
-    for (const auto& [offset, indirect] : buffers) {
+    for (const auto& [offset, indirect, bindless] : buffers) {
         text += fmt::format("{}{:#x}", text.empty() ? "" : " ", offset);
         if (indirect != ~0U) {
             text += fmt::format("+[{:#x}]", indirect);
+        }
+        if (bindless) {
+            text += " bindless";
         }
     }
     return text;
@@ -1002,13 +1026,15 @@ struct TableThroughOutside {
         Shader::Optimization::GlobalMemoryToStorageBufferPass(env, program, host);
         const auto& descriptors{program.info.storage_buffers_descriptors};
         for (const auto& descriptor : descriptors) {
-            bound.emplace_back(descriptor.cbuf_offset, descriptor.indirect_offset);
+            bound.push_back(
+                {descriptor.cbuf_offset, descriptor.indirect_offset, descriptor.is_bindless_cbuf});
         }
         if (program.global_memory_route.contains(store)) {
             for (const u32 index :
                  program.global_memory_routes.at(program.global_memory_route.at(store))) {
-                routed.emplace_back(descriptors[index].cbuf_offset,
-                                    descriptors[index].indirect_offset);
+                routed.push_back({descriptors[index].cbuf_offset,
+                                  descriptors[index].indirect_offset,
+                                  descriptors[index].is_bindless_cbuf});
             }
         }
     }
@@ -1086,4 +1112,56 @@ TEST_CASE("A native root peeled onto what reaches no pointer finds nothing, and 
             return ir.IAdd(cycle, both);
         },
         {0x100, 0x108, 0x110}, {0x100, 0x108});
+}
+
+TEST_CASE("A bindless constant buffer load is bound with and without the walks' sets",
+          "[shader][storage_buffer][storage_buffer_word_reach]") {
+    // A load through the bindless constant buffer descriptor at c17[0x540] (an Ampere cx[URn]
+    // read), whose address is shifted and masked from the descriptor's two words, in a program with
+    // a native store through a select, or a phi, of two pointers and a cycle that reaches none. The
+    // descriptor is taken from the address's own shape and must not depend on the sets, nor the
+    // store's candidates on it.
+    const bool native{GENERATE(false, true)};
+    const bool through_phi{GENERATE(false, true)};
+    CAPTURE(native, through_phi);
+    const auto make = [through_phi](Shader::IR::IREmitter& ir, const Shader::IR::U32& cycle) {
+        namespace IR = Shader::IR;
+        const IR::Value pair{ir.GetCbuf(ir.Imm32(17), ir.Imm32(0x540), 64, false)};
+        const IR::U32 lo{ir.CompositeExtract(pair, 0)};
+        const IR::U32 hi{ir.CompositeExtract(pair, 1)};
+        const IR::U32 high{
+            ir.BitwiseOr(ir.ShiftLeftLogical(ir.BitwiseAnd(hi, ir.Imm32(0x1fff)), ir.Imm32(4)),
+                         ir.ShiftRightLogical(lo, ir.Imm32(28)))};
+        const IR::U64 base{
+            ir.PackUint2x32(ir.CompositeConstruct(ir.ShiftLeftLogical(lo, ir.Imm32(4)), high))};
+        static_cast<void>(ir.LoadGlobal32(IR::U64{ir.IAdd(base, ir.Imm64(u64{0x18}))}));
+        const IR::U32 later{ir.Select(Flag(ir, 0x204), cycle, Word(ir, 0x108))};
+        if (!through_phi) {
+            return IR::U32{ir.Select(Flag(ir, 0x200), Word(ir, 0x100), later)};
+        }
+        IR::Block& block{*ir.block};
+        IR::Inst* const phi{&*block.PrependNewInst(block.begin(), IR::Opcode::Phi)};
+        phi->SetFlags(IR::Type::U32);
+        phi->AddPhiOperand(&block, Word(ir, 0x100));
+        phi->AddPhiOperand(&block, later);
+        return IR::U32{IR::Value{phi}};
+    };
+    const auto run = [&](u64 visits) {
+        const SkipAfter skip{visits};
+        const NativeStore store{make, native};
+        const auto loads =
+            std::ranges::count(store.block.Instructions(), Shader::IR::Opcode::LoadStorage32,
+                               &Shader::IR::Inst::GetOpcode);
+        CHECK(loads == 1);
+        CHECK(store.bindless == std::vector<u32>{0x540});
+        if (native) {
+            CHECK(store.bound == std::vector<u32>{0x100, 0x108, 0x110, 0x540});
+            CHECK(store.routed == std::vector<u32>{0x100, 0x108});
+        }
+        return std::pair{store.bound, store.routed};
+    };
+    const auto never{run(~u64{0})};
+    const auto always{run(0)};
+    CAPTURE(never.first, never.second, always.first, always.second);
+    CHECK(always == never);
 }

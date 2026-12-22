@@ -6485,6 +6485,22 @@ void Framebuffer::CreateFramebuffer(TextureCacheRuntime& runtime,
     misses_attachment = false;
     const auto& resolution = runtime.resolution;
 
+    // The size of an attachment in the host image. A multisampled guest image counts its samples
+    // in its size (a 4x image of 1280x1280 pixels is 2560x2560), while its host image holds the
+    // pixels with VkImage samples. A framebuffer sized from the guest size is wider than such an
+    // attachment, and NVIDIA's driver then writes draws past the end of the image's memory (a
+    // device fault in Hades II, with a 1920x1080 color target and a 4x depth buffer).
+    const auto host_extent = [&](const ImageView& view) {
+        const auto [samples_x, samples_y] =
+            VideoCommon::SamplesLog2(static_cast<int>(view.Samples()));
+        const u32 view_width = is_rescaled ? resolution.ScaleUp(view.size.width) : view.size.width;
+        const u32 view_height =
+            is_rescaled ? resolution.ScaleUp(view.size.height) : view.size.height;
+        return VkExtent2D{
+            .width = (std::max)(view_width >> samples_x, 1u),
+            .height = (std::max)(view_height >> samples_y, 1u),
+        };
+    };
     u32 width = (std::numeric_limits<u32>::max)();
     u32 height = (std::numeric_limits<u32>::max)();
     for (size_t index = 0; index < NUM_RT; ++index) {
@@ -6494,10 +6510,9 @@ void Framebuffer::CreateFramebuffer(TextureCacheRuntime& runtime,
             renderpass_key.color_formats[index] = PixelFormat::Invalid;
             continue;
         }
-        width = (std::min)(width, is_rescaled ? resolution.ScaleUp(color_buffer->size.width)
-                                            : color_buffer->size.width);
-        height = (std::min)(height, is_rescaled ? resolution.ScaleUp(color_buffer->size.height)
-                                              : color_buffer->size.height);
+        const VkExtent2D color_extent = host_extent(*color_buffer);
+        width = (std::min)(width, color_extent.width);
+        height = (std::min)(height, color_extent.height);
         attachments.push_back(color_buffer->RenderTarget());
         renderpass_key.color_formats[index] = color_buffer->format;
         num_layers = (std::min)(num_layers, color_buffer->range.extent.layers);
@@ -6510,11 +6525,27 @@ void Framebuffer::CreateFramebuffer(TextureCacheRuntime& runtime,
     const size_t num_colors = attachments.size();
     VkImage depth_image = VK_NULL_HANDLE;
     VkImageAspectFlags depth_aspect_mask = 0;
-    if (depth_buffer && depth_buffer->RenderTarget()) {
-        width = (std::min)(width, is_rescaled ? resolution.ScaleUp(depth_buffer->size.width)
-                                            : depth_buffer->size.width);
-        height = (std::min)(height, is_rescaled ? resolution.ScaleUp(depth_buffer->size.height)
-                                              : depth_buffer->size.height);
+    // Vulkan needs every attachment of a subpass to have the same sample count. A guest pass may
+    // pair a single-sampled color target with a multisampled depth buffer (Hades II: 1920x1080
+    // color, 4x depth). The render pass then took the depth buffer's count, and NVIDIA's driver
+    // wrote the color target as multisampled, past the end of its memory (a device fault). Leave
+    // the depth buffer out, as for a depth buffer that can't be a render target.
+    const bool depth_samples_differ = depth_buffer && depth_buffer->RenderTarget() &&
+                                      num_colors > 0 && depth_buffer->Samples() != samples;
+    leaves_out_depth = depth_samples_differ;
+    if (depth_samples_differ) {
+        static std::atomic<u32> logged{};
+        if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+            LOG_WARNING(Render_Vulkan,
+                        "Framebuffer: depth buffer has {} samples and the color targets {}; "
+                        "rendering without the depth buffer",
+                        static_cast<u32>(depth_buffer->Samples()), static_cast<u32>(samples));
+        }
+    }
+    if (depth_buffer && depth_buffer->RenderTarget() && !depth_samples_differ) {
+        const VkExtent2D depth_extent = host_extent(*depth_buffer);
+        width = (std::min)(width, depth_extent.width);
+        height = (std::min)(height, depth_extent.height);
         attachments.push_back(depth_buffer->RenderTarget());
         renderpass_key.depth_format = depth_buffer->format;
         num_layers = (std::min)(num_layers, depth_buffer->range.extent.layers);

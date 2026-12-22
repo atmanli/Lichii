@@ -5,8 +5,15 @@
 
 #pragma once
 
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "common/common_types.h"
 #include "lichii/multiplayer/chat_room.h"
 #include "lichii/spotlight/dialog.h"
+
+class QShowEvent;
 
 namespace Ui {
 class ClientRoom;
@@ -21,6 +28,7 @@ public:
 
     void RetranslateUi();
     void UpdateIconDisplay();
+    void InvalidateModCache();
 
 public slots:
     void OnRoomUpdate(const Network::RoomInformation&);
@@ -31,11 +39,17 @@ signals:
     void StateChanged(const Network::RoomMember::State&);
     void ShowNotification();
 
+protected:
+    void showEvent(QShowEvent* event) override;
+
 private:
     void Disconnect();
     void UpdateView();
     void SetModPerms(bool is_mod);
+    const std::vector<std::string>& GetCachedLocalMods(u64 game_id);
 
     QStandardItemModel* player_list;
     std::unique_ptr<Ui::ClientRoom> ui;
+    std::optional<u64> cached_mod_game_id;
+    std::vector<std::string> cached_local_mods;
 };

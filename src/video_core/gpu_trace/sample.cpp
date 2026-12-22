@@ -263,6 +263,8 @@ Commands DrawSetup() {
                      static_cast<u32>(vertices)});
     const u64 indices = GpuBase + IndexOffset;
     const u64 indices_end = indices + sizeof(Indices);
+    commands.Method(Maxwell3D::Regs::NativeIndexBufferSizeMethod,
+                    {0, static_cast<u32>(sizeof(Indices))});
     commands.Method(MAXWELL3D_REG_INDEX(index_buffer),
                     {static_cast<u32>(indices >> 32), static_cast<u32>(indices),
                      static_cast<u32>(indices_end >> 32), static_cast<u32>(indices_end),

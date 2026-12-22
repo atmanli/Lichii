@@ -316,13 +316,21 @@ u32 Maxwell3D::GetMaxCurrentVertices() {
     return num_vertices;
 }
 
+u64 Maxwell3D::IndexBufferSize(const Regs::IndexBuffer& index_buffer) {
+    if (!GetNativeMacroEngine().native_turing) {
+        return index_buffer.EndAddress() - index_buffer.StartAddress();
+    }
+    constexpr u64 max_size = (std::numeric_limits<u32>::max)();
+    const u64 size = regs.NativeIndexBufferSize();
+    return size == 0 ? max_size : (std::min)(size, max_size);
+}
+
 size_t Maxwell3D::EstimateIndexBufferSize() {
     GPUVAddr start_address = regs.index_buffer.StartAddress();
-    GPUVAddr end_address = regs.index_buffer.EndAddress();
     auto const byte_size = regs.index_buffer.FormatSizeInBytes();
     auto const max_size = 1ull << (byte_size * CHAR_BIT);
     auto const upper_cap = GetMaxCurrentVertices() * 4 * byte_size;
-    auto const lower_cap = std::min<size_t>(size_t(end_address - start_address), upper_cap);
+    auto const lower_cap = std::min<size_t>(IndexBufferSize(regs.index_buffer), upper_cap);
     return std::min<size_t>(memory_manager.GetMemoryLayoutSize(start_address, byte_size * max_size) / byte_size, lower_cap);
 }
 
@@ -432,6 +440,7 @@ std::array<u8, Maxwell3D::Regs::NUM_REGS> MakeFastDrawParamTable() {
         table[base + 3] |= Bit::VertexStreams;
     }
     mark(0x600 / sizeof(u32), Regs::NumVertexArrays * 2, Bit::Always);
+    mark(Regs::NativeIndexBufferSizeMethod, 2, Bit::Always);
     mark(MAXWELL3D_REG_INDEX(vertex_stream_limits),
          Regs::NumVertexArrays * (sizeof(Regs::VertexStreamLimit) / sizeof(u32)), Bit::Always);
     mark(MAXWELL3D_REG_INDEX(vertex_attrib_format), Regs::NumVertexAttributes, Bit::VertexInput);

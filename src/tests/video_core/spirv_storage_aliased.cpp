@@ -17,11 +17,12 @@ using namespace Shader;
 
 struct StorageVariables {
     std::map<u32, std::set<u32>> bindings; ///< Storage buffer variables of each binding
+    std::set<u32> pointer_parameters;      ///< Function parameters that point to storage buffers
     std::set<u32> aliased;                 ///< Every id decorated Aliased, of any kind
 };
 
 /// Two storage buffer descriptors read and written as `types`.
-StorageVariables Emit(IR::Type types, bool descriptor_aliasing) {
+StorageVariables Emit(IR::Type types, bool descriptor_aliasing, bool cas_loops = false) {
     ObjectPool<IR::Inst> pool;
     IR::Block block{pool};
     IR::Program program;
@@ -35,6 +36,10 @@ StorageVariables Emit(IR::Type types, bool descriptor_aliasing) {
     program.info.uses_int8 = True(types & IR::Type::U8);
     program.info.uses_int64 = True(types & IR::Type::U64);
     program.info.storage_buffers_descriptors = {{0, 0, 1, true}, {0, 0x10, 1, true}};
+    // Both helpers that take a storage buffer pointer: the atomics' loop and the one of the 8-bit
+    // writes, which needs 8-bit storage access to be missing
+    program.info.uses_global_increment = cas_loops;
+    program.info.uses_int8 |= cas_loops;
     IR::IREmitter ir{block};
     block.AppendNewInst(IR::Opcode::WriteStorage32, {ir.Imm32(0), ir.Imm32(0x20), ir.Imm32(1)});
 
@@ -43,13 +48,14 @@ StorageVariables Emit(IR::Type types, bool descriptor_aliasing) {
     profile.unified_descriptor_binding = true;
     profile.support_descriptor_aliasing = descriptor_aliasing;
     profile.support_int8 = true;
-    profile.support_storage_buffer_8bit = true;
+    profile.support_storage_buffer_8bit = !cas_loops;
     profile.support_int64 = true;
     const std::vector<u32> code = Backend::SPIRV::EmitSPIRV(profile, program);
 
     StorageVariables result;
     std::map<u32, u32> bindings;
     std::set<u32> variables;
+    std::set<u32> pointer_types;
     for (size_t offset = 5; offset < code.size();) {
         const u32 size = code[offset] >> 16;
         REQUIRE(size != 0);
@@ -66,6 +72,11 @@ StorageVariables Emit(IR::Type types, bool descriptor_aliasing) {
         } else if (opcode == spv::Op::OpVariable &&
                    words[3] == static_cast<u32>(spv::StorageClass::StorageBuffer)) {
             variables.insert(words[2]);
+        } else if (opcode == spv::Op::OpTypePointer &&
+                   words[2] == static_cast<u32>(spv::StorageClass::StorageBuffer)) {
+            pointer_types.insert(words[1]);
+        } else if (opcode == spv::Op::OpFunctionParameter && pointer_types.contains(words[1])) {
+            result.pointer_parameters.insert(words[2]);
         }
         offset += size;
     }
@@ -112,5 +123,18 @@ TEST_CASE("Storage buffer variables alone on their binding are not Aliased",
             CHECK(ids.size() == 1);
         }
         CHECK(emitted.aliased.empty());
+    }
+}
+
+TEST_CASE("Storage buffer pointer parameters are Aliased with the variables",
+          "[video_core][spirv][storage_aliased]") {
+    for (const bool shared_binding : {true, false}) {
+        CAPTURE(shared_binding);
+        const StorageVariables emitted =
+            Emit(shared_binding ? IR::Type::U32 | IR::Type::U32x4 : IR::Type::U32, true, true);
+        REQUIRE(emitted.pointer_parameters.size() == 2);
+        for (const u32 parameter : emitted.pointer_parameters) {
+            CHECK(emitted.aliased.contains(parameter) == shared_binding);
+        }
     }
 }

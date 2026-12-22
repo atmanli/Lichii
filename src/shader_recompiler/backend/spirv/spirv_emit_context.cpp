@@ -594,6 +594,9 @@ Id CasLoop(EmitContext& ctx, Operation operation, Id array_pointer, Id element_p
     const Id index{ctx.OpFunctionParameter(ctx.U32[1])};
     const Id op_b{ctx.OpFunctionParameter(value_type)};
     const Id base{is_shared ? ctx.shared_memory_u32 : ctx.OpFunctionParameter(array_pointer)};
+    if (!is_shared && ctx.storage_buffers_aliased) {
+        ctx.Decorate(base, spv::Decoration::Aliased);
+    }
     ctx.AddLabel();
     // Each attempt expects the word the previous compare-exchange returned. A plain reload can
     // keep returning a stale copy (AMD), and the invocations that lost would never match again.
@@ -1258,6 +1261,9 @@ void EmitContext::DefineWriteStorageCasLoopFunction(const Info& info) {
     const Id func_type{TypeFunction(void_id, ptr_type, U32[1], U32[1], U32[1])};
     const Id func{OpFunction(void_id, spv::FunctionControlMask::MaskNone, func_type)};
     const Id pointer{OpFunctionParameter(ptr_type)};
+    if (storage_buffers_aliased) {
+        Decorate(pointer, spv::Decoration::Aliased);
+    }
     const Id value{OpFunctionParameter(U32[1])};
     const Id bit_offset{OpFunctionParameter(U32[1])};
     const Id bit_count{OpFunctionParameter(U32[1])};
@@ -2102,7 +2108,8 @@ void EmitContext::DefineStorageBuffers(const Info& info, u32& binding) {
     }
     // With more than one variable per descriptor, those of a binding name the same memory. Unless
     // they are Aliased, the driver may assume that a store to one doesn't change the others.
-    if (variables.size() > info.storage_buffers_descriptors.size()) {
+    storage_buffers_aliased = variables.size() > info.storage_buffers_descriptors.size();
+    if (storage_buffers_aliased) {
         for (const Id variable : variables) {
             Decorate(variable, spv::Decoration::Aliased);
         }

@@ -477,6 +477,9 @@ enum class HandleOp : u32 {
     Index,  ///< the element of the descriptor array being computed (see TextureDescriptor)
 };
 
+/// The slots Tee and Load can name
+inline constexpr size_t MaxHandleSlots{256};
+
 /// Runs a handle program; read_cbuf(index, offset) and read_storage(binding, offset) return the
 /// words it reads, and element is the descriptor array element computed (HandleOp::Index).
 /// Returns nothing for a malformed program.
@@ -484,8 +487,8 @@ template <typename ReadCbuf, typename ReadStorage>
 std::optional<u32> EvaluateHandleProgram(std::span<const u32> code, ReadCbuf&& read_cbuf,
                                          ReadStorage&& read_storage, u32 element = 0) {
     std::array<u32, 64> stack;
-    std::array<u32, 256> slots;
-    std::array<u64, 4> written_slots{};
+    std::array<u32, MaxHandleSlots> slots;
+    std::array<u64, MaxHandleSlots / 64> written_slots{};
     size_t size = 0;
     const auto pop = [&]() -> u32 { return size > 0 ? stack[--size] : 0; };
     const auto push = [&](u32 value) {

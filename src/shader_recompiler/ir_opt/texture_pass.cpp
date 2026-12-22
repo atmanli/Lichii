@@ -756,6 +756,11 @@ thread_local int g_handle_depth{};
 // already built is loaded from its slot, and a load whose address does not build may become the
 // index word), so the caller drops a build that went too deep even when it returned a program.
 thread_local bool g_handle_too_deep{};
+// Whether the build keeps only values with several uses, in the slots a program can name. It keeps
+// every value otherwise, and CompactHandleSlots drops the slots nothing loads: use counts include
+// uses by instructions nothing uses, so with them the code of one expression could differ between
+// two instructions, which then didn't share its program and descriptor.
+thread_local bool g_handle_limit_slots{};
 
 // A handle read from a table at an index each invocation reads for itself (a light index from a
 // per-pixel light list, say) has no single value for a draw. With g_handle_index_allowed, the
@@ -831,12 +836,15 @@ bool BuildHandleProgram(const IR::Value& value, std::vector<u32>& code, int& bud
             // does an index word the dropped code took.
             g_handle_index = index_before;
             code.resize(start);
-            std::erase_if(g_handle_slots, [first_slot](const auto& entry) {
-                return entry.second != ~0U && entry.second >= first_slot;
-            });
-            g_handle_slot_count = first_slot;
+            if (g_handle_slot_count != first_slot) {
+                std::erase_if(g_handle_slots, [first_slot](const auto& entry) {
+                    return entry.second != ~0U && entry.second >= first_slot;
+                });
+                g_handle_slot_count = first_slot;
+            }
         }
-        if (result && inst->UseCount() > 1 && g_handle_slots.size() < 256) {
+        if (result && (!g_handle_limit_slots ||
+                       (inst->UseCount() > 1 && g_handle_slots.size() < MaxHandleSlots))) {
             const u32 slot = g_handle_slot_count++;
             g_handle_slots.emplace(inst, slot);
             code.push_back(static_cast<u32>(Op::Tee));
@@ -1200,19 +1208,68 @@ size_t HandleOperands(HandleOp op) {
     }
 }
 
-// Drops the Tee operations ending a program (they keep the result for nothing), so that two
-// instructions reading the same handle share the program and the descriptor.
-void TrimTrailingTees(std::vector<u32>& code) {
+// Drops the Tee operations whose slot no Load reads and numbers the other slots in order, so that
+// two instructions reading the same handle share the program and the descriptor. False, leaving
+// the program as it is, if more slots are read than a program can name.
+bool CompactHandleSlots(std::vector<u32>& code) {
     using Op = HandleOp;
-    size_t end{};
+    std::unordered_map<u32, u32> slots;
     for (size_t pc = 0; pc < code.size();) {
         const Op op{static_cast<Op>(code[pc++])};
-        pc += HandleOperands(op);
-        if (op != Op::Tee) {
-            end = (std::min)(pc, code.size());
+        if (op == Op::Load) {
+            slots.emplace(code[pc], ~0U);
         }
+        pc += HandleOperands(op);
     }
-    code.resize(end);
+    if (slots.size() > MaxHandleSlots) {
+        return false;
+    }
+    std::vector<u32> compact;
+    compact.reserve(code.size());
+    u32 count{};
+    for (size_t pc = 0; pc < code.size();) {
+        const size_t begin{pc};
+        const Op op{static_cast<Op>(code[pc++])};
+        pc += HandleOperands(op);
+        if (op != Op::Tee && op != Op::Load) {
+            const auto words{std::span{code}.subspan(begin, pc - begin)};
+            compact.insert(compact.end(), words.begin(), words.end());
+            continue;
+        }
+        const auto slot{slots.find(code[begin + 1])};
+        if (slot == slots.end()) {
+            continue;
+        }
+        // The Tee comes before every Load of its slot.
+        if (op == Op::Tee) {
+            slot->second = count++;
+        }
+        compact.push_back(code[begin]);
+        compact.push_back(slot->second);
+    }
+    code = std::move(compact);
+    return true;
+}
+
+// Builds the handle program of an instruction's handle; false if it has none.
+bool BuildInstHandleProgram(const IR::Value& handle, std::vector<u32>& code, int& budget,
+                            const IR::Block* block) {
+    for (const bool limit_slots : {false, true}) {
+        code.clear();
+        budget = 4096;
+        g_handle_index = IR::Value{};
+        g_handle_too_deep = false;
+        g_handle_limit_slots = limit_slots;
+        if (!BuildHandleProgram(handle, code, budget, block) || g_handle_too_deep) {
+            return false;
+        }
+        if (CompactHandleSlots(code)) {
+            return true;
+        }
+        // More shared values than slots: with the limit, those past it are computed again. The
+        // code then depends on use counts, as whether a value has a slot does.
+    }
+    return false;
 }
 
 // Elements of the descriptor array of a handle read from a table at an index word (see
@@ -1589,11 +1646,11 @@ TextureInst MakeInst(Environment& env, IR::Block* block, IR::Inst& inst, const H
         } else {
             // Read from a storage buffer (a handle table): computed for each draw.
             std::vector<u32> code;
-            int budget = 4096;
+            int budget{};
             g_handle_failure = IR::Opcode::Void;
             g_handle_too_deep = false;
-            bool built{g_handle_programs && BuildHandleProgram(inst.Arg(0), code, budget, block) &&
-                       !g_handle_too_deep};
+            bool built{g_handle_programs &&
+                       BuildInstHandleProgram(inst.Arg(0), code, budget, block)};
             bool too_deep{g_handle_too_deep};
             IR::Value index{};
             // Only sampled textures: an array of storage images would have every element taken
@@ -1603,12 +1660,8 @@ TextureInst MakeInst(Environment& env, IR::Block* block, IR::Inst& inst, const H
             if (!built && g_handle_programs && sampled && host_info.support_handle_table_arrays) {
                 // Read from a table at an index each invocation reads for itself: a descriptor
                 // array of the table's entries, which the shader indexes with that index.
-                code.clear();
-                budget = 4096;
-                g_handle_index = IR::Value{};
                 g_handle_index_allowed = true;
-                g_handle_too_deep = false;
-                built = BuildHandleProgram(inst.Arg(0), code, budget, block) && !g_handle_too_deep;
+                built = BuildInstHandleProgram(inst.Arg(0), code, budget, block);
                 too_deep = too_deep || g_handle_too_deep;
                 g_handle_index_allowed = false;
                 index = built ? g_handle_index : IR::Value{};
@@ -1645,7 +1698,6 @@ TextureInst MakeInst(Environment& env, IR::Block* block, IR::Inst& inst, const H
                 return TextureInst{
                     .cbuf = *legacy, .inst = &inst, .block = block, .pointer_word = pointer_word};
             }
-            TrimTrailingTees(code);
             auto& programs{*g_handle_programs};
             auto it{std::ranges::find(programs, code)};
             if (it == programs.end()) {

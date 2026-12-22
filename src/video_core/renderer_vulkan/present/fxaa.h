@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include <algorithm>
+
 #include "video_core/renderer_vulkan/present/anti_alias_pass.h"
 #include "video_core/vulkan_common/vulkan_memory_allocator.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
@@ -21,6 +23,14 @@ public:
     ~FXAA() override;
 
     void Draw(const Device& device, Scheduler& scheduler, size_t image_index, VkImage* inout_image, VkImageView* inout_image_view) override;
+
+    VkExtent2D Extent() const { return m_extent; }
+
+    /// Limits the pass to the top-left part of the image that is shown (the crop); the rest of
+    /// the output keeps its earlier contents.
+    void SetDrawnArea(VkExtent2D area) {
+        m_area = {(std::min)(area.width, m_extent.width), (std::min)(area.height, m_extent.height)};
+    }
 
 private:
     void CreateImages(const Device& device, MemoryAllocator& allocator);
@@ -43,6 +53,7 @@ private:
     };
     std::vector<Image> m_dynamic_images{};
     const VkExtent2D m_extent;
+    VkExtent2D m_area{};
     const u32 m_image_count;
     vk::ShaderModule m_vertex_shader{};
     vk::ShaderModule m_fragment_shader{};

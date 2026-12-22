@@ -315,8 +315,12 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
     DAddr cpu_addr = *cpu_addr_opt;
     if (!is_fence && !Settings::IsGPULevelHigh() && counter_type == QueryType::Payload) {
         // Synced by value: a query freed here could be built again before the sync reads it.
-        WriteImmediate(addr, cpu_addr, payload, has_timestamp, mirrored);
+        const u64 timestamp = has_timestamp ? impl->gpu.GetTicks() : 0;
+        WriteImmediate(addr, cpu_addr, payload, has_timestamp, mirrored, timestamp);
         streamer->AddSyncValue(cpu_addr, payload, has_timestamp ? 8 : 4);
+        if (has_timestamp && !mirrored && Settings::CurrentProgramIsSwitch2()) {
+            streamer->AddSyncValue(cpu_addr + 8, timestamp, sizeof(timestamp));
+        }
         return;
     }
     const size_t new_query_id = streamer->WriteCounter(cpu_addr, has_timestamp, payload, subreport);
@@ -324,6 +328,16 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
         streamer->ForgetPendingSync(new_query_id);
     }
     auto* query = streamer->GetQuery(new_query_id);
+    // Keep both halves of a wide report coherent. Otherwise a later buffer
+    // download can replace the timestamp the guest polls with a stale zero.
+    const bool sync_timestamp = has_timestamp && !mirrored && !is_fence &&
+                               (counter_type == QueryType::ZPassPixelCount64 ||
+                                counter_type == QueryType::Payload) &&
+                               Settings::CurrentProgramIsSwitch2();
+    const u64 report_timestamp = sync_timestamp ? impl->gpu.GetTicks() : 0;
+    if (sync_timestamp) {
+        AddPayloadSync(cpu_addr + 8, report_timestamp, sizeof(report_timestamp));
+    }
     if (is_fence) {
         query->flags |= QueryFlagBits::IsFence;
     }
@@ -346,7 +360,7 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
     // looked up when it runs.
     struct ReportOp {
         QueryBase* query;
-        DAddr cpu_addr;
+        u64 timestamp;
         GPUVAddr addr;
         QueryLocation location;
         u32 asid;
@@ -357,7 +371,7 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
     };
     const ReportOp report_op{
         .query = query,
-        .cpu_addr = cpu_addr,
+        .timestamp = report_timestamp,
         .addr = addr,
         .location = query_location,
         .asid = static_cast<u32>(gpu_memory->GetID()),
@@ -367,7 +381,7 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
         .noted = report_noted,
     };
     const auto operation_body = [this, op = report_op] {
-        const DAddr op_cpu_addr = op.cpu_addr;
+        const DAddr op_cpu_addr = op.query->guest_address;
         const GPUVAddr op_addr = op.addr;
         const size_t asid = op.asid;
         const QueryType op_counter_type = static_cast<QueryType>(op.counter_type);
@@ -423,7 +437,7 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
             std::memcpy(&guest, op_pointer, sizeof(guest));
             shadow.Set(op_cpu_addr, static_cast<u32>(query_base->value), guest);
         } else if (True(query_base->flags & QueryFlagBits::HasTimestamp)) {
-            u64 timestamp = impl->gpu.GetTicks();
+            const u64 timestamp = op.timestamp != 0 ? op.timestamp : impl->gpu.GetTicks();
             if (op_pointer_timestamp != nullptr) {
                 std::memcpy(op_pointer_timestamp, &timestamp, sizeof(timestamp));
             }
@@ -474,7 +488,7 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
 
 template <typename Traits>
 void QueryCacheBase<Traits>::WriteImmediate(GPUVAddr addr, DAddr cpu_addr, u32 payload,
-                                            bool has_timestamp, bool mirrored) {
+                                            bool has_timestamp, bool mirrored, u64 timestamp) {
     if (auto& split = VideoCommon::GpuSplit::Get(); split.Guarding()) {
         split.NotePayloadAhead();
     }
@@ -488,7 +502,6 @@ void QueryCacheBase<Traits>::WriteImmediate(GPUVAddr addr, DAddr cpu_addr, u32 p
         std::memcpy(&guest, pointer, sizeof(guest));
         shadow.Set(cpu_addr, payload, guest);
     } else if (has_timestamp) {
-        const u64 timestamp = impl->gpu.GetTicks();
         const u64 value = static_cast<u64>(payload);
         if (u8* const pointer_timestamp =
                 impl->device_memory.template GetPointer<u8>(cpu_addr + 8)) {

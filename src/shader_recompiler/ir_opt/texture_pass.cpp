@@ -1540,7 +1540,18 @@ std::optional<ConstBufferAddr> TryGetConstBuffer(const IR::Inst* inst, Environme
     IR::Inst* const offset_inst{offset.InstRecursive()};
     u32 base_offset{};
     IR::U32 dynamic_offset{offset};
-    if (offset_inst->GetOpcode() == IR::Opcode::IAdd32) {
+    IR::U32 offset_shape{offset};
+    if (offset_inst->GetOpcode() == IR::Opcode::Phi) {
+        // The offset merges an old register with the shifted index on the guarded path. Only an
+        // arm this block's condition proves is a shift qualifies, and the branch-local shift
+        // must not replace the dominating Phi in the sample's element index.
+        const IR::Value resolved{ResolveConditionalPhi(offset, block)};
+        if (resolved.IsImmediate() ||
+            resolved.InstRecursive()->GetOpcode() != IR::Opcode::ShiftLeftLogical32) {
+            return std::nullopt;
+        }
+        offset_shape = IR::U32{resolved};
+    } else if (offset_inst->GetOpcode() == IR::Opcode::IAdd32) {
         if (offset_inst->Arg(0).IsImmediate()) {
             base_offset = offset_inst->Arg(0).U32();
             dynamic_offset = IR::U32{offset_inst->Arg(1)};
@@ -1549,6 +1560,15 @@ std::optional<ConstBufferAddr> TryGetConstBuffer(const IR::Inst* inst, Environme
             dynamic_offset = IR::U32{offset_inst->Arg(0)};
         } else {
             return std::nullopt;
+        }
+        const IR::Inst* const dynamic_def{dynamic_offset.TryInstRecursive()};
+        if (dynamic_def != nullptr && dynamic_def->GetOpcode() == IR::Opcode::Phi) {
+            const IR::Value resolved{ResolveConditionalPhi(dynamic_offset, block)};
+            if (!resolved.IsImmediate()) {
+                offset_shape = IR::U32{resolved};
+            }
+        } else {
+            offset_shape = dynamic_offset;
         }
     } else if (offset_inst->GetOpcode() != IR::Opcode::ShiftLeftLogical32) {
         return std::nullopt;
@@ -1559,7 +1579,7 @@ std::optional<ConstBufferAddr> TryGetConstBuffer(const IR::Inst* inst, Environme
     if (base_offset >= 0x10000U) {
         return std::nullopt;
     }
-    auto const size_shift = DynamicDescriptorSizeShift(dynamic_offset);
+    auto const size_shift = DynamicDescriptorSizeShift(offset_shape);
     auto const sampled_limit = (std::max)(1U, (std::min)(host_info.max_per_stage_descriptor_sampled_images,
                                                          host_info.max_descriptor_set_sampled_images));
     auto const resource_limit = (std::max)(1U, host_info.max_per_stage_resources);
@@ -1574,7 +1594,7 @@ std::optional<ConstBufferAddr> TryGetConstBuffer(const IR::Inst* inst, Environme
         .count = (std::min)(DynamicDescriptorCount(base_offset, size_shift,
                                                    (std::min)({DESCRIPTOR_MAX_COUNT, sampled_limit,
                                                                resource_limit})),
-                            DynamicDescriptorIndexLimit(dynamic_offset, size_shift)),
+                            DynamicDescriptorIndexLimit(offset_shape, size_shift)),
         .has_secondary = false,
     };
 }

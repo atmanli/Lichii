@@ -1,0 +1,116 @@
+// SPDX-FileCopyrightText: Copyright 2026 Lichii Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include <map>
+#include <set>
+#include <span>
+#include <vector>
+
+#include <catch2/catch_test_macros.hpp>
+#include <spirv/unified1/spirv.hpp11>
+
+#include "shader_recompiler/backend/spirv/emit_spirv.h"
+#include "shader_recompiler/frontend/ir/ir_emitter.h"
+
+namespace {
+using namespace Shader;
+
+struct StorageVariables {
+    std::map<u32, std::set<u32>> bindings; ///< Storage buffer variables of each binding
+    std::set<u32> aliased;                 ///< Every id decorated Aliased, of any kind
+};
+
+/// Two storage buffer descriptors read and written as `types`.
+StorageVariables Emit(IR::Type types, bool descriptor_aliasing) {
+    ObjectPool<IR::Inst> pool;
+    IR::Block block{pool};
+    IR::Program program;
+    program.stage = Stage::Compute;
+    program.workgroup_size = {1, 1, 1};
+    program.blocks = {&block};
+    program.post_order_blocks = {&block};
+    program.syntax_list = {{{.block = &block}, IR::AbstractSyntaxNode::Type::Block},
+                           {{}, IR::AbstractSyntaxNode::Type::Return}};
+    program.info.used_storage_buffer_types = types;
+    program.info.uses_int8 = True(types & IR::Type::U8);
+    program.info.uses_int64 = True(types & IR::Type::U64);
+    program.info.storage_buffers_descriptors = {{0, 0, 1, true}, {0, 0x10, 1, true}};
+    IR::IREmitter ir{block};
+    block.AppendNewInst(IR::Opcode::WriteStorage32, {ir.Imm32(0), ir.Imm32(0x20), ir.Imm32(1)});
+
+    Profile profile{};
+    profile.supported_spirv = 0x00010300;
+    profile.unified_descriptor_binding = true;
+    profile.support_descriptor_aliasing = descriptor_aliasing;
+    profile.support_int8 = true;
+    profile.support_storage_buffer_8bit = true;
+    profile.support_int64 = true;
+    const std::vector<u32> code = Backend::SPIRV::EmitSPIRV(profile, program);
+
+    StorageVariables result;
+    std::map<u32, u32> bindings;
+    std::set<u32> variables;
+    for (size_t offset = 5; offset < code.size();) {
+        const u32 size = code[offset] >> 16;
+        REQUIRE(size != 0);
+        REQUIRE(offset + size <= code.size());
+        const auto words = std::span{code}.subspan(offset, size);
+        const auto opcode = static_cast<spv::Op>(words[0] & 0xffffU);
+        if (opcode == spv::Op::OpDecorate) {
+            const auto decoration = static_cast<spv::Decoration>(words[2]);
+            if (decoration == spv::Decoration::Aliased) {
+                result.aliased.insert(words[1]);
+            } else if (decoration == spv::Decoration::Binding) {
+                bindings[words[1]] = words[3];
+            }
+        } else if (opcode == spv::Op::OpVariable &&
+                   words[3] == static_cast<u32>(spv::StorageClass::StorageBuffer)) {
+            variables.insert(words[2]);
+        }
+        offset += size;
+    }
+    for (const u32 variable : variables) {
+        REQUIRE(bindings.contains(variable));
+        result.bindings[bindings.at(variable)].insert(variable);
+    }
+    return result;
+}
+} // Anonymous namespace
+
+TEST_CASE("Storage buffer variables that share a binding are Aliased",
+          "[video_core][spirv][storage_aliased]") {
+    struct Case {
+        IR::Type types;
+        size_t variables; ///< Per binding
+    };
+    // 8-bit accesses declare an unsigned and a signed variable; the 32-bit one is always there
+    for (const auto& [types, variables] :
+         {Case{IR::Type::U32 | IR::Type::U32x4, 2}, Case{IR::Type::F32, 2}, Case{IR::Type::U8, 3},
+          Case{IR::Type::U32 | IR::Type::U64 | IR::Type::U32x2, 3}}) {
+        CAPTURE(static_cast<u32>(types));
+        const StorageVariables emitted = Emit(types, true);
+        REQUIRE(emitted.bindings.size() == 2);
+        std::set<u32> all;
+        for (const auto& [binding, ids] : emitted.bindings) {
+            CAPTURE(binding);
+            CHECK(ids.size() == variables);
+            all.insert(ids.begin(), ids.end());
+        }
+        CHECK(emitted.aliased == all);
+    }
+}
+
+TEST_CASE("Storage buffer variables alone on their binding are not Aliased",
+          "[video_core][spirv][storage_aliased]") {
+    // The only type in use, and a device that can't alias descriptors
+    for (const StorageVariables& emitted :
+         {Emit(IR::Type::U32, true),
+          Emit(IR::Type::U8 | IR::Type::U32 | IR::Type::F32 | IR::Type::U32x4, false)}) {
+        REQUIRE(emitted.bindings.size() == 2);
+        for (const auto& [binding, ids] : emitted.bindings) {
+            CAPTURE(binding);
+            CHECK(ids.size() == 1);
+        }
+        CHECK(emitted.aliased.empty());
+    }
+}

@@ -9,6 +9,7 @@
 #include <climits>
 #include <numeric>
 #include <span>
+#include <vector>
 
 #include <boost/container/static_vector.hpp>
 
@@ -502,7 +503,7 @@ void DefineConstBuffers(EmitContext& ctx, const Info& info, Id UniformDefinition
 
 void DefineSsbos(EmitContext& ctx, StorageTypeDefinition& type_def,
                  Id StorageDefinitions::*member_type, const Info& info, u32 binding, Id type,
-                 u32 stride) {
+                 u32 stride, std::vector<Id>& variables) {
     const Id array_type{ctx.TypeRuntimeArray(type)};
     ctx.Decorate(array_type, spv::Decoration::ArrayStride, stride);
 
@@ -523,6 +524,7 @@ void DefineSsbos(EmitContext& ctx, StorageTypeDefinition& type_def,
         ctx.Decorate(id, spv::Decoration::Binding, binding);
         ctx.Decorate(id, spv::Decoration::DescriptorSet, 0U);
         ctx.Name(id, fmt::format("ssbo{}", index));
+        variables.push_back(id);
         if (ctx.profile.supported_spirv >= 0x00010400) {
             ctx.interfaces.push_back(id);
         }
@@ -2063,39 +2065,47 @@ void EmitContext::DefineStorageBuffers(const Info& info, u32& binding) {
     IR::Type used_types{profile.support_descriptor_aliasing ? info.used_storage_buffer_types
                                                             : IR::Type::U32};
     used_types |= IR::Type::U32;
+    std::vector<Id> variables;
     if (profile.support_int8 && profile.support_storage_buffer_8bit &&
         True(used_types & IR::Type::U8)) {
         DefineSsbos(*this, storage_types.U8, &StorageDefinitions::U8, info, binding, U8,
-                    sizeof(u8));
+                    sizeof(u8), variables);
         DefineSsbos(*this, storage_types.S8, &StorageDefinitions::S8, info, binding, S8,
-                    sizeof(u8));
+                    sizeof(u8), variables);
     }
     if (profile.support_int16 && profile.support_storage_buffer_16bit &&
         True(used_types & IR::Type::U16)) {
         DefineSsbos(*this, storage_types.U16, &StorageDefinitions::U16, info, binding, U16,
-                    sizeof(u16));
+                    sizeof(u16), variables);
         DefineSsbos(*this, storage_types.S16, &StorageDefinitions::S16, info, binding, S16,
-                    sizeof(u16));
+                    sizeof(u16), variables);
     }
     if (True(used_types & IR::Type::U32)) {
         DefineSsbos(*this, storage_types.U32, &StorageDefinitions::U32, info, binding, U32[1],
-                    sizeof(u32));
+                    sizeof(u32), variables);
     }
     if (True(used_types & IR::Type::F32)) {
         DefineSsbos(*this, storage_types.F32, &StorageDefinitions::F32, info, binding, F32[1],
-                    sizeof(f32));
+                    sizeof(f32), variables);
     }
     if (True(used_types & IR::Type::U64)) {
         DefineSsbos(*this, storage_types.U64, &StorageDefinitions::U64, info, binding, U64,
-                    sizeof(u64));
+                    sizeof(u64), variables);
     }
     if (True(used_types & IR::Type::U32x2)) {
         DefineSsbos(*this, storage_types.U32x2, &StorageDefinitions::U32x2, info, binding, U32[2],
-                    sizeof(u32[2]));
+                    sizeof(u32[2]), variables);
     }
     if (True(used_types & IR::Type::U32x4)) {
         DefineSsbos(*this, storage_types.U32x4, &StorageDefinitions::U32x4, info, binding, U32[4],
-                    sizeof(u32[4]));
+                    sizeof(u32[4]), variables);
+    }
+    // With more than one variable per descriptor, those of a binding name the same memory. Unless
+    // they are Aliased, the driver may assume that a store to one doesn't change the others.
+    if (variables.size() > info.storage_buffers_descriptors.size()) {
+        for (const Id variable : variables) {
+            Decorate(variable, spv::Decoration::Aliased);
+        }
     }
     for (const StorageBufferDescriptor& desc : info.storage_buffers_descriptors) {
         binding += desc.count;

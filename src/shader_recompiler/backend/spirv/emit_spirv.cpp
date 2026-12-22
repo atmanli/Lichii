@@ -306,7 +306,9 @@ void DefineEntryPoint(const IR::Program& program, EmitContext& ctx, Id main) {
         // lane of the warp, and a call may follow a closed If; only maximal reconvergence
         // guarantees the lanes rejoin there.
         const bool tile_hmma =
-            ctx.tensor_scratch_word.has_value() && ctx.profile.support_cooperative_hmma_8x8x8;
+            ctx.tensor_scratch_word.has_value() &&
+            (ctx.profile.support_cooperative_hmma_8x8x8 ||
+             ctx.profile.support_cooperative_hmma_8x8x16);
         if ((Sirit::ValidId(ctx.software_hmma_stage) || tile_hmma) &&
             ctx.profile.support_maximal_reconvergence) {
             ctx.AddExtension("SPV_KHR_maximal_reconvergence");
@@ -474,7 +476,8 @@ void SetupDenormControl(const Profile& profile, const IR::Program& program, Emit
         } else {
             // Same as fp32, no need to warn as most drivers will flush by default
         }
-    } else if (info.uses_fp16_denorms_preserve) {
+    } else if (info.uses_fp16_denorms_preserve || ctx.tile_fp16_denorm_preserve) {
+        // The 8x8x16 cooperative tiles round to fp16 natively (emit_spirv_tensor.cpp).
         if (profile.support_fp16_denorm_preserve) {
             ctx.AddCapability(spv::Capability::DenormPreserve);
             ctx.AddExecutionMode(main_func, spv::ExecutionMode::DenormPreserve, 16U);
@@ -714,7 +717,8 @@ std::vector<u32> EmitSPIRV(const Profile& profile, const RuntimeInfo& runtime_in
                                 UsesCooperativeHmma(profile, program)};
     EmitContext ctx{profile, runtime_info, program, bindings, cooperative_hmma};
     ctx.tensor_scratch_word = tensor_scratch_word;
-    if (tensor_scratch_word && !profile.support_cooperative_hmma_8x8x8) {
+    if (tensor_scratch_word && !profile.support_cooperative_hmma_8x8x8 &&
+        !profile.support_cooperative_hmma_8x8x16) {
         ctx.hmma_chained_results = FindChainedHmmaResults(program);
         if (profile.support_cooperative_hmma_16x16x16) {
             ctx.hmma_pairs = FindHmmaPairs(program, ctx.hmma_chained_results);

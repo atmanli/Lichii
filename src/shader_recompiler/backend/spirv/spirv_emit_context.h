@@ -177,6 +177,7 @@ struct CooperativeHmmaTypes {
     Id matrix_f32{}; ///< The fp32 accumulator of 8x8 tiles, unset for the other shapes
     Id product{};    ///< The type multiply-adds return
     u32 rows{16};    ///< Rows of A and the accumulator (8 for the transposed 8x16x16 products)
+    bool tile_k16{}; ///< 8x8 tiles multiplied as 8x8x16 with an fp32 accumulator (Intel Arc A)
 };
 
 class EmitContext final : public Sirit::Module {
@@ -464,6 +465,8 @@ public:
     /// The software matrix functions round to fp16 with a native conversion, which needs the
     /// entry point's fp16 round-to-nearest-even and denorm preserve modes.
     bool native_half_rounding{};
+    /// The 8x8x16 cooperative tiles convert to fp16 natively and need fp16 denorm preserve.
+    bool tile_fp16_denorm_preserve{};
     std::vector<Id> interfaces;
     std::vector<std::pair<u32, spv::Op>> opcode_rewrites;
 

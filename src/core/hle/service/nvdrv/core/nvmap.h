@@ -50,6 +50,8 @@ public:
         u64 orig_size;    //!< Original unaligned size of the memory this handle refers to
 
         s32 dupes{1};          //!< How many guest references there are to this handle
+        ::Common::unordered_map<size_t, s32>
+            session_dupes{};   //!< How many of `dupes` each session (by id) holds
         s32 internal_dupes{0}; //!< How many emulator-internal references there are to this handle
 
         using Id = u32;
@@ -77,6 +79,8 @@ public:
         bool allocated{}; //!< If the handle has been allocated with `Alloc`
         bool in_heap{};
         NvCore::SessionId session_id{};
+        bool session_closed{}; //!< `session_id` was closed while other sessions hold references: the
+                               //!< handle can no longer be mapped, and the id may be reused
 
         DAddr d_address{}; //!< The memory location in the device's AS that this handle corresponds
                            //!< to, this can also be in the nvdrv tmem
@@ -95,8 +99,10 @@ public:
 
         /**
          * @brief Increases the dupe counter of the handle for the given session
+         * @param holder The guest session that takes the reference, if any
          */
-        [[nodiscard]] NvResult Duplicate(bool internal_session);
+        [[nodiscard]] NvResult Duplicate(bool internal_session,
+                                         std::optional<NvCore::SessionId> holder = std::nullopt);
 
         /**
          * @brief Obtains a pointer to the handle's memory and marks the handle it as having been
@@ -153,13 +159,16 @@ public:
 
     /**
      * @brief Tries to free a handle and remove a single dupe
+     * @param holder The guest session that gives its reference back, if any
      * @note Returns the prior state of the handle if it exists.
      */
-    std::optional<FreeInfo> FreeHandle(Handle::Id handle, bool internal_session);
+    std::optional<FreeInfo> FreeHandle(Handle::Id handle, bool internal_session,
+                                       std::optional<NvCore::SessionId> holder = std::nullopt);
 
     /**
-     * @brief Unmaps the session's handles and drops every guest reference to them
-     * @return The handles released: each may be the last owner of its process, so the caller
+     * @brief Drops the guest references a closing session still holds, to its own handles and to
+     * imported ones, and unmaps the handles nothing else refers to
+     * @return The handles it held references to: each may be the last owner of its process, so the caller
      * destroys them once it is done with the session.
      */
     [[nodiscard]] std::vector<std::shared_ptr<Handle>> UnmapAllHandles(

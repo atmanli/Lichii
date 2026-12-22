@@ -4,6 +4,7 @@
 // SPDX-FileCopyrightText: 2022 Skyline Team and Contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
 #include <functional>
 
 #include "common/alignment.h"
@@ -46,6 +47,8 @@ NvResult NvMap::Handle::Alloc(Flags pFlags, u32 pAlign, u8 pKind, u64 pAddress,
     kind = pKind;
     align = pAlign < LICHII_PAGESIZE ? LICHII_PAGESIZE : pAlign;
     session_id = pSessionId;
+    // The creator's reference: only an allocated handle can be duplicated.
+    session_dupes[pSessionId.id] = dupes;
 
     // This flag is only applicable for handles with an address passed
     if (pAddress) {
@@ -63,19 +66,22 @@ NvResult NvMap::Handle::Alloc(Flags pFlags, u32 pAlign, u8 pKind, u64 pAddress,
     return NvResult::Success;
 }
 
-NvResult NvMap::Handle::Duplicate(bool internal_session) {
+NvResult NvMap::Handle::Duplicate(bool internal_session,
+                                  std::optional<NvCore::SessionId> holder) {
     std::scoped_lock lock(mutex);
     // Unallocated handles cannot be duplicated as duplication requires memory accounting (in HOS)
     if (!allocated) [[unlikely]] {
         return NvResult::BadValue;
     }
 
-    // If we internally use FromId the duplication tracking of handles won't work accurately due to
-    // us not implementing per-process handle refs.
+    // Internal references belong to no guest session.
     if (internal_session) {
         internal_dupes++;
     } else {
         dupes++;
+        if (holder) {
+            ++session_dupes[holder->id];
+        }
     }
 
     return NvResult::Success;
@@ -206,6 +212,11 @@ DAddr NvMap::PinHandle(NvMap::Handle::Id handle, bool low_area_pin) {
         }
 
         using namespace std::placeholders;
+        if (handle_description->session_closed) {
+            LOG_WARNING(Service_NVDRV, "Handle {} can't be mapped: its session is closed", handle);
+            return 0;
+        }
+
         // If not then allocate some space and map it
         DAddr address{};
         auto& smmu = host1x.MemoryManager();
@@ -279,7 +290,8 @@ void NvMap::DuplicateHandle(Handle::Id handle, bool internal_session) {
     }
 }
 
-std::optional<NvMap::FreeInfo> NvMap::FreeHandle(Handle::Id handle, bool internal_session) {
+std::optional<NvMap::FreeInfo> NvMap::FreeHandle(Handle::Id handle, bool internal_session,
+                                                 std::optional<NvCore::SessionId> holder) {
     if (auto handle_description = GetHandle(handle)) {
         std::scoped_lock lock(handle_description->mutex);
 
@@ -287,6 +299,12 @@ std::optional<NvMap::FreeInfo> NvMap::FreeHandle(Handle::Id handle, bool interna
             if (--handle_description->internal_dupes < 0)
                 LOG_WARNING(Service_NVDRV, "Internal duplicate count imbalance detected!");
         } else {
+            if (holder) {
+                auto& held = handle_description->session_dupes;
+                if (const auto it = held.find(holder->id); it != held.end() && --it->second <= 0) {
+                    held.erase(it);
+                }
+            }
             if (--handle_description->dupes < 0) {
                 LOG_WARNING(Service_NVDRV, "User duplicate count imbalance detected!");
             } else if (handle_description->dupes == 0) {
@@ -329,13 +347,30 @@ std::vector<std::shared_ptr<NvMap::Handle>> NvMap::UnmapAllHandles(NvCore::Sessi
     for (auto& [id, handle] : handles_copy) {
         {
             std::scoped_lock lk{handle->mutex};
-            if (handle->session_id.id != session_id.id || handle->dupes <= 0) {
+            const bool owned = handle->allocated && !handle->session_closed &&
+                               handle->session_id.id == session_id.id;
+            const auto it = handle->session_dupes.find(session_id.id);
+            const s32 held = it != handle->session_dupes.end() ? it->second : 0;
+            if (it != handle->session_dupes.end()) {
+                handle->session_dupes.erase(it);
+            }
+            if (owned) {
+                handle->session_closed = true;
+                if (handle->in_heap && handle->d_address) {
+                    // Mapped through the session's heap mapper, which goes away with it.
+                    std::scoped_lock queue_lock{unmap_queue_lock};
+                    UnmapHandle(*handle);
+                    handle->pins = 0;
+                }
+            }
+            if (held <= 0 || handle->dupes <= 0) {
                 continue;
             }
             // The process is gone, and with it the references it took with FromId and never freed
             // (a library applet exits with the system shared buffer's imported). One left here
-            // kept the handle, its process and all of the process's memory for good.
-            handle->dupes = 1;
+            // kept the handle, its process and all of the process's memory for good. Other
+            // sessions' references stay; FreeHandle drops this session's last one.
+            handle->dupes = (std::max)(handle->dupes - held, 0) + 1;
         }
         FreeHandle(id, false);
         released.push_back(std::move(handle));

@@ -11,8 +11,9 @@
 #include <ranges>
 #include <thread>
 #include <utility>
-#include "common/thread.h"
 #include "common/assert.h"
+#include "common/joycon2link_optical.h"
+#include "common/thread.h"
 #include "hid_core/frontend/emulated_controller.h"
 #include "hid_core/frontend/input_converter.h"
 #include "hid_core/hid_util.h"
@@ -235,6 +236,15 @@ void EmulatedController::ReloadColorsFromSettings() {
 }
 
 void EmulatedController::LoadDevices() {
+    if (npad_id_type == NpadIdType::Player1) {
+        using Common::JoyCon2LinkOptical::Source;
+        for (std::size_t hand = 0; hand < motion_params.size(); ++hand) {
+            const auto& binding = motion_params[hand];
+            const bool native = binding.Get("engine", "") == "joycon2ble" &&
+                                binding.Get("pad", -1) == static_cast<int>(hand);
+            Common::JoyCon2LinkOptical::SetSource(hand, native ? Source::Native : Source::Direct);
+        }
+    }
     // TODO(german77): Use more buttons to detect the correct device
     const auto& left_joycon = button_params[Settings::NativeButton::DRight];
     const auto& right_joycon = button_params[Settings::NativeButton::A];
@@ -294,10 +304,11 @@ void EmulatedController::LoadDevices() {
         if (!new_motion_devices[index]) {
             continue;
         }
+        const bool native_ble = motion_params[index].Get("engine", "") == "joycon2ble";
         new_motion_devices[index]->SetCallback({
             .on_change =
-                [this, index](const Common::Input::CallbackStatus& callback) {
-                    SetMotion(callback, index);
+                [this, index, native_ble](const Common::Input::CallbackStatus& callback) {
+                    SetMotion(callback, index, native_ble);
                 },
         });
     }
@@ -680,6 +691,11 @@ void EmulatedController::ReloadInputLocked() {
 
 void EmulatedController::UnloadInput() {
     std::scoped_lock load_lock{load_mutex};
+    if (npad_id_type == NpadIdType::Player1) {
+        for (std::size_t hand = 0; hand < motion_params.size(); ++hand) {
+            Common::JoyCon2LinkOptical::SetSource(hand, Common::JoyCon2LinkOptical::Source::Direct);
+        }
+    }
     is_initialized = false;
     for (auto& button : button_devices) {
         button.reset();
@@ -1186,8 +1202,8 @@ void EmulatedController::SetTrigger(const Common::Input::CallbackStatus& callbac
     }
 }
 
-void EmulatedController::SetMotion(const Common::Input::CallbackStatus& callback,
-                                   std::size_t index) {
+void EmulatedController::SetMotion(const Common::Input::CallbackStatus& callback, std::size_t index,
+                                   bool native_ble) {
     if (index >= controller.motion_values.size()) {
         return;
     }
@@ -1209,8 +1225,13 @@ void EmulatedController::SetMotion(const Common::Input::CallbackStatus& callback
         raw_status.gyro.z.value,
     });
     emulated.SetUserGyroThreshold(raw_status.gyro.x.properties.threshold);
-    emulated.UpdateRotation(raw_status.delta_timestamp);
-    emulated.UpdateOrientation(raw_status.delta_timestamp);
+    auto remaining = raw_status.delta_timestamp;
+    do {
+        const auto step = native_ble ? std::min<u64>(remaining, 100'000) : remaining;
+        emulated.UpdateRotation(step);
+        emulated.UpdateOrientation(step);
+        remaining -= step;
+    } while (remaining != 0);
 
     auto& motion = controller.motion_state[index];
     motion.accel = emulated.GetAcceleration();

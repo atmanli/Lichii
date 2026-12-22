@@ -500,6 +500,7 @@ if (TARGET dynarmic::dynarmic)
         core/jit_vector_fp_arith.cpp
         core/window_trace.cpp)
     target_link_libraries(tests PRIVATE dynarmic::dynarmic)
+    target_sources(tests PRIVATE core/jit_fp_branch.cpp)
 
     target_sources(tests PRIVATE core/jit_and_masks.cpp)
     # The shared code cache is x64 only.

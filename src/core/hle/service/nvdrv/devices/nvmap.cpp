@@ -36,7 +36,7 @@ NvResult nvmap::Ioctl1(DeviceFD fd, Ioctl command, std::span<const u8> input,
         case 0x1:
             return WrapFixed(this, &nvmap::IocCreate, input, output);
         case 0x3:
-            return WrapFixed(this, &nvmap::IocFromId, input, output);
+            return WrapFixed(this, &nvmap::IocFromId, input, output, fd);
         case 0x4:
             return WrapFixed(this, &nvmap::IocAlloc, input, output, fd);
         case 0x5:
@@ -163,13 +163,13 @@ NvResult nvmap::IocGetId(IocGetIdParams& params) {
     return NvResult::Success;
 }
 
-NvResult nvmap::IocFromId(IocFromIdParams& params) {
+NvResult nvmap::IocFromId(IocFromIdParams& params, DeviceFD fd) {
     LOG_DEBUG(Service_NVDRV, "called, id:{}", params.id);
 
     // Handles and IDs are always the same value in nvmap however IDs can be used globally given the
     // right permissions.
-    // Since we don't plan on ever supporting multiprocess we can skip implementing handle refs and
-    // so this function just does simple validation and passes through the handle id.
+    // This does simple validation, passes through the handle id and counts the reference for the
+    // session that imports it.
     if (!params.id) {
         LOG_CRITICAL(Service_NVDRV, "Zero Id is invalid!");
         return NvResult::BadValue;
@@ -181,7 +181,7 @@ NvResult nvmap::IocFromId(IocFromIdParams& params) {
         return NvResult::BadValue;
     }
 
-    auto result = handle_description->Duplicate(false);
+    auto result = handle_description->Duplicate(false, sessions[fd]);
     if (result != NvResult::Success) {
         LOG_CRITICAL(Service_NVDRV, "Could not duplicate handle!");
         return result;
@@ -235,7 +235,7 @@ NvResult nvmap::IocParam(IocParamParams& params) {
     return NvResult::Success;
 }
 
-NvResult nvmap::IocFree(IocFreeParams& params, DeviceFD) {
+NvResult nvmap::IocFree(IocFreeParams& params, DeviceFD fd) {
     LOG_DEBUG(Service_NVDRV, "called");
 
     if (!params.handle) {
@@ -243,7 +243,7 @@ NvResult nvmap::IocFree(IocFreeParams& params, DeviceFD) {
         return NvResult::Success;
     }
 
-    if (auto freeInfo{file.FreeHandle(params.handle, false)}) {
+    if (auto freeInfo{file.FreeHandle(params.handle, false, sessions[fd])}) {
         params.address = freeInfo->address;
         params.size = static_cast<u32>(freeInfo->size);
         params.flags.raw = 0;

@@ -13,6 +13,7 @@
 #include "common/settings.h"
 // Before the test device: it pulls in the platform headers, whose macros break nvdata.h.
 #include "video_core/renderer_vulkan/maxwell_to_vk.h"
+#include "tests/video_core/astc_recompression_override.h"
 #include "tests/video_core/vulkan_test_device.h"
 #include "video_core/compatible_formats.h"
 #include "video_core/renderer_vulkan/vk_storage_view.h"
@@ -269,6 +270,65 @@ TEST_CASE("The linear format keeps the view's channel order, and must be one the
                                 [](VkFormat) { return false; }) == VK_FORMAT_B8G8R8A8_SRGB);
 }
 
+TEST_CASE("Without storage in the view's or the image's format, a listed one is taken",
+          "[video_core][texture_cache][storage_view]") {
+    // B8G8R8A8 has no storage support on some devices, sRGB or not. The image still gets storage
+    // usage where its list has a format with it.
+    const auto supports = [](std::initializer_list<VkFormat> formats) {
+        return [formats = std::vector<VkFormat>(formats)](VkFormat format) {
+            return std::ranges::find(formats, format) != formats.end();
+        };
+    };
+    constexpr std::array list{VK_FORMAT_R8_UNORM,      VK_FORMAT_R32_UINT,
+                              VK_FORMAT_R32_SFLOAT,    VK_FORMAT_B8G8R8A8_UNORM,
+                              VK_FORMAT_B8G8R8A8_SRGB, VK_FORMAT_A8B8G8R8_UNORM_PACK32};
+    const StorageViewImage image{
+        .created_format = VK_FORMAT_B8G8R8A8_SRGB, .texel_bytes = 4, .view_formats = list};
+    for (const bool lists : {WithLists, WithoutLists}) {
+        const auto choose = [&](const StorageViewImage& of, std::initializer_list<VkFormat> with) {
+            return TypelessStorageFormat(of, VK_FORMAT_B8G8R8A8_SRGB, lists, supports(with));
+        };
+        CHECK(choose(image, {VK_FORMAT_R32_UINT}) == VK_FORMAT_R32_UINT);
+        // One of the same numeric type goes first, wherever it is on the list
+        CHECK(choose(image, {VK_FORMAT_R32_UINT, VK_FORMAT_A8B8G8R8_UNORM_PACK32}) ==
+              VK_FORMAT_A8B8G8R8_UNORM_PACK32);
+        // For an integer view, that is the integer one, though the float one is listed first
+        constexpr std::array mixed{VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32_SINT, VK_FORMAT_R32_UINT,
+                                   VK_FORMAT_A8B8G8R8_UINT_PACK32};
+        const StorageViewImage integer{.created_format = VK_FORMAT_A8B8G8R8_UINT_PACK32,
+                                       .texel_bytes = 4,
+                                       .view_formats = mixed};
+        CHECK(TypelessStorageFormat(integer, VK_FORMAT_A8B8G8R8_UINT_PACK32, lists,
+                                    supports({VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32_SINT,
+                                              VK_FORMAT_R32_UINT})) == VK_FORMAT_R32_UINT);
+        // Never one of another texel size
+        CHECK(choose(image, {VK_FORMAT_R8_UNORM}) == VK_FORMAT_B8G8R8A8_SRGB);
+        CHECK(choose(image, {VK_FORMAT_R8_UNORM, VK_FORMAT_R32_UINT}) == VK_FORMAT_R32_UINT);
+        CHECK(choose(image, {}) == VK_FORMAT_B8G8R8A8_SRGB);
+        // The earlier choices still come before the list, in their order
+        CHECK(choose(image, {VK_FORMAT_R32_SFLOAT, VK_FORMAT_B8G8R8A8_SRGB,
+                             VK_FORMAT_B8G8R8A8_UNORM}) == VK_FORMAT_B8G8R8A8_SRGB);
+        CHECK(choose(image, {VK_FORMAT_R32_SFLOAT, VK_FORMAT_B8G8R8A8_UNORM}) ==
+              VK_FORMAT_B8G8R8A8_UNORM);
+        StorageViewImage linear = image;
+        linear.created_format = VK_FORMAT_A8B8G8R8_UNORM_PACK32;
+        CHECK(choose(linear, {VK_FORMAT_R32_SFLOAT, VK_FORMAT_A8B8G8R8_UNORM_PACK32}) ==
+              VK_FORMAT_A8B8G8R8_UNORM_PACK32);
+        // An image that isn't mutable has nothing else to be viewed in
+        constexpr std::array single{VK_FORMAT_R32_UINT};
+        StorageViewImage fixed = image;
+        fixed.view_formats = single;
+        CHECK(choose(fixed, {VK_FORMAT_R32_UINT}) == VK_FORMAT_B8G8R8A8_SRGB);
+        // Depth images and images of unknown format keep the view made before
+        StorageViewImage depth = image;
+        depth.has_color = false;
+        CHECK(choose(depth, {VK_FORMAT_R32_UINT}) == VK_FORMAT_B8G8R8A8_SRGB);
+        StorageViewImage unknown = image;
+        unknown.created_format = VK_FORMAT_UNDEFINED;
+        CHECK(choose(unknown, {VK_FORMAT_R32_UINT}) == VK_FORMAT_B8G8R8A8_SRGB);
+    }
+}
+
 TEST_CASE("On a real device, sRGB views get storage views in a format with storage support",
           "[video_core][texture_cache][storage_view][vulkan]") {
     // Every sRGB colour guest format, its image created as MakeImageCreateInfo creates it (in sRGB
@@ -324,11 +384,12 @@ TEST_CASE("On a real device, sRGB views get storage views in a format with stora
                        << static_cast<u32>(view));
         for (const bool lists : {WithLists, WithoutLists}) {
             const VkFormat chosen = TypelessStorageFormat(image, view, lists, supports_storage);
-            // Where the image can be viewed in a format with storage support (its own, or the
-            // view's linear twin on its list), the storage view is made in one.
-            const bool any = supports_storage(created) ||
-                             (std::ranges::find(list, Vulkan::LinearFormat(view)) != list.end() &&
-                              supports_storage(Vulkan::LinearFormat(view)));
+            // Where the image can be viewed in a format with storage support (its own is on the
+            // list too), the storage view is made in one.
+            const bool any = std::ranges::any_of(list, [&](VkFormat listed) {
+                return supports_storage(listed) &&
+                       TypelessStorageViewFormat(image, listed, lists) == listed;
+            });
             if (any) {
                 CHECK(supports_storage(chosen));
             }
@@ -481,7 +542,8 @@ TEST_CASE("Every host format SurfaceFormat creates an image in has a texel size"
     // before any ASTC override: decoded and substituted formats included. Only the packed
     // depth-stencil formats may have no size.
     VideoCore::Tests::VulkanTestDevice vk;
-    Settings::SetAstcRecompressionOverride(Settings::AstcRecompression::Uncompressed);
+    const VideoCore::Tests::AstcRecompressionOverride recompression{
+        Settings::AstcRecompression::Uncompressed};
     for (u32 index = 0; index < VideoCore::Surface::MaxPixelFormat; ++index) {
         const auto pixel_format = static_cast<PixelFormat>(index);
         const VkFormat created =
@@ -500,5 +562,4 @@ TEST_CASE("Every host format SurfaceFormat creates an image in has a texel size"
             CHECK(HostTexelBytes(created) == 4);
         }
     }
-    Settings::SetAstcRecompressionOverride(std::nullopt);
 }

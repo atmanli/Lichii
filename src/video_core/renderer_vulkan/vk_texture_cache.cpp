@@ -3976,6 +3976,42 @@ void TextureCacheRuntime::TickFrame() {
     });
 }
 
+ImageHostFormats ChooseImageHostFormats(TextureCacheRuntime& runtime, const ImageInfo& info) {
+    const Device& device = runtime.device;
+    ImageHostFormats formats;
+    formats.view_formats = IsHugeAstcArray(device, info) || IsUnevenMipRgba8Astc(device, info)
+                               ? std::span<const VkFormat>{HugeAstcViewFormats}
+                           : IsOpaqueBc1Astc(device, info)
+                               ? std::span<const VkFormat>{OpaqueAstcViewFormats}
+                               : runtime.ViewFormats(info.format);
+    formats.format_override = AstcHostFormat(device, info);
+    // The format MakeImageCreateInfo gives the image (what SurfaceFormat picks for the host,
+    // decoded or substituted formats included), and the size of its texel (or block).
+    formats.format = formats.format_override.value_or(
+        MaxwellToVK::SurfaceFormat(device, FormatType::Optimal, false, info.format).format);
+    formats.texel_bytes = HostTexelBytes(formats.format);
+    // The pool's key is the host shape and view formats alone; an overridden image is not pooled.
+    formats.transient_reuse = !formats.format_override && runtime.TransientImageReuseEnabled();
+    return formats;
+}
+
+vk::Image MakeScaledImage(TextureCacheRuntime& runtime, const ImageInfo& info,
+                          const ImageInfo& scaled_info,
+                          VideoCommon::TransientImageReuseKey& reuse_key) {
+    const ImageHostFormats host_formats = ChooseImageHostFormats(runtime, info);
+    reuse_key = {};
+    if (host_formats.transient_reuse) {
+        reuse_key = MakeTransientImageReuseKey(runtime.device, scaled_info, host_formats.view_formats);
+        if (reuse_key.IsValid()) {
+            if (vk::Image image = runtime.AcquireTransientImage(reuse_key)) {
+                return image;
+            }
+        }
+    }
+    return MakeImage(runtime.device, runtime.memory_allocator, scaled_info,
+                     host_formats.view_formats, host_formats.format_override);
+}
+
 Image::Image(TextureCacheRuntime& runtime_, const ImageInfo& info_, GPUVAddr gpu_addr_,
              VAddr cpu_addr_)
     : VideoCommon::ImageBase(info_, gpu_addr_, cpu_addr_), scheduler{&runtime_.scheduler},
@@ -3985,18 +4021,12 @@ Image::Image(TextureCacheRuntime& runtime_, const ImageInfo& info_, GPUVAddr gpu
     const bool layered = UsesSparseLayers(device, info, gpu_addr_);
     const bool sparse_tiles = UsesSparseTiles(device, info, gpu_addr_);
     const bool unwritten = !layered && !sparse_tiles && IsUnwrittenSparse(device, info, gpu_addr_);
-    const auto view_formats = IsHugeAstcArray(device, info) || IsUnevenMipRgba8Astc(device, info)
-                                  ? std::span<const VkFormat>{HugeAstcViewFormats}
-                              : IsOpaqueBc1Astc(device, info)
-                                  ? std::span<const VkFormat>{OpaqueAstcViewFormats}
-                                  : runtime_.ViewFormats(info.format);
+    const ImageHostFormats host_formats = ChooseImageHostFormats(runtime_, info);
+    const auto view_formats = host_formats.view_formats;
+    const auto format_override = host_formats.format_override;
     created_view_formats = view_formats;
-    const auto format_override = AstcHostFormat(device, info);
-    // The format MakeImageCreateInfo gives the image (what SurfaceFormat picks for the host,
-    // decoded or substituted formats included), and the size of its texel (or block).
-    created_format = format_override.value_or(
-        MaxwellToVK::SurfaceFormat(device, FormatType::Optimal, false, info.format).format);
-    created_texel_bytes = HostTexelBytes(created_format);
+    created_format = host_formats.format;
+    created_texel_bytes = host_formats.texel_bytes;
     const auto make = [&](const ImageInfo& host, bool sparse = false, bool aliased = false) {
         // Each call leaves pool_key describing the image it returns, or invalid for an unbacked
         // one, so the key always matches whichever of these ends up as original_image.
@@ -4010,7 +4040,7 @@ Image::Image(TextureCacheRuntime& runtime_, const ImageInfo& info_, GPUVAddr gpu
     const ImageInfo host = TrimmedHostInfo(device, info, host_level_offset);
     if (!layered && !sparse_tiles && !unwritten) {
         original_image = runtime_.AcquireDepthImage(host);
-        if (!format_override && runtime_.TransientImageReuseEnabled()) {
+        if (host_formats.transient_reuse) {
             original_reuse_key = MakeTransientImageReuseKey(device, host, view_formats);
             if (!original_image && original_reuse_key.IsValid()) {
                 original_image = runtime_.AcquireTransientImage(original_reuse_key);
@@ -5455,17 +5485,9 @@ bool Image::ScaleUp(bool ignore) {
         auto scaled_info = info;
         scaled_info.size.width = scaled_width;
         scaled_info.size.height = scaled_height;
-        const auto view_formats = runtime->ViewFormats(info.format);
-        if (runtime->TransientImageReuseEnabled()) {
-            scaled_reuse_key = MakeTransientImageReuseKey(runtime->device, scaled_info, view_formats);
-            if (scaled_reuse_key.IsValid()) {
-                scaled_image = runtime->AcquireTransientImage(scaled_reuse_key);
-            }
-        }
-        if (!scaled_image) {
-            scaled_image = MakeImage(runtime->device, runtime->memory_allocator, scaled_info,
-                                     view_formats);
-        }
+        // In the formats of the original, which CreatedFormat, CreatedTexelBytes and
+        // ViewFormats describe.
+        scaled_image = MakeScaledImage(*runtime, info, scaled_info, scaled_reuse_key);
         ignore = false;
     }
     current_image = &Image::scaled_image;
@@ -5594,10 +5616,12 @@ bool Image::NeedsScaleHelper() const {
         return true;
     }
     static constexpr auto OPTIMAL_FORMAT = FormatType::Optimal;
-    const auto vk_format =
-        MaxwellToVK::SurfaceFormat(device, OPTIMAL_FORMAT, false, info.format).format;
+    // The format both images were made in, ASTC overrides included (ChooseImageHostFormats),
+    // not SurfaceFormat's for the guest format: an image decoded to RGBA8 is blitted, where the
+    // helper would draw into an image made without colour attachment usage.
     const auto blit_usage = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
-    const bool needs_blit_helper = !device.IsFormatSupported(vk_format, blit_usage, OPTIMAL_FORMAT);
+    const bool needs_blit_helper =
+        !device.IsFormatSupported(created_format, blit_usage, OPTIMAL_FORMAT);
     return needs_blit_helper;
 }
 
@@ -6011,13 +6035,34 @@ VkFormat ImageView::TypelessStorageFormat() const {
             : MaxwellToVK::SurfaceFormat(*device, FormatType::Optimal, true, format).format;
     // Never a format the image can't be viewed in: that would be the view a refused access was
     // refused (TypelessStorageViewFormat). Nor one without storage support, whose view would
-    // inherit the image's storage usage (Vulkan::TypelessStorageFormat).
-    return Vulkan::TypelessStorageFormat(
-        storage_image, view_format, device->IsKhrImageFormatListSupported(),
-        [this](VkFormat candidate) {
+    // inherit the image's storage usage, as long as the image can be viewed in one with it
+    // (Vulkan::TypelessStorageFormat). Where no listed format has it, the list gave the image no
+    // storage usage (MakeImage), but its own format may have: MakeImageCreateInfo asks for that
+    // usage from SurfaceFormat's table or for an ASTC override, not from what the device supports.
+    // Such an image (opaque ASTC re-compressed to BC1, for example) has no format to take instead.
+    const bool format_lists = device->IsKhrImageFormatListSupported();
+    const VkFormat chosen = Vulkan::TypelessStorageFormat(
+        storage_image, view_format, format_lists, [this](VkFormat candidate) {
             return device->IsFormatSupported(candidate, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT,
                                              FormatType::Optimal);
         });
+    const VkFormat wanted = TypelessStorageViewFormat(storage_image, view_format, format_lists);
+    if (chosen != wanted && chosen != LinearFormat(wanted) &&
+        chosen != storage_image.created_format) {
+        // Only the list's last resort is left: its texels may read or write wrong.
+        static std::mutex logged_mutex;
+        static std::set<std::pair<VkFormat, VkFormat>> logged;
+        std::scoped_lock lock{logged_mutex};
+        if (logged.emplace(wanted, chosen).second) {
+            LOG_WARNING(Render_Vulkan,
+                        "Typeless storage view of a {} view at 0x{:x}: no storage support in "
+                        "VkFormat {} (image created as VkFormat {}); using VkFormat {} from the "
+                        "image's view formats",
+                        format, gpu_addr, static_cast<u32>(wanted),
+                        static_cast<u32>(storage_image.created_format), static_cast<u32>(chosen));
+        }
+    }
+    return chosen;
 }
 
 VkImageView ImageView::TypelessStorageView(Shader::TextureType texture_type) {

@@ -17,6 +17,7 @@
 #include "video_core/renderer_vulkan/present/fsr3.h"
 #include "video_core/renderer_vulkan/present/sgsr.h"
 #include "video_core/renderer_vulkan/present/fxaa.h"
+#include "video_core/renderer_vulkan/present/fxaa_crop.h"
 #include "video_core/renderer_vulkan/present/layer.h"
 #ifdef HAS_RESHADE
 #include "video_core/post_processing/fx_chain.h"
@@ -174,8 +175,27 @@ void Layer::ConfigureDraw(const Device& device, PresentPushConstants* out_push_c
     const bool already_upscaled = texture_info && texture_info->already_upscaled;
     // FXAA or SMAA on top of NVIDIA DLSS's image only blurs it.
     const bool anti_aliased = already_upscaled || (texture_info && texture_info->anti_aliased);
+    bool cropped_fxaa = false;
     if (!anti_aliased && !hdr_output) {
         if (auto* fxaa = std::get_if<FXAA>(&anti_alias)) {
+            // EASU gathers RGB beyond the crop. Preserve the whole viewport and allow
+            // four extra source texels for its gather footprint and rounding.
+            const auto shown = Tegra::NormalizeCrop(framebuffer, texture_width, texture_height);
+            const VkExtent2D extent = fxaa->Extent();
+            bool no_post_process = true;
+#ifdef HAS_RESHADE
+            no_post_process = !post_process.has_value();
+#endif
+            const auto area = GetFxaaCrop({
+                std::holds_alternative<FSR3>(sr_filter), is_applet, !no_post_process,
+                use_accelerated, framebuffer.native_tiling,
+                framebuffer.transform_flags != Service::android::BufferTransformFlags::Unset,
+                Settings::values.frame_gen.GetValue(), NeedsHdrConvert(convert),
+                framebuffer.blending == Tegra::BlendMode::Opaque,
+                extent.width, extent.height, scaled_width, scaled_height,
+                shown.left, shown.top, shown.right, shown.bottom});
+            cropped_fxaa = area.has_value();
+            fxaa->SetDrawnArea(area ? VkExtent2D{area->width, area->height} : VkExtent2D{});
             fxaa->Draw(device, scheduler, image_index, &source_image, &source_image_view);
         } else if (auto* smaa = std::get_if<SMAA>(&anti_alias)) {
             smaa->Draw(device, scheduler, image_index, &source_image, &source_image_view);
@@ -206,7 +226,7 @@ void Layer::ConfigureDraw(const Device& device, PresentPushConstants* out_push_c
             }
         } else if (auto* fsr3 = std::get_if<FSR3>(&sr_filter)) {
             source_image_view = fsr3->Draw(device, scheduler, image_index, source_image,
-                                           source_image_view, render_extent, crop_rect);
+                                           source_image_view, render_extent, crop_rect, cropped_fxaa);
             crop_rect = {0, 0, 1, 1};
         }
     }

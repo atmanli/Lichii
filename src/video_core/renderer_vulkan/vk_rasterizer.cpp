@@ -286,6 +286,16 @@ VkRect2D GetScissorState(const Maxwell& regs, size_t index, u32 up_scale = 1, u3
     return scissor;
 }
 
+// The registers hold the bits of the clear value: floats for float and normalized targets, integers
+// for integer ones. Vulkan reads its value the same way, by the format of the attachment.
+VkClearColorValue ClearColorValue(const Maxwell& regs) {
+    return std::bit_cast<VkClearColorValue>(regs.clear_color);
+}
+
+bool IsZero(const VkClearColorValue& value) {
+    return std::ranges::all_of(value.uint32, [](u32 bits) { return bits == 0; });
+}
+
 // The part of a volume slice a clear writes: the scissor (when the clear uses it) limited to the
 // render area and the slice.
 VkRect2D VolumeClearRect(const Maxwell& regs, VkExtent2D render_area, VideoCommon::Extent3D slice) {
@@ -3168,8 +3178,11 @@ bool RasterizerVulkan::ClearVolumeSlices(const Maxwell& regs, const Framebuffer*
     const bool is_volume = True(view.flags & VideoCommon::ImageViewFlagBits::Slice);
     const bool clears_all_channels = regs.clear_surface.R && regs.clear_surface.G &&
                                      regs.clear_surface.B && regs.clear_surface.A;
+    // A float zero can have its sign bit set; the same bits are an integer other than zero.
     const bool clears_to_zero =
-        std::ranges::all_of(regs.clear_color, [](f32 value) { return value == 0.0f; });
+        IsPixelFormatInteger(view.format)
+            ? IsZero(ClearColorValue(regs))
+            : std::ranges::all_of(regs.clear_color, [](f32 value) { return value == 0.0f; });
     if (!is_volume || !clears_all_channels || !clears_to_zero) {
         return false;
     }
@@ -3265,25 +3278,7 @@ bool RasterizerVulkan::TryUnlendClear(u32 layer_count) {
         const auto& rt = regs.rt[surface.RT];
         if (rt.Address() != 0 && rt.depth <= 1 &&
             VideoCommon::ClearCoversTarget(regs, rt.width, rt.height)) {
-            const auto format = VideoCore::Surface::PixelFormatFromRenderTargetFormat(rt.format);
-            VkClearValue clear_value{};
-            if (!IsPixelFormatInteger(format)) {
-                std::memcpy(clear_value.color.float32, regs.clear_color.data(),
-                            regs.clear_color.size() * sizeof(f32));
-            } else if (!IsPixelFormatSignedInteger(format)) {
-                const size_t int_size = PixelComponentSizeBitsInteger(format);
-                for (size_t i = 0; i < 4; i++) {
-                    clear_value.color.uint32[i] =
-                        u32(f32(u64(int_size) << 1U) * regs.clear_color[i]);
-                }
-            } else {
-                const size_t int_size = PixelComponentSizeBitsInteger(format);
-                for (size_t i = 0; i < 4; i++) {
-                    clear_value.color.int32[i] =
-                        s32(f32(s64(int_size - 1) << 1) * (regs.clear_color[i] - 0.5f));
-                }
-            }
-            if (std::ranges::all_of(clear_value.color.uint32, [](u32 bits) { return bits == 0; })) {
+            if (IsZero(ClearColorValue(regs))) {
                 const VideoCommon::ImageInfo info(rt, regs.anti_alias_samples_mode);
                 const u64 size = VideoCommon::CalculateGuestSizeInBytes(info);
                 if (VideoCommon::GuestBytesArePixels(info) &&
@@ -3551,21 +3546,10 @@ void RasterizerVulkan::ClearImpl(Maxwell& regs, u32 layer_count) {
     // unused slots in between: in-pass clears name the guest slot.
     const std::optional<u32> color_attachment = framebuffer->ColorAttachment(regs.clear_surface.RT);
     if (use_color && color_attachment && framebuffer->HasAspectColorBit(regs.clear_surface.RT)) {
-        const auto format = VideoCore::Surface::PixelFormatFromRenderTargetFormat(
-            regs.rt[regs.clear_surface.RT].format);
-        bool is_integer = IsPixelFormatInteger(format);
-        bool is_signed = IsPixelFormatSignedInteger(format);
-        size_t int_size = PixelComponentSizeBitsInteger(format);
-        VkClearValue clear_value{};
-        if (!is_integer) {
-            std::memcpy(clear_value.color.float32, regs.clear_color.data(), regs.clear_color.size() * sizeof(f32));
-        } else if (!is_signed) {
-            for (size_t i = 0; i < 4; i++)
-                clear_value.color.uint32[i] = u32(f32(u64(int_size) << 1U) * regs.clear_color[i]);
-        } else {
-            for (size_t i = 0; i < 4; i++)
-                clear_value.color.int32[i] = s32(f32(s64(int_size - 1) << 1) * (regs.clear_color[i] - 0.5f));
-        }
+        // The format of the render pass's attachment: the masked clear's pipeline is built for
+        // that render pass, so its shader's output type and the clear value's type follow it.
+        const auto format = framebuffer->RenderPassKeyBase().color_formats[regs.clear_surface.RT];
+        const VkClearValue clear_value{.color = ClearColorValue(regs)};
 
         if (color_full_channels) {
             if (can_defer_clear) {
@@ -3589,12 +3573,11 @@ void RasterizerVulkan::ClearImpl(Maxwell& regs, u32 layer_count) {
                 Offset2D{.x = clear_rect.rect.offset.x, .y = clear_rect.rect.offset.y},
                 Offset2D{.x = clear_rect.rect.offset.x + s32(clear_rect.rect.extent.width),
                          .y = clear_rect.rect.offset.y + s32(clear_rect.rect.extent.height)}};
-            blit_image.ClearColor(framebuffer, regs.clear_surface.RT, color_mask, regs.clear_color,
-                                  dst_region);
+            blit_image.ClearColor(framebuffer, regs.clear_surface.RT, color_mask, clear_value.color,
+                                  ClearColorNumericOf(format), dst_region);
         }
         const auto& rt = regs.rt[regs.clear_surface.RT];
-        const bool zero_bits =
-            std::ranges::all_of(clear_value.color.uint32, [](u32 bits) { return bits == 0; });
+        const bool zero_bits = IsZero(clear_value.color);
         // The image clear stops at the render area, which a smaller attachment bound with the
         // target also narrows.
         const bool whole_surface =

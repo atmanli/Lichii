@@ -298,6 +298,7 @@ add_executable(tests
     video_core/vk_typeless_storage_view.cpp
     video_core/vk_depth_stencil_transfer.cpp
     video_core/vk_framebuffer_clear.cpp
+    video_core/vk_rasterizer_clear.cpp
     video_core/pipeline_layout_cache.cpp
     video_core/shader_precache.cpp
     video_core/shader_object_pool.cpp

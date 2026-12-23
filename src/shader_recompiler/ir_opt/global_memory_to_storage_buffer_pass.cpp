@@ -1951,12 +1951,13 @@ NativeCandidates NativePointerCandidates(const IR::Inst* root, Environment& env,
         }
         return it->second;
     };
-    const auto enqueue_edge = [&](u32 node_idx, const IR::Value& value) {
+    const auto enqueue_edge = [&](u32 node_idx, const IR::Value& operand) {
+        const IR::Value value{Resolve(operand)};
         if (value.IsImmediate()) {
             scratch.has_immediate_arg[node_idx] = 1;
             return;
         }
-        scratch.edges.push_back(intern(value.InstRecursive()));
+        scratch.edges.push_back(intern(value.Inst()));
     };
 
     intern(root);
@@ -2060,9 +2061,10 @@ NativeCandidates NativePointerCandidates(const IR::Inst* root, Environment& env,
             scratch.foreign_seen[seen_slot] = 1;
             ++visits;
             const IR::Inst* const inst{scratch.pending[idx]};
-            const auto follow = [&](const IR::Value& value, u8 next_foreign) {
+            const auto follow = [&](const IR::Value& operand, u8 next_foreign) {
+                const IR::Value value{Resolve(operand)};
                 if (!value.IsImmediate()) {
-                    const auto it = scratch.node_index.find(value.InstRecursive());
+                    const auto it = scratch.node_index.find(value.Inst());
                     if (it != scratch.node_index.end()) {
                         scratch.foreign_queue.emplace_back(it->second, next_foreign);
                     }

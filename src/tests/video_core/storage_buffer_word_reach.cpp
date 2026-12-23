@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -408,6 +409,8 @@ struct NativeStore {
     std::vector<u32> bound;    ///< Bound constant buffer offsets, in binding order
     std::vector<u32> bindless; ///< Those that hold a bindless constant buffer descriptor
     std::vector<u32> routed; ///< The store's route, as constant buffer offsets; empty if none
+    std::vector<u32> route;  ///< The same, as descriptor indices
+    std::vector<Shader::StorageBufferDescriptor> descriptors; ///< Those of `bound`, whole
     u64 visits{};
 
     template <typename Make>
@@ -441,6 +444,7 @@ struct NativeStore {
         Shader::Optimization::GlobalMemoryToStorageBufferPass(env, program, host);
         visits = Shader::Optimization::LastNativeCandidateVisits();
         for (const auto& descriptor : program.info.storage_buffers_descriptors) {
+            descriptors.push_back(descriptor);
             bound.push_back(descriptor.cbuf_offset);
             if (descriptor.is_bindless_cbuf) {
                 bindless.push_back(descriptor.cbuf_offset);
@@ -449,6 +453,7 @@ struct NativeStore {
         if (program.global_memory_route.contains(store)) {
             for (const u32 index :
                  program.global_memory_routes.at(program.global_memory_route.at(store))) {
+                route.push_back(index);
                 routed.push_back(program.info.storage_buffers_descriptors[index].cbuf_offset);
             }
         }
@@ -536,23 +541,26 @@ struct DroppedBlockNativeStore {
 };
 
 /// Builds the program twice, with the walks as they were (these programs are far too small for the
-/// pass to build its sets) and skipping from the start, and expects the same bound buffers and
-/// route from both
+/// pass to build its sets) and skipping from the start, and expects the same bound buffers, all
+/// read from c0 itself, and the same route from both
 template <typename Make>
 void CheckBothWays(const Make& make, const std::vector<u32>& bound,
                    const std::vector<u32>& routed) {
-    {
-        const NativeStore walked{make};
-        CHECK(walked.bound == bound);
-        CHECK(walked.bindless.empty());
-        CHECK(walked.routed == routed);
-    }
+    const NativeStore walked{make};
+    CHECK(walked.bound == bound);
+    CHECK(walked.bindless.empty());
+    CHECK(walked.routed == routed);
+    CHECK(std::ranges::all_of(walked.descriptors, [](const auto& descriptor) {
+        return descriptor.cbuf_index == 0 && descriptor.indirect_offset == ~0U;
+    }));
     const SkipAfter skip{0};
     const NativeStore skipping{make};
     CHECK(skipping.visits > 0);
     CHECK(skipping.bound == bound);
     CHECK(skipping.bindless.empty());
     CHECK(skipping.routed == routed);
+    CHECK((skipping.descriptors == walked.descriptors));
+    CHECK(skipping.route == walked.route);
 }
 
 } // Anonymous namespace
@@ -880,7 +888,8 @@ TEST_CASE("A native address's search reads only the operands its completeness de
     CAPTURE(walked_steps, skipping_steps);
     CHECK(walked == std::vector<u32>{0x100, 0x108});
     CHECK(skipping == walked);
-    // The universe's build looks through the chain once; the search, never.
+    // The universe's build looks through the chain once. The search, whose operands are counted
+    // too, never: no value it follows is behind the chain.
     CHECK(walked_steps == 0);
     CHECK(skipping_steps <= chain);
 }
@@ -904,6 +913,9 @@ void CheckBothWaysAt(bool native, const Make& make, const std::vector<u32>& boun
     CHECK(skipping.bound == walked.bound);
     CHECK(skipping.bindless == walked.bindless);
     CHECK(skipping.routed == walked.routed);
+    // Their constant buffers, indirect offsets and the rest, which the offsets don't show
+    CHECK((skipping.descriptors == walked.descriptors));
+    CHECK(skipping.route == walked.route);
 }
 
 /// A buffer bound or routed among: its constant buffer offset, the offset its pointer is loaded
@@ -940,6 +952,7 @@ std::string Show(const std::vector<Buffer>& buffers) {
 struct TableThroughOutside {
     std::vector<Buffer> bound;
     std::vector<Buffer> routed; ///< Empty if the access is not routed
+    std::vector<Shader::StorageBufferDescriptor> descriptors; ///< Those of `bound`, whole
 
     TableThroughOutside(bool native, bool broadcast) {
         namespace IR = Shader::IR;
@@ -1024,7 +1037,8 @@ struct TableThroughOutside {
         host.support_int64 = true;
         NativeEnvironment env{native};
         Shader::Optimization::GlobalMemoryToStorageBufferPass(env, program, host);
-        const auto& descriptors{program.info.storage_buffers_descriptors};
+        descriptors.assign(program.info.storage_buffers_descriptors.begin(),
+                           program.info.storage_buffers_descriptors.end());
         for (const auto& descriptor : descriptors) {
             bound.push_back(
                 {descriptor.cbuf_offset, descriptor.indirect_offset, descriptor.is_bindless_cbuf});
@@ -1062,6 +1076,7 @@ TEST_CASE("A table pointer behind what reaches no pointer is still loaded from a
     }
     CHECK(skipping.bound == walked.bound);
     CHECK(skipping.routed == walked.routed);
+    CHECK((skipping.descriptors == walked.descriptors));
 }
 
 TEST_CASE("A native address through a shuffle reaches its pointers and keeps its completeness",
@@ -1154,14 +1169,19 @@ TEST_CASE("A bindless constant buffer load is bound with and without the walks' 
                                &Shader::IR::Inst::GetOpcode);
         CHECK(loads == 1);
         CHECK(store.bindless == std::vector<u32>{0x540});
+        for (const auto& descriptor : store.descriptors) {
+            CAPTURE(descriptor.cbuf_offset);
+            CHECK(descriptor.cbuf_index == (descriptor.is_bindless_cbuf ? 17U : 0U));
+            CHECK(descriptor.indirect_offset == ~0U);
+        }
         if (native) {
             CHECK(store.bound == std::vector<u32>{0x100, 0x108, 0x110, 0x540});
             CHECK(store.routed == std::vector<u32>{0x100, 0x108});
         }
-        return std::pair{store.bound, store.routed};
+        return std::tuple{store.bound, store.route, store.descriptors};
     };
     const auto never{run(~u64{0})};
     const auto always{run(0)};
-    CAPTURE(never.first, never.second, always.first, always.second);
-    CHECK(always == never);
+    CAPTURE(std::get<0>(never), std::get<1>(never), std::get<0>(always), std::get<1>(always));
+    CHECK((always == never));
 }

@@ -3,12 +3,14 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstring>
 #include <limits>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -274,10 +276,8 @@ static bool LoadNroImpl(Core::System& system, Kernel::KProcess& process,
     static_assert(sizeof(ConfigEntry) == 0x18);
     // AArch64 encoding for svc #0x7 (ExitProcess).
     constexpr u32 kSvcExitProcessInstruction = 0xD40000E1;
-    constexpr size_t kNumEntries = 4; // MainThreadHandle, AppletType, Argv, EndOfList
-    constexpr size_t kConfigTableSize = kNumEntries * sizeof(ConfigEntry);
-    // The arguments follow the image, sized to fit them: one copy of the setting, which the UI
-    // thread can assign while this runs.
+    // The configuration table and the arguments follow the image, sized to fit them: one copy of
+    // the setting, which the UI thread can assign while this runs.
     std::string argv_string;
     const std::string program_args = Settings::values.program_args.GetValue();
     if (!program_args.empty()) {
@@ -285,17 +285,41 @@ static bool LoadNroImpl(Core::System& system, Kernel::KProcess& process,
         argv_string += program_args;
         argv_string.push_back('\0');
     }
+
+    auto default_metadata = FileSys::ProgramMetadata::GetDefault();
+
+    // nx2-relink ports are Switch 2 titles. Their SDK enables virtual address memory (VAMM) only
+    // when the process reports a non-zero system resource size; without it, the first
+    // nn::os::AllocateAddressRegion call dereferences a manager that was never set up. The
+    // embedded runtime carries the project's name, which tells such a port from other homebrew.
+    static constexpr std::string_view kNx2RelinkMarker = "nx2-relink";
+    const bool is_nx2_relink_port = std::search(data.begin(), data.end(), kNx2RelinkMarker.begin(),
+                                                kNx2RelinkMarker.end()) != data.end();
+    if (is_nx2_relink_port) {
+        // The runtime reports that the game was made for 48 MiB.
+        default_metadata.LoadManual(true, FileSys::ProgramAddressSpaceType::Is39Bit, 0x2c, 0,
+                                    0x100000, 0, 0xFFFFFFFFFFFFFFFF, 0x03000000, {0x50043F7});
+        // The port is a Switch 2 title: its process needs the Switch 2 traits (stub services,
+        // NRR layout, heap + alias memory bound) that an NPDM in the ACID layout would give it.
+        default_metadata.SetSwitch2();
+        LOG_INFO(Loader, "nx2-relink port: Switch 2 metadata, 48 MiB system resource for VAMM");
+    }
+
+    // A configuration table follows the image for ports (they need the OverrideService entry) and
+    // for homebrew given program arguments; other NROs keep the kernel entry convention.
+    const bool write_config = is_nx2_relink_port || !argv_string.empty();
+    // MainThreadHandle, [OverrideService], [Argv], AppletType, EndOfList.
+    const size_t num_entries = 3 + (is_nx2_relink_port ? 1 : 0) + (argv_string.empty() ? 0 : 1);
+    const size_t config_table_size = num_entries * sizeof(ConfigEntry);
     const u64 args_offset_in_image = layout->image_size;
-    const u64 entries_and_argv =
-        argv_string.empty()
-            ? 0
-            : Common::AlignUp(u64{kConfigTableSize} + argv_string.size(),
-                              Core::Memory::LICHII_PAGESIZE);
+    const u64 entries_and_argv = write_config
+                                     ? Common::AlignUp(u64{config_table_size} + argv_string.size(),
+                                                       Core::Memory::LICHII_PAGESIZE)
+                                     : 0;
     const u64 total_size = args_offset_in_image + entries_and_argv;
 
     // Before anything is allocated: .data, which the arguments extend, fits a u32, and the whole
     // is not more than the memory of the pool the process is created in.
-    const auto default_metadata = FileSys::ProgramMetadata::GetDefault();
     const auto pool =
         static_cast<Kernel::KMemoryManager::Pool>(default_metadata.GetPoolPartition());
     if (total_size > std::numeric_limits<u32>::max() ||
@@ -318,7 +342,7 @@ static bool LoadNroImpl(Core::System& system, Kernel::KProcess& process,
     codeset.DataSegment().size += static_cast<u32>(entries_and_argv);
 
     std::optional<size_t> exit_process_offset_in_image;
-    if (!argv_string.empty()) {
+    if (write_config) {
         const auto& code = codeset.CodeSegment();
         const size_t code_end = (std::min)(static_cast<size_t>(layout->image_size),
                                            size_t{code.offset} + code.size);
@@ -372,7 +396,8 @@ static bool LoadNroImpl(Core::System& system, Kernel::KProcess& process,
 
     // Setup the process code layout
     if (process
-            .LoadFromMetadata(system.Kernel(), default_metadata, image_size, fastmem_base, aslr_offset)
+            .LoadFromMetadata(system.Kernel(), default_metadata, image_size, fastmem_base,
+                              aslr_offset)
             .IsError()) {
         return false;
     }
@@ -390,31 +415,56 @@ static bool LoadNroImpl(Core::System& system, Kernel::KProcess& process,
     codeset.memory = std::move(program_image);
     process.LoadModule(system.Kernel(), std::move(codeset), process.GetEntryPoint(), "nro",
                        layout->text_size);
-    if (!argv_string.empty()) {
+
+    if (write_config) {
         constexpr u32 kEntryEndOfList = 0;
         constexpr u32 kEntryMainThreadHandle = 1;
+        constexpr u32 kEntryOverrideService = 4;
         constexpr u32 kEntryArgv = 5;
         constexpr u32 kEntryAppletType = 7;
         constexpr u32 kAppletTypeApplication = 0;
+        // libnx's smEncodeName("ldr:ro").
+        constexpr u64 kServiceNameLdrRo = 0x00006f723a72646cULL;
 
         const u64 base = GetInteger(process.GetEntryPoint());
         const u64 config_addr = base + args_offset_in_image;
-        const u64 argv_addr = config_addr + kConfigTableSize;
+        const u64 argv_addr = config_addr + config_table_size;
 
-        const ConfigEntry entries[kNumEntries] = {
-            {kEntryMainThreadHandle, 0, {0, 0}}, // Value[0] patched in Run()
-            {kEntryAppletType,       0, {kAppletTypeApplication, 0}},
-            {kEntryArgv,             0, {0, argv_addr}},
-            {kEntryEndOfList,        0, {0, 0}},
-        };
-        process.GetMemory().WriteBlock(Common::ProcessAddress{config_addr}, entries, sizeof(entries));
-        process.GetMemory().WriteBlock(Common::ProcessAddress{argv_addr}, argv_string.data(), argv_string.size());
+        std::array<ConfigEntry, 5> entries{};
+        size_t index = 0;
+        entries[index++] = {kEntryMainThreadHandle, 0, {0, 0}}; // Value[0] patched in Run()
+        if (is_nx2_relink_port) {
+            // Value[1] (the session handle) is patched in KProcess::Run, once services exist.
+            entries[index++] = {kEntryOverrideService, 0, {kServiceNameLdrRo, 0}};
+        }
+        if (!argv_string.empty()) {
+            entries[index++] = {kEntryArgv, 0, {0, argv_addr}};
+        }
+        entries[index++] = {kEntryAppletType, 0, {kAppletTypeApplication, 0}};
+        entries[index++] = {kEntryEndOfList, 0, {0, 0}};
+
+        process.GetMemory().WriteBlock(Common::ProcessAddress{config_addr}, entries.data(),
+                                       config_table_size);
+        if (!argv_string.empty()) {
+            process.GetMemory().WriteBlock(Common::ProcessAddress{argv_addr}, argv_string.data(),
+                                           argv_string.size());
+        }
         constexpr size_t kMainThreadHandleValueOffset = offsetof(ConfigEntry, value);
         process.SetArgPointer(Kernel::KProcessAddress{config_addr});
         if (exit_process_offset_in_image) {
             process.SetArgReturnAddress(Kernel::KProcessAddress{base + *exit_process_offset_in_image});
         }
         process.SetMainThreadHandleAddr(Kernel::KProcessAddress{config_addr + kMainThreadHandleValueOffset});
+        if (is_nx2_relink_port) {
+            // kaiHEN's homebrew loader hands the program an ldr:ro session bound to it through the
+            // configuration table; kaiHEN homebrew (nx2-relink) asks for it with
+            // smGetServiceOverride("ldr:ro"). Services only exist after the loader has run, so
+            // the handle value is patched into the override entry once they are up.
+            constexpr size_t kOverrideServiceValueOffset =
+                sizeof(ConfigEntry) + offsetof(ConfigEntry, value) + sizeof(u64);
+            process.SetKaihenRoHandleAddr(
+                Kernel::KProcessAddress{config_addr + kOverrideServiceValueOffset});
+        }
     }
 
     return true;

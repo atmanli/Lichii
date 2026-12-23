@@ -1,14 +1,18 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-#include <optional>
+#include <algorithm>
 #include <array>
 #include <cstdlib>
 #include <chrono>
 #include <atomic>
+#include <cstring>
 #include <memory>
 #include <new>
+#include <optional>
+#include <string_view>
 #include <utility>
+#include <vector>
 
 #include "game_settings.h"
 #include "common/cpu_features.h"
@@ -70,6 +74,8 @@
 #include "core/hle/service/psc/time/steady_clock.h"
 #include "core/hle/service/psc/time/system_clock.h"
 #include "core/hle/service/psc/time/time_zone_service.h"
+#include "core/hle/service/ro/ro.h"
+#include "core/hle/service/server_manager.h"
 #include "core/hle/service/service.h"
 #include "core/hle/service/sockets/nextendo_redirect.h"
 #include "core/hle/service/services.h"
@@ -162,6 +168,31 @@ struct BaseProgram {
     u64 updatable_title_id{};
 };
 
+// Reads the file in chunks, carrying the tail of one chunk into the next so a string that spans
+// a chunk boundary is still found.
+bool FileContains(const FileSys::VirtualFile& file, std::string_view needle) {
+    constexpr std::size_t kChunkSize = 4 * 1024 * 1024;
+    const u64 file_size = file->GetSize();
+    std::vector<u8> buffer(kChunkSize + needle.size());
+    std::size_t carried = 0;
+    for (u64 offset = 0; offset < file_size; offset += kChunkSize) {
+        const auto to_read =
+            static_cast<std::size_t>(std::min<u64>(kChunkSize, file_size - offset));
+        const std::size_t read = file->ReadBytes(buffer.data() + carried, to_read, offset);
+        if (read == 0) {
+            break;
+        }
+        u8* const end = buffer.data() + carried + read;
+        if (std::search(buffer.data(), end, needle.begin(), needle.end()) != end) {
+            return true;
+        }
+        carried =
+            std::min<std::size_t>(needle.size() - 1, static_cast<std::size_t>(end - buffer.data()));
+        std::memmove(buffer.data(), end - carried, carried);
+    }
+    return false;
+}
+
 BaseProgram ReadBaseProgram(const FileSys::VirtualFile& file, u64 program_id,
                             std::size_t program_index) {
     if (FileSys::NupContainer::IsNupFile(file)) {
@@ -199,6 +230,14 @@ BaseProgram ReadBaseProgram(const FileSys::VirtualFile& file, u64 program_id,
         const bool loaded = nca.GetStatus() == Loader::ResultStatus::Success;
         return {FileSys::ProgramMetadata::ReadSwitch2ProgramId(loaded ? nca.GetExeFS() : nullptr),
                 loaded ? updatable(nca.GetTitleId()) : 0};
+    }
+    // nx2-relink turns a Switch 2 title into an NRO homebrew port; the embedded runtime carries the
+    // project's name. A port is a Switch 2 program without a title id of its own (its NACP is
+    // synthetic); the Ocarina of Time port is known, so it reports the id of the title it was built
+    // from and the renderer's per-title paths see it.
+    if (type == Loader::FileType::NRO && file != nullptr && FileContains(file, "nx2-relink")) {
+        const bool is_oot = FileContains(file, "Ocarina of Time");
+        return {std::optional<u64>{is_oot ? 0x0400486024DEC000ULL : 0}, 0};
     }
     const auto dir = file != nullptr ? file->GetContainingDirectory() : nullptr;
     return {FileSys::ProgramMetadata::ReadSwitch2ProgramId(dir)};
@@ -616,6 +655,11 @@ struct System::Impl {
         if (app_loader->ReadProgramId(params.program_id) != Loader::ResultStatus::Success) {
             LOG_ERROR(Core, "Failed to find program id for ROM!");
         }
+        if (switch2_program_id.has_value()) {
+            // nx2-relink homebrew NROs carry no title id: use the id of the Switch 2 title
+            // the port was built from, so per-game paths (Ocarina's included) see it.
+            params.program_id = *switch2_program_id;
+        }
 
         std::string name = "Unknown program";
         if (app_loader->ReadTitle(name) != Loader::ResultStatus::Success) {
@@ -648,6 +692,21 @@ struct System::Impl {
             process.reset();
             ShutdownMainProcess();
             return init_result;
+        }
+        // kaiHEN homebrew (nx2-relink ports) receives a pre-bound ldr:ro session through libnx's
+        // override table. The regular "ro" guest service starts with the other guest-core
+        // services, long after the first NRO instructions run, so give kaiHEN's "ldr:ro" its own
+        // manager right now; KProcess::Run creates the session once the handle table exists.
+        Kernel::KProcess* kernel_process = process->GetHandle();
+        if (kernel_process && kernel_process->GetKaihenRoHandleAddr() != 0) {
+            auto kaihen_server = std::make_shared<std::unique_ptr<Service::ServerManager>>(
+                std::make_unique<Service::ServerManager>(system));
+            (*kaihen_server)
+                ->RegisterNamedService("kaih:ro", Service::RO::MakeKaihenRoHandlerFactory(system),
+                                       16);
+            kernel.RunOnHostCoreProcess("kaih:ro", [kaihen_server] {
+                Service::ServerManager::RunServer(std::move(*kaihen_server));
+            }).detach();
         }
         // Waiting for GPU before initializing CPU
 #ifdef HAS_HYPERVISOR

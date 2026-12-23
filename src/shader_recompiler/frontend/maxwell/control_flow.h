@@ -98,6 +98,9 @@ struct Function {
     explicit Function(ObjectPool<Block>& block_pool, Location start_address);
 
     Location entrypoint;
+    /// Where the function starts. It isn't the first of blocks, which are in address order, when
+    /// the function branches to below its entry point.
+    Block* entry_block;
     boost::container::small_vector<Label, 16> labels;
     boost::intrusive::set<Block> blocks;
 };

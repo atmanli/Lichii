@@ -243,6 +243,7 @@ add_executable(tests
     video_core/render_follower_sessions.cpp
     video_core/safe_command_reads.cpp
     video_core/pending_maps.cpp
+    video_core/maxwell_entry_point.cpp
     video_core/maxwell_fast_method.cpp
     video_core/dma_line_tail.cpp
     video_core/minecraft_visual_fixes.cpp

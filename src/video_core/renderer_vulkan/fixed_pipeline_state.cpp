@@ -143,6 +143,16 @@ DepthClampClip MaxwellDepthClampClip(const Maxwell& regs, bool has_depth_clip_en
     return {.clamp = clamp, .clip = clip};
 }
 
+bool SwizzleKeepsDepth(u32 swizzle) noexcept {
+    const decltype(Maxwell::ViewportTransform::swizzle) unpacked{.raw = swizzle};
+    return unpacked.z == Maxwell::ViewportSwizzle::PositiveZ &&
+           unpacked.w == Maxwell::ViewportSwizzle::PositiveW;
+}
+
+bool PipelineClipsDepth(bool guest_clips, bool on_far_plane, u32 swizzle) noexcept {
+    return guest_clips && !(on_far_plane && SwizzleKeepsDepth(swizzle));
+}
+
 void FixedPipelineState::Refresh(Tegra::Engines::Maxwell3D& maxwell3d, DynamicFeatures& features) {
     const Maxwell& regs = maxwell3d.regs;
     const auto topology_ = maxwell3d.draw_manager.draw_state.topology;

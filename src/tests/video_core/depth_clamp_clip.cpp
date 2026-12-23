@@ -105,3 +105,25 @@ TEST_CASE("The pipeline key has what the host doesn't set dynamically of depth c
         }
     });
 }
+
+TEST_CASE("Only a far plane draw that the viewport leaves there goes unclipped",
+          "[video_core][depth_clip]") {
+    using Swizzle = Maxwell::ViewportSwizzle;
+    for (u32 z = 0; z < 8; ++z) {
+        for (u32 w = 0; w < 8; ++w) {
+            decltype(Maxwell::ViewportTransform::swizzle) swizzle{.raw = 0};
+            // Neither moves the depth.
+            swizzle.x.Assign(Swizzle::NegativeY);
+            swizzle.y.Assign(Swizzle::PositiveX);
+            swizzle.z.Assign(static_cast<Swizzle>(z));
+            swizzle.w.Assign(static_cast<Swizzle>(w));
+            const bool keeps = swizzle.z == Swizzle::PositiveZ && swizzle.w == Swizzle::PositiveW;
+            CAPTURE(z, w);
+            CHECK(Vulkan::SwizzleKeepsDepth(swizzle.raw) == keeps);
+            CHECK(Vulkan::PipelineClipsDepth(true, true, swizzle.raw) == !keeps);
+            CHECK(Vulkan::PipelineClipsDepth(true, false, swizzle.raw));
+            CHECK_FALSE(Vulkan::PipelineClipsDepth(false, true, swizzle.raw));
+            CHECK_FALSE(Vulkan::PipelineClipsDepth(false, false, swizzle.raw));
+        }
+    }
+}

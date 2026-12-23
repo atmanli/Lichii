@@ -50,6 +50,14 @@ struct DepthClampClip {
 /// VK_EXT_depth_clip_enable Vulkan clips exactly when it doesn't clamp, and geometry decides.
 [[nodiscard]] DepthClampClip MaxwellDepthClampClip(const Maxwell& regs, bool has_depth_clip_enable);
 
+/// Whether a viewport swizzle, given as the bits of its register, leaves z and w as they are.
+[[nodiscard]] bool SwizzleKeepsDepth(u32 swizzle) noexcept;
+
+/// Whether a pipeline clips geometry to the depth range when the guest does (`guest_clips`). One
+/// that puts every vertex on the far plane doesn't, as rounding can put them past it, unless the
+/// swizzle of its viewport takes them somewhere else.
+[[nodiscard]] bool PipelineClipsDepth(bool guest_clips, bool on_far_plane, u32 swizzle) noexcept;
+
 struct FixedPipelineState {
     static u32 PackComparisonOp(Maxwell::ComparisonOp op) noexcept;
     static Maxwell::ComparisonOp UnpackComparisonOp(u32 packed) noexcept;

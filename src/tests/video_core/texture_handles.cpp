@@ -1287,3 +1287,29 @@ TEST_CASE("A handle program keeps a value until its last use", "[video_core][tex
     const u32 high{4 * 2654435761U + 12345U};
     CHECK(EvaluateOverStorage(shader.program.info.handle_programs[0]) == 3 * low + 2 * high);
 }
+
+TEST_CASE("A handle program with too many pending values has no result",
+          "[video_core][texture_handles]") {
+    // An OR nested on its right side: every left operand is pending when the last word is read.
+    // The program is written by hand: building it from a shader would take the texture pass's
+    // handle search, whose time doubles with each nested OR of words it can't track.
+    using Op = Shader::HandleOp;
+    const u32 count{GENERATE(64U, 65U)};
+    CAPTURE(count);
+    std::vector<u32> code;
+    for (u32 i = 0; i < count; ++i) {
+        code.insert(code.end(),
+                    {static_cast<u32>(Op::Immediate), i * 4, static_cast<u32>(Op::Storage), 0U});
+    }
+    code.insert(code.end(), count - 1, static_cast<u32>(Op::Or));
+
+    // One bit in each word read, and its own in the last one, which must not be missing.
+    const auto result{Shader::EvaluateHandleProgram(
+        code, [](u32, u32) -> u32 { throw std::logic_error("Unexpected evaluator cbuf read"); },
+        [&](u32, u32 offset) { return offset / 4 == count - 1 ? 2U : 1U; })};
+    if (count == 64) {
+        CHECK(result == 3U);
+    } else {
+        CHECK_FALSE(result.has_value());
+    }
+}

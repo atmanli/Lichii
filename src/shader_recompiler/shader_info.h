@@ -485,7 +485,7 @@ inline constexpr size_t MaxHandleSlots{256};
 
 /// Runs a handle program; read_cbuf(index, offset) and read_storage(binding, offset) return the
 /// words it reads, and element is the descriptor array element computed (HandleOp::Index).
-/// Returns nothing for a malformed program.
+/// Returns nothing for a malformed program, or one that keeps more than 64 values pending.
 template <typename ReadCbuf, typename ReadStorage>
 std::optional<u32> EvaluateHandleProgram(std::span<const u32> code, ReadCbuf&& read_cbuf,
                                          ReadStorage&& read_storage, u32 element = 0) {
@@ -493,9 +493,14 @@ std::optional<u32> EvaluateHandleProgram(std::span<const u32> code, ReadCbuf&& r
     std::array<u32, MaxHandleSlots> slots;
     std::array<u64, MaxHandleSlots / 64> written_slots{};
     size_t size = 0;
+    bool overflow = false;
     const auto pop = [&]() -> u32 { return size > 0 ? stack[--size] : 0; };
     const auto push = [&](u32 value) {
-        if (size < stack.size()) stack[size++] = value;
+        if (size < stack.size()) {
+            stack[size++] = value;
+        } else {
+            overflow = true;
+        }
     };
     for (size_t pc = 0; pc < code.size();) {
         const HandleOp op = static_cast<HandleOp>(code[pc++]);
@@ -580,7 +585,9 @@ std::optional<u32> EvaluateHandleProgram(std::span<const u32> code, ReadCbuf&& r
         default: return std::nullopt;
         }
     }
-    if (size != 1) return std::nullopt;
+    if (overflow || size != 1) {
+        return std::nullopt;
+    }
     return stack[0];
 }
 

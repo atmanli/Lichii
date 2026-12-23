@@ -178,6 +178,7 @@ Function::Function(ObjectPool<Block>& block_pool, Location start_address)
     Label& label{labels.emplace_back()};
     label.address = start_address;
     label.block = block_pool.Create(Block{});
+    entry_block = label.block;
     label.block->begin = start_address;
     label.block->end = start_address;
     label.block->end_class = EndClass::Branch;
@@ -188,8 +189,8 @@ Function::Function(ObjectPool<Block>& block_pool, Location start_address)
 
 CFG::CFG(Environment& env_, ObjectPool<Block>& block_pool_, Location start_address,
          bool exits_to_dispatcher_)
-    : env{env_}, block_pool{block_pool_}, program_start{start_address}, exits_to_dispatcher{
-                                                                            exits_to_dispatcher_} {
+    : env{env_}, block_pool{block_pool_}, lowest_read{start_address},
+      exits_to_dispatcher{exits_to_dispatcher_} {
     if (exits_to_dispatcher) {
         dispatch_block = block_pool.Create(Block{});
         dispatch_block->begin = {};
@@ -273,6 +274,7 @@ bool CFG::InspectVisitedBlocks(FunctionId function_id, const Label& label) {
 }
 
 CFG::AnalysisState CFG::AnalyzeInst(Block* block, FunctionId function_id, Location pc) {
+    lowest_read = (std::min)(lowest_read, pc);
     const Instruction inst{env.ReadInstruction(pc.Offset())};
     const Opcode opcode{Decode(inst.raw)};
     switch (opcode) {
@@ -435,9 +437,9 @@ void CFG::AnalyzeBRA(Block* block, FunctionId function_id, Location pc, Instruct
 
 CFG::AnalysisState CFG::AnalyzeBRX(Block* block, Location pc, Instruction inst, bool is_absolute,
                                    FunctionId function_id) {
-    const std::optional brx_table{TrackIndirectBranchTable(env, pc, program_start)};
+    const std::optional brx_table{TrackIndirectBranchTable(env, pc, lowest_read)};
     if (!brx_table) {
-        TrackIndirectBranchTable(env, pc, program_start);
+        TrackIndirectBranchTable(env, pc, lowest_read);
         throw NotImplementedException("Failed to track indirect branch");
     }
     if (brx_table->cbuf_index >= 18) {

@@ -98,6 +98,9 @@ struct Function {
     explicit Function(ObjectPool<Block>& block_pool, Location start_address);
 
     Location entrypoint;
+    /// Where the function starts. It isn't the first of blocks, which are in address order, when
+    /// the function branches to below its entry point.
+    Block* entry_block;
     boost::container::small_vector<Label, 16> labels;
     boost::intrusive::set<Block> blocks;
 };
@@ -164,7 +167,8 @@ private:
     Environment& env;
     ObjectPool<Block>& block_pool;
     boost::container::small_vector<Function, 1> functions;
-    Location program_start;
+    /// The lowest instruction analyzed: below the program's start if it calls or branches there
+    Location lowest_read;
     bool exits_to_dispatcher{};
     bool has_local_memory_accesses{};
     Block* dispatch_block{};

@@ -142,6 +142,68 @@ TEST_CASE("NVMap shares guest pages until the last handle owner releases them",
         check_shares(1);
         release(other);
     }
+    SECTION("the session closes with imported references left") {
+        nvmap::IocFromIdParams import{};
+        import.id = id;
+        REQUIRE(device.IocFromId(import, fd) == NvResult::Success);
+        REQUIRE(device.IocFromId(import, fd) == NvResult::Success);
+        graphic.reset();
+        const auto released = file.UnmapAllHandles(session);
+        CHECK(released.size() == 1);
+        check_shares(1);
+    }
+    SECTION("another session holds imported references") {
+        auto* importer = Kernel::KProcess::Create(kernel);
+        REQUIRE(importer);
+        REQUIRE(importer
+                    ->LoadFromMetadata(kernel, FileSys::ProgramMetadata::GetDefault(), 0x1000, {}, 0)
+                    .IsSuccess());
+        Kernel::KProcess::Register(kernel, importer);
+        SCOPE_EXIT { importer->Close(kernel); };
+        const auto importer_session = container.OpenSession(importer);
+        REQUIRE(importer_session.id != session.id);
+        constexpr DeviceFD importer_fd = 2;
+        device.OnOpen(importer_session, importer_fd);
+        SCOPE_EXIT {
+            device.OnClose(importer_fd);
+            container.CloseSession(importer_session);
+        };
+        nvmap::IocFromIdParams import{};
+        import.id = id;
+        REQUIRE(device.IocFromId(import, importer_fd) == NvResult::Success);
+        REQUIRE(device.IocFromId(import, importer_fd) == NvResult::Success);
+        graphic.reset();
+        SECTION("the owner closes first") {
+            (void)file.UnmapAllHandles(session);
+            REQUIRE(file.GetHandle(id));
+            CHECK(file.GetHandle(id)->dupes == 2);
+            check_shares(1);
+            (void)file.UnmapAllHandles(importer_session);
+        }
+        SECTION("the owner frees its reference and closes") {
+            release(id);
+            (void)file.UnmapAllHandles(session);
+            CHECK(file.GetHandle(id));
+            check_shares(1);
+            (void)file.UnmapAllHandles(importer_session);
+        }
+        SECTION("the importer closes first") {
+            (void)file.UnmapAllHandles(importer_session);
+            REQUIRE(file.GetHandle(id));
+            CHECK(file.GetHandle(id)->dupes == 1);
+            check_shares(1);
+            release(id);
+        }
+        SECTION("the importer frees one reference and closes") {
+            nvmap::IocFreeParams free{};
+            free.handle = id;
+            REQUIRE(device.IocFree(free, importer_fd) == NvResult::Success);
+            (void)file.UnmapAllHandles(importer_session);
+            REQUIRE(file.GetHandle(id));
+            CHECK(file.GetHandle(id)->dupes == 1);
+            release(id);
+        }
+    }
     CHECK_FALSE(file.GetHandle(id));
     check_shares(0);
 }

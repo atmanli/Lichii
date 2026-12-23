@@ -3,7 +3,9 @@
 
 #include <atomic>
 #include <deque>
+#include <memory>
 #include <mutex>
+#include <vector>
 
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/service/nvdrv/core/container.h"
@@ -120,12 +122,14 @@ SessionId Container::OpenSession(Kernel::KProcess* process) {
 }
 
 void Container::CloseSession(SessionId session_id) {
+    // Destroyed after the session is closed and unlocked: the last handle can end its process.
+    std::vector<std::shared_ptr<NvMap::Handle>> released;
     std::scoped_lock lk(impl->session_guard);
     auto& session = impl->sessions[session_id.id];
     if (--session.ref_count > 0) {
         return;
     }
-    impl->file.UnmapAllHandles(session_id);
+    released = impl->file.UnmapAllHandles(session_id);
     auto& smmu = impl->host1x.MemoryManager();
     if (session.has_preallocated_area) {
         // Frees the region now, or once GPU-thread work still holding the mapper is done with it.

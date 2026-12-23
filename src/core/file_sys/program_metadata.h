@@ -83,6 +83,10 @@ public:
     bool IsSwitch2() const {
         return is_switch2;
     }
+    /// Marks a hand-built metadata (homebrew ports of Switch 2 titles) as a Switch 2 program.
+    void SetSwitch2(bool value = true) {
+        is_switch2 = value;
+    }
     ProgramAddressSpaceType GetAddressSpaceType() const;
     u8 GetMainThreadPriority() const;
     u8 GetMainThreadCore() const;

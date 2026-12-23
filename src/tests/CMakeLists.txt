@@ -81,6 +81,7 @@ add_executable(tests
     core/nx2_fence_action.cpp
     core/nx2_frame_interval.cpp
     core/ldn_lan_protocol.cpp
+    core/ldn_scan_cap.cpp
     core/perf_stats.cpp
     core/service_auto_stub.cpp
     core/ipc_latency.cpp

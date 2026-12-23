@@ -649,6 +649,12 @@ public:
         return misses_attachment;
     }
 
+    /// The depth buffer was left out because its sample count is not the color targets'. A
+    /// framebuffer of it alone can still be cleared.
+    [[nodiscard]] bool LeavesOutDepth() const noexcept {
+        return leaves_out_depth;
+    }
+
     [[nodiscard]] bool DiscardsMsaaColor() const noexcept {
         return discard_msaa_color;
     }
@@ -679,6 +685,7 @@ private:
     bool has_stencil{};
     bool is_rescaled{};
     bool misses_attachment{};
+    bool leaves_out_depth{};
     std::array<VkImage, 9> resolve_shadow_images{};
     u32 num_resolve_shadows = 0;
     TextureCacheRuntime* runtime_ptr{nullptr};

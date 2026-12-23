@@ -76,6 +76,7 @@ Users report game bugs with Lichii logs (`eden_log.txt`, `eden_log.txt.old`). Ea
 | 040091C0232EE000 | Persona 3 Reload |
 | 040023502410A000 | Cronos: The New Dawn |
 | 0400FD8022DAA000 | Super Mario Galaxy 2 |
+| 01008EC006BE2000 | Art of Balance (Switch 1) |
 
 Add ids here when a report identifies a new game.
 

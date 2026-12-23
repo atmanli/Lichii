@@ -1180,6 +1180,11 @@ private:
     u64 minimum_memory;
     u64 expected_memory;
     u64 critical_memory;
+    /// The constructor's thresholds (EDEN_NX2_TC_* overrides included), before host commit
+    /// room lowers them in TickFrame.
+    u64 base_expected_memory{};
+    u64 base_critical_memory{};
+    u64 base_minimum_memory{};
     size_t gpu_unswizzle_maxsize = 0;
     size_t swizzle_chunk_size = 0;
     u32 swizzle_slices_per_batch = 0;

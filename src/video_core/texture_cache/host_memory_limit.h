@@ -14,8 +14,20 @@ namespace VideoCommon {
 constexpr u64 HostCommitReserve = u64{2} << 30;
 
 /// The cache is not shrunk below this for host memory: a scene needs about this much, and under
-/// it the collector only deletes and decodes the same textures again.
+/// it the collector only deletes and decodes the same textures again. HostCriticalMemory keeps
+/// this floor; where the host cannot commit even this much, HostDeviceMemoryLimit is the bound
+/// to use instead.
 constexpr u64 MinHostCriticalMemory = u64{3} << 30;
+
+/// The most device memory the process may hold, leaving HostCommitReserve to the rest of the
+/// process and the system: `device_usage` is the device memory in use now and `commit_room` the
+/// commit this process can still take. Zero when the reserve covers all that is left.
+constexpr u64 HostDeviceMemoryLimit(u64 device_usage, u64 commit_room) {
+    const u64 limit = commit_room > (std::numeric_limits<u64>::max)() - device_usage
+                          ? (std::numeric_limits<u64>::max)()
+                          : device_usage + commit_room;
+    return limit - (std::min)(limit, HostCommitReserve);
+}
 
 /// The most device memory the texture cache may hold before it collects in earnest, as host
 /// memory allows it. Windows charges device memory to the system's commit limit (RAM plus the
@@ -26,10 +38,7 @@ constexpr u64 MinHostCriticalMemory = u64{3} << 30;
 /// RX 7600 XT). `device_usage` is the device memory in use now and `commit_room` the commit this
 /// process can still take: their sum is what the cache would hold with all of it.
 constexpr u64 HostCriticalMemory(u64 device_usage, u64 commit_room) {
-    const u64 limit = commit_room > (std::numeric_limits<u64>::max)() - device_usage
-                          ? (std::numeric_limits<u64>::max)()
-                          : device_usage + commit_room;
-    return (std::max)(limit - (std::min)(limit, HostCommitReserve), MinHostCriticalMemory);
+    return (std::max)(HostDeviceMemoryLimit(device_usage, commit_room), MinHostCriticalMemory);
 }
 
 } // namespace VideoCommon

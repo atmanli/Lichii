@@ -1,0 +1,175 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include <algorithm>
+#include <map>
+#include <mutex>
+#include <span>
+#include <vector>
+
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
+
+#include "common/settings.h"
+#include "video_core/renderer_vulkan/vk_state_tracker.h"
+
+#include "tests/video_core/vulkan_test_device.h"
+#include "video_core/renderer_vulkan/blit_image.h"
+#include "video_core/renderer_vulkan/vk_descriptor_pool.h"
+#include "video_core/renderer_vulkan/vk_render_pass_cache.h"
+#include "video_core/renderer_vulkan/vk_scheduler.h"
+#include "video_core/renderer_vulkan/vk_staging_buffer_pool.h"
+#include "video_core/renderer_vulkan/vk_texture_cache.h"
+#include "video_core/renderer_vulkan/vk_update_descriptor.h"
+#include "video_core/vulkan_common/vulkan_memory_allocator.h"
+
+namespace {
+
+using VideoCore::Surface::PixelFormat;
+
+struct ScopedResolution {
+    explicit ScopedResolution(Settings::ResolutionSetup setup) {
+        Settings::values.resolution_setup.SetValue(setup);
+        Settings::values.UpdateRescalingInfo(0);
+    }
+    ~ScopedResolution() {
+        Settings::values.resolution_setup.SetValue(previous);
+        Settings::values.UpdateRescalingInfo(0);
+    }
+
+    const Settings::ResolutionSetup previous = Settings::values.resolution_setup.GetValue();
+};
+
+/// Watches the layouts the barriers a device records take each image from, in order.
+class LayoutWatch {
+public:
+    explicit LayoutWatch(Vulkan::Device& device)
+        : dispatch{const_cast<Vulkan::vk::DeviceDispatch&>(device.GetDispatchLoader())} {
+        original = dispatch;
+        old_layouts.clear();
+        dispatch.vkCmdPipelineBarrier = [](VkCommandBuffer cmdbuf, VkPipelineStageFlags src,
+                                           VkPipelineStageFlags dst, VkDependencyFlags flags,
+                                           u32 num_memory, const VkMemoryBarrier* memory,
+                                           u32 num_buffers, const VkBufferMemoryBarrier* buffers,
+                                           u32 num_images, const VkImageMemoryBarrier* images) {
+            Note(std::span{images, num_images});
+            original.vkCmdPipelineBarrier(cmdbuf, src, dst, flags, num_memory, memory, num_buffers,
+                                          buffers, num_images, images);
+        };
+        if (original.vkCmdPipelineBarrier2) {
+            dispatch.vkCmdPipelineBarrier2 = [](VkCommandBuffer cmdbuf,
+                                                const VkDependencyInfo* info) {
+                Note(std::span{info->pImageMemoryBarriers, info->imageMemoryBarrierCount});
+                original.vkCmdPipelineBarrier2(cmdbuf, info);
+            };
+        }
+    }
+    ~LayoutWatch() {
+        dispatch = original;
+    }
+
+    std::vector<VkImageLayout> OldLayouts(VkImage image) const {
+        std::scoped_lock lock{mutex};
+        return old_layouts[image];
+    }
+
+private:
+    template <typename Barrier>
+    static void Note(std::span<const Barrier> barriers) {
+        std::scoped_lock lock{mutex};
+        for (const Barrier& barrier : barriers) {
+            old_layouts[barrier.image].push_back(barrier.oldLayout);
+        }
+    }
+
+    static inline std::mutex mutex;
+    static inline std::map<VkImage, std::vector<VkImageLayout>> old_layouts;
+    static inline Vulkan::vk::DeviceDispatch original;
+    Vulkan::vk::DeviceDispatch& dispatch;
+};
+
+struct Harness {
+    VideoCore::Tests::VulkanTestDevice test;
+    LayoutWatch watch{*test.device};
+    Vulkan::MemoryAllocator allocator{*test.device};
+    Vulkan::StateTracker tracker;
+    Vulkan::Scheduler scheduler{*test.device, tracker};
+    Vulkan::StagingBufferPool staging{*test.device, allocator, scheduler, nullptr, 8};
+    Vulkan::DescriptorPool descriptors{*test.device, scheduler};
+    Vulkan::BlitImageHelper blit{*test.device, scheduler, tracker, descriptors};
+    Vulkan::RenderPassCache render_passes{*test.device};
+    Vulkan::UpdateDescriptorQueue queue{*test.device,
+                                        Vulkan::UpdateDescriptorQueue::COMPUTE_FRAME_PAYLOAD_SIZE};
+    Vulkan::TextureCacheRuntime runtime{*test.device, scheduler,     allocator,   staging,
+                                        blit,         render_passes, descriptors, queue};
+
+    void Finish() {
+        scheduler.RequestOutsideRenderPassOperationContext();
+        scheduler.Finish();
+    }
+};
+
+constexpr u32 Size = 32; ///< In samples
+
+VideoCommon::ImageInfo MultisampledInfo(PixelFormat format) {
+    VideoCommon::ImageInfo info;
+    info.format = format;
+    info.type = VideoCommon::ImageType::e2D;
+    info.size = {Size, Size, 1};
+    info.resources = {1, 1};
+    info.num_samples = 4;
+    return info;
+}
+
+} // Anonymous namespace
+
+TEST_CASE("The upload of a new multisampled image gives it its layout first",
+          "[video_core][vulkan][scale_draw]") {
+    // There is no upload for stencil alone, but the image is drawn into all the same
+    const PixelFormat format =
+        GENERATE(PixelFormat::A8B8G8R8_UNORM, PixelFormat::D32_FLOAT, PixelFormat::S8_UINT);
+    Harness h;
+    Vulkan::Image image(h.runtime, MultisampledInfo(format), 0x10000000, 0);
+    REQUIRE_FALSE(image.OutOfMemory());
+    const size_t size = Size * Size * sizeof(u32);
+    const Vulkan::StagingBufferRef map = h.runtime.UploadStagingBuffer(size);
+    std::ranges::fill(map.mapped_span, u8{});
+    const std::vector<VideoCommon::BufferImageCopy> copies{{
+        .buffer_offset = 0,
+        .buffer_size = size,
+        .buffer_row_length = Size,
+        .buffer_image_height = Size,
+        .image_subresource = {.base_level = 0, .base_layer = 0, .num_layers = 1},
+        .image_offset = {0, 0, 0},
+        .image_extent = {Size, Size, 1},
+    }};
+    image.UploadMemory(map, copies);
+    image.UploadMemory(map, copies);
+    h.Finish();
+    const std::vector<VkImageLayout> layouts = h.watch.OldLayouts(image.Handle());
+    REQUIRE_FALSE(layouts.empty());
+    CHECK(layouts.front() == VK_IMAGE_LAYOUT_UNDEFINED);
+    // The second upload keeps what the first one wrote
+    CHECK(std::ranges::count(layouts, VK_IMAGE_LAYOUT_UNDEFINED) == 1);
+}
+
+TEST_CASE("A new scaled image that is drawn gets its layout first",
+          "[video_core][vulkan][scale_draw]") {
+    const PixelFormat format = GENERATE(PixelFormat::A8B8G8R8_UNORM, PixelFormat::D32_FLOAT);
+    const ScopedResolution resolution{Settings::ResolutionSetup::Res2X};
+    Harness h;
+    Vulkan::Image image(h.runtime, MultisampledInfo(format), 0x10000000, 0);
+    REQUIRE_FALSE(image.OutOfMemory());
+    h.runtime.TransitionImageLayout(image);
+    const VkImage original = image.Handle();
+    REQUIRE(image.ScaleUp());
+    const VkImage scaled = image.Handle();
+    REQUIRE(scaled != original);
+    REQUIRE(image.ScaleDown());
+    REQUIRE(image.ScaleUp());
+    h.Finish();
+    const std::vector<VkImageLayout> layouts = h.watch.OldLayouts(scaled);
+    REQUIRE_FALSE(layouts.empty());
+    CHECK(layouts.front() == VK_IMAGE_LAYOUT_UNDEFINED);
+    CHECK(std::ranges::count(layouts, VK_IMAGE_LAYOUT_UNDEFINED) == 1);
+}

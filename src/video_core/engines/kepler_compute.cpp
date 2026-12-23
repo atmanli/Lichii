@@ -1449,7 +1449,10 @@ bool KeplerCompute::BypassOotNetwork(u64 program_id, u64 native_key) {
     }
     const bool base_output = std::ranges::find(BaseOutputPrograms, native_key,
                                               &BaseOutputProgram::key) != BaseOutputPrograms.end();
-    if (native_key != OutputProgramKey && !base_output) {
+    // Ocarina of Time Switch 2 (2.0.1): same prepass/unused/network programs, another output
+    // pass program (found with EDEN_NX2_SHADER_DUMP next to the three known keys).
+    constexpr u64 OutputProgramKeySwitch2 = 0x6f9367bd41dc0b58ULL;
+    if (native_key != OutputProgramKey && native_key != OutputProgramKeySwitch2 && !base_output) {
         u64 none = 0;
         bypass->after_network.compare_exchange_strong(none, native_key, std::memory_order_relaxed);
         return false;

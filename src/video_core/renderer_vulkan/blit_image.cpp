@@ -41,6 +41,29 @@
 #include "video_core/host_shaders/temporal_upscale_frag_spv.h"
 #include "video_core/host_shaders/vulkan_blit_depth_stencil_frag_spv.h"
 #include "video_core/host_shaders/vulkan_color_clear_frag_spv.h"
+#include "video_core/host_shaders/vulkan_color_clear_sint_frag_spv.h"
+#include "video_core/host_shaders/vulkan_color_clear_sint_slot1_frag_spv.h"
+#include "video_core/host_shaders/vulkan_color_clear_sint_slot2_frag_spv.h"
+#include "video_core/host_shaders/vulkan_color_clear_sint_slot3_frag_spv.h"
+#include "video_core/host_shaders/vulkan_color_clear_sint_slot4_frag_spv.h"
+#include "video_core/host_shaders/vulkan_color_clear_sint_slot5_frag_spv.h"
+#include "video_core/host_shaders/vulkan_color_clear_sint_slot6_frag_spv.h"
+#include "video_core/host_shaders/vulkan_color_clear_sint_slot7_frag_spv.h"
+#include "video_core/host_shaders/vulkan_color_clear_slot1_frag_spv.h"
+#include "video_core/host_shaders/vulkan_color_clear_slot2_frag_spv.h"
+#include "video_core/host_shaders/vulkan_color_clear_slot3_frag_spv.h"
+#include "video_core/host_shaders/vulkan_color_clear_slot4_frag_spv.h"
+#include "video_core/host_shaders/vulkan_color_clear_slot5_frag_spv.h"
+#include "video_core/host_shaders/vulkan_color_clear_slot6_frag_spv.h"
+#include "video_core/host_shaders/vulkan_color_clear_slot7_frag_spv.h"
+#include "video_core/host_shaders/vulkan_color_clear_uint_frag_spv.h"
+#include "video_core/host_shaders/vulkan_color_clear_uint_slot1_frag_spv.h"
+#include "video_core/host_shaders/vulkan_color_clear_uint_slot2_frag_spv.h"
+#include "video_core/host_shaders/vulkan_color_clear_uint_slot3_frag_spv.h"
+#include "video_core/host_shaders/vulkan_color_clear_uint_slot4_frag_spv.h"
+#include "video_core/host_shaders/vulkan_color_clear_uint_slot5_frag_spv.h"
+#include "video_core/host_shaders/vulkan_color_clear_uint_slot6_frag_spv.h"
+#include "video_core/host_shaders/vulkan_color_clear_uint_slot7_frag_spv.h"
 #include "video_core/host_shaders/vulkan_color_clear_vert_spv.h"
 #include "video_core/host_shaders/vulkan_depthstencil_clear_frag_spv.h"
 #include "video_core/renderer_vulkan/blit_image.h"
@@ -756,7 +779,6 @@ BlitImageHelper::BlitImageHelper(const Device& device_, Scheduler& scheduler_,
                              ? BuildShader(device, BLIT_DEPTH_STENCIL_MSAA_FRAG_SPV)
                              : vk::ShaderModule{}),
       clear_color_vert(BuildShader(device, VULKAN_COLOR_CLEAR_VERT_SPV)),
-      clear_color_frag(BuildShader(device, VULKAN_COLOR_CLEAR_FRAG_SPV)),
       clear_stencil_frag(BuildShader(device, VULKAN_DEPTHSTENCIL_CLEAR_FRAG_SPV)),
       convert_depth_to_float_frag(BuildShader(device, CONVERT_DEPTH_TO_FLOAT_FRAG_SPV)),
       convert_float_to_depth_frag(BuildShader(device, CONVERT_FLOAT_TO_DEPTH_FRAG_SPV)),
@@ -1106,14 +1128,17 @@ void BlitImageHelper::ConvertS8D24ToABGR8(const Framebuffer* dst_framebuffer,
     ConvertDepthStencil(*convert_s8d24_to_abgr8_pipeline, dst_framebuffer, src_image_view);
 }
 
-void BlitImageHelper::ClearColor(const Framebuffer* dst_framebuffer, u32 color_slot,
-                                 u8 color_mask, const std::array<f32, 4>& clear_color,
+void BlitImageHelper::ClearColor(const Framebuffer* dst_framebuffer, u32 color_slot, u8 color_mask,
+                                 const VkClearColorValue& clear_value, ClearColorNumeric numeric,
                                  const Region2D& dst_region) {
+    const bool is_float = numeric == ClearColorNumeric::Float;
     const ClearColorPipelineKey key{
         .renderpass = dst_framebuffer->RenderPass(),
         .color_slot = color_slot,
         .num_slots = NumColorSlots(dst_framebuffer),
         .samples = dst_framebuffer->Samples(),
+        .numeric = numeric,
+        .color_mask = is_float ? u8{0} : static_cast<u8>(color_mask & 0xF),
     };
     const VkPipeline pipeline = FindOrEmplaceClearColorPipeline(key);
     if (pipeline == VK_NULL_HANDLE) {
@@ -1128,14 +1153,16 @@ void BlitImageHelper::ClearColor(const Framebuffer* dst_framebuffer, u32 color_s
     const VkPipelineLayout layout = *clear_color_pipeline_layout;
     scheduler.RequestRenderpass(dst_framebuffer);
     scheduler.Record(
-        [pipeline, layout, color_mask, clear_color, dst_region](vk::CommandBuffer cmdbuf) {
+        [pipeline, layout, color_mask, clear_value, dst_region](vk::CommandBuffer cmdbuf) {
             cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+            // Blend constants are dynamic state of every clear pipeline; only the float one
+            // blends with them.
             const std::array blend_color = {
                 (color_mask & 0x1) ? 1.0f : 0.0f, (color_mask & 0x2) ? 1.0f : 0.0f,
                 (color_mask & 0x4) ? 1.0f : 0.0f, (color_mask & 0x8) ? 1.0f : 0.0f};
             cmdbuf.SetBlendConstants(blend_color.data());
             BindBlitState(cmdbuf, dst_region);
-            cmdbuf.PushConstants(layout, VK_SHADER_STAGE_FRAGMENT_BIT, clear_color);
+            cmdbuf.PushConstants(layout, VK_SHADER_STAGE_FRAGMENT_BIT, clear_value);
             cmdbuf.Draw(3, 1, 0, 0);
         });
     scheduler.InvalidateState();
@@ -1151,6 +1178,7 @@ void BlitImageHelper::ClearDepthStencil(const Framebuffer* dst_framebuffer, bool
         .stencil_compare_mask = stencil_compare_mask,
         .stencil_ref = stencil_ref,
         .samples = dst_framebuffer->Samples(),
+        .num_slots = NumColorSlots(dst_framebuffer),
     };
     const VkPipeline pipeline = FindOrEmplaceClearStencilPipeline(key);
     const VkPipelineLayout layout = *clear_color_pipeline_layout;
@@ -1682,20 +1710,13 @@ VkPipeline BlitImageHelper::FindOrEmplaceClearColorPipeline(const ClearColorPipe
     if (it != clear_color_keys.end()) {
         return *clear_color_pipelines[std::distance(clear_color_keys.begin(), it)];
     }
-    const std::array stages = MakeStages(*clear_color_vert, *clear_color_frag);
-    std::array<VkPipelineColorBlendAttachmentState, VideoCommon::NUM_RT>
-        color_blend_attachment_states{};
-    color_blend_attachment_states[key.color_slot] = {
-        .blendEnable = VK_TRUE,
-        .srcColorBlendFactor = VK_BLEND_FACTOR_CONSTANT_COLOR,
-        .dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR,
-        .colorBlendOp = VK_BLEND_OP_ADD,
-        .srcAlphaBlendFactor = VK_BLEND_FACTOR_CONSTANT_ALPHA,
-        .dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA,
-        .alphaBlendOp = VK_BLEND_OP_ADD,
-        .colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
-                          VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT,
-    };
+    // The shader variant has one output, at the slot this pipeline clears; the module can go
+    // once the pipeline exists.
+    const vk::ShaderModule frag =
+        BuildShader(device, ClearColorFragmentCode(key.numeric, key.color_slot));
+    const std::array stages = MakeStages(*clear_color_vert, *frag);
+    const std::array<VkPipelineColorBlendAttachmentState, VideoCommon::NUM_RT>
+        color_blend_attachment_states = MakeClearColorBlendAttachments(key);
     const VkPipelineColorBlendStateCreateInfo color_blend_state_generic_create_info{
         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
         .pNext = nullptr,
@@ -1744,6 +1765,98 @@ VkPipeline BlitImageHelper::FindOrEmplaceClearColorPipeline(const ClearColorPipe
     return *clear_color_pipelines.back();
 }
 
+ClearColorNumeric ClearColorNumericOf(VideoCore::Surface::PixelFormat format) {
+    if (!VideoCore::Surface::IsPixelFormatInteger(format)) {
+        return ClearColorNumeric::Float;
+    }
+    return VideoCore::Surface::IsPixelFormatSignedInteger(format) ? ClearColorNumeric::Sint
+                                                                  : ClearColorNumeric::Uint;
+}
+
+std::span<const u32> ClearColorFragmentCode(ClearColorNumeric numeric, u32 color_slot) {
+    ASSERT(color_slot < VideoCommon::NUM_RT);
+    static const std::array<std::span<const u32>, VideoCommon::NUM_RT> float_code{
+        VULKAN_COLOR_CLEAR_FRAG_SPV,       VULKAN_COLOR_CLEAR_SLOT1_FRAG_SPV,
+        VULKAN_COLOR_CLEAR_SLOT2_FRAG_SPV, VULKAN_COLOR_CLEAR_SLOT3_FRAG_SPV,
+        VULKAN_COLOR_CLEAR_SLOT4_FRAG_SPV, VULKAN_COLOR_CLEAR_SLOT5_FRAG_SPV,
+        VULKAN_COLOR_CLEAR_SLOT6_FRAG_SPV, VULKAN_COLOR_CLEAR_SLOT7_FRAG_SPV,
+    };
+    static const std::array<std::span<const u32>, VideoCommon::NUM_RT> uint_code{
+        VULKAN_COLOR_CLEAR_UINT_FRAG_SPV,       VULKAN_COLOR_CLEAR_UINT_SLOT1_FRAG_SPV,
+        VULKAN_COLOR_CLEAR_UINT_SLOT2_FRAG_SPV, VULKAN_COLOR_CLEAR_UINT_SLOT3_FRAG_SPV,
+        VULKAN_COLOR_CLEAR_UINT_SLOT4_FRAG_SPV, VULKAN_COLOR_CLEAR_UINT_SLOT5_FRAG_SPV,
+        VULKAN_COLOR_CLEAR_UINT_SLOT6_FRAG_SPV, VULKAN_COLOR_CLEAR_UINT_SLOT7_FRAG_SPV,
+    };
+    static const std::array<std::span<const u32>, VideoCommon::NUM_RT> sint_code{
+        VULKAN_COLOR_CLEAR_SINT_FRAG_SPV,       VULKAN_COLOR_CLEAR_SINT_SLOT1_FRAG_SPV,
+        VULKAN_COLOR_CLEAR_SINT_SLOT2_FRAG_SPV, VULKAN_COLOR_CLEAR_SINT_SLOT3_FRAG_SPV,
+        VULKAN_COLOR_CLEAR_SINT_SLOT4_FRAG_SPV, VULKAN_COLOR_CLEAR_SINT_SLOT5_FRAG_SPV,
+        VULKAN_COLOR_CLEAR_SINT_SLOT6_FRAG_SPV, VULKAN_COLOR_CLEAR_SINT_SLOT7_FRAG_SPV,
+    };
+    switch (numeric) {
+    case ClearColorNumeric::Uint:
+        return uint_code[color_slot];
+    case ClearColorNumeric::Sint:
+        return sint_code[color_slot];
+    case ClearColorNumeric::Float:
+        break;
+    }
+    return float_code[color_slot];
+}
+
+std::array<VkPipelineColorBlendAttachmentState, VideoCommon::NUM_RT> MakeClearColorBlendAttachments(
+    const ClearColorPipelineKey& key) {
+    ASSERT(key.color_slot < VideoCommon::NUM_RT);
+    std::array<VkPipelineColorBlendAttachmentState, VideoCommon::NUM_RT> states{};
+    if (key.numeric == ClearColorNumeric::Float) {
+        // The blend constants are the channel mask: 1 takes the clear colour, 0 keeps the target.
+        states[key.color_slot] = {
+            .blendEnable = VK_TRUE,
+            .srcColorBlendFactor = VK_BLEND_FACTOR_CONSTANT_COLOR,
+            .dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR,
+            .colorBlendOp = VK_BLEND_OP_ADD,
+            .srcAlphaBlendFactor = VK_BLEND_FACTOR_CONSTANT_ALPHA,
+            .dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA,
+            .alphaBlendOp = VK_BLEND_OP_ADD,
+            .colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                              VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT,
+        };
+        return states;
+    }
+    // Blending needs the format's VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT, which integer
+    // formats lack (VUID-VkGraphicsPipelineCreateInfo-renderPass-06041): the write mask keeps the
+    // channels the clear leaves alone. Its bits are R, G, B, A, in the order of the guest mask.
+    states[key.color_slot] = {
+        .blendEnable = VK_FALSE,
+        .srcColorBlendFactor = VK_BLEND_FACTOR_ONE,
+        .dstColorBlendFactor = VK_BLEND_FACTOR_ZERO,
+        .colorBlendOp = VK_BLEND_OP_ADD,
+        .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE,
+        .dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO,
+        .alphaBlendOp = VK_BLEND_OP_ADD,
+        .colorWriteMask = static_cast<VkColorComponentFlags>(key.color_mask),
+    };
+    return states;
+}
+
+VkPipelineColorBlendStateCreateInfo MakeClearStencilColorBlendState(
+    const BlitDepthStencilPipelineKey& key) {
+    // The shader writes no colour: every colour slot of the pass gets a zero write mask, or the
+    // undefined output would land in it.
+    static constexpr std::array<VkPipelineColorBlendAttachmentState, VideoCommon::NUM_RT>
+        no_color_attachment_states{};
+    return {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+        .pNext = nullptr,
+        .flags = 0,
+        .logicOpEnable = VK_FALSE,
+        .logicOp = VK_LOGIC_OP_CLEAR,
+        .attachmentCount = key.num_slots,
+        .pAttachments = no_color_attachment_states.data(),
+        .blendConstants = {0.0f, 0.0f, 0.0f, 0.0f},
+    };
+}
+
 VkPipeline BlitImageHelper::FindOrEmplaceClearStencilPipeline(
     const BlitDepthStencilPipelineKey& key) {
     const auto it = std::ranges::find(clear_stencil_keys, key);
@@ -1785,6 +1898,7 @@ VkPipeline BlitImageHelper::FindOrEmplaceClearStencilPipeline(
         .alphaToCoverageEnable = VK_FALSE,
         .alphaToOneEnable = VK_FALSE,
     };
+    const VkPipelineColorBlendStateCreateInfo color_blend_ci = MakeClearStencilColorBlendState(key);
     const VkPipelineInputAssemblyStateCreateInfo input_assembly_ci = GetPipelineInputAssemblyStateCreateInfo(device);
     ReserveOneMore(clear_stencil_keys);
     clear_stencil_pipelines.push_back(device.GetLogical().CreateGraphicsPipeline({
@@ -1800,7 +1914,7 @@ VkPipeline BlitImageHelper::FindOrEmplaceClearStencilPipeline(
         .pRasterizationState = &PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
         .pMultisampleState = &multisample_ci,
         .pDepthStencilState = &depth_stencil_ci,
-        .pColorBlendState = &PIPELINE_COLOR_BLEND_STATE_GENERIC_CREATE_INFO,
+        .pColorBlendState = &color_blend_ci,
         .pDynamicState = &PIPELINE_DYNAMIC_STATE_CREATE_INFO,
         .layout = *clear_color_pipeline_layout,
         .renderPass = key.renderpass,

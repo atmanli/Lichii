@@ -492,6 +492,38 @@ TEST_CASE("Maxwell3D fast method dispatch issues deferred instanced draws as Cal
     REQUIRE_FALSE(f.fast.draw_manager.HasDeferredDraw());
 }
 
+TEST_CASE("Inline index draws start at their first inline index",
+          "[video_core][maxwell_fast_method]") {
+    Fixture f;
+    InvalidationRecorder recorder;
+    const bool fast = GENERATE(false, true);
+    CAPTURE(fast);
+    Maxwell3D& engine = fast ? f.fast : f.slow;
+    engine.BindRasterizer(&recorder);
+    const auto call = [&](u32 method, u32 argument) {
+        engine.CallMethod(f.system, method, argument, true);
+    };
+    using Draws = std::vector<std::pair<bool, u32>>;
+    constexpr u32 triangles = 4;
+    const auto& drawn = engine.draw_manager.draw_state.index_buffer;
+    // A draw from an index buffer in memory leaves its first index in the registers
+    call(DrawBegin, triangles);
+    call(MAXWELL3D_REG_INDEX(index_buffer.first), 5);
+    call(MAXWELL3D_REG_INDEX(index_buffer.count), 60);
+    call(DrawEnd, 0);
+    REQUIRE(recorder.draws == Draws{{true, 1}});
+    REQUIRE(drawn.first == 5);
+    REQUIRE(drawn.count == 60);
+    call(DrawBegin, triangles);
+    call(MAXWELL3D_REG_INDEX(inline_index_4x8.index0), 0x03020100);
+    call(MAXWELL3D_REG_INDEX(inline_index_2x16.even), 0x00050004);
+    call(DrawEnd, 0);
+    CHECK(recorder.draws == Draws{{true, 1}, {true, 1}});
+    CHECK(drawn.first == 0);
+    CHECK(drawn.count == 6);
+    CHECK(engine.regs.index_buffer.first == 5);
+}
+
 TEST_CASE("An instanced vertex array draw is not drawn again by the next draw",
           "[video_core][maxwell_fast_method]") {
     // vertex_array_instance_first and _subsequent each draw at once, one instance of the array.

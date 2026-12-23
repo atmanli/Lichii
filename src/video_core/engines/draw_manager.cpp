@@ -297,6 +297,8 @@ void Maxwell3D::DrawManager::DrawEnd(Maxwell3D& maxwell3d, u32 instance_count, b
         draw_state.base_instance = maxwell3d.regs.global_base_instance_index;
         draw_state.base_index = maxwell3d.regs.global_base_vertex_index;
         draw_state.index_buffer = maxwell3d.regs.index_buffer;
+        // The registers' first index is of the index buffer in memory; the inline ones start at 0
+        draw_state.index_buffer.first = 0;
         draw_state.index_buffer.count = u32(draw_state.inline_index_draw_indexes.size() / 4);
         draw_state.index_buffer.format = Maxwell3D::Regs::IndexFormat::UnsignedInt;
         maxwell3d.dirty.flags[VideoCommon::Dirty::IndexBuffer] = true;

@@ -3752,6 +3752,8 @@ bool MainWindow::OnShutdownBegin() {
         shutdown_time = 0;
     } else if (QtCommon::system->GetExitLocked()) {
         shutdown_time = 5000;
+    } else if (close_pending) {
+        shutdown_time = 0;
     }
 
     shutdown_timer.setSingleShot(true);
@@ -8975,6 +8977,13 @@ void MainWindow::closeEvent(QCloseEvent* event) {
             OnEmulationStopped();
             return;
         }
+        play_time_manager->Stop();
+        UpdateUISettings();
+        game_list->SaveInterfaceLayout();
+        UISettings::SaveWindowState();
+        hotkey_registry.SaveHotkeys();
+        config->SaveAllValues();
+        Common::SetProcessExiting(true);
         if (OnShutdownBegin()) {
             OnShutdownBeginDialog({});
         }

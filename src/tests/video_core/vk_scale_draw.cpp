@@ -5,6 +5,7 @@
 #include <map>
 #include <mutex>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
@@ -40,13 +41,15 @@ struct ScopedResolution {
     const Settings::ResolutionSetup previous = Settings::values.resolution_setup.GetValue();
 };
 
-/// Watches the layouts the barriers a device records take each image from, in order.
-class LayoutWatch {
+/// Watches a device: the layouts the barriers it records take each image from, and the sizes of the
+/// framebuffers it makes, in order.
+class DeviceWatch {
 public:
-    explicit LayoutWatch(Vulkan::Device& device)
+    explicit DeviceWatch(Vulkan::Device& device)
         : dispatch{const_cast<Vulkan::vk::DeviceDispatch&>(device.GetDispatchLoader())} {
         original = dispatch;
         old_layouts.clear();
+        framebuffers.clear();
         dispatch.vkCmdPipelineBarrier = [](VkCommandBuffer cmdbuf, VkPipelineStageFlags src,
                                            VkPipelineStageFlags dst, VkDependencyFlags flags,
                                            u32 num_memory, const VkMemoryBarrier* memory,
@@ -63,14 +66,28 @@ public:
                 original.vkCmdPipelineBarrier2(cmdbuf, info);
             };
         }
+        dispatch.vkCreateFramebuffer = [](VkDevice logical, const VkFramebufferCreateInfo* info,
+                                          const VkAllocationCallbacks* callbacks,
+                                          VkFramebuffer* framebuffer) {
+            {
+                std::scoped_lock lock{mutex};
+                framebuffers.emplace_back(info->width, info->height);
+            }
+            return original.vkCreateFramebuffer(logical, info, callbacks, framebuffer);
+        };
     }
-    ~LayoutWatch() {
+    ~DeviceWatch() {
         dispatch = original;
     }
 
     std::vector<VkImageLayout> OldLayouts(VkImage image) const {
         std::scoped_lock lock{mutex};
         return old_layouts[image];
+    }
+
+    std::vector<std::pair<u32, u32>> Framebuffers() const {
+        std::scoped_lock lock{mutex};
+        return framebuffers;
     }
 
 private:
@@ -84,13 +101,14 @@ private:
 
     static inline std::mutex mutex;
     static inline std::map<VkImage, std::vector<VkImageLayout>> old_layouts;
+    static inline std::vector<std::pair<u32, u32>> framebuffers;
     static inline Vulkan::vk::DeviceDispatch original;
     Vulkan::vk::DeviceDispatch& dispatch;
 };
 
 struct Harness {
     VideoCore::Tests::VulkanTestDevice test;
-    LayoutWatch watch{*test.device};
+    DeviceWatch watch{*test.device};
     Vulkan::MemoryAllocator allocator{*test.device};
     Vulkan::StateTracker tracker;
     Vulkan::Scheduler scheduler{*test.device, tracker};
@@ -172,4 +190,23 @@ TEST_CASE("A new scaled image that is drawn gets its layout first",
     REQUIRE_FALSE(layouts.empty());
     CHECK(layouts.front() == VK_IMAGE_LAYOUT_UNDEFINED);
     CHECK(std::ranges::count(layouts, VK_IMAGE_LAYOUT_UNDEFINED) == 1);
+}
+
+TEST_CASE("Images are scaled into framebuffers of their size", "[video_core][vulkan][scale_draw]") {
+    const PixelFormat format = GENERATE(PixelFormat::A8B8G8R8_UNORM, PixelFormat::D32_FLOAT);
+    // The size in pixels of the scaled image
+    const auto [setup, scaled] = GENERATE(std::pair{Settings::ResolutionSetup::Res2X, 32U},
+                                          std::pair{Settings::ResolutionSetup::Res1_2X, 8U});
+    const ScopedResolution resolution{setup};
+    Harness h;
+    Vulkan::Image image(h.runtime, MultisampledInfo(format), 0x10000000, 0);
+    REQUIRE_FALSE(image.OutOfMemory());
+    h.runtime.TransitionImageLayout(image);
+    REQUIRE(image.ScaleUp());
+    REQUIRE(image.ScaleDown());
+    h.Finish();
+    const std::vector<std::pair<u32, u32>> sizes = h.watch.Framebuffers();
+    REQUIRE(sizes.size() == 2);
+    CHECK(sizes[0] == std::pair{scaled, scaled});
+    CHECK(sizes[1] == std::pair{Size / 2, Size / 2});
 }

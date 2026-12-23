@@ -3318,6 +3318,8 @@ TEST_CASE("Index buffer size estimates follow the native size registers", "[buff
     auto& stream = engine.regs.vertex_streams[0];
     stream.enable.Assign(1);
     stream.stride.Assign(16);
+    // Attributes are constant until a game sets them, and those need one vertex only
+    engine.regs.vertex_attrib_format[0].constant.Assign(0);
     engine.regs.vertex_attrib_format[0].size.Assign(
         Tegra::Engines::Maxwell3D::Regs::VertexAttribute::Size::Size_R32_G32);
     engine.regs.reg_array[0x604 / 4] = 0x1000;

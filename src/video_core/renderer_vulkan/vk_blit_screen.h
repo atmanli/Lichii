@@ -49,6 +49,7 @@ struct FramebufferTextureInfo {
     u32 scaled_height{};
     bool already_upscaled{};
     bool anti_aliased{};
+    bool post_processed{};
 };
 
 class BlitScreen {

@@ -170,6 +170,7 @@ private:
 };
 
 /// The whole Vulkan rasterizer over guest memory of its own, without a window's surface.
+/// Keep it on the heap: the buffer cache's page table alone is larger than Windows' stack.
 struct Fixture {
     ScopedDynamicState dynamic_state;
     ScopedResolution resolution;
@@ -366,7 +367,8 @@ size_t Count(const std::vector<u32>& words, u32 value) {
 
 TEST_CASE("A dispatch adds to what a DMA fill left in its buffer, not to the image over it",
           "[video_core][vulkan][compute_storage_images]") {
-    Fixture f;
+    const auto fixture = std::make_unique<Fixture>();
+    auto& f = *fixture;
     f.layout = GENERATE(Fermi2D::MemoryLayout::Pitch, Fermi2D::MemoryLayout::BlockLinear);
     f.Blit(Storage, Copies);
     SECTION("the image holds the last dispatch's words") {
@@ -392,7 +394,8 @@ TEST_CASE("A dispatch adds to what a DMA fill left in its buffer, not to the ima
 
 TEST_CASE("A dispatch adds to what a DMA copy left in its buffer, not to the image over it",
           "[video_core][vulkan][compute_storage_images]") {
-    Fixture f;
+    const auto fixture = std::make_unique<Fixture>();
+    auto& f = *fixture;
     f.Blit(Copies, Storage);
     // Guest memory doesn't have the words this writes, so the copy leaves the image as it is.
     f.Dispatch(Other);
@@ -404,7 +407,8 @@ TEST_CASE("A dispatch adds to what a DMA copy left in its buffer, not to the ima
 
 TEST_CASE("A dispatch adds to what one over part of the image left in its buffer",
           "[video_core][vulkan][compute_storage_images]") {
-    Fixture f;
+    const auto fixture = std::make_unique<Fixture>();
+    auto& f = *fixture;
     f.Blit(Storage, Copies);
     f.Dispatch();
     f.Dispatch(Storage, ImageWords / 2);
@@ -416,7 +420,8 @@ TEST_CASE("A dispatch adds to what one over part of the image left in its buffer
 
 TEST_CASE("A dispatch adds to what the GPU wrote to the image over its buffer",
           "[video_core][vulkan][compute_storage_images]") {
-    Fixture f;
+    const auto fixture = std::make_unique<Fixture>();
+    auto& f = *fixture;
     f.Write(Other, 5);
     for (u32 frame = 0; frame < 2; ++frame) {
         CAPTURE(frame);
@@ -432,7 +437,8 @@ TEST_CASE("A dispatch adds to what the GPU wrote to the image over its buffer",
 
 TEST_CASE("A DMA fill says nothing about an image its pages don't reach",
           "[video_core][vulkan][compute_storage_images]") {
-    Fixture f;
+    const auto fixture = std::make_unique<Fixture>();
+    auto& f = *fixture;
     // Two pages: the one before the image, and one that isn't the image's
     constexpr GPUVAddr Split = GpuBase + 0x100000;
     f.memory->Map(Split, DeviceBase + (Other - GpuBase), 0x1000, Tegra::PTEKind::PITCH, false);
@@ -447,7 +453,8 @@ TEST_CASE("A DMA fill says nothing about an image its pages don't reach",
 
 TEST_CASE("A dispatch over an image that takes a depth target's contents isn't in a render pass",
           "[video_core][vulkan][compute_storage_images]") {
-    Fixture f;
+    const auto fixture = std::make_unique<Fixture>();
+    auto& f = *fixture;
     f.layout = Fermi2D::MemoryLayout::BlockLinear;
     f.format = Tegra::RenderTargetFormat::R32_FLOAT;
     f.Blit(Other, Storage);
@@ -470,7 +477,8 @@ TEST_CASE("A dispatch over an image that takes a depth target's contents isn't i
 
 TEST_CASE("A dispatch leaves a target it can't take scaled",
           "[video_core][vulkan][compute_storage_images]") {
-    Fixture f{Settings::ResolutionSetup::Res2X};
+    const auto fixture = std::make_unique<Fixture>(Settings::ResolutionSetup::Res2X);
+    auto& f = *fixture;
     // Multisampled images aren't copied to buffers. Scaling this one down would draw it.
     f.ClearDepth(1.0f, 32, 32, Tegra::Texture::MsaaMode::Msaa2x2);
     f.scheduler.Finish();

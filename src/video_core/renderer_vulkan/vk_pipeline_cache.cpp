@@ -1206,6 +1206,10 @@ PipelineCache::~PipelineCache() {
     cache_v2.reset();
     Common::NoteShutdownProgress();
     if (Common::IsProcessExiting()) {
+        if (pipeline_binaries) {
+            pipeline_binaries->LogCounts("at the end of the session");
+            pipeline_binaries.reset();
+        }
         LOG_INFO(Render_Vulkan,
                  "Process exiting after persistent caches flushed; skipping GPU teardown");
         Common::Log::Stop();

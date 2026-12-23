@@ -8978,6 +8978,7 @@ void MainWindow::closeEvent(QCloseEvent* event) {
             return;
         }
         play_time_manager->Stop();
+        UndoSessionSpeedChanges();
         UpdateUISettings();
         game_list->SaveInterfaceLayout();
         UISettings::SaveWindowState();

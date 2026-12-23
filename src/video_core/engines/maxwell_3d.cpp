@@ -319,7 +319,8 @@ u32 Maxwell3D::GetMaxCurrentVertices() {
 u64 Maxwell3D::IndexBufferSize(const Regs::IndexBuffer& index_buffer) {
     constexpr u64 max_size = (std::numeric_limits<u32>::max)();
     if (!GetNativeMacroEngine().native_turing) {
-        // A limit below the start wraps to a huge size, and so also leaves the draw's own
+        // A limit one byte below the start is an empty buffer. One further below wraps to a huge
+        // size, and so leaves the draw's own
         return (std::min)(index_buffer.EndAddress() - index_buffer.StartAddress(), max_size);
     }
     const u64 size = regs.NativeIndexBufferSize();

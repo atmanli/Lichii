@@ -9,6 +9,9 @@
 #include "common/fixed_point.h"
 
 namespace AudioCore::Renderer {
+
+using AdpcmCoefficients = std::array<s16, 16>;
+
 /**
  * Holds a state for a voice. One is kept host-side, and one is used by the AudioRenderer,
  * host-side is updated on the next iteration.

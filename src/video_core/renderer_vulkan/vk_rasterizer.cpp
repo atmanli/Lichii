@@ -902,7 +902,7 @@ RasterizerVulkan::RasterizerVulkan(Core::Frontend::EmuWindow& emu_window_, Tegra
         if (!features.has_dynamic_state3_logic_op_enable) {
             set_regs(MAXWELL3D_REG_INDEX(logic_op.enable), 1);
         }
-        if (!features.has_dynamic_state3_depth_clamp_enable) {
+        if (!features.has_dynamic_state3_depth_clamp_enable || features.has_depth_clip_enable) {
             set_regs(MAXWELL3D_REG_INDEX(viewport_clip_control), 1);
         }
         if (!features.has_dynamic_state3_line_stipple_enable) {
@@ -7887,13 +7887,8 @@ void RasterizerVulkan::UpdateDepthClampEnable(Tegra::Engines::Maxwell3D::Regs& r
     if (!device.SupportsDynamicState3DepthClampEnable()) {
         return;
     }
-    bool is_enabled = far_plane_draw ||
-                      !(regs.viewport_clip_control.geometry_clip ==
-                            Maxwell::ViewportClipControl::GeometryClip::Passthrough ||
-                        regs.viewport_clip_control.geometry_clip ==
-                            Maxwell::ViewportClipControl::GeometryClip::FrustumXYZ ||
-                        regs.viewport_clip_control.geometry_clip ==
-                            Maxwell::ViewportClipControl::GeometryClip::FrustumZ);
+    const bool is_enabled =
+        far_plane_draw || MaxwellDepthClampClip(regs, device.IsExtDepthClipEnableSupported()).clamp;
     RecordDynamic(
         [is_enabled](vk::CommandBuffer cmdbuf) { cmdbuf.SetDepthClampEnableEXT(is_enabled); });
 }

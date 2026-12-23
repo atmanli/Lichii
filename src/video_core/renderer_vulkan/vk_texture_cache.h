@@ -857,6 +857,12 @@ public:
 
     bool IsRescaled() const noexcept;
 
+    /// Uneven-mip ASTC re-compressed to BC at a size rounded up to 256 (RescalesUnevenBc, AMD).
+    /// The texture cache keeps these unless an image could not be made.
+    [[nodiscard]] bool IsRescaledBc() const noexcept {
+        return rescaled_bc;
+    }
+
     bool ScaleUp(bool ignore = false);
 
     bool ScaleDown(bool ignore = false);
@@ -992,6 +998,7 @@ private:
     VkFormat created_format{};
     u32 created_texel_bytes{};
     bool initialized = false;
+    bool rescaled_bc = false; ///< RescalesUnevenBc: BC at a rounded-up size (see IsRescaledBc)
 
     std::optional<Framebuffer> scale_framebuffer;
     std::optional<Framebuffer> normal_framebuffer;

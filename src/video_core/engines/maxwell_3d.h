@@ -3332,9 +3332,9 @@ public:
 
     u32 GetMaxCurrentVertices();
 
-    /// Bytes from the start of `index_buffer` to its end. On native channels they come from the
-    /// size registers. While those hold zero, as when never written, the size is unknown and this
-    /// is the largest u32, so that the draw's own size decides.
+    /// Bytes from the start of `index_buffer` to its end, at most the largest u32. On native
+    /// channels they come from the size registers. While those hold zero, as when never written,
+    /// the size is unknown and this is the largest u32, so that the draw's own size decides.
     u64 IndexBufferSize(const Regs::IndexBuffer& index_buffer);
 
     size_t EstimateIndexBufferSize();

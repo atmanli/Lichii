@@ -3311,6 +3311,29 @@ TEST_CASE("Older channels take the index buffer size from its limit address", "[
     CHECK(f.BoundSize() == 0);
 }
 
+TEST_CASE("Index buffer limits far from the start leave the draw's own size", "[buffer_ports]") {
+    IndexFixture f{false};
+    // Never written, so below the start
+    f.SetLimit(0);
+    CHECK(f.BoundSize() == IndexFixture::DrawSize);
+    // The lowest 32 bits of these sizes are zero
+    for (const u64 size : {u64{0x1'0000'0000}, u64{0xff'0000'0000}}) {
+        CAPTURE(size);
+        f.SetLimit(IndexFixture::Start + size - 1);
+        CHECK(f.BoundSize() == IndexFixture::DrawSize);
+    }
+    // No limit: all ones, in the address's 40 bits or in both registers
+    for (const u64 limit : {u64{0xff'ffff'ffff}, ~u64{0}}) {
+        CAPTURE(limit);
+        f.SetLimit(limit);
+        CHECK(f.BoundSize() == IndexFixture::DrawSize);
+        auto index_buffer = f.Engine().regs.index_buffer;
+        index_buffer.start_addr_high = 1;
+        index_buffer.start_addr_low = 0;
+        CHECK(f.Engine().IndexBufferSize(index_buffer) == 0xffff'ffff);
+    }
+}
+
 TEST_CASE("Index buffer size estimates follow the native size registers", "[buffer_ports]") {
     IndexFixture f{true};
     auto& engine = f.Engine();

@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <atomic>
 #include <map>
 #include <mutex>
+#include <new>
 #include <span>
 #include <utility>
 #include <vector>
@@ -42,7 +44,8 @@ struct ScopedResolution {
 };
 
 /// Watches a device: the layouts the barriers it records take each image from, and the sizes of the
-/// framebuffers it makes, in order.
+/// framebuffers it makes, in order. It counts the depth and stencil clears, and can run out of
+/// memory for framebuffers.
 class DeviceWatch {
 public:
     explicit DeviceWatch(Vulkan::Device& device)
@@ -50,6 +53,8 @@ public:
         original = dispatch;
         old_layouts.clear();
         framebuffers.clear();
+        zeta_clears = 0;
+        no_framebuffers = false;
         dispatch.vkCmdPipelineBarrier = [](VkCommandBuffer cmdbuf, VkPipelineStageFlags src,
                                            VkPipelineStageFlags dst, VkDependencyFlags flags,
                                            u32 num_memory, const VkMemoryBarrier* memory,
@@ -69,11 +74,22 @@ public:
         dispatch.vkCreateFramebuffer = [](VkDevice logical, const VkFramebufferCreateInfo* info,
                                           const VkAllocationCallbacks* callbacks,
                                           VkFramebuffer* framebuffer) {
+            if (no_framebuffers) {
+                throw std::bad_alloc{};
+            }
             {
                 std::scoped_lock lock{mutex};
                 framebuffers.emplace_back(info->width, info->height);
             }
             return original.vkCreateFramebuffer(logical, info, callbacks, framebuffer);
+        };
+        dispatch.vkCmdClearDepthStencilImage = [](VkCommandBuffer cmdbuf, VkImage image,
+                                                  VkImageLayout layout,
+                                                  const VkClearDepthStencilValue* value,
+                                                  u32 num_ranges,
+                                                  const VkImageSubresourceRange* ranges) {
+            ++zeta_clears;
+            original.vkCmdClearDepthStencilImage(cmdbuf, image, layout, value, num_ranges, ranges);
         };
     }
     ~DeviceWatch() {
@@ -89,6 +105,9 @@ public:
         std::scoped_lock lock{mutex};
         return framebuffers;
     }
+
+    static inline std::atomic<u32> zeta_clears;
+    static inline std::atomic<bool> no_framebuffers;
 
 private:
     template <typename Barrier>
@@ -139,6 +158,18 @@ VideoCommon::ImageInfo MultisampledInfo(PixelFormat format) {
     return info;
 }
 
+std::vector<VideoCommon::BufferImageCopy> WholeCopy() {
+    return {{
+        .buffer_offset = 0,
+        .buffer_size = Size * Size * sizeof(u32),
+        .buffer_row_length = Size,
+        .buffer_image_height = Size,
+        .image_subresource = {.base_level = 0, .base_layer = 0, .num_layers = 1},
+        .image_offset = {0, 0, 0},
+        .image_extent = {Size, Size, 1},
+    }};
+}
+
 } // Anonymous namespace
 
 TEST_CASE("The upload of a new multisampled image gives it its layout first",
@@ -149,18 +180,9 @@ TEST_CASE("The upload of a new multisampled image gives it its layout first",
     Harness h;
     Vulkan::Image image(h.runtime, MultisampledInfo(format), 0x10000000, 0);
     REQUIRE_FALSE(image.OutOfMemory());
-    const size_t size = Size * Size * sizeof(u32);
-    const Vulkan::StagingBufferRef map = h.runtime.UploadStagingBuffer(size);
+    const std::vector<VideoCommon::BufferImageCopy> copies = WholeCopy();
+    const Vulkan::StagingBufferRef map = h.runtime.UploadStagingBuffer(copies[0].buffer_size);
     std::ranges::fill(map.mapped_span, u8{});
-    const std::vector<VideoCommon::BufferImageCopy> copies{{
-        .buffer_offset = 0,
-        .buffer_size = size,
-        .buffer_row_length = Size,
-        .buffer_image_height = Size,
-        .image_subresource = {.base_level = 0, .base_layer = 0, .num_layers = 1},
-        .image_offset = {0, 0, 0},
-        .image_extent = {Size, Size, 1},
-    }};
     image.UploadMemory(map, copies);
     image.UploadMemory(map, copies);
     h.Finish();
@@ -169,6 +191,30 @@ TEST_CASE("The upload of a new multisampled image gives it its layout first",
     CHECK(layouts.front() == VK_IMAGE_LAYOUT_UNDEFINED);
     // The second upload keeps what the first one wrote
     CHECK(std::ranges::count(layouts, VK_IMAGE_LAYOUT_UNDEFINED) == 1);
+    // Stencil alone gets zeros, once
+    CHECK(h.watch.zeta_clears == (format == PixelFormat::S8_UINT ? 1U : 0U));
+}
+
+TEST_CASE("A multisampled image whose upload fails still gets zeros",
+          "[video_core][vulkan][scale_draw]") {
+    using VideoCommon::RecycledFill;
+    const PixelFormat format = GENERATE(PixelFormat::A8B8G8R8_UNORM, PixelFormat::D32_FLOAT);
+    Harness h;
+    Vulkan::Image image(h.runtime, MultisampledInfo(format), 0x10000000, 0);
+    REQUIRE_FALSE(image.OutOfMemory());
+    const std::vector<VideoCommon::BufferImageCopy> copies = WholeCopy();
+    const Vulkan::StagingBufferRef map = h.runtime.UploadStagingBuffer(copies[0].buffer_size);
+    std::ranges::fill(map.mapped_span, u8{});
+    h.watch.no_framebuffers = true;
+    REQUIRE_THROWS_AS(image.UploadMemory(map, copies), std::bad_alloc);
+    // As the texture cache does then, for an image in another one's memory
+    CHECK(h.runtime.DefineRecycledContents(image, false) == RecycledFill::Zeroed);
+    // One with contents keeps them, though a later upload fails
+    REQUIRE_THROWS_AS(image.UploadMemory(map, copies), std::bad_alloc);
+    CHECK(h.runtime.DefineRecycledContents(image, false) == RecycledFill::HadContents);
+    h.watch.no_framebuffers = false;
+    image.UploadMemory(map, copies);
+    h.Finish();
 }
 
 TEST_CASE("A new scaled image that is drawn gets its layout first",

@@ -167,7 +167,8 @@ private:
     Environment& env;
     ObjectPool<Block>& block_pool;
     boost::container::small_vector<Function, 1> functions;
-    Location program_start;
+    /// The lowest instruction analyzed: below the program's start if it calls or branches there
+    Location lowest_read;
     bool exits_to_dispatcher{};
     bool has_local_memory_accesses{};
     Block* dispatch_block{};

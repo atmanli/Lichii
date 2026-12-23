@@ -286,3 +286,31 @@ TEST_CASE("A program that starts at its lowest block runs from there", "[shader]
                     {0x30, Exit},    {0x48, Store(8)},           {0x50, Branch(0x50, 0x28)}};
     CHECK(StoresOf(code, 0) == std::vector<u32>{0, 8, 4});
 }
+
+TEST_CASE("An indirect branch in a function below the program finds its table",
+          "[shader][entry_point]") {
+    // The function's branch goes to one of two stores by R4, which is never written.
+    const Code code{{0x8, 0x3820000000000000ULL | True | (1ULL << 20) | (4ULL << 8) | 3},
+                    {0x10, 0x3848000000000000ULL | True | (2ULL << 20) | (3ULL << 8) | 2},
+                    {0x18, 0xEF90000000000000ULL | True | (4ULL << 48) | (2ULL << 8) | 1},
+                    {0x28, 0xE25000000007000FULL | (1ULL << 8)}, // BRX R1
+                    {0x30, Store(0)},
+                    {0x38, Return},
+                    {0x48, Store(4)},
+                    {0x50, Return},
+                    {0x108, Call(0x108, 0x8)},
+                    {0x110, Exit}};
+    CodeEnvironment env{code};
+    env.table = {0x30 - 0x28 - 8, 0x48 - 0x28 - 8};
+    const Translation translation{env, 0x100};
+    std::vector<u32> stores;
+    for (const IR::Block* const block : translation.program.blocks) {
+        for (const IR::Inst& inst : block->Instructions()) {
+            if (inst.GetOpcode() == IR::Opcode::WriteSharedU32) {
+                stores.push_back(inst.Arg(0).U32());
+            }
+        }
+    }
+    std::ranges::sort(stores);
+    CHECK(stores == std::vector<u32>{0, 4});
+}

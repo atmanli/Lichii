@@ -50,6 +50,22 @@ TEST_CASE("The host memory bound does not wrap", "[video_core][texture_cache][ho
     REQUIRE(VideoCommon::HostCriticalMemory(max, max) == max - VideoCommon::HostCommitReserve);
 }
 
+TEST_CASE("The host memory bound without its floor follows the commit room to zero",
+          "[video_core][texture_cache][host_memory_limit]") {
+    REQUIRE(VideoCommon::HostDeviceMemoryLimit(6 * GiB, 20 * GiB) == 24 * GiB);
+    REQUIRE(VideoCommon::HostDeviceMemoryLimit(7 * GiB, 1 * GiB) == 6 * GiB);
+    // The MinHostCriticalMemory floor is the only difference from HostCriticalMemory.
+    REQUIRE(VideoCommon::HostDeviceMemoryLimit(4 * GiB, 0) == 2 * GiB);
+    REQUIRE(VideoCommon::HostDeviceMemoryLimit(1 * GiB, 512 * MiB) == 0);
+    REQUIRE(VideoCommon::HostCriticalMemory(1 * GiB, 512 * MiB) ==
+            VideoCommon::MinHostCriticalMemory);
+    constexpr u64 max = (std::numeric_limits<u64>::max)();
+    REQUIRE(VideoCommon::HostDeviceMemoryLimit(8 * GiB, max) ==
+            max - VideoCommon::HostCommitReserve);
+    REQUIRE(VideoCommon::HostDeviceMemoryLimit(max, max) ==
+            max - VideoCommon::HostCommitReserve);
+}
+
 TEST_CASE("A job object's lower commit room lowers the texture cache limit",
           "[video_core][texture_cache][host_memory_limit]") {
     const u64 system = VideoCommon::HostCriticalMemory(6 * GiB, 20 * GiB);

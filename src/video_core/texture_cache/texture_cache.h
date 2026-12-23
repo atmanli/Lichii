@@ -268,6 +268,9 @@ TextureCache<P>::TextureCache(Runtime& runtime_, Tegra::MaxwellDeviceMemoryManag
         minimum_memory = 0;
     }
     ApplyThresholdOverrides();
+    base_expected_memory = expected_memory;
+    base_critical_memory = critical_memory;
+    base_minimum_memory = minimum_memory;
 
     const bool gpu_unswizzle_enabled = Settings::values.gpu_unswizzle_enabled.GetValue();
 
@@ -1974,7 +1977,31 @@ void TextureCache<P>::TickFrame() {
             }
             // The larger of the two answers to memory that did not fit.
             const u64 fit_margin = (std::max)(pressure_margin, spill_margin);
-            if (native_thresholds_applied && budget_check_frames++ % 30 == 0) {
+            if (!native_thresholds_applied) {
+                // Windows charges device memory to the system's commit limit (RAM plus page
+                // files). These thresholds otherwise follow only the device budget, so on a PC
+                // with little commit left the cache grows until an allocation fails: Art of
+                // Balance in docked mode went from its Arcade level wall into a level with
+                // 1.6 GB of commit left, grew from 1.0 to 2.9 GB in 2 s, the image allocations
+                // failed and the 2D blitter's buffer threw std::bad_alloc on the GPU thread.
+                // Bound the thresholds by the commit left under HostCommitReserve. Unlike
+                // HostCriticalMemory, keep no MinHostCriticalMemory floor: when the host cannot
+                // commit that much, the collector must still evict images the scenes no longer
+                // use, so lower the usage the collector starts at too.
+                if (const std::optional<u64> commit_room = Common::GetProcessCommitRoom()) {
+                    const u64 host_critical =
+                        HostDeviceMemoryLimit(runtime.GetDeviceMemoryUsage(), *commit_room);
+                    critical_memory = (std::min)(base_critical_memory, host_critical);
+                    expected_memory =
+                        (std::min)(base_expected_memory,
+                                   critical_memory - (std::min)(critical_memory, u64{768_MiB}));
+                    minimum_memory = (std::min)(base_minimum_memory, critical_memory);
+                } else {
+                    critical_memory = base_critical_memory;
+                    expected_memory = base_expected_memory;
+                    minimum_memory = base_minimum_memory;
+                }
+            } else if (budget_check_frames++ % 30 == 0) {
                 const u64 budget = runtime.GetDeviceMemoryBudget();
                 retention_limit = 0;
                 if (budget > 2_GiB) {

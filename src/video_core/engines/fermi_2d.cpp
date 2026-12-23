@@ -3,9 +3,11 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-#include <mutex>
-#include <set>
+#include <atomic>
 #include <cstdlib>
+#include <mutex>
+#include <new>
+#include <set>
 #include "common/assert.h"
 #include "common/logging.h"
 #include "video_core/engines/fermi_2d.h"
@@ -165,7 +167,18 @@ void Fermi2D::Blit() {
     memory_manager.FlushCaching();
     if (!rasterizer->AccelerateSurfaceCopy(src, regs.dst, config)) {
         std::pair<GPUVAddr, size_t> written_native{};
-        if (sw_blitter->Blit(src, regs.dst, config, &written_native) && written_native.second > 0) {
+        bool blitted = false;
+        try {
+            blitted = sw_blitter->Blit(src, regs.dst, config, &written_native);
+        } catch (const std::bad_alloc&) {
+            // The host can run out of commit while the scratch buffers are made: skip the copy
+            // like an undecodable format instead of ending the session on the GPU thread.
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true)) {
+                LOG_WARNING(HW_GPU, "SoftwareBlit: out of host memory, skipping the copy");
+            }
+        }
+        if (blitted && written_native.second > 0) {
             memory_manager.FlushCaching();
             rasterizer->AccessAccelerateDMA().MarkNativeLayout(written_native.first,
                                                                written_native.second);

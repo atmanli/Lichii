@@ -237,3 +237,43 @@ TEST_CASE("MakeFragmentOutputLibraryKey distinguishes render pass, MSAA, and ble
     cb.pAttachments = &att_b;
     CHECK(Vulkan::Detail::MakeFragmentOutputLibraryKey(whole, ms, &cb) != key_base);
 }
+
+TEST_CASE("GraphicsPipelineLibraryCache propagates VK_ERROR_DEVICE_LOST to owner and waiters",
+          "[video_core][gpl]") {
+    Vulkan::GraphicsPipelineLibraryCache cache;
+    std::latch entered{1};
+    std::latch release{1};
+    std::atomic<bool> owner_device_lost{};
+    std::atomic<bool> waiter_device_lost{};
+
+    std::jthread t1([&] {
+        try {
+            (void)cache.GetOrCreate(
+                Vulkan::GplPart::VertexInput, "device-lost-key",
+                [&]() -> Vulkan::GplLibrary {
+                    entered.count_down();
+                    release.wait();
+                    throw Vulkan::vk::Exception{VK_ERROR_DEVICE_LOST};
+                },
+                0ULL);
+        } catch (const Vulkan::vk::Exception& ex) {
+            owner_device_lost.store(ex.GetResult() == VK_ERROR_DEVICE_LOST);
+        }
+    });
+    entered.wait();
+    std::jthread t2([&] {
+        try {
+            (void)cache.GetOrCreate(
+                Vulkan::GplPart::VertexInput, "device-lost-key",
+                []() -> Vulkan::GplLibrary { return {}; }, 0ULL);
+        } catch (const Vulkan::vk::Exception& ex) {
+            waiter_device_lost.store(ex.GetResult() == VK_ERROR_DEVICE_LOST);
+        }
+    });
+    release.count_down();
+    t1.join();
+    t2.join();
+
+    CHECK(owner_device_lost.load());
+    CHECK(waiter_device_lost.load());
+}

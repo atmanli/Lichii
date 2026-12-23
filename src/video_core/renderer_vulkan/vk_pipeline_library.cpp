@@ -48,16 +48,25 @@ std::shared_ptr<const GplLibrary> GraphicsPipelineLibraryCache::GetOrCreate(
             waited[index].fetch_add(1, std::memory_order_relaxed);
             entry->condition.wait(lock, [&] { return entry->done; });
         }
+        if (entry->device_lost) {
+            throw vk::Exception{VK_ERROR_DEVICE_LOST};
+        }
         hits[index].fetch_add(1, std::memory_order_relaxed);
         return entry->library;
     }
     const auto begin = std::chrono::steady_clock::now();
     std::shared_ptr<const GplLibrary> library;
+    bool is_device_lost = false;
     try {
         library = std::make_shared<const GplLibrary>(build());
         if (!library->pipeline) {
             library.reset();
         }
+    } catch (const vk::Exception& exception) {
+        is_device_lost = exception.GetResult() == VK_ERROR_DEVICE_LOST;
+        LOG_ERROR(Render_Vulkan, "GPL {} library {:016x} failed: {}", PART_NAMES[index], name,
+                  exception.what());
+        library.reset();
     } catch (const std::exception& exception) {
         LOG_ERROR(Render_Vulkan, "GPL {} library {:016x} failed: {}", PART_NAMES[index], name,
                   exception.what());
@@ -84,9 +93,13 @@ std::shared_ptr<const GplLibrary> GraphicsPipelineLibraryCache::GetOrCreate(
     {
         std::scoped_lock lock{entry->mutex};
         entry->library = library;
+        entry->device_lost = is_device_lost;
         entry->done = true;
     }
     entry->condition.notify_all();
+    if (is_device_lost) {
+        throw vk::Exception{VK_ERROR_DEVICE_LOST};
+    }
     return library;
 }
 

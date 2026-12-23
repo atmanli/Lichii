@@ -94,6 +94,7 @@ private:
         std::mutex mutex;
         std::condition_variable condition;
         bool done{};
+        bool device_lost{};
         std::shared_ptr<const GplLibrary> library;
     };
 

@@ -104,7 +104,7 @@ public:
     NvResult IocCreate(IocCreateParams& params);
     NvResult IocAlloc(IocAllocParams& params, DeviceFD fd);
     NvResult IocGetId(IocGetIdParams& params);
-    NvResult IocFromId(IocFromIdParams& params);
+    NvResult IocFromId(IocFromIdParams& params, DeviceFD fd);
     NvResult IocParam(IocParamParams& params);
     NvResult IocFree(IocFreeParams& params, DeviceFD fd);
 

@@ -97,6 +97,7 @@ void Dump(const std::vector<u32>& code, std::string_view name) {
                        std::ios::binary};
     file.write(reinterpret_cast<const char*>(code.data()),
                static_cast<std::streamsize>(code.size() * sizeof(u32)));
+    file.close();
     REQUIRE(file.good());
 }
 

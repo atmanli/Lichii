@@ -69,6 +69,8 @@ struct ChannelState;
 
 namespace VideoCommon {
 
+enum class DepthFeedback : u8 { None, Capture, Reuse };
+
 /// What TextureCacheRuntime::DefineRecycledContents did with a pooled image whose first use
 /// defines none of it.
 enum class RecycledFill : u8 {
@@ -392,7 +394,8 @@ public:
                          std::span<const ImageViewInOut> views, std::span<const SamplerId> samplers);
 
     /// Handle feedback loops during draws.
-    void CheckFeedbackLoop(std::span<const ImageViewInOut> views, u64 bound_view_serial);
+    void CheckFeedbackLoop(std::span<const ImageViewInOut> views, u64 bound_view_serial,
+                           bool skip_depth_barrier = false);
 
     [[nodiscard]] u64 ImageViewRemovalSerial() const noexcept {
         return image_view_removal_serial;
@@ -553,6 +556,17 @@ public:
     /// the destination ranges that took buffer cache GPU writes, which guest memory lacks.
     void WriteDmaCopy(GPUVAddr src_addr, GPUVAddr dest_addr, size_t size,
                       std::span<const std::pair<DAddr, size_t>> gpu_written_dest);
+
+    /// Copies any existing GPU-modified cached images covered by a compute shader's storage-buffer
+    /// write range into the GPU buffer before the dispatch, preserving untouched pixels on partial
+    /// or sparse writes. Returns true if any GPU work was recorded.
+    bool PrepareComputeStorageWrite(BufferType dst_buffer, u64 dst_offset, DAddr device_addr,
+                                    GPUVAddr gpu_addr, u32 write_size, bool exact_size);
+
+    /// Synchronizes cached images covered by a compute shader's storage-buffer write directly from
+    /// the GPU buffer without a CPU readback stall.
+    void SyncComputeStorageWrite(BufferType src_buffer, u64 src_offset, DAddr device_addr,
+                                 GPUVAddr gpu_addr, u32 write_size, bool exact_size);
 
     /// Download contents of host images to guest memory in a region
     void DownloadMemory(DAddr cpu_addr, size_t size);
@@ -764,6 +778,7 @@ private:
         ImageInfo info{};
         GPUVAddr gpu_addr{};
         size_t rt_cache_idx{};
+        s32 rt_layer_override{-1};
         bool uses_native_tiling{};
         bool can_cache{};
     };
@@ -959,6 +974,7 @@ private:
         u32 layer_stride{};
         u32 num_samples{};
         u32 tile_width_spacing{};
+        s32 rt_layer_override{-1};
         bool uses_native_tiling{};
         bool maxwell_gob_layout{};
         bool rescaleable{};
@@ -1146,6 +1162,7 @@ private:
     /// True while a clear binds its render targets (UpdateRenderTargets(true)), so JoinImages can
     /// skip the upload of a new target the clear overwrites whole.
     bool clearing_render_targets = false;
+    s32 active_rt_layer_override = -1;
     /// The layers the clear binding its render targets writes (UpdateRenderTargets).
     u32 clear_layer_count = 1;
     /// True while a draw binds its render targets (UpdateRenderTargets(false)): only these writes

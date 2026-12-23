@@ -257,6 +257,19 @@ public:
                                      std::span<const VideoCommon::SwizzleParameters>,
                                      std::span<const u32> layers);
 
+    /// Copies an existing GPU-modified texture image into a compute storage buffer before a
+    /// dispatch so untouched pixels are preserved when the dispatch performs partial or sparse
+    /// writes.
+    [[nodiscard]] bool CopyImageToBufferForCompute(Image& image, VkBuffer dst_buffer,
+                                                   VkDeviceSize dst_offset,
+                                                   VkDeviceSize dst_size);
+
+    /// Copies a compute shader's raw storage-buffer write directly into an overlapping texture
+    /// image on the GPU (unswizzling block-linear 2D images or copying pitch-linear ones).
+    [[nodiscard]] bool CopyBufferToImageFromCompute(Image& image, VkBuffer src_buffer,
+                                                    VkDeviceSize src_offset,
+                                                    VkDeviceSize src_size);
+
     void InsertUploadMemoryBarrier() {}
 
     void TransitionImageLayout(Image& image);
@@ -315,6 +328,25 @@ public:
     void BarrierFeedbackLoop();
 
     VkImageView ResolveColorFeedback(const ImageView& sampled, const ImageView& attachment);
+
+    [[nodiscard]] bool MatchesActiveDepthFeedback(const ImageView& attachment) const noexcept;
+
+    VkImageView ResolveDepthFeedback(const ImageView& sampled, const ImageView& attachment,
+                                     Shader::TextureType texture_type,
+                                     VideoCommon::DepthFeedback mode);
+
+    void EndDepthFeedback() noexcept {
+        if (active_depth_feedback.valid) [[unlikely]] {
+            active_depth_feedback.valid = false;
+        }
+    }
+
+    void InvalidateDepthFeedback(VkImage handle) noexcept {
+        if (active_depth_feedback.valid && active_depth_feedback.source_image == handle)
+            [[unlikely]] {
+            active_depth_feedback.valid = false;
+        }
+    }
 
     bool IsFormatDitherable(VideoCore::Surface::PixelFormat format);
     bool IsFormatScalable(VideoCore::Surface::PixelFormat format);
@@ -413,6 +445,8 @@ public:
         u64 peak_resident{};
     } astc_transcode_meter;
 
+    std::optional<BlockLinearUnswizzle2DPass> bl2d_unswizzle_pass;
+    std::optional<BlockLinearSwizzle2DPass> bl2d_swizzle_pass;
     std::optional<BlockLinearUnswizzle3DPass> bl3d_unswizzle_pass;
     const Settings::ResolutionScalingInfo& resolution;
     std::array<std::vector<VkFormat>, VideoCore::Surface::MaxPixelFormat> view_formats;
@@ -462,6 +496,31 @@ public:
         bool used_this_frame{};
     };
     std::vector<ColorFeedbackSnapshot> color_feedback_snapshots;
+    struct DepthFeedbackSnapshot {
+        struct ViewEntry {
+            vk::ImageView view;
+            VkImageViewType view_type{};
+            VkComponentMapping swizzle{};
+        };
+        vk::Image image;
+        std::vector<ViewEntry> views;
+        VkFormat format{};
+        VideoCommon::Extent3D size{};
+        u64 tick{};
+        u32 unused_frames{};
+        bool used_this_frame{};
+    };
+    std::vector<DepthFeedbackSnapshot> depth_feedback_snapshots;
+    struct ActiveDepthFeedback {
+        VkImage source_image{};
+        VideoCommon::ImageId source_image_id{};
+        VideoCommon::SubresourceRange source_range{};
+        VkFormat format{};
+        VideoCommon::Extent3D extent{};
+        size_t snapshot_index{};
+        bool valid{};
+    };
+    ActiveDepthFeedback active_depth_feedback{};
     mutable std::mutex transient_pool_mutex;
     std::optional<VideoCommon::DepthImageReusePool<vk::Image>> depth_image_pool;
     /// TickFrame has logged that the image pool could not be made.
@@ -725,6 +784,9 @@ public:
 
     VkImageView StorageImageView(s32 level) noexcept;
 
+    /// A 2D-array storage view of `original_image` reinterpreted as a raw unsigned integer format.
+    VkImageView RawStorageImageView(s32 level, VkFormat format) noexcept;
+
     /// A storage view of one layer of a host level (decoding only some layers of an array).
     VkImageView StorageImageLayerView(s32 level, u32 layer);
 
@@ -887,6 +949,7 @@ private:
     vk::Image Image::*current_image{};
 
     std::vector<vk::ImageView> storage_image_views;
+    std::vector<vk::ImageView> raw_storage_image_views;
     std::vector<vk::ImageView> storage_layer_views; ///< By host level * layers + layer
     VkImageAspectFlags aspect_mask = 0;
     bool initialized = false;
@@ -973,6 +1036,10 @@ public:
 
     [[nodiscard]] const VkComponentMapping& Swizzle() const noexcept {
         return swizzle_mapping;
+    }
+
+    [[nodiscard]] VkFormat ViewVkFormat() const noexcept {
+        return view_vk_format;
     }
 
     [[nodiscard]] bool HasIdentitySwizzle() const noexcept {

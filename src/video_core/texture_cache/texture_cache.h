@@ -3509,7 +3509,9 @@ bool TextureCache<P>::PrepareComputeStorageWrite(BufferType dst_buffer, u64 dst_
             if (!exact_size && image.cpu_addr != device_addr && image.gpu_addr != gpu_addr) {
                 return;
             }
-            if (device_addr <= image.cpu_addr && image.cpu_addr_end - device_addr <= write_size) {
+            // The others are left as they are, scaled up if they were
+            if (device_addr <= image.cpu_addr && image.cpu_addr_end - device_addr <= write_size &&
+                runtime.CanCopyComputeStorage(image)) {
                 covered.push_back(image_id);
             }
         });
@@ -3619,7 +3621,9 @@ void TextureCache<P>::SyncComputeStorageWrite(BufferType src_buffer, u64 src_off
             if (!exact_size && image.cpu_addr != device_addr && image.gpu_addr != gpu_addr) {
                 return;
             }
-            if (device_addr <= image.cpu_addr && image.cpu_addr_end - device_addr <= write_size) {
+            // The others are left as they are, scaled up if they were
+            if (device_addr <= image.cpu_addr && image.cpu_addr_end - device_addr <= write_size &&
+                runtime.CanCopyComputeStorage(image)) {
                 covered.push_back(image_id);
             }
         });

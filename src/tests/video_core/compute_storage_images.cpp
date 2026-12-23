@@ -15,6 +15,7 @@
 #include <catch2/generators/catch_generators.hpp>
 
 #include "common/page_table.h"
+#include "common/settings.h"
 #include "core/core.h"
 #include "core/device_memory.h"
 #include "core/frontend/emu_window.h"
@@ -32,6 +33,7 @@
 #include "video_core/memory_manager.h"
 #include "video_core/nx2_fast_draw.h"
 #include "video_core/pte_kind.h"
+#include "video_core/texture_cache/samples_helper.h"
 
 // Last: Vulkan's headers bring X11's macros, which break enumerators in the headers above
 #include "tests/video_core/vulkan_test_device.h"
@@ -102,6 +104,20 @@ struct ScopedDynamicState {
     const u8 state_mask = VideoCommon::Nx2FastDraw::g_dynamic_state_mask;
 };
 
+/// The resolution scale for the caches made while it lives.
+struct ScopedResolution {
+    explicit ScopedResolution(Settings::ResolutionSetup setup) {
+        Settings::values.resolution_setup.SetValue(setup);
+        Settings::values.UpdateRescalingInfo(0);
+    }
+    ~ScopedResolution() {
+        Settings::values.resolution_setup.SetValue(previous);
+        Settings::values.UpdateRescalingInfo(0);
+    }
+
+    const Settings::ResolutionSetup previous = Settings::values.resolution_setup.GetValue();
+};
+
 /// Watches the commands a device records: Vulkan takes no dispatch inside a render pass.
 class CommandWatch {
 public:
@@ -109,6 +125,7 @@ public:
         : dispatch{const_cast<Vulkan::vk::DeviceDispatch&>(device.GetDispatchLoader())} {
         original = dispatch;
         in_pass.clear();
+        pass_widths.clear();
         dispatches = 0;
         dispatches_in_pass = 0;
         dispatch.vkCmdBeginRenderPass = [](VkCommandBuffer cmdbuf,
@@ -117,6 +134,7 @@ public:
             {
                 std::scoped_lock lock{mutex};
                 in_pass[cmdbuf] = true;
+                pass_widths.push_back(begin->renderArea.extent.width);
             }
             original.vkCmdBeginRenderPass(cmdbuf, begin, contents);
         };
@@ -142,6 +160,7 @@ public:
 
     static inline std::mutex mutex;
     static inline std::map<VkCommandBuffer, bool> in_pass;
+    static inline std::vector<u32> pass_widths;
     static inline u32 dispatches{};
     static inline u32 dispatches_in_pass{};
 
@@ -153,6 +172,7 @@ private:
 /// The whole Vulkan rasterizer over guest memory of its own, without a window's surface.
 struct Fixture {
     ScopedDynamicState dynamic_state;
+    ScopedResolution resolution;
     VideoCore::Tests::VulkanTestDevice vulkan;
     CommandWatch watch{*vulkan.device};
     ScopedSystemTestContext context;
@@ -173,7 +193,8 @@ struct Fixture {
     Fermi2D::MemoryLayout layout = Fermi2D::MemoryLayout::Pitch; ///< Of the images blits make
     Tegra::RenderTargetFormat format = Tegra::RenderTargetFormat::A8B8G8R8_UNORM; ///< Of them too
 
-    Fixture() {
+    explicit Fixture(Settings::ResolutionSetup setup = Settings::ResolutionSetup::Res1X)
+        : resolution{setup} {
         system.Initialize();
         process = std::make_unique<Kernel::KProcess>(system.Kernel());
         auto& table = process->GetPageTable().GetImpl();
@@ -244,19 +265,22 @@ struct Fixture {
         REQUIRE(rasterizer->AccelerateSurfaceCopy(surface(source), surface(destination), config));
     }
 
-    /// Clears a depth target over the storage buffer.
-    void ClearDepth(float depth) {
+    /// Clears a depth target over the storage buffer. Its size is in samples.
+    void ClearDepth(float depth, u32 width = ImageWidth, u32 height = ImageHeight,
+                    Tegra::Texture::MsaaMode mode = Tegra::Texture::MsaaMode::Msaa1x1) {
+        const auto [samples_x, samples_y] = VideoCommon::SamplesLog2(VideoCommon::NumSamples(mode));
         auto& regs = channel.payload->maxwell_3d.regs;
         regs.zeta.address_high = static_cast<u32>(Storage >> 32);
         regs.zeta.address_low = static_cast<u32>(Storage);
         regs.zeta.format = Tegra::DepthFormat::Z32_FLOAT;
         regs.zeta.array_pitch = ImageBytes / sizeof(u32);
-        regs.zeta_size.width = ImageWidth;
-        regs.zeta_size.height = ImageHeight;
+        regs.zeta_size.width = width;
+        regs.zeta_size.height = height;
         regs.zeta_size.depth.Assign(1);
         regs.zeta_enable = 1;
-        regs.surface_clip.width.Assign(ImageWidth);
-        regs.surface_clip.height.Assign(ImageHeight);
+        regs.anti_alias_samples_mode = mode;
+        regs.surface_clip.width.Assign(width >> samples_x);
+        regs.surface_clip.height.Assign(height >> samples_y);
         regs.clear_depth = depth;
         regs.clear_surface.raw = 0;
         regs.clear_surface.Z.Assign(1);
@@ -440,6 +464,22 @@ TEST_CASE("A dispatch over an image that takes a depth target's contents isn't i
         CHECK(Count(f.Read(Storage), 0x3f800002) == ImageWords);
     }
     f.scheduler.Finish();
+    CHECK(f.watch.dispatches != 0);
+    CHECK(f.watch.dispatches_in_pass == 0);
+}
+
+TEST_CASE("A dispatch leaves a target it can't take scaled",
+          "[video_core][vulkan][compute_storage_images]") {
+    Fixture f{Settings::ResolutionSetup::Res2X};
+    // Multisampled images aren't copied to buffers. Scaling this one down would draw it.
+    f.ClearDepth(1.0f, 32, 32, Tegra::Texture::MsaaMode::Msaa2x2);
+    f.scheduler.Finish();
+    const std::vector<u32> cleared = f.watch.pass_widths;
+    REQUIRE_FALSE(cleared.empty());
+    REQUIRE(cleared.back() == 32); // 16 pixels at 2x
+    f.Dispatch();
+    f.scheduler.Finish();
+    CHECK(f.watch.pass_widths == cleared);
     CHECK(f.watch.dispatches != 0);
     CHECK(f.watch.dispatches_in_pass == 0);
 }

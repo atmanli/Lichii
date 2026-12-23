@@ -3915,6 +3915,9 @@ vk::Image TextureCacheRuntime::AcquireTransientImage(
 }
 
 void TextureCacheRuntime::TickFrame() {
+    if (astc_decoder_pass) {
+        astc_decoder_pass->FlushPending();
+    }
     if (ImagePoolEnabled()) {
         if (ImagePool* const pool = GetImagePool()) {
             pool->Maintain();

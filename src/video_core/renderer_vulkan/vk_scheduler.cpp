@@ -12,6 +12,7 @@
 #include <string>
 #include <map>
 #include <mutex>
+#include <new>
 #include <thread>
 #include <utility>
 
@@ -33,6 +34,7 @@
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_state_tracker.h"
 #include "video_core/renderer_vulkan/vk_texture_cache.h"
+#include "video_core/textures/astc_transcode.h"
 #include "video_core/vulkan_common/vulkan_device.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
@@ -190,7 +192,8 @@ Scheduler::Scheduler(const Device& device_, StateTracker& state_tracker_)
                  trace_timestamp_bits, trace_timestamp_period);
     }
 
-    AcquireNewChunk();
+    chunk = AcquireNewChunk();
+    ++recording_chunk;
     AllocateWorkerCommandBuffer();
     worker_thread = std::jthread([this](std::stop_token token) { WorkerThread(token); });
 }
@@ -372,6 +375,7 @@ void Scheduler::WaitWorker() {
 
     // Now wait for execution to finish.
     std::scoped_lock el{execution_mutex};
+    SubmitHeld(true);
 }
 
 Scheduler::FrameMark Scheduler::NextFrameMark() {
@@ -462,6 +466,9 @@ void Scheduler::DispatchWork() {
         FlushUploads();
     }
     if (chunk && !chunk->Empty()) {
+        // Taken first: without the memory for it, or to queue this one, this one stays the
+        // recording chunk.
+        std::unique_ptr<CommandChunk> next_chunk = AcquireNewChunk();
         // Waking the worker is a system call (~2% of the GPU thread at one dispatch per 8
         // draws): skip it while the worker is still busy, it pops the queue before waiting.
         bool wake;
@@ -470,11 +477,76 @@ void Scheduler::DispatchWork() {
             work_queue.push(std::move(chunk));
             wake = worker_waiting;
         }
+        chunk = std::move(next_chunk);
+        ++recording_chunk;
         if (wake) {
             work_cv.notify_one();
         }
-        AcquireNewChunk();
     }
+}
+
+void Scheduler::RecordTranscode(std::shared_ptr<Tegra::Texture::ASTC::TranscodeJob> job) {
+    Record([this, job = std::move(job)](vk::CommandBuffer) {
+        try {
+            transcode_jobs.push_back(job);
+        } catch (const std::bad_alloc&) {
+            // No room to wait for it: convert it here, before the submission that reads it.
+            job->Finish();
+            return;
+        }
+        ++transcode_added;
+    });
+}
+
+void Scheduler::SubmitNow(HeldSubmission& submission) {
+    if (on_submit) {
+        on_submit();
+    }
+
+    std::scoped_lock lock{submit_mutex};
+    switch (const VkResult result = master_semaphore->SubmitQueue(
+                submission.cmdbuf, submission.upload_cmdbuf, submission.signal_semaphore,
+                submission.wait_semaphore, submission.tick)) {
+    case VK_SUCCESS:
+        // Log successful queue submission
+        if (GPU::Logging::IsActive() && Settings::values.gpu_log_vulkan_calls.GetValue()) {
+            try {
+                GPU::Logging::GPULogger::GetInstance().LogVulkanCall("vkQueueSubmit", "",
+                                                                     VK_SUCCESS);
+            } catch (const std::bad_alloc&) {
+                // The queue has it: leaving from here, a held submission would be made again.
+            }
+        }
+        break;
+    case VK_ERROR_DEVICE_LOST:
+        device.ReportLoss();
+    default:
+        vk::Check(result);
+        break;
+    }
+}
+
+void Scheduler::SubmitHeld(bool finish_jobs) {
+    for (;;) {
+        while (!held_submissions.empty() && held_submissions.front().jobs <= transcode_finished) {
+            SubmitNow(held_submissions.front());
+            held_submissions.pop_front();
+        }
+        if (transcode_jobs.empty() || (!finish_jobs && !transcode_jobs.front()->Done())) {
+            return;
+        }
+        transcode_jobs.front()->Finish();
+        transcode_jobs.pop_front();
+        ++transcode_finished;
+    }
+}
+
+bool Scheduler::HelpTranscode() {
+    std::scoped_lock lock{execution_mutex};
+    const bool converted =
+        std::ranges::any_of(transcode_jobs, [](const auto& job) { return job->WorkOnce(); });
+    SubmitHeld(!converted);
+    return !transcode_jobs.empty();
 }
 
 void Scheduler::RecordUpload(VkBuffer src, VkBuffer dst, std::span<const VkBufferCopy> copies) {
@@ -499,14 +571,20 @@ void Scheduler::FlushUploads(std::source_location location) {
     // A batch is recorded at the first command after its uploads: on MoltenVK one blit encoder.
     CountProfileSite("Upload batches recorded before", location.file_name(), location.line());
     uploads_pending = false;
-    RecordWithTwoArrays<VkBufferCopy, UploadBatch::Group>(
-        upload_batch->copies, upload_batch->groups,
-        [](std::span<const VkBufferCopy> copies, std::span<const UploadBatch::Group> groups) {
-            return [copies, groups](vk::CommandBuffer cmdbuf) {
-                UploadBatch::Record(cmdbuf, copies, groups);
-            };
-        },
-        location);
+    try {
+        RecordWithTwoArrays<VkBufferCopy, UploadBatch::Group>(
+            upload_batch->copies, upload_batch->groups,
+            [](std::span<const VkBufferCopy> copies, std::span<const UploadBatch::Group> groups) {
+                return [copies, groups](vk::CommandBuffer cmdbuf) {
+                    UploadBatch::Record(cmdbuf, copies, groups);
+                };
+            },
+            location);
+    } catch (...) {
+        // Not recorded: the batch still goes before the next command.
+        uploads_pending = true;
+        throw;
+    }
     upload_batch->copies.clear();
     upload_batch->groups.clear();
 }
@@ -765,11 +843,19 @@ void Scheduler::WorkerThread(std::stop_token stop_token) {
         return true;
     }};
 
+    bool jobs_left = false;
     while (!stop_token.stop_requested()) {
         std::unique_ptr<CommandChunk> work;
 
         {
             std::unique_lock lk{queue_mutex};
+
+            // With nothing to record, help with the textures that hold submissions back.
+            while (jobs_left && work_queue.empty()) {
+                lk.unlock();
+                jobs_left = HelpTranscode();
+                lk.lock();
+            }
 
             // Wait for work.
             {
@@ -783,7 +869,7 @@ void Scheduler::WorkerThread(std::stop_token stop_token) {
 
             // If we've been asked to stop, we're done.
             if (stop_token.stop_requested()) {
-                return;
+                break;
             }
 
             // Exchange lock ownership so that we take the execution lock before
@@ -800,6 +886,7 @@ void Scheduler::WorkerThread(std::stop_token stop_token) {
             if (has_submit) {
                 AllocateWorkerCommandBuffer();
             }
+            jobs_left = !transcode_jobs.empty();
         }
 
         {
@@ -810,6 +897,9 @@ void Scheduler::WorkerThread(std::stop_token stop_token) {
         }
         VideoCommon::Nx2Profile::Report("Vulkan worker");
     }
+    // Helpers may still be writing to the staging memory.
+    std::scoped_lock lock{execution_mutex};
+    SubmitHeld(true);
 }
 
 void Scheduler::AllocateWorkerCommandBuffer() {
@@ -1373,27 +1463,26 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
         }
         cmdbuf.End();
 
-        if (on_submit) {
-            on_submit();
+        HeldSubmission submission{cmdbuf,         upload_handle, signal_semaphore,
+                                  wait_semaphore, signal_value,  transcode_added};
+        if (transcode_jobs.empty() && held_submissions.empty()) {
+            SubmitNow(submission);
+        } else {
+            bool held = true;
+            try {
+                held_submissions.push_back(submission);
+            } catch (const std::bad_alloc&) {
+                held = false;
+            }
+            // A present needs its semaphore's submission made, so nothing with one is held back.
+            SubmitHeld(!held || signal_semaphore != VK_NULL_HANDLE ||
+                       wait_semaphore != VK_NULL_HANDLE);
+            if (!held) {
+                // Everything before it is submitted now.
+                SubmitNow(submission);
+            }
         }
 
-        std::scoped_lock lock{submit_mutex};
-        switch (const VkResult result = master_semaphore->SubmitQueue(
-                    cmdbuf, upload_handle, signal_semaphore, wait_semaphore, signal_value)) {
-        case VK_SUCCESS:
-            // Log successful queue submission
-            if (GPU::Logging::IsActive() &&
-                Settings::values.gpu_log_vulkan_calls.GetValue()) {
-                GPU::Logging::GPULogger::GetInstance().LogVulkanCall(
-                    "vkQueueSubmit", "", VK_SUCCESS);
-            }
-            break;
-        case VK_ERROR_DEVICE_LOST:
-            device.ReportLoss();
-        default:
-            vk::Check(result);
-            break;
-        }
         if (trace_frame_end != 0) {
             if (trace_gpu_sampling) {
                 trace_gpu_pending = true;
@@ -1537,18 +1626,17 @@ void Scheduler::EndRenderPass()
     }
 
 
-void Scheduler::AcquireNewChunk() {
+std::unique_ptr<Scheduler::CommandChunk> Scheduler::AcquireNewChunk() {
     std::scoped_lock rl{reserve_mutex};
-    ++recording_chunk;
 
     if (chunk_reserve.empty()) {
         // If we don't have anything reserved, we need to make a new chunk.
-        chunk = std::make_unique<CommandChunk>();
-    } else {
-        // Otherwise, we can just take from the reserve.
-        chunk = std::move(chunk_reserve.back());
-        chunk_reserve.pop_back();
+        return std::make_unique<CommandChunk>();
     }
+    // Otherwise, we can just take from the reserve.
+    std::unique_ptr<CommandChunk> reserved = std::move(chunk_reserve.back());
+    chunk_reserve.pop_back();
+    return reserved;
 }
 
 } // namespace Vulkan

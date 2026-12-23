@@ -34,6 +34,9 @@ namespace Vulkan {
 enum class GplPart : u32 {
     PreRasterization = 0,
     Fragment = 1,
+    VertexInput = 2,
+    FragmentOutput = 3,
+    Count = 4,
 };
 
 /// A cached shader library (its VkPipelineLayout lives in the shared PipelineLayoutCache).
@@ -94,15 +97,17 @@ private:
         std::shared_ptr<const GplLibrary> library;
     };
 
+    static constexpr size_t NUM_PARTS = static_cast<size_t>(GplPart::Count);
+
     std::mutex mutex;
     std::unordered_map<std::string, std::shared_ptr<Entry>> entries;
 
-    std::array<std::atomic<u32>, 2> built{};
-    std::array<std::atomic<u32>, 2> failed{};
-    std::array<std::atomic<u32>, 2> hits{};
-    std::array<std::atomic<u32>, 2> waited{};
-    std::array<std::atomic<u64>, 2> build_ns{};
-    std::array<std::atomic<u64>, 2> build_max_ns{};
+    std::array<std::atomic<u32>, NUM_PARTS> built{};
+    std::array<std::atomic<u32>, NUM_PARTS> failed{};
+    std::array<std::atomic<u32>, NUM_PARTS> hits{};
+    std::array<std::atomic<u32>, NUM_PARTS> waited{};
+    std::array<std::atomic<u64>, NUM_PARTS> build_ns{};
+    std::array<std::atomic<u64>, NUM_PARTS> build_max_ns{};
     std::atomic<u32> link_count{};
     std::atomic<u64> link_ns{};
     std::atomic<u64> link_max_ns{};

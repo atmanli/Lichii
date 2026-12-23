@@ -164,6 +164,7 @@ add_executable(tests
     core/ncz_decompressor.cpp
     core/ncz_io_guards.cpp
     core/ncz_container.cpp
+    scratch_cache_dir.cpp
     core/compressed_storage.cpp
     core/file_sys_parsers.cpp
     core/nca_header_authentication.cpp
@@ -466,6 +467,7 @@ add_executable(ncz_tests
     core/ncz_cache.cpp
     core/ncz_decompressor.cpp
     core/ncz_io_guards.cpp
+    scratch_cache_dir.cpp
     ../core/crypto/ncz_cache.cpp
     ../core/crypto/ncz_decompressor.cpp
     ../core/crypto/aes_util.cpp

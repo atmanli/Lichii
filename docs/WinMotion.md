@@ -28,8 +28,14 @@ The current port retains the existing Joy-Con 2 placement code and adapts
 the per-handle six-axis changes from PR #5. The synthetic handle fixture
 does not exercise Joy-Con 2 optical placement. Build and run it on Windows
 with `python tools/allyx/Test-SixAxisHandles.py <output-directory>`.
-A complete emulator build, fixture execution, and actual hardware retest
-on this branch are pending. The standalone WinMotion deterministic and
+The configuration-reset regression test verifies that an unavailable motion
+sensor clears its stored sample without creating a mapping gesture. The
+six-axis fixture checks rejection of unsupported raw Pokeball sampling handles
+while the supported Fullkey Palma handle remains functional.
+WinMotion intentionally retains gravity and zeros stale gyro velocity on quiet
+reports; a missing fresh gyro report alone does not prove disconnection.
+Physical sleep/wake recovery and controller compatibility on this exact revision
+require hardware validation. The standalone WinMotion deterministic and
 lifecycle tests passed on Linux; these do not exercise the native WinRT
 sensor backend. No renderer changes are included.
 

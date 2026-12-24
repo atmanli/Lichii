@@ -3702,6 +3702,9 @@ bool RasterizerVulkan::PrepareComputeStorageWrites(const ComputeStorageWrites& w
             recorded = true;
         }
     }
+    // An image that takes a depth alias's contents does it in a render pass, and no copy to the
+    // buffer may follow to end it.
+    scheduler.RequestOutsideRenderPassOperationContext();
     return recorded;
 }
 
@@ -7120,13 +7123,15 @@ AccelerateDMA::AccelerateDMA(BufferCache& buffer_cache_, TextureCache& texture_c
 
 bool AccelerateDMA::BufferClear(GPUVAddr src_address, u64 amount, u32 value) {
     RENDER_LEND_RESULT(BufferClear(src_address, amount, value))
-    std::scoped_lock lock{buffer_cache.mutex};
+    std::scoped_lock lock{buffer_cache.mutex, texture_cache.mutex};
     buffer_cache.Nx2CollectListCopies(true);
     const bool cleared = buffer_cache.DMAClear(src_address, amount, value);
     if (buffer_cache.Nx2CopyListPages(scheduler.CurrentTick())) {
         scheduler.Flush();
     }
     buffer_cache.Nx2CollectListCopies(false);
+    // The caller fills guest memory too, which a buffer made later takes.
+    texture_cache.NoteBufferReplaced(src_address, amount * sizeof(u32));
     return cleared;
 }
 

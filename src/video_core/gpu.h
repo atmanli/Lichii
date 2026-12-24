@@ -164,7 +164,11 @@ public:
 
     void BindChannel(s32 channel_id);
 
-    void ReleaseChannel(Control::ChannelState& to_release);
+    /// The guest closed the channel: once the lists queued before this have run, drops the work it
+    /// is still suspended on, and its address spaces with it. `released` runs after the fences of
+    /// what did run, on a GPU or fence thread, or never if the GPU shuts down first.
+    void ReleaseChannel(std::shared_ptr<Control::ChannelState> to_release,
+                        std::function<void()>&& released);
 
     void InitAddressSpace(Tegra::MemoryManager& memory_manager);
 

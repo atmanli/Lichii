@@ -86,6 +86,13 @@ void ChannelState::Init(Core::System& system, u64 program_id_) {
     initialized = true;
 }
 
+void ChannelState::BindAddressSpace(std::shared_ptr<MemoryManager> address_space) {
+    memory_manager = address_space.get();
+    if (address_space) {
+        address_spaces.push_back(std::move(address_space));
+    }
+}
+
 bool ChannelState::UsesAmpere() const {
     return g_nx2_ampere.load(std::memory_order_relaxed) && !maxwell_process;
 }

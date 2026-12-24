@@ -73,6 +73,12 @@ public:
      */
     virtual void OnClose(DeviceFD fd) = 0;
 
+    /**
+     * Called for every open device before a session ends: the files its client left open stay so
+     * @param session_id The session, which may not be this device's
+     */
+    virtual void OnSessionClose(NvCore::SessionId session_id) {}
+
     virtual Kernel::KEvent* QueryEvent(u32 event_id) {
         return nullptr;
     }

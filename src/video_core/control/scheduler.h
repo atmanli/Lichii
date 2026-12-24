@@ -39,6 +39,10 @@ public:
 
     void DeclareChannel(std::shared_ptr<ChannelState> new_channel);
 
+    /// GPU thread: the guest closed the channel. Drops what it is suspended on and the lists
+    /// behind that, as the hardware aborts a closed channel.
+    void ReleaseChannel(GPU& gpu, s32 channel);
+
 private:
     void BindChannel(GPU& gpu, s32 bind_id);
 

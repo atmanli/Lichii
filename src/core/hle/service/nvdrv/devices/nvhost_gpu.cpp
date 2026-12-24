@@ -4,12 +4,14 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
 #include <mutex>
 #include <cstring>
+#include <utility>
 #include <vector>
 #include "common/assert.h"
 #include "common/logging.h"
@@ -61,7 +63,9 @@ nvhost_gpu::~nvhost_gpu() {
     for (auto& [id, event] : nx2_events) {
         events_interface.FreeEvent(event);
     }
-    syncpoint_manager.FreeSyncpoint(channel_syncpoint);
+    if (!channel_released) {
+        syncpoint_manager.FreeSyncpoint(channel_syncpoint);
+    }
 }
 
 NvResult nvhost_gpu::Ioctl1(DeviceFD fd, Ioctl command, std::span<const u8> input,
@@ -161,6 +165,29 @@ void nvhost_gpu::OnOpen(NvCore::SessionId session_id, DeviceFD fd) {
 
 void nvhost_gpu::OnClose(DeviceFD fd) {
     sessions.erase(fd);
+    ReleaseChannel();
+}
+
+void nvhost_gpu::OnSessionClose(NvCore::SessionId session_id) {
+    if (std::ranges::any_of(sessions,
+                            [&](const auto& entry) { return entry.second.id == session_id.id; })) {
+        ReleaseChannel();
+    }
+}
+
+void nvhost_gpu::ReleaseChannel() {
+    std::scoped_lock lock{channel_mutex};
+    if (std::exchange(channel_released, true)) {
+        return;
+    }
+    // Lists the channel was suspended on are dropped with their syncpoint increments, which
+    // others may wait for (the compositor, for an applet's last frame). Once the ones that did
+    // run have landed nothing else increments the syncpoint, and it can go to another channel.
+    system.GPU().ReleaseChannel(
+        channel_state, [syncpoints = core.ShareSyncpointManager(), id = channel_syncpoint] {
+            syncpoints->CompleteSyncpoint(id);
+            syncpoints->FreeSyncpoint(id);
+        });
 }
 
 NvResult nvhost_gpu::SetNVMAPfd(IoctlSetNvmapFD& params) {

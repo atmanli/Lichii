@@ -87,6 +87,9 @@ public:
     /// Closes a device file descriptor and returns operation success.
     NvResult Close(DeviceFD fd);
 
+    /// Drops a reference to a session. The last one stops the GPU channels its client left open.
+    void CloseSession(NvCore::SessionId session_id);
+
     NvResult QueryEvent(DeviceFD fd, u32 event_id, Kernel::KEvent*& event);
 
     NvCore::Container& GetContainer() {

@@ -84,9 +84,16 @@ struct RunCommand final {
     bool before_later_reads{};
 };
 
+/// Command to take a closed channel off the scheduler, then run a function as RunCommand does
+struct ReleaseChannelCommand final {
+    s32 channel;
+    std::function<void()> func;
+};
+
 using CommandData =
     std::variant<std::monostate, SubmitListCommand, FlushRegionCommand, InvalidateRegionCommand,
-                 FlushAndInvalidateRegionCommand, GPUTickCommand, RunCommand>;
+                 FlushAndInvalidateRegionCommand, GPUTickCommand, RunCommand,
+                 ReleaseChannelCommand>;
 
 struct CommandDataContainer {
     CommandDataContainer() = default;
@@ -135,6 +142,10 @@ public:
 
     /// Runs func on the GPU thread once the commands queued before it have been processed.
     void Run(std::function<void()>&& func, bool is_async, bool before_later_reads = false);
+
+    /// Releases the channel from the scheduler once the commands queued before have been
+    /// processed, then runs func (on the GPU split's back). Never waits for it.
+    void ReleaseChannel(s32 channel, std::function<void()>&& func);
 
     void NotifyShutdown();
 

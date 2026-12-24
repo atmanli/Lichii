@@ -227,6 +227,9 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
                     } else {
                         split.DeferFunction(std::move(run->func));
                     }
+                } else if (auto* release = std::get_if<ReleaseChannelCommand>(&next.data)) {
+                    scheduler.ReleaseChannel(system.GPU(), release->channel);
+                    split.DeferFunction(std::move(release->func));
                 } else if (const auto* flush = std::get_if<FlushRegionCommand>(&next.data)) {
                     split.Defer([rasterizer_ptr, addr = flush->addr,
                                  size = flush->size] { rasterizer_ptr->FlushRegion(addr, size); },
@@ -264,6 +267,9 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
             } else if (auto* run = std::get_if<RunCommand>(&next.data)) {
                 Profile::Scope scope{Profile::Zone::Run};
                 run->func();
+            } else if (auto* release = std::get_if<ReleaseChannelCommand>(&next.data)) {
+                scheduler.ReleaseChannel(system.GPU(), release->channel);
+                release->func();
             } else if (const auto* flush = std::get_if<FlushRegionCommand>(&next.data)) {
                 Profile::Scope scope{Profile::Zone::FlushInvalidate};
                 renderer.ReadRasterizer()->FlushRegion(flush->addr, flush->size);
@@ -296,6 +302,10 @@ void ThreadManager::TickGPU(bool is_async) {
 
 void ThreadManager::Run(std::function<void()>&& func, bool is_async, bool before_later_reads) {
     PushCommand(RunCommand{std::move(func), before_later_reads}, false, is_async);
+}
+
+void ThreadManager::ReleaseChannel(s32 channel, std::function<void()>&& func) {
+    PushCommand(ReleaseChannelCommand{channel, std::move(func)}, false, true);
 }
 
 void ThreadManager::InvalidateRegion(DAddr addr, u64 size) {

@@ -90,6 +90,7 @@ struct GPU::Impl {
             bound_channel = channel_id;
             current_channel = it->second.get();
             renderer->ReadRasterizer()->BindChannel(*current_channel);
+            released_address_spaces.clear();
         }
     }
 
@@ -107,8 +108,25 @@ struct GPU::Impl {
         memory_manager.BindRasterizer(renderer->ReadRasterizer());
     }
 
-    void ReleaseChannel(Control::ChannelState& to_release) {
-        UNIMPLEMENTED();
+    void ReleaseChannel(std::shared_ptr<Control::ChannelState> to_release,
+                        std::function<void()>&& released) {
+        if (shutting_down.load(std::memory_order_relaxed)) {
+            return;
+        }
+        const s32 channel_id = to_release->bind_id;
+        gpu_thread.ReleaseChannel(
+            channel_id, [this, channel = std::move(to_release),
+                         released = std::move(released)]() mutable {
+                channel->memory_manager = nullptr;
+                auto address_spaces = std::exchange(channel->address_spaces, {});
+                if (current_channel == channel.get()) {
+                    // The rasterizer works with the bound channel's until it binds another.
+                    released_address_spaces = std::move(address_spaces);
+                }
+                auto* const rasterizer = renderer->ReadRasterizer();
+                rasterizer->SyncOperation(std::move(released));
+                rasterizer->SignalReference();
+            });
     }
 
     /// Binds a renderer to the GPU.
@@ -712,8 +730,10 @@ struct GPU::Impl {
 
     Tegra::Control::Scheduler scheduler;
     ::Common::unordered_map<s32, std::shared_ptr<Tegra::Control::ChannelState>> channels;
-    Tegra::Control::ChannelState* current_channel;
+    Tegra::Control::ChannelState* current_channel{};
     s32 bound_channel{-1};
+    /// The address spaces of current_channel, if it was released since it was bound.
+    std::vector<std::shared_ptr<Tegra::MemoryManager>> released_address_spaces;
 
     std::deque<size_t> free_swap_counters;
     std::deque<size_t> request_swap_counters;
@@ -749,8 +769,9 @@ void GPU::BindChannel(s32 channel_id) {
     impl->BindChannel(channel_id);
 }
 
-void GPU::ReleaseChannel(Control::ChannelState& to_release) {
-    impl->ReleaseChannel(to_release);
+void GPU::ReleaseChannel(std::shared_ptr<Control::ChannelState> to_release,
+                         std::function<void()>&& released) {
+    impl->ReleaseChannel(std::move(to_release), std::move(released));
 }
 
 void GPU::InitAddressSpace(Tegra::MemoryManager& memory_manager) {

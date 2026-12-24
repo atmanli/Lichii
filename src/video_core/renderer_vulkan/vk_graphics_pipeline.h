@@ -828,7 +828,7 @@ private:
     vk::DescriptorUpdateTemplate descriptor_update_template;
     GraphicsPipelineLibraryCache* const library_cache;
     std::array<u128, NUM_STAGES> spirv_hashes{};
-    std::array<vk::Pipeline, 2> interface_libraries;
+    std::array<std::shared_ptr<const GplLibrary>, 2> interface_libraries;
     std::array<std::shared_ptr<const GplLibrary>, 2> shader_libraries;
     vk::Pipeline pipeline;
 

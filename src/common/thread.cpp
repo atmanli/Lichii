@@ -590,10 +590,13 @@ std::vector<Common::LogicalProcessor> LinuxProcessors() {
     if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) {
         return processors;
     }
-    // Intel hybrid CPUs list their efficiency cores here (the cpu_atom PMU), also on kernels
-    // that don't report cpu_capacity on x86. Without it, all cores rank equal and a CPU with
-    // fewer than MinCoresForGpuThreadPinning performance cores would pass the check.
+    // Intel hybrid CPUs list their performance cores in cpu_core and efficiency cores in cpu_atom,
+    // also on kernels that don't report cpu_capacity on x86. When both PMUs exist, using cpu_core
+    // avoids Intel ITMT / Turbo Boost Max 3.0 capacity skew (e.g. 1024 vs 1005) splitting P-cores
+    // into separate classes.
+    const cpu_set_t performance = ReadCpuList("/sys/devices/cpu_core/cpus");
     const cpu_set_t efficiency = ReadCpuList("/sys/devices/cpu_atom/cpus");
+    const bool intel_hybrid_pmu = CPU_COUNT(&performance) > 0 && CPU_COUNT(&efficiency) > 0;
     const auto read = [](int cpu, const char* node) -> std::optional<u32> {
         std::ifstream file{"/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/" + node};
         u32 value{};
@@ -613,8 +616,15 @@ std::vector<Common::LogicalProcessor> LinuxProcessors() {
         }
         // cpu_capacity is 1024 for the fastest cores; absent on CPUs that are not hybrid, and
         // often on x86 ones that are.
-        const u32 capacity =
-            read(cpu, "cpu_capacity").value_or(CPU_ISSET(cpu, &efficiency) ? 512U : 1024U);
+        u32 capacity{};
+        if (intel_hybrid_pmu) {
+            capacity = CPU_ISSET(cpu, &performance)
+                           ? 1024U
+                           : (std::min)(read(cpu, "cpu_capacity").value_or(512U), 1016U);
+        } else {
+            capacity =
+                read(cpu, "cpu_capacity").value_or(CPU_ISSET(cpu, &efficiency) ? 512U : 1024U);
+        }
         processors.push_back({static_cast<u32>(cpu), (*package << 16) | *core,
                               static_cast<u8>((std::min)(capacity, 1024U) >> 3)});
     }
@@ -637,7 +647,7 @@ const Common::GpuThreadPinning& LinuxPinningPlan() {
         Common::GpuThreadPinning result = Common::PlanGpuThreadPinning(LinuxProcessors());
         if (result.back_core_reserved) {
             LOG_INFO(Common,
-                     "GPU thread pinning: {} cores with SMT; while a GPU back thread runs, it "
+                     "GPU thread pinning: {} performance cores; while a GPU back thread runs, it "
                      "gets a physical core of its own and every other thread the other {} "
                      "logical processors",
                      result.performance_cores, result.guest.size());

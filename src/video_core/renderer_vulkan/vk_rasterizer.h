@@ -250,6 +250,10 @@ private:
     void PlayUnlentDispatch(UnlentDispatch& dispatch);
     /// The clear itself, from the engine's registers or GPURender's view of them.
     void ClearImpl(Tegra::Engines::Maxwell3D::Regs& regs, u32 layer_count);
+    /// Records the parts of a clear asked for on `framebuffer`, one of the bound render targets'.
+    void ClearFramebuffer(Tegra::Engines::Maxwell3D::Regs& regs, u32 layer_count,
+                          const Framebuffer* framebuffer, bool use_color, bool use_depth,
+                          bool use_stencil);
     /// Zeroes the storage buffers under the whole-surface zero clear ClearImpl just recorded.
     void ZeroBuffersUnderClear();
     /// The back: posts `op` to GPURender with the state tracker on the view's flags (its submits

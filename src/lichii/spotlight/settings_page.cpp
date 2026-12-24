@@ -460,7 +460,7 @@ private:
 
 class HeaderAction final : public QAbstractButton {
 public:
-    enum class Kind { Library, Reset, Link };
+    enum class Kind { Library, Reset, Share, Link };
 
     HeaderAction(const QString& title, Kind kind_) : kind{kind_} {
         setText(title);
@@ -546,7 +546,8 @@ protected:
             label.adjust(0, 0, -21, 0);
         } else {
             const int x = width() <= 32 ? (width() - 18) / 2 : 0;
-            painter.drawPixmap(x, 7, IconPixmap(u"arrow-counter-clockwise", 18, ink, dpr));
+            const auto icon = kind == Kind::Share ? u"copy" : u"arrow-counter-clockwise";
+            painter.drawPixmap(x, 7, IconPixmap(icon, 18, ink, dpr));
             label.adjust(25, 0, 0, 0);
         }
         painter.setPen(ink);
@@ -2353,6 +2354,9 @@ SettingsPage::SettingsPage(QWidget* parent, bool per_game_) : QWidget(parent), p
     scope_button = new SettingsScope(per_game ? tr("Game settings") : tr("Global settings"));
     header_row->addWidget(scope_button);
     header_row->addStretch();
+    share_button = new HeaderAction(tr("Share"), HeaderAction::Kind::Share);
+    share_button->hide();
+    header_row->addWidget(share_button);
     reset_button = new HeaderAction(per_game ? tr("Reset game") : tr("Reset settings"),
                                     HeaderAction::Kind::Reset);
     header_row->addWidget(reset_button);
@@ -2566,6 +2570,14 @@ void SettingsPage::resizeEvent(QResizeEvent* event) {
     SyncFrameEdges();
 }
 
+int SettingsPage::CurrentCategory() const {
+    if (current_category < 0 || current_category >= categories.size()) {
+        return -1;
+    }
+    const int parent = categories[current_category].parent;
+    return parent >= 0 ? parent : current_category;
+}
+
 void SettingsPage::UpdateInsets() {
     const bool compact = width() < 1000;
     const bool wide_subpage = current_category >= 0 && current_category < categories.size() &&
@@ -2576,12 +2588,15 @@ void SettingsPage::UpdateInsets() {
     phone_strip->setVisible(!wide_subpage && factor == BigPictureFormFactor::Phone);
     cue_bar->SetFormFactor(factor);
     if (IsBigPictureActive()) {
+        share_button->hide();
         UpdateBigPictureLayout();
         return;
     }
     navigation->setFixedWidth(compact ? 216 : 258);
     search_shortcut->setVisible(!compact && search->text().isEmpty());
-    reset_button->setMaximumWidth(width() < 920 ? 32 : QWIDGETSIZE_MAX);
+    for (auto* button : {share_button, reset_button}) {
+        button->setMaximumWidth(width() < 920 ? 32 : QWIDGETSIZE_MAX);
+    }
     const int inset = navigation->isHidden() ? 24 : compact ? 16 : 40;
     content->setContentsMargins(inset, 8, inset + 4, 28);
     header_row->setContentsMargins(inset, 0, ClientFrame() ? 12 : inset, 0);

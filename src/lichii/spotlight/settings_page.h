@@ -185,6 +185,12 @@ public:
     QAbstractButton* ScopeButton() const {
         return scope_button;
     }
+    /// Beside the reset button. Hidden until its dialog calls show() on it, and in Big Picture.
+    QAbstractButton* ShareButton() const {
+        return share_button;
+    }
+    /// The open category; a subpage counts as its parent.
+    int CurrentCategory() const;
     void SetFooter(QWidget* widget);
     void SetGame(const QString& title, const QPixmap& icon);
 
@@ -334,6 +340,7 @@ private:
     QLabel* heading;
     QWidget* empty;
     QAbstractButton* scope_button;
+    QAbstractButton* share_button;
     QAbstractButton* reset_button;
     QHash<QString, QString> search_aliases;
     QList<Category> categories;

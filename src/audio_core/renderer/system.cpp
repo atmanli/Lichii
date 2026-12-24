@@ -597,7 +597,8 @@ void System::SendCommandToDsp() {
             // Suspended under a library applet: its voices hold where they are. Rendering on,
             // looped ones droned for as long as the applet was open.
             if (remaining_command_count == 0 && process_handle->IsSuspended()) {
-                audio_renderer.SetSuspended(session_id);
+                audio_renderer.SetSuspended(session_id, reset_command_buffers);
+                reset_command_buffers = false;
                 adsp_rendered_event->Signal(core.Kernel());
                 return;
             }

@@ -99,8 +99,9 @@ void AudioRenderer::SetCommandBuffer(s32 session_id, CpuAddr buffer, u64 size, u
     command_buffers[session_id].reset_buffer = reset;
 }
 
-void AudioRenderer::SetSuspended(s32 session_id) noexcept {
+void AudioRenderer::SetSuspended(s32 session_id, bool reset) noexcept {
     command_buffers[session_id].suspended = true;
+    command_buffers[session_id].reset_buffer = reset;
 }
 
 void AudioRenderer::PostDSPClearCommandBuffer() noexcept {
@@ -188,6 +189,10 @@ void AudioRenderer::Main(std::stop_token stop_token) {
 
                 // The process is suspended: silence, which also keeps the render thread's pace.
                 if (command_buffer.suspended) {
+                    if (command_buffer.reset_buffer) {
+                        // What a session before this one left in the stream.
+                        streams[index]->ClearQueue();
+                    }
                     if (index == 0) {
                         streams[index]->WaitFreeSpace(stop_token, false);
                     }

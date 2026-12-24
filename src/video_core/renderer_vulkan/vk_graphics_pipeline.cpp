@@ -3646,8 +3646,7 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
     // write the attachments as multisampled, past the end of their memory (a device fault in
     // Hades II: a 4x pass drawing into a single-sampled 1920x1080 target). Skip the draw, as for a
     // missing attachment.
-    if (const Framebuffer* const framebuffer = texture_cache.GetFramebuffer();
-        framebuffer && framebuffer->NumImages() > 0 &&
+    if (framebuffer && framebuffer->NumImages() > 0 &&
         framebuffer->Samples() != MaxwellToVK::MsaaMode(key.state.msaa_mode)) {
         static std::atomic<u32> logged{};
         if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {

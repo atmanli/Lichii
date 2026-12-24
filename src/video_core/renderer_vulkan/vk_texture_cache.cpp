@@ -1639,14 +1639,16 @@ VkBuffer TextureCacheRuntime::GetTemporaryBuffer(size_t needed_size) {
     return *buffers[level];
 }
 
-VkImageView TextureCacheRuntime::GetOrCreateResolveShadow(VkImage msaa_image, VkFormat format,
-                                                          VkExtent2D extent, u32 layers,
-                                                          VkImageAspectFlags aspect_mask) {
-    ResolveShadow& shadow = resolve_shadows[msaa_image];
-    if (shadow.image && shadow.format == format && shadow.extent.width == extent.width &&
-        shadow.extent.height == extent.height && shadow.layers == layers &&
-        shadow.aspect_mask == aspect_mask) {
-        return *shadow.view;
+std::shared_ptr<TextureCacheRuntime::ResolveShadow> TextureCacheRuntime::GetOrCreateResolveShadow(
+    VkImage msaa_image, VkFormat format, VkExtent2D extent, u32 layers,
+    VkImageAspectFlags aspect_mask) {
+    if (const auto it = resolve_shadows.find(msaa_image); it != resolve_shadows.end()) {
+        const ResolveShadow& current = *it->second;
+        if (current.format == format && current.extent.width == extent.width &&
+            current.extent.height == extent.height && current.layers == layers &&
+            current.aspect_mask == aspect_mask) {
+            return it->second;
+        }
     }
     VkImageUsageFlags shadow_usage =
         VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
@@ -1655,9 +1657,8 @@ VkImageView TextureCacheRuntime::GetOrCreateResolveShadow(VkImage msaa_image, Vk
     } else {
         shadow_usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     }
-    if (shadow.image) {
-        pending_resolve_shadows.emplace_back(scheduler.CurrentTick(), std::move(shadow));
-    }
+    auto created = std::make_shared<ResolveShadow>();
+    ResolveShadow& shadow = *created;
     shadow.image = memory_allocator.CreateImage(VkImageCreateInfo{
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
         .pNext = nullptr,
@@ -1695,30 +1696,44 @@ VkImageView TextureCacheRuntime::GetOrCreateResolveShadow(VkImage msaa_image, Vk
     shadow.extent = extent;
     shadow.layers = layers;
     shadow.aspect_mask = aspect_mask;
-    shadow.up_to_date = false;
-    return *shadow.view;
+    SetResolveShadow(msaa_image, created);
+    return created;
+}
+
+void TextureCacheRuntime::SetResolveShadow(VkImage msaa_image,
+                                           std::shared_ptr<ResolveShadow> shadow) {
+    std::shared_ptr<ResolveShadow>& current = resolve_shadows[msaa_image];
+    if (current) {
+        current->up_to_date = false;
+        pending_resolve_shadows.emplace_back(scheduler.CurrentTick(), std::move(current));
+    }
+    current = std::move(shadow);
 }
 
 const TextureCacheRuntime::ResolveShadow* TextureCacheRuntime::GetValidResolveShadow(
     VkImage msaa_image) const {
     const auto it = resolve_shadows.find(msaa_image);
-    if (it == resolve_shadows.end() || !it->second.up_to_date || !it->second.image) {
+    if (it == resolve_shadows.end() || !it->second->up_to_date) {
         return nullptr;
     }
-    return &it->second;
+    return it->second.get();
 }
 
-void TextureCacheRuntime::MarkResolveShadowUpToDate(VkImage msaa_image) {
-    const auto it = resolve_shadows.find(msaa_image);
-    if (it != resolve_shadows.end()) {
-        it->second.up_to_date = true;
+void TextureCacheRuntime::MarkResolveShadowUpToDate(VkImage msaa_image,
+                                                    const std::shared_ptr<ResolveShadow>& shadow) {
+    // A cached framebuffer resolves into the shadow it was made with, which one of another size
+    // may have replaced since.
+    if (const auto it = resolve_shadows.find(msaa_image);
+        it == resolve_shadows.end() || it->second != shadow) {
+        SetResolveShadow(msaa_image, shadow);
     }
+    shadow->up_to_date = true;
 }
 
 void TextureCacheRuntime::InvalidateResolveShadow(VkImage msaa_image) {
     const auto it = resolve_shadows.find(msaa_image);
     if (it != resolve_shadows.end()) {
-        it->second.up_to_date = false;
+        it->second->up_to_date = false;
     }
 }
 
@@ -1727,9 +1742,7 @@ void TextureCacheRuntime::EraseResolveShadow(VkImage msaa_image) {
     if (it == resolve_shadows.end()) {
         return;
     }
-    if (it->second.image) {
-        pending_resolve_shadows.emplace_back(scheduler.CurrentTick(), std::move(it->second));
-    }
+    pending_resolve_shadows.emplace_back(scheduler.CurrentTick(), std::move(it->second));
     resolve_shadows.erase(it);
 }
 
@@ -6592,7 +6605,7 @@ void Framebuffer::CreateFramebuffer(TextureCacheRuntime& runtime,
         if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
             LOG_WARNING(Render_Vulkan,
                         "Framebuffer: depth buffer has {} samples and the color targets {}; "
-                        "rendering without the depth buffer",
+                        "skipping the draws that use both",
                         static_cast<u32>(depth_buffer->Samples()), static_cast<u32>(samples));
         }
     }
@@ -6662,8 +6675,9 @@ void Framebuffer::CreateFramebuffer(TextureCacheRuntime& runtime,
             const VkFormat vk_format =
                 MaxwellToVK::SurfaceFormat(runtime.device, FormatType::Optimal, true, format).format;
             const VkImage msaa_image = images[rt_map[index]];
-            attachments.push_back(runtime.GetOrCreateResolveShadow(
-                msaa_image, vk_format, render_area, layers, VK_IMAGE_ASPECT_COLOR_BIT));
+            resolve_shadows[num_resolve_shadows] = runtime.GetOrCreateResolveShadow(
+                msaa_image, vk_format, render_area, layers, VK_IMAGE_ASPECT_COLOR_BIT);
+            attachments.push_back(*resolve_shadows[num_resolve_shadows]->view);
             resolve_shadow_images[num_resolve_shadows++] = msaa_image;
         }
     }
@@ -6673,8 +6687,9 @@ void Framebuffer::CreateFramebuffer(TextureCacheRuntime& runtime,
             MaxwellToVK::SurfaceFormat(runtime.device, FormatType::Optimal, true,
                                        renderpass_key.depth_format)
                 .format;
-        attachments.push_back(runtime.GetOrCreateResolveShadow(depth_image, vk_format, render_area,
-                                                               layers, depth_aspect_mask));
+        resolve_shadows[num_resolve_shadows] = runtime.GetOrCreateResolveShadow(
+            depth_image, vk_format, render_area, layers, depth_aspect_mask);
+        attachments.push_back(*resolve_shadows[num_resolve_shadows]->view);
         resolve_shadow_images[num_resolve_shadows++] = depth_image;
     }
 
@@ -6697,7 +6712,8 @@ void Framebuffer::MarkResolveShadowsUpToDate() const {
         return;
     }
     for (u32 index = 0; index < num_resolve_shadows; ++index) {
-        runtime_ptr->MarkResolveShadowUpToDate(resolve_shadow_images[index]);
+        runtime_ptr->MarkResolveShadowUpToDate(resolve_shadow_images[index],
+                                               resolve_shadows[index]);
     }
 }
 

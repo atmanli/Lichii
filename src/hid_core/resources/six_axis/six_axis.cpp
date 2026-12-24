@@ -21,16 +21,6 @@
 
 namespace Service::HID {
 
-namespace {
-Core::HID::SixAxisSensorHandle GetSamplingHandle(Core::HID::SixAxisSensorHandle handle) {
-    // Palma exposes a Fullkey sensor handle. A raw Pokeball style has no sampling ring.
-    if (handle.npad_type == Core::HID::NpadStyleIndex::Pokeball) {
-        handle.npad_type = Core::HID::NpadStyleIndex::None;
-    }
-    return handle;
-}
-} // namespace
-
 struct SixAxis::MotionTrace {
     struct Window {
         u64 aruid{};
@@ -308,8 +298,13 @@ Result SixAxis::IsSixAxisSensorAtRest(const Core::HID::SixAxisSensorHandle& sixa
         return is_valid;
     }
 
+    // Palma exposes a Fullkey sampling handle, not a raw Pokeball handle.
+    if (sixaxis_handle.npad_type == Core::HID::NpadStyleIndex::Pokeball) {
+        return NpadInvalidHandle;
+    }
+
     std::scoped_lock lock{*shared_mutex};
-    is_at_rest = GetSixaxisState(GetSamplingHandle(sixaxis_handle)).at_rest;
+    is_at_rest = GetSixaxisState(sixaxis_handle).at_rest;
     return ResultSuccess;
 }
 
@@ -377,8 +372,13 @@ Result SixAxis::SetSixAxisEnabled(const Core::HID::SixAxisSensorHandle& sixaxis_
         return is_valid;
     }
 
+    // Palma exposes a Fullkey sampling handle, not a raw Pokeball handle.
+    if (sixaxis_handle.npad_type == Core::HID::NpadStyleIndex::Pokeball) {
+        return NpadInvalidHandle;
+    }
+
     std::scoped_lock lock{*shared_mutex};
-    auto& sensor = GetSixaxisState(GetSamplingHandle(sixaxis_handle));
+    auto& sensor = GetSixaxisState(sixaxis_handle);
     const bool changed = sensor.enabled != sixaxis_status;
     sensor.enabled = sixaxis_status;
     if (!sixaxis_status) {

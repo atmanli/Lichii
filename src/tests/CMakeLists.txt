@@ -312,6 +312,7 @@ add_executable(tests
     video_core/vulkan_physical_device_enumeration.cpp
     video_core/vulkan_pipeline_binaries.cpp
     video_core/vulkan_push_descriptor_limit.cpp
+    video_core/vulkan_queue_families.cpp
     video_core/vulkan_buffer_oom.cpp
     video_core/vulkan_driver_allocator.cpp
     video_core/vulkan_instance_extensions.cpp

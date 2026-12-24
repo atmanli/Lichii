@@ -305,7 +305,7 @@ TEST_CASE("Core pinning: sysfs CPU lists", "[common][core_pinning]") {
     CHECK(ParseCpuList("4294967296").empty());
 }
 
-TEST_CASE("Core pinning: a 4P+4E CPU whose E-cores rank lower is skipped",
+TEST_CASE("Core pinning: a 4P+4E CPU whose E-cores rank lower reserves one P-core for the back",
           "[common][core_pinning]") {
     // As LinuxProcessors reports an Intel hybrid CPU without cpu_capacity: the cpu_atom cores at
     // half capacity.
@@ -314,7 +314,12 @@ TEST_CASE("Core pinning: a 4P+4E CPU whose E-cores rank lower is skipped",
     AddCores(processors, 4, 1, 64);
     const auto plan = Common::PlanGpuThreadPinning(processors);
     CHECK(plan.performance_cores == 4);
-    CheckSkipped(plan);
+    CHECK(plan.back_core_reserved);
+    CHECK(!plan.render_core_dedicated);
+    CHECK(plan.back == Ids(2, 2));
+    CHECK(plan.front == Concat(Ids(0, 2), Ids(4, 8)));
+    CHECK(plan.render == plan.front);
+    CHECK(plan.guest == plan.front);
 }
 
 TEST_CASE("Core pinning: dual-CCD 16 cores stays within one L3 cache domain",

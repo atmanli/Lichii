@@ -7,7 +7,9 @@
 #include <array>
 #include <cstddef>
 #include <cstring>
+#include <mutex>
 #include <optional>
+#include <set>
 #include <span>
 
 #include "common/assert.h"
@@ -24,6 +26,7 @@
 #include "core/file_sys/control_metadata.h"
 #include "core/file_sys/ips_layer.h"
 #include "core/file_sys/patch_manager.h"
+#include "core/file_sys/program_metadata.h"
 #include "core/file_sys/registered_cache.h"
 #include "core/file_sys/romfs.h"
 #include "core/file_sys/vfs/vfs_cached.h"
@@ -35,11 +38,10 @@
 #include "core/loader/loader.h"
 #include "core/loader/nso.h"
 #include "core/memory/cheat_engine.h"
+#include "core/memory/dmnt_cheat_vm.h"
 
 namespace FileSys {
 namespace {
-
-constexpr u32 SINGLE_BYTE_MODULUS = 0x100;
 
 constexpr std::array<const char*, 14> EXEFS_FILE_NAMES{
     "main",    "main.npdm", "rtld",    "sdk",     "subsdk0", "subsdk1", "subsdk2",
@@ -53,22 +55,68 @@ struct BuiltinPatchRecord {
     bool executable_padding = false;
 };
 
+// A hook at an instruction known only by its function: `pattern` must occur once, word-aligned,
+// in [function_offset, function_offset + function_size); its first instruction becomes a branch to
+// `cave`, whose last word becomes the branch back to the next one. A hook whose site is not found
+// is left out while the rest of its patch applies: the game keeps its own code there and the cave
+// is never reached.
+struct BuiltinPatchHook {
+    std::string_view name;
+    size_t function_offset;
+    size_t function_size;
+    std::span<const u8> pattern;
+    size_t cave_offset;
+    std::span<const u8> cave;
+};
+
+struct InstalledBuiltinHook {
+    std::string_view patch;
+    u64 site;
+    u64 cave;
+    size_t cave_size;
+};
+
+struct BuiltinPatchState {
+    size_t offset;
+    size_t size;
+};
+
 struct BuiltinPatch {
     std::string_view name;
     u64 title_id;
     std::string_view module;
     std::string_view build_id;
     std::span<const BuiltinPatchRecord> records;
-    size_t state_offset = 0;
-    size_t state_size = 0;
+    // Zero-initialized BSS ranges the routines keep their state in.
+    std::span<const BuiltinPatchState> states{};
+    std::span<const BuiltinPatchHook> hooks{};
     // Another built-in this one contains; it is skipped once this one is applied.
     std::string_view replaces{};
+    std::string_view requires_patch{};
     // Applies only with NVIDIA DLSS on at this quality in docked mode, and is not listed in
     // Add-Ons.
     std::optional<Settings::NvidiaDlssQuality> dlss_quality{};
+    // Lets the game run faster than its console frame rate (KProcess::IsFrameRateUnlocked).
+    bool unlocks_frame_rate = false;
+    // Off until checked in Add-Ons (stored as EnabledAddonKey(name)), for game options rather
+    // than fixes.
+    bool off_by_default = false;
+    bool skip_on_cheat_overlap = false;
+    // Built-ins that patch the same place: the first one applied (in this list's order) wins.
+    std::string_view group{};
+    std::string_view description{};
 };
 
 constexpr std::string_view MAX_RESOLUTION_NAME = "Max Resolution (built-in)";
+constexpr std::string_view FPS_UNLOCK_NAME = "FPS Unlock (built-in)";
+
+// Most Macs' GPUs can't hold Ocarina's 2560x1440 docked render, so there the game keeps its own
+// 1920x1080 until Max Resolution is turned on.
+#ifdef __APPLE__
+constexpr bool MAX_RESOLUTION_OFF_BY_DEFAULT = true;
+#else
+constexpr bool MAX_RESOLUTION_OFF_BY_DEFAULT = false;
+#endif
 
 constexpr std::array<u8, 4> MAX_RESOLUTION_ORIGINAL{0xE8, 0x41, 0x00, 0x36};
 constexpr std::array<u8, 4> MAX_RESOLUTION_BRANCH{0x0F, 0x02, 0x00, 0x14};
@@ -159,10 +207,12 @@ constexpr std::array<u8, 148> WATER_STEPS_ROUTINE{
 // restart (#716, #1092). So above 60 fps FPS Unlock runs the sound manager job (main+0x415300,
 // phase in w2; phase 0 reads the step and updates the engine, phase 1 follows) at 60 Hz: its entry
 // goes to SOUND_GATE, which in phase 0 adds the step to an accumulator (timer state + 0xA0) and
-// runs the job only once a whole step has built up, else returns; the other phases follow that
+// runs the job only once a whole step has built up. The other phases follow that
 // frame's decision (flag at state + 0xA4). At 60 fps and below it runs every frame as before. The
 // job's step load (main+0x415334) goes to SOUND_FEED, max(step, 1.0), so the engine always gets
 // whole steps and sound still follows real time.
+// Skipping BGM updates with the full job breaks music transitions (#2036, #2049). The two wait
+// branches (main+0x3C46854 and main+0x3C46878) enter SOUND_BGM_ENTRY to run just Bgm/BgmSub.
 constexpr std::array<u8, 4> SOUND_ENTRY_ORIGINAL{0x7F, 0x23, 0x03, 0xD5}; // pacibsp
 constexpr std::array<u8, 4> SOUND_ENTRY_BRANCH{0x40, 0xC5, 0xE0, 0x14};   // b main+0x3C46800
 constexpr std::array<u8, 4> SOUND_STEP_ORIGINAL{0x00, 0x11, 0x40, 0xBD};  // ldr s0, [x8, #0x10]
@@ -171,10 +221,10 @@ constexpr std::array<u8, 4> SOUND_STEP_CALL{0xD3, 0xC3, 0xE0, 0x94};      // bl 
 // ldr x9, [x9] ; ldr s16, [x9, #0x10] ; fmov s17, #1.0 ; fcmp s16, s17 ; b.ge every_frame ;
 // ldr s18, [x16] ; fadd s18, s18, s16 ; fcmp s18, s17 ; b.lt wait ; fsub s18, s18, s17 ;
 // str s18, [x16] ; mov w9, #1 ; str w9, [x16, #4] ; b run ;
-// wait: str s18, [x16] ; str wzr, [x16, #4] ; ret ;
+// wait: str s18, [x16] ; str wzr, [x16, #4] ; b SOUND_BGM_ENTRY ;
 // every_frame: nop (a remainder built up below a whole step carries over) ; mov w9, #1 ;
 // str w9, [x16, #4] ; b run ;
-// other: ldr w9, [x16, #4] ; cbz w9, skip ; run: pacibsp ; b main+0x415304 ; skip: ret
+// other: ldr w9, [x16, #4] ; cbz w9, skip ; run: pacibsp ; b main+0x415304 ; skip: b SOUND_BGM_ENTRY
 // x9, x16 and s16-s18 are free at the job's entry.
 constexpr std::array<u8, 124> SOUND_GATE{
     0xD0, 0x92, 0x00, 0xB0, 0x10, 0x82, 0x3A, 0x91, 0x02, 0x03, 0x00, 0x35, 0xC9, 0x81, 0x00, 0x90,
@@ -182,14 +232,63 @@ constexpr std::array<u8, 124> SOUND_GATE{
     0x00, 0x22, 0x31, 0x1E, 0xAA, 0x01, 0x00, 0x54, 0x12, 0x02, 0x40, 0xBD, 0x52, 0x2A, 0x30, 0x1E,
     0x40, 0x22, 0x31, 0x1E, 0xCB, 0x00, 0x00, 0x54, 0x52, 0x3A, 0x31, 0x1E, 0x12, 0x02, 0x00, 0xBD,
     0x29, 0x00, 0x80, 0x52, 0x09, 0x06, 0x00, 0xB9, 0x0A, 0x00, 0x00, 0x14, 0x12, 0x02, 0x00, 0xBD,
-    0x1F, 0x06, 0x00, 0xB9, 0xC0, 0x03, 0x5F, 0xD6, 0x1F, 0x20, 0x03, 0xD5, 0x29, 0x00, 0x80, 0x52,
+    0x1F, 0x06, 0x00, 0xB9, 0xD4, 0xE6, 0x6C, 0x17, 0x1F, 0x20, 0x03, 0xD5, 0x29, 0x00, 0x80, 0x52,
     0x09, 0x06, 0x00, 0xB9, 0x03, 0x00, 0x00, 0x14, 0x09, 0x06, 0x40, 0xB9, 0x69, 0x00, 0x00, 0x34,
-    0x7F, 0x23, 0x03, 0xD5, 0xA4, 0x3A, 0x1F, 0x17, 0xC0, 0x03, 0x5F, 0xD6,
+    0x7F, 0x23, 0x03, 0xD5, 0xA4, 0x3A, 0x1F, 0x17, 0xCB, 0xE6, 0x6C, 0x17,
 };
 // ldr s0, [x8, #0x10] ; fmov s16, #1.0 ; fmaxnm s0, s0, s16 ; ret
 constexpr std::array<u8, 16> SOUND_FEED{
     0x00, 0x11, 0x40, 0xBD, 0x10, 0x10, 0x2E, 0x1E, 0x00, 0x68, 0x30, 0x1E, 0xC0, 0x03, 0x5F, 0xD6,
 };
+
+// Port of Fritchii's ac52b42c80 to zero-filled slots between game functions. Use the raw step
+// through the original callbacks. Scan S+0xE0/+0xE8 for Bgm in phase 0 or S+0xF0/+0xF8 for BgmSub
+// in phase 1, where S = *[main+0x4E84E08]. As in the game's loops (main+0x415878 and main+0x4154B0),
+// call vf+0x28 with flags & 1, reload the list, then call vf+0x30 only with bit 0 clear.
+constexpr size_t SOUND_BGM_ENTRY_OFFSET = 0x17803A4;
+constexpr std::array<u8, 28> SOUND_BGM_ENTRY{
+    0x5F, 0x04, 0x00, 0x71, 0xA8, 0x00, 0x00, 0x54, // cmp w2, #1; b.hi ret
+    0x28, 0xB8, 0x01, 0x90, 0x08, 0x05, 0x47, 0xF9, // adrp x8, #0x4e84000; ldr x8, [x8, #0xe08]
+    0x48, 0x00, 0x00, 0xB4, 0x2B, 0x01, 0x00, 0x14, // cbz x8, ret; b select
+    0xC0, 0x03, 0x5F, 0xD6,                         // ret (LR is still unsigned)
+};
+constexpr std::array<u8, 24> SOUND_BGM_SELECT{
+    0x08, 0x51, 0x22, 0x8B, 0xA9, 0xA2, 0x01, 0xF0, // add x8, x8, w2, uxtw #4; adrp x9, #0x4bd7000
+    0x2A, 0xE1, 0x20, 0xD1, 0x29, 0x01, 0x21, 0x91, // sub x10, x9, #0x838; add x9, x9, #0x840
+    0x49, 0x31, 0x89, 0x9A, 0x13, 0x00, 0x00, 0x14, // csel x9, x10, x9, lo (Bgm); b frame
+};
+constexpr std::array<u8, 28> SOUND_BGM_FRAME{
+    0x7F, 0x23, 0x03, 0xD5, 0xFD, 0x7B, 0xBC, 0xA9, // pacibsp; stp x29, x30, [sp, #-0x40]!
+    0xF3, 0x53, 0x01, 0xA9, 0xF5, 0x5B, 0x02, 0xA9, // stp x19, x20, [sp, #0x10]; stp x21, x22, [sp, #0x20]
+    0xF7, 0x1B, 0x00, 0xF9, 0xFD, 0x03, 0x00, 0x91, // str x23, [sp, #0x30]; mov x29, sp
+    0x82, 0x00, 0x00, 0x14,                         // b list
+};
+constexpr std::array<u8, 28> SOUND_BGM_LIST{
+    0xF3, 0x03, 0x08, 0xAA, 0xF4, 0x03, 0x09, 0xAA, // mov x19, x8; mov x20, x9
+    0x17, 0x05, 0x80, 0x52, 0x76, 0xE2, 0x40, 0xB9, // mov w23, #0x28; reload: ldr w22, [x19, #0xe0]
+    0xD6, 0x2A, 0x00, 0x34, 0x75, 0x76, 0x40, 0xF9, // cbz w22, restore; ldr x21, [x19, #0xe8]
+    0x9A, 0x00, 0x00, 0x14,                         // b scan
+};
+constexpr std::array<u8, 28> SOUND_BGM_SCAN{
+    0xA0, 0x86, 0x40, 0xF8, 0x08, 0x00, 0x40, 0xF9, // ldr x0, [x21], #8; ldr x8, [x0]
+    0x1F, 0x01, 0x14, 0xEB, 0x21, 0x0A, 0x00, 0x54, // cmp x8, x20; b.ne advance
+    0x01, 0x60, 0x40, 0x39, 0x21, 0x00, 0x00, 0x12, // ldrb w1, [x0, #0x18]; and w1, w1, #1
+    0x4A, 0x00, 0x00, 0x14,                         // b call
+};
+constexpr std::array<u8, 28> SOUND_BGM_CALL{
+    0x3F, 0x10, 0x57, 0x6A, 0x61, 0x00, 0x00, 0x54, // tst w1, w23, lsr #4; b.ne advance (only +0x30 can skip)
+    0x08, 0x69, 0x77, 0xF8, 0x00, 0x01, 0x3F, 0xD6, // ldr x8, [x8, x23]; blr x8
+    0xD6, 0x06, 0x00, 0x71, 0x61, 0xF5, 0xFF, 0x54, // advance: subs w22, w22, #1; b.ne scan
+    0x62, 0x00, 0x00, 0x14,                         // b next
+};
+constexpr std::array<u8, 28> SOUND_BGM_NEXT{
+    0xF7, 0x22, 0x00, 0x11, 0x57, 0xD5, 0x1F, 0x36, // add w23, w23, #8; tbz w23, #3, reload (0x30)
+    0xF7, 0x1B, 0x40, 0xF9, 0xF5, 0x5B, 0x42, 0xA9, // restore: ldr x23, [sp, #0x30]; ldp x21, x22, [sp, #0x20]
+    0xF3, 0x53, 0x41, 0xA9, 0xFD, 0x7B, 0xC4, 0xA8, // ldp x19, x20, [sp, #0x10]; ldp x29, x30, [sp], #0x40
+    0xFF, 0x0F, 0x5F, 0xD6,                         // retab
+};
+constexpr std::array<u8, 28> SOUND_BGM_PADDING{};
+
 constexpr std::array DYNAMIC_FPS_RECORDS{
     BuiltinPatchRecord{0x6E6CC4, DYNAMIC_FPS_CALL, DYNAMIC_FPS_ORIGINAL},
     BuiltinPatchRecord{0x3C46200, DYNAMIC_FPS_ROUTINE, {}, true},
@@ -248,7 +347,7 @@ constexpr std::array<u8, 48> STEP_HITSTOP_ROUTINE{
     0x40, 0xB9, 0x46, 0x32, 0xCC, 0x17,
 };
 constexpr std::array<u8, 128> STEP_SHARED_ROUTINE{
-    0xE0, 0x07, 0xBF, 0xAD, 0xCE, 0x92, 0x00, 0xB0, 0xCE, 0x01, 0x3B, 0x91, 0x0F, 0x02,
+    0xE0, 0x07, 0xBF, 0xAD, 0xCE, 0x92, 0x00, 0x90, 0xCE, 0x41, 0x38, 0x91, 0x0F, 0x02,
     0x80, 0x52, 0xD0, 0x01, 0x40, 0xF9, 0x1F, 0x02, 0x0D, 0xEB, 0x40, 0x02, 0x00, 0x54,
     0x70, 0x01, 0x00, 0xB4, 0xCE, 0x41, 0x00, 0x91, 0xEF, 0x05, 0x00, 0x71, 0x41, 0xFF,
     0xFF, 0x54, 0xCE, 0x41, 0x04, 0xD1, 0xD0, 0x01, 0x40, 0xB9, 0x0F, 0x06, 0x00, 0x11,
@@ -263,15 +362,15 @@ constexpr std::array<u8, 4> STEP_AMBIENT_ORIGINAL{
     0x7A, 0x07, 0x00, 0x11,
 };
 constexpr std::array<u8, 4> STEP_AMBIENT_HOOK{
-    0x3B, 0x1C, 0xDC, 0x14,
+    0x93, 0x1C, 0xDC, 0x14,
 };
 // add x13, x28, x1, lsl #2 ; load raw step ; bl helper ; add w26, w27, w13 ; ldr s0, [x0, #0x18] ; b 0x53F918
 constexpr std::array<u8, 60> STEP_AMBIENT_ROUTINE{
     0xED, 0x3B, 0xBD, 0xA9, 0xEF, 0x43, 0x01, 0xA9, 0xFE, 0x13, 0x00, 0xF9, 0x8D, 0x0B,
     0x01, 0x8B, 0xCE, 0x81, 0x00, 0x90, 0xCE, 0x49, 0x44, 0xF9, 0xCE, 0x01, 0x40, 0xF9,
-    0xC0, 0x11, 0x40, 0xBD, 0xD8, 0xFF, 0xFF, 0x97, 0x7A, 0x03, 0x0D, 0x0B, 0x00, 0x18,
+    0xC0, 0x11, 0x40, 0xBD, 0x80, 0xFF, 0xFF, 0x97, 0x7A, 0x03, 0x0D, 0x0B, 0x00, 0x18,
     0x40, 0xBD, 0xFE, 0x13, 0x40, 0xF9, 0xEF, 0x43, 0x41, 0xA9, 0xED, 0x3B, 0xC3, 0xA8,
-    0xB8, 0xE3, 0x23, 0x17,
+    0x60, 0xE3, 0x23, 0x17,
 };
 
 // The character controller takes a tenth of its ground's velocity once the frame rate is over
@@ -295,14 +394,128 @@ constexpr std::array<u8, 4> GROUND_VELOCITY_NOP{
 // The routine replaces both fmul (0x261EB18 and 0x261EB1C) and returns to 0x261EB20, so the hook
 // guards both; the second instruction stays in place, unreached.
 constexpr std::array<u8, 8> TURN_SPEED_ORIGINAL{0x01, 0x08, 0x21, 0x1E, 0x00, 0x08, 0x28, 0x1E};
-constexpr std::array<u8, 8> TURN_SPEED_HOOK{0xCA, 0x9F, 0x58, 0x14, 0x00, 0x08, 0x28, 0x1E};
+constexpr std::array<u8, 8> TURN_SPEED_HOOK{0x21, 0xA0, 0x58, 0x14, 0x00, 0x08, 0x28, 0x1E};
 // fmov s1, #1.0 ; fcmp s8, s1 ; b.ge +0x10 ; fdiv s0, s0, s8 ; fneg s1, s0 ; b 0x261EB20 ;
 // ldr s1, [sp, #0xc] ; fmul s1, s0, s1 ; fmul s0, s0, s8 ; b 0x261EB20
 constexpr std::array<u8, 40> TURN_SPEED_ROUTINE{
     0x01, 0x10, 0x2E, 0x1E, 0x00, 0x21, 0x21, 0x1E, 0x8A, 0x00, 0x00, 0x54, 0x00, 0x18,
-    0x28, 0x1E, 0x01, 0x40, 0x21, 0x1E, 0x33, 0x60, 0xA7, 0x17, 0xE1, 0x0F, 0x40, 0xBD,
-    0x01, 0x08, 0x21, 0x1E, 0x00, 0x08, 0x28, 0x1E, 0x2F, 0x60, 0xA7, 0x17,
+    0x28, 0x1E, 0x01, 0x40, 0x21, 0x1E, 0xDC, 0x5F, 0xA7, 0x17, 0xE1, 0x0F, 0x40, 0xBD,
+    0x01, 0x08, 0x21, 0x1E, 0x00, 0x08, 0x28, 0x1E, 0xD8, 0x5F, 0xA7, 0x17,
 };
+// A movie player counts its updates with a picture shown (+0x2F8, one more each), and a cutscene
+// that plays a movie takes that count as its timeline frame: its voices, overlays and its end are
+// placed by it. The picture and the sound follow the clock, so at any other frame rate than 60 the
+// cues drift from them (sages' lines over each other at 30 or 120 fps, #1474, #1572). The count
+// takes whole ticks of the step through the shared helper instead, keyed by the counter's address.
+// Same site as Hookshot's movie frame count (issue 1742).
+constexpr std::array<u8, 4> MOVIE_FRAMES_ORIGINAL{0x08, 0x05, 0x00, 0x11}; // add w8, w8, #1
+constexpr std::array<u8, 4> MOVIE_FRAMES_HOOK{0xFF, 0xA8, 0x03, 0x14};     // b main+0x3C46BC4
+// add x13, x20, #0x2f8 ; load raw step ; bl helper ; add w8, w8, w13 ; b 0x3B5C7CC
+constexpr std::array<u8, 56> MOVIE_FRAMES_ROUTINE{
+    0xED, 0x3B, 0xBD, 0xA9, 0xEF, 0x43, 0x01, 0xA9, 0xFE, 0x13, 0x00, 0xF9, 0x8D, 0xE2,
+    0x0B, 0x91, 0xCE, 0x81, 0x00, 0x90, 0xCE, 0x49, 0x44, 0xF9, 0xCE, 0x01, 0x40, 0xF9,
+    0xC0, 0x11, 0x40, 0xBD, 0x67, 0xFF, 0xFF, 0x97, 0x08, 0x01, 0x0D, 0x0B, 0xFE, 0x13,
+    0x40, 0xF9, 0xEF, 0x43, 0x41, 0xA9, 0xED, 0x3B, 0xC3, 0xA8, 0xF5, 0x56, 0xFC, 0x17,
+};
+// Scarecrow's Song recording keeps each note's and gap's length in the elapsed counter that
+// playback (0x3293410 above) advances, and adds trunc(step) to it in two more places: while a note
+// or gap is held (0x3296B08) and when the last note is timed (0x32926C8). With FPS Unlock the step
+// sits around 1.0 at 60 fps and below it above 60, so the cut is often 0: lengths come out short or
+// zero, and the song stops after its first note (#1730). Both take whole ticks for that counter
+// from the shared helper instead. Hookshot found the two sites (f_832b6840 and f_832b2690).
+constexpr std::array<u8, 4> SCARECROW_CUT_ORIGINAL{0x08, 0x00, 0x39, 0x1E}; // fcvtzu w8, s0
+constexpr std::array<u8, 4> SCARECROW_RECORD_HOOK{0xEA, 0xBF, 0x26, 0x14};  // b main+0x3C46AB0
+constexpr std::array<u8, 4> SCARECROW_LAST_HOOK{0x04, 0xD1, 0x26, 0x14};    // b main+0x3C46AD8
+// mov x13, x9 ; bl helper ; mov w8, w13 ; b 0x3296B0C
+constexpr std::array<u8, 40> SCARECROW_RECORD_ROUTINE{
+    0xED, 0x3B, 0xBD, 0xA9, 0xEF, 0x43, 0x01, 0xA9, 0xFE, 0x13, 0x00, 0xF9, 0xED, 0x03,
+    0x09, 0xAA, 0xB0, 0xFF, 0xFF, 0x97, 0xE8, 0x03, 0x0D, 0x2A, 0xFE, 0x13, 0x40, 0xF9,
+    0xEF, 0x43, 0x41, 0xA9, 0xED, 0x3B, 0xC3, 0xA8, 0x0E, 0x40, 0xD9, 0x17,
+};
+// add x13, x20, #0x5fc ; bl helper ; mov w8, w13 ; b 0x32926CC
+constexpr std::array<u8, 40> SCARECROW_LAST_ROUTINE{
+    0xED, 0x3B, 0xBD, 0xA9, 0xEF, 0x43, 0x01, 0xA9, 0xFE, 0x13, 0x00, 0xF9, 0x8D, 0xF2,
+    0x17, 0x91, 0xA6, 0xFF, 0xFF, 0x97, 0xE8, 0x03, 0x0D, 0x2A, 0xFE, 0x13, 0x40, 0xF9,
+    0xEF, 0x43, 0x41, 0xA9, 0xED, 0x3B, 0xC3, 0xA8, 0xF4, 0x2E, 0xD9, 0x17,
+};
+// The cloth update (Havok cloth: clothes, hair, and the wind action's phase) gets its time step as
+// scale * 1/60, without the frame step, at four sites. Above 60 fps every frame still simulates
+// 1/60 s, so cloth and wind run fast at high FPS and lag behind the game at low FPS.
+// Each load now follows step / 60 up to 4/60; at step 1 the value is still exactly 1/60.
+constexpr std::array<u8, 4> CLOTH_DT_ORIGINAL_A{0x00, 0x6D, 0x46, 0xBD}; // ldr s0, [x8, #0x66c]
+constexpr std::array<u8, 4> CLOTH_DT_ORIGINAL_B{0x00, 0x01, 0x27, 0x1E}; // fmov s0, w8
+constexpr std::array<u8, 4> CLOTH_DT_ORIGINAL_D{0x02, 0x6D, 0x46, 0xBD}; // ldr s2, [x8, #0x66c]
+constexpr std::array<u8, 4> CLOTH_DT_CALL_A{0xF5, 0x01, 0xEC, 0x94};     // bl main+0x3C46B00
+constexpr std::array<u8, 4> CLOTH_DT_CALL_B{0xBF, 0x6C, 0xE6, 0x94};     // bl main+0x3C46B00
+constexpr std::array<u8, 4> CLOTH_DT_CALL_C{0xD7, 0x98, 0x40, 0x94};     // bl main+0x3C46B00
+constexpr std::array<u8, 4> CLOTH_DT_CALL_D{0xA9, 0x92, 0x40, 0x94};     // bl main+0x3C46B30
+// w17 = step / 60 bits ; select w17 when positive and within 4/60, else 4/60 ; fmov s0|s2, w17
+constexpr std::array<u8, 48> CLOTH_DT_ROUTINE_S0{
+    0xD0, 0x81, 0x00, 0x90, 0x10, 0x4A, 0x44, 0xF9, 0x10, 0x02, 0x40, 0xF9, 0x11, 0x1A, 0x40, 0xB9,
+    0x10, 0x11, 0x91, 0x52, 0x10, 0xB1, 0xA7, 0x72, 0x31, 0x06, 0x00, 0x51, 0x3F, 0x02, 0x10, 0x6B,
+    0x31, 0x32, 0x90, 0x1A, 0x31, 0x06, 0x00, 0x11, 0x20, 0x02, 0x27, 0x1E, 0xC0, 0x03, 0x5F, 0xD6,
+};
+constexpr std::array<u8, 48> CLOTH_DT_ROUTINE_S2{
+    0xD0, 0x81, 0x00, 0x90, 0x10, 0x4A, 0x44, 0xF9, 0x10, 0x02, 0x40, 0xF9, 0x11, 0x1A, 0x40, 0xB9,
+    0x10, 0x11, 0x91, 0x52, 0x10, 0xB1, 0xA7, 0x72, 0x31, 0x06, 0x00, 0x51, 0x3F, 0x02, 0x10, 0x6B,
+    0x31, 0x32, 0x90, 0x1A, 0x31, 0x06, 0x00, 0x11, 0x22, 0x02, 0x27, 0x1E, 0xC0, 0x03, 0x5F, 0xD6,
+};
+
+// Below a step of 1, Epona's jump keeps extending the JumpReady blend for slow motion.
+// Take the normal path when both steps are positive and below 1, and differ by at most
+// 8192 ULPs. Otherwise keep the game's b.pl decision. T = *[main+0x4E94B20]; T+0x10 is
+// the global frame step. The original exits do not use x9, x10 or the condition flags.
+constexpr size_t EPONA_JUMP_HOOK_OFFSET = 0x2C3AE20;
+constexpr size_t EPONA_JUMP_CAVE_OFFSET = 0x3C46FB4;
+constexpr std::array<u8, 4> EPONA_JUMP_ORIGINAL{0x45, 0x01, 0x00, 0x54};
+constexpr std::array<u8, 4> EPONA_JUMP_BRANCH{0x65, 0x30, 0x40, 0x14};
+constexpr std::array<u8, 72> EPONA_JUMP_ROUTINE{
+    0x25, 0x02, 0x00, 0x54, 0x69, 0x92, 0x00, 0xD0, 0x29, 0x91, 0x45, 0xF9,
+    0xA9, 0x01, 0x00, 0xB4, 0x2A, 0x11, 0x40, 0xB9, 0x6A, 0x01, 0x00, 0x34,
+    0x09, 0xF0, 0xA7, 0x52, 0x5F, 0x01, 0x09, 0x6B, 0x02, 0x01, 0x00, 0x54,
+    0x49, 0x01, 0x26, 0x1E, 0x3F, 0x01, 0x00, 0x71, 0xAD, 0x00, 0x00, 0x54,
+    0x29, 0x01, 0x0A, 0x6B, 0x29, 0x55, 0x89, 0x5A, 0x3F, 0x09, 0x40, 0x71,
+    0x49, 0x00, 0x00, 0x54, 0x8C, 0xCF, 0xBF, 0x17, 0x94, 0xCF, 0xBF, 0x17,
+};
+static_assert(EPONA_JUMP_CAVE_OFFSET >= 0x3C46FB0 &&
+              EPONA_JUMP_CAVE_OFFSET + EPONA_JUMP_ROUTINE.size() <= 0x3C47000);
+constexpr std::array EPONA_JUMP_RECORDS{
+    BuiltinPatchRecord{EPONA_JUMP_HOOK_OFFSET, EPONA_JUMP_BRANCH, EPONA_JUMP_ORIGINAL},
+    BuiltinPatchRecord{EPONA_JUMP_CAVE_OFFSET, EPONA_JUMP_ROUTINE, {}, true},
+};
+
+// The physics world's solver steps (port of Hookshot's fix by hckrman101, Z-TOON/Hookshot
+// 8fcc8c22b9, GPL-3.0): each update the game sets them to (int)(step * the steps of a 60 fps
+// frame + 0.001), stored at the solver's +0x2C8 (main+0x38AEB80 and main+0x38AFC10, the same code
+// in both). Below a step of 1 that is cut short, and it is 0 above 480 fps with 8 steps a frame:
+// Link slides off moving platforms, and Hookshot saw a null read in the collision code at 640-700
+// fps in the quick menu, which may be the crash after the R1 menu at ~580 fps in ZOR-455. The
+// routine rounds the count up while the step is under 1, with 0.1 of leeway for frame-time jitter,
+// and keeps it at least 1 and never below the game's. Each function's site, fcvtzs w1, s0 ;
+// str w1, [x0, #0x2c8], is found by those two instructions, as Hookshot's lifted code has them.
+constexpr size_t SOLVER_STEPS_FUNCTION_SIZE = 0x1090;
+constexpr std::array<u8, 8> SOLVER_STEPS_SITE{0x01, 0x00, 0x38, 0x1E, 0x01, 0xC8, 0x02, 0xB9};
+// fcvtzs w1, s0 ; stp x2, x3, [sp, #-16]! ; stp q2, q3, [sp, #-32]! ; mrs x2, nzcv ;
+// s2 = s0 - 0.001 (the cut float) ; to done unless 0 < s2 < s1 (the steps of a 60 fps frame) and
+// s1 <= 1000 ; w3 = ceil(s2 - 0.1), at least 1 ; w1 = max(w3, w1) ;
+// done: msr nzcv, x2 ; ldp q2, q3, [sp], #32 ; ldp x2, x3, [sp], #16 ; b back
+constexpr std::array<u8, 124> SOLVER_STEPS_ROUTINE{
+    0x01, 0x00, 0x38, 0x1E, 0xE2, 0x0F, 0xBF, 0xA9, 0xE2, 0x0F, 0xBF, 0xAD, 0x02, 0x42, 0x3B, 0xD5,
+    0xE3, 0x4D, 0x82, 0x52, 0x63, 0x50, 0xA7, 0x72, 0x62, 0x00, 0x27, 0x1E, 0x02, 0x38, 0x22, 0x1E,
+    0x48, 0x20, 0x20, 0x1E, 0x4D, 0x02, 0x00, 0x54, 0x28, 0x20, 0x20, 0x1E, 0x0D, 0x02, 0x00, 0x54,
+    0x40, 0x20, 0x21, 0x1E, 0xCA, 0x01, 0x00, 0x54, 0x43, 0x8F, 0xA8, 0x52, 0x63, 0x00, 0x27, 0x1E,
+    0x20, 0x20, 0x23, 0x1E, 0x4C, 0x01, 0x00, 0x54, 0xA3, 0x99, 0x99, 0x52, 0x83, 0xB9, 0xA7, 0x72,
+    0x63, 0x00, 0x27, 0x1E, 0x42, 0x38, 0x23, 0x1E, 0x43, 0x00, 0x28, 0x1E, 0x7F, 0x04, 0x00, 0x71,
+    0x63, 0xA4, 0x9F, 0x1A, 0x7F, 0x00, 0x01, 0x6B, 0x61, 0xC0, 0x81, 0x1A, 0x02, 0x42, 0x1B, 0xD5,
+    0xE2, 0x0F, 0xC1, 0xAC, 0xE2, 0x0F, 0xC1, 0xA8, 0x00, 0x00, 0x00, 0x14,
+};
+constexpr std::array FPS_UNLOCK_HOOKS{
+    BuiltinPatchHook{"solver steps", 0x38AEB80, SOLVER_STEPS_FUNCTION_SIZE, SOLVER_STEPS_SITE,
+                     0x3C46400, SOLVER_STEPS_ROUTINE},
+    BuiltinPatchHook{"solver steps", 0x38AFC10, SOLVER_STEPS_FUNCTION_SIZE, SOLVER_STEPS_SITE,
+                     0x3C46480, SOLVER_STEPS_ROUTINE},
+};
+
 constexpr std::array FPS_UNLOCK_RECORDS{
     BuiltinPatchRecord{0x6E6CC4, DYNAMIC_FPS_CALL, DYNAMIC_FPS_ORIGINAL},
     BuiltinPatchRecord{0x3C46200, FPS_UNLOCK_ROUTINE, {}, true},
@@ -320,14 +533,333 @@ constexpr std::array FPS_UNLOCK_RECORDS{
     BuiltinPatchRecord{0x2F53268, STEP_HITSTOP_HOOK, STEP_HITSTOP_ORIGINAL},
     BuiltinPatchRecord{0x3C46950, STEP_HITSTOP_ROUTINE, {}, true},
     BuiltinPatchRecord{0x53F914, STEP_AMBIENT_HOOK, STEP_AMBIENT_ORIGINAL},
-    BuiltinPatchRecord{0x3C46A00, STEP_AMBIENT_ROUTINE, {}, true},
+    BuiltinPatchRecord{0x3C46B60, STEP_AMBIENT_ROUTINE, {}, true},
     BuiltinPatchRecord{0x3C46980, STEP_SHARED_ROUTINE, {}, true},
     BuiltinPatchRecord{0x13A070, GROUND_VELOCITY_NOP, GROUND_VELOCITY_ORIGINAL_A},
     BuiltinPatchRecord{0x13D710, GROUND_VELOCITY_NOP, GROUND_VELOCITY_ORIGINAL_B},
     BuiltinPatchRecord{0x389AC2C, GROUND_VELOCITY_NOP, GROUND_VELOCITY_ORIGINAL_C},
     BuiltinPatchRecord{0x261EB18, TURN_SPEED_HOOK, TURN_SPEED_ORIGINAL},
-    BuiltinPatchRecord{0x3C46A40, TURN_SPEED_ROUTINE, {}, true},
+    BuiltinPatchRecord{0x3C46B9C, TURN_SPEED_ROUTINE, {}, true},
+    BuiltinPatchRecord{0x3B5C7C8, MOVIE_FRAMES_HOOK, MOVIE_FRAMES_ORIGINAL},
+    BuiltinPatchRecord{0x3C46BC4, MOVIE_FRAMES_ROUTINE, {}, true},
+    BuiltinPatchRecord{0x3296B08, SCARECROW_RECORD_HOOK, SCARECROW_CUT_ORIGINAL},
+    BuiltinPatchRecord{0x3C46AB0, SCARECROW_RECORD_ROUTINE, {}, true},
+    BuiltinPatchRecord{0x32926C8, SCARECROW_LAST_HOOK, SCARECROW_CUT_ORIGINAL},
+    BuiltinPatchRecord{0x3C46AD8, SCARECROW_LAST_ROUTINE, {}, true},
+    BuiltinPatchRecord{0x14632C, CLOTH_DT_CALL_A, CLOTH_DT_ORIGINAL_A},
+    BuiltinPatchRecord{0x2AB804, CLOTH_DT_CALL_B, CLOTH_DT_ORIGINAL_B},
+    BuiltinPatchRecord{0x2C207A4, CLOTH_DT_CALL_C, CLOTH_DT_ORIGINAL_A},
+    BuiltinPatchRecord{0x2C2208C, CLOTH_DT_CALL_D, CLOTH_DT_ORIGINAL_D},
+    BuiltinPatchRecord{0x3C46B00, CLOTH_DT_ROUTINE_S0, {}, true},
+    BuiltinPatchRecord{0x3C46B30, CLOTH_DT_ROUTINE_S2, {}, true},
+    BuiltinPatchRecord{SOUND_BGM_ENTRY_OFFSET, SOUND_BGM_ENTRY, SOUND_BGM_PADDING},
+    BuiltinPatchRecord{0x1780864, SOUND_BGM_SELECT,
+                       std::span{SOUND_BGM_PADDING}.first(SOUND_BGM_SELECT.size())},
+    BuiltinPatchRecord{0x17808C4, SOUND_BGM_FRAME, SOUND_BGM_PADDING},
+    BuiltinPatchRecord{0x1780AE4, SOUND_BGM_LIST, SOUND_BGM_PADDING},
+    BuiltinPatchRecord{0x1780D64, SOUND_BGM_SCAN, SOUND_BGM_PADDING},
+    BuiltinPatchRecord{0x1780EA4, SOUND_BGM_CALL, SOUND_BGM_PADDING},
+    BuiltinPatchRecord{0x1781044, SOUND_BGM_NEXT, SOUND_BGM_PADDING},
 };
+constexpr auto SOUND_BGM_RECORDS = std::span{FPS_UNLOCK_RECORDS}.last<7>();
+
+// Convert 2 * step to game seconds. Short steps keep a per-clock fraction (x19+0x3c);
+// all other amounts retain the retail conversion, including the ordinary 60 FPS case.
+// The nine zero-filled .text alignment slots are listed for E0F3CCFA in the KaeGae
+// registry. Branches chain them without using LR. Each of eight BSS slots has an
+// address key and a double-precision fraction; a miss starts at zero.
+constexpr std::array<u8, 4> CLOCK_CARRY_ORIGINAL{0x08, 0x00, 0x38, 0x1E};
+constexpr std::array<u8, 4> CLOCK_CARRY_HOOK{0xC9, 0xBE, 0x4E, 0x14};
+constexpr std::array<u8, 28> CLOCK_CARRY_PADDING{};
+constexpr std::array<u8, 28> CLOCK_CARRY_ENTRY{
+    0x08, 0x00, 0x38, 0x1E, 0xED, 0x3B, 0xBB, 0xA9, 0xEF, 0x43, 0x01, 0xA9,
+    0xF0, 0x47, 0x01, 0xAD, 0x0D, 0x42, 0x3B, 0xD5, 0xED, 0x23, 0x00, 0xF9,
+    0x53, 0x00, 0x00, 0x14,
+};
+constexpr std::array<u8, 24> CLOCK_CARRY_RANGE_CHECK{
+    0x0D, 0x00, 0x26, 0x1E, 0xED, 0x0E, 0x00, 0x34, 0x0E, 0x00, 0xA8, 0x52,
+    0xBF, 0x01, 0x0E, 0x6B, 0x82, 0x0E, 0x00, 0x54, 0x13, 0x00, 0x00, 0x14,
+};
+constexpr std::array<u8, 20> CLOCK_CARRY_SETUP{
+    0x0E, 0xB9, 0x01, 0x90, 0xCE, 0x01, 0x00, 0x91, 0x6D, 0xF2, 0x00, 0x91,
+    0x0F, 0x00, 0x80, 0x52, 0xB3, 0x00, 0x00, 0x14,
+};
+constexpr std::array<u8, 28> CLOCK_CARRY_LOOKUP{
+    0xD0, 0x79, 0x6F, 0xF8, 0x1F, 0x02, 0x0D, 0xEB, 0xE0, 0xEB, 0xFF, 0x54,
+    0xEF, 0x05, 0x00, 0x91, 0xFF, 0x21, 0x00, 0xF1, 0x63, 0xFF, 0xFF, 0x54,
+    0x3A, 0x00, 0x00, 0x14,
+};
+constexpr std::array<u8, 28> CLOCK_CARRY_MISS{
+    0xCF, 0x81, 0x40, 0xB9, 0xF0, 0x05, 0x00, 0x11, 0x10, 0x0A, 0x00, 0x12,
+    0xD0, 0x81, 0x00, 0xB9, 0xCD, 0x79, 0x2F, 0xF8, 0x10, 0xE4, 0x00, 0x2F,
+    0x33, 0xFF, 0xFF, 0x17,
+};
+constexpr std::array<u8, 12> CLOCK_CARRY_HIT{
+    0xCD, 0x01, 0x01, 0x91, 0xB0, 0x79, 0x6F, 0xFC, 0x16, 0x00, 0x00, 0x14,
+};
+constexpr std::array<u8, 24> CLOCK_CARRY_CALC{
+    0x11, 0xC0, 0x22, 0x1E, 0x10, 0x2A, 0x71, 0x1E, 0x08, 0x02, 0x78, 0x1E,
+    0x11, 0x01, 0x62, 0x1E, 0x10, 0x3A, 0x71, 0x1E, 0x13, 0x00, 0x00, 0x14,
+};
+constexpr std::array<u8, 12> CLOCK_CARRY_STORE{
+    0xCD, 0x01, 0x01, 0x91, 0xB0, 0x79, 0x2F, 0xFC, 0x16, 0x00, 0x00, 0x14,
+};
+constexpr std::array<u8, 24> CLOCK_CARRY_DONE{
+    0xED, 0x23, 0x40, 0xF9, 0x0D, 0x42, 0x1B, 0xD5, 0xF0, 0x47, 0x41, 0xAD,
+    0xEF, 0x43, 0x41, 0xA9, 0xED, 0x3B, 0xC5, 0xA8, 0x62, 0x40, 0xB1, 0x17,
+};
+constexpr std::array CLOCK_CARRY_RECORDS{
+    BuiltinPatchRecord{0x3CDFC0, CLOCK_CARRY_HOOK, CLOCK_CARRY_ORIGINAL},
+    BuiltinPatchRecord{0x177DAE4, CLOCK_CARRY_ENTRY,
+                       std::span{CLOCK_CARRY_PADDING}.first(CLOCK_CARRY_ENTRY.size())},
+    BuiltinPatchRecord{0x177DC48, CLOCK_CARRY_RANGE_CHECK,
+                       std::span{CLOCK_CARRY_PADDING}.first(CLOCK_CARRY_RANGE_CHECK.size())},
+    BuiltinPatchRecord{0x177DCA8, CLOCK_CARRY_SETUP,
+                       std::span{CLOCK_CARRY_PADDING}.first(CLOCK_CARRY_SETUP.size())},
+    BuiltinPatchRecord{0x177DF84, CLOCK_CARRY_LOOKUP,
+                       std::span{CLOCK_CARRY_PADDING}.first(CLOCK_CARRY_LOOKUP.size())},
+    BuiltinPatchRecord{0x177E084, CLOCK_CARRY_MISS,
+                       std::span{CLOCK_CARRY_PADDING}.first(CLOCK_CARRY_MISS.size())},
+    BuiltinPatchRecord{0x177DD08, CLOCK_CARRY_HIT,
+                       std::span{CLOCK_CARRY_PADDING}.first(CLOCK_CARRY_HIT.size())},
+    BuiltinPatchRecord{0x177DD68, CLOCK_CARRY_CALC,
+                       std::span{CLOCK_CARRY_PADDING}.first(CLOCK_CARRY_CALC.size())},
+    BuiltinPatchRecord{0x177DDC8, CLOCK_CARRY_STORE,
+                       std::span{CLOCK_CARRY_PADDING}.first(CLOCK_CARRY_STORE.size())},
+    BuiltinPatchRecord{0x177DE28, CLOCK_CARRY_DONE,
+                       std::span{CLOCK_CARRY_PADDING}.first(CLOCK_CARRY_DONE.size())},
+};
+constexpr std::array CLOCK_CARRY_STATE{BuiltinPatchState{0x4E9D000, 136}};
+
+// Dark's timer state at 0 and the water slots to 0x98.
+constexpr std::array DYNAMIC_FPS_STATES{BuiltinPatchState{0x4E9FE00, 0x98}};
+// Dynamic FPS's state and the sound gate at 0xA0, then the step counters on a page of their own:
+// cheats keep their flags at 0x4E9FF80..0x4E9FFB0 (#1873).
+constexpr std::array FPS_UNLOCK_STATES{
+    BuiltinPatchState{0x4E9FE00, 0xA8},
+    BuiltinPatchState{0x4E9EE00, 0x110},
+};
+
+// Text speed (port of NotRexed/Hookshot#402): main+0xAFE140 steps a text pane's letter
+// animation. At 0xAFE1B4, the start of the letters' block, s0 holds the frame time that moves
+// the letters' clock (+0x60 += rate * time) and counts down pauses (+0x58 -= time); the
+// auto-advance timer before it keeps the game's time. The site branches to a cave that scales
+// s0 (s16 is unused in the function), redoes the displaced ldrh and branches back.
+constexpr size_t TEXT_SPEED_SITE = 0xAFE1B4;
+constexpr size_t TEXT_SPEED_CAVE = 0x3C46F00;
+constexpr std::array<u8, 4> TEXT_SPEED_ORIGINAL{0x69, 0xDE, 0x40, 0x79}; // ldrh w9, [x19, #0x6e]
+constexpr std::array<u8, 4> TEXT_SPEED_BRANCH{0x53, 0x23, 0xC5, 0x14};   // b 0x3C46F00
+// ldr s16, scale ; fmul s0, s0, s16 ; ldrh w9, [x19, #0x6e] ; b 0xAFE1B8 ; scale (float)
+#define TEXT_SPEED_CAVE_CODE                                                                       \
+    0x90, 0x00, 0x00, 0x1C, 0x00, 0x08, 0x30, 0x1E, 0x69, 0xDE, 0x40, 0x79, 0xAB, 0xDC, 0x3A, 0x17
+constexpr std::array<u8, 20> TEXT_SPEED_2X_CAVE{TEXT_SPEED_CAVE_CODE, 0x00, 0x00, 0x00, 0x40};
+constexpr std::array<u8, 20> TEXT_SPEED_4X_CAVE{TEXT_SPEED_CAVE_CODE, 0x00, 0x00, 0x80, 0x40};
+// 1e6: a page at once (a frame per pause), like the game's own skip on A.
+constexpr std::array<u8, 20> TEXT_SPEED_INSTANT_CAVE{TEXT_SPEED_CAVE_CODE, 0x00, 0x24, 0x74, 0x49};
+#undef TEXT_SPEED_CAVE_CODE
+constexpr std::array TEXT_SPEED_2X_RECORDS{
+    BuiltinPatchRecord{TEXT_SPEED_SITE, TEXT_SPEED_BRANCH, TEXT_SPEED_ORIGINAL},
+    BuiltinPatchRecord{TEXT_SPEED_CAVE, TEXT_SPEED_2X_CAVE, {}, true},
+};
+constexpr std::array TEXT_SPEED_4X_RECORDS{
+    BuiltinPatchRecord{TEXT_SPEED_SITE, TEXT_SPEED_BRANCH, TEXT_SPEED_ORIGINAL},
+    BuiltinPatchRecord{TEXT_SPEED_CAVE, TEXT_SPEED_4X_CAVE, {}, true},
+};
+constexpr std::array TEXT_SPEED_INSTANT_RECORDS{
+    BuiltinPatchRecord{TEXT_SPEED_SITE, TEXT_SPEED_BRANCH, TEXT_SPEED_ORIGINAL},
+    BuiltinPatchRecord{TEXT_SPEED_CAVE, TEXT_SPEED_INSTANT_CAVE, {}, true},
+};
+
+constexpr std::array<u8, 1> YOSHI_SCENE_PROFILE_ORIGINAL{0x35};
+constexpr std::array<u8, 1> YOSHI_SCENE_PROFILE_FULL{0x19};
+constexpr std::array YOSHI_SCENE_PROFILE_RECORDS{
+    BuiltinPatchRecord{0x7582677, YOSHI_SCENE_PROFILE_FULL, YOSHI_SCENE_PROFILE_ORIGINAL},
+};
+
+// Super Mario Bros. Wonder's frame-rate controller picks present interval 2 from its second frame
+// on under emulation and steps the game by 1/30 s (#2390); on the console it holds 60. Pin its
+// simulation rate (the divide and the fallback load) to 60 and its present interval to 1 together,
+// or the game runs at twice its speed. Ported from Orchid's wonder_fps_patch.h (MythosOfs/Orchid).
+constexpr std::array<u8, 4> WONDER_RATE_DIVIDE{0x01, 0x0D, 0xCA, 0x1A};   // sdiv w1, w8, w10
+constexpr std::array<u8, 4> WONDER_INTERVAL_LOAD{0x81, 0x42, 0x40, 0xB9}; // ldr w1, [x20, #0x40]
+constexpr std::array<u8, 4> WONDER_FALLBACK_LOAD{0x81, 0x52, 0x40, 0xB9}; // ldr w1, [x20, #0x50]
+constexpr std::array<u8, 4> WONDER_RATE_60{0x81, 0x07, 0x80, 0x52};       // mov w1, #60
+constexpr std::array<u8, 4> WONDER_INTERVAL_1{0x21, 0x00, 0x80, 0x52};    // mov w1, #1
+constexpr std::array WONDER_60FPS_RECORDS{
+    BuiltinPatchRecord{0x1BBFB0, WONDER_RATE_60, WONDER_RATE_DIVIDE},
+    BuiltinPatchRecord{0x1BBFCC, WONDER_INTERVAL_1, WONDER_INTERVAL_LOAD},
+    BuiltinPatchRecord{0x1BC04C, WONDER_RATE_60, WONDER_FALLBACK_LOAD},
+};
+
+// TotK Switch 2 Edition steps its world by whole vsyncs: s8 = 60 / rate * coefficient at
+// main+0x358468 and the global ratio 60 / rate * 0.5 at main+0x2C1DCFC, so above 60 fps it runs
+// fast. The step cave measures each frame with CNTPCT (clamped to 1/240-1/15 s, a gap over 0.25 s
+// keeping the last step, a quarter of each new sample added to the step) and gives both sites
+// the frame's real time in vsyncs; the first frame keeps the game's step. Both caves keep every
+// register and the flags. The sites are the TotK NS2E Recomp's totk.frameStep and
+// totk.globalRatio (TotK Recomp's set "realtime"). Source: the caves' assembly, linked at
+// main+0x2C9B3A0 (the zero padding after .text) with the step state at main+0x3C2AF00 (the last
+// BSS page, past the game's own BSS end at main+0x3C2A0A8).
+constexpr std::array<u8, 204> TOTK_FPS_STEP_CAVE{
+    0xE9, 0x2B, 0xBC, 0xA9, 0xEB, 0x33, 0x01, 0xA9, 0xE2, 0x0F, 0x02, 0x6D, 0xE4, 0x1B, 0x00,
+    0xFD, 0x0C, 0x42, 0x3B, 0xD5, 0x29, 0xE0, 0x3B, 0xD5, 0x6A, 0x7C, 0x00, 0xF0, 0x4A, 0x01,
+    0x3C, 0x91, 0x4B, 0x01, 0x40, 0xF9, 0x49, 0x01, 0x00, 0xF9, 0x8B, 0x03, 0x00, 0xB4, 0x2B,
+    0x01, 0x0B, 0xCB, 0x62, 0x01, 0x63, 0x9E, 0x0B, 0xE0, 0x3B, 0xD5, 0x63, 0x01, 0x63, 0x9E,
+    0x42, 0x18, 0x63, 0x1E, 0x42, 0x40, 0x62, 0x1E, 0x83, 0x03, 0x00, 0x1C, 0x40, 0x20, 0x23,
+    0x1E, 0xCC, 0x01, 0x00, 0x54, 0x43, 0x03, 0x00, 0x1C, 0x42, 0x68, 0x23, 0x1E, 0x23, 0x03,
+    0x00, 0x1C, 0x42, 0x78, 0x23, 0x1E, 0x03, 0x03, 0x00, 0x1C, 0x42, 0x08, 0x23, 0x1E, 0x43,
+    0x09, 0x40, 0xBD, 0x68, 0x20, 0x20, 0x1E, 0x80, 0x00, 0x00, 0x54, 0x42, 0x38, 0x23, 0x1E,
+    0x64, 0x02, 0x00, 0x1C, 0x42, 0x0C, 0x04, 0x1F, 0x42, 0x09, 0x00, 0xBD, 0x42, 0x09, 0x40,
+    0xBD, 0x48, 0x20, 0x20, 0x1E, 0x60, 0x00, 0x00, 0x54, 0x28, 0x08, 0x22, 0x1E, 0x02, 0x00,
+    0x00, 0x14, 0x08, 0x08, 0x21, 0x1E, 0x0C, 0x42, 0x1B, 0xD5, 0xE4, 0x1B, 0x40, 0xFD, 0xE2,
+    0x0F, 0x42, 0x6D, 0xEB, 0x33, 0x41, 0xA9, 0xE9, 0x2B, 0xC4, 0xA8, 0x06, 0x00, 0x00, 0x14,
+    0x00, 0x00, 0x80, 0x3E, 0x89, 0x88, 0x88, 0x3B, 0x89, 0x88, 0x88, 0x3D, 0x00, 0x00, 0x70,
+    0x42, 0x00, 0x00, 0x80, 0x3E, 0x1F, 0x20, 0x03, 0xD5
+};
+constexpr std::array<u8, 60> TOTK_FPS_RATIO_CAVE{
+    0xEA, 0x2F, 0xBE, 0xA9, 0xE2, 0x0B, 0x00, 0xFD, 0x0B, 0x42, 0x3B, 0xD5, 0x6A, 0x7C, 0x00,
+    0xF0, 0x4A, 0x01, 0x3C, 0x91, 0x42, 0x09, 0x40, 0xBD, 0x48, 0x20, 0x20, 0x1E, 0x60, 0x00,
+    0x00, 0x54, 0x20, 0x08, 0x22, 0x1E, 0x02, 0x00, 0x00, 0x14, 0x00, 0x08, 0x21, 0x1E, 0x0B,
+    0x42, 0x1B, 0xD5, 0xE2, 0x0B, 0x40, 0xFD, 0xEA, 0x2F, 0xC2, 0xA8, 0x1F, 0x20, 0x03, 0xD5
+};
+// fmul s8, s0, s1 ; tbz w9, #1 (main+0x358468), and fmul s0, s0, s1 ; str s0, [x8] (main+0x2C1DCFC).
+constexpr std::array<u8, 8> TOTK_FPS_STEP_SITE{0x08, 0x08, 0x21, 0x1E, 0xE9, 0x28, 0x08, 0x36};
+constexpr std::array<u8, 8> TOTK_FPS_RATIO_SITE{0x00, 0x08, 0x21, 0x1E, 0x00, 0x01, 0x00, 0xBD};
+constexpr std::array TOTK_FPS_HOOKS{
+    BuiltinPatchHook{"frame step", 0x3583C0, 0x200, TOTK_FPS_STEP_SITE, 0x2C9B3A0,
+                     TOTK_FPS_STEP_CAVE},
+    BuiltinPatchHook{"global ratio", 0x2C1DC98, 0x100, TOTK_FPS_RATIO_SITE, 0x2C9B470,
+                     TOTK_FPS_RATIO_CAVE},
+};
+// Above 60 fps a frame's step can be below FLT_EPSILON's worth of the equipment switch cooldown,
+// which the player update steps only while it is above FLT_EPSILON (TotK Recomp issue #18): its
+// floor becomes 0 (movi v1.2s, #0x34, lsl #24 -> movi d1, #0 at main+0x573158).
+constexpr std::array<u8, 4> TOTK_COOLDOWN_EPSILON{0x81, 0x66, 0x01, 0x0F};
+constexpr std::array<u8, 4> TOTK_COOLDOWN_ZERO{0x01, 0xE4, 0x00, 0x2F};
+constexpr std::array TOTK_FPS_RECORDS{
+    BuiltinPatchRecord{0x573158, TOTK_COOLDOWN_ZERO, TOTK_COOLDOWN_EPSILON},
+};
+constexpr std::array TOTK_FPS_STATES{
+    BuiltinPatchState{0x3C2AF00, 0x10},
+};
+
+// Convert elapsed time to 60 Hz steps. Short steps keep a per-web fraction (x19+0x8f8).
+// The original clamp after this conversion still limits pauses to three steps; large
+// deltas go down the original path and do not add to the pending fraction.
+// The nine zero-filled .text alignment slots are listed for E0F3CCFA in the KaeGae
+// registry. Branches chain them without using LR. Each of eight BSS slots has an
+// address key and a double-precision fraction; a miss starts at zero.
+constexpr std::array<u8, 4> WEB_CARRY_ORIGINAL{0x16, 0x00, 0x38, 0x1E};
+constexpr std::array<u8, 4> WEB_CARRY_HOOK{0x51, 0x2D, 0x45, 0x14};
+constexpr std::array<u8, 28> WEB_CARRY_PADDING{};
+constexpr std::array<u8, 28> WEB_CARRY_ENTRY{
+    0x16, 0x00, 0x38, 0x1E, 0xED, 0x3B, 0xBB, 0xA9, 0xEF, 0x43, 0x01, 0xA9,
+    0xF0, 0x47, 0x01, 0xAD, 0x0D, 0x42, 0x3B, 0xD5, 0xED, 0x23, 0x00, 0xF9,
+    0x13, 0x00, 0x00, 0x14,
+};
+constexpr std::array<u8, 24> WEB_CARRY_RANGE_CHECK{
+    0x0D, 0x00, 0x26, 0x1E, 0xED, 0x15, 0x00, 0x34, 0x0E, 0xF0, 0xA7, 0x52,
+    0xBF, 0x01, 0x0E, 0x6B, 0x82, 0x15, 0x00, 0x54, 0x13, 0x00, 0x00, 0x14,
+};
+constexpr std::array<u8, 20> WEB_CARRY_SETUP{
+    0xEE, 0xB8, 0x01, 0xF0, 0xCE, 0x01, 0x04, 0x91, 0x6D, 0xE2, 0x23, 0x91,
+    0x0F, 0x00, 0x80, 0x52, 0x7B, 0x00, 0x00, 0x14,
+};
+constexpr std::array<u8, 28> WEB_CARRY_LOOKUP{
+    0xD0, 0x79, 0x6F, 0xF8, 0x1F, 0x02, 0x0D, 0xEB, 0xE0, 0xF2, 0xFF, 0x54,
+    0xEF, 0x05, 0x00, 0x91, 0xFF, 0x21, 0x00, 0xF1, 0x63, 0xFF, 0xFF, 0x54,
+    0x3A, 0x00, 0x00, 0x14,
+};
+constexpr std::array<u8, 28> WEB_CARRY_MISS{
+    0xCF, 0x81, 0x40, 0xB9, 0xF0, 0x05, 0x00, 0x11, 0x10, 0x0A, 0x00, 0x12,
+    0xD0, 0x81, 0x00, 0xB9, 0xCD, 0x79, 0x2F, 0xF8, 0x10, 0xE4, 0x00, 0x2F,
+    0x6B, 0xFF, 0xFF, 0x17,
+};
+constexpr std::array<u8, 12> WEB_CARRY_HIT{
+    0xCD, 0x01, 0x01, 0x91, 0xB0, 0x79, 0x6F, 0xFC, 0x16, 0x00, 0x00, 0x14,
+};
+constexpr std::array<u8, 24> WEB_CARRY_CALC{
+    0x11, 0xC0, 0x22, 0x1E, 0x10, 0x2A, 0x71, 0x1E, 0x16, 0x02, 0x78, 0x1E,
+    0xD1, 0x02, 0x62, 0x1E, 0x10, 0x3A, 0x71, 0x1E, 0x13, 0x00, 0x00, 0x14,
+};
+constexpr std::array<u8, 12> WEB_CARRY_STORE{
+    0xCD, 0x01, 0x01, 0x91, 0xB0, 0x79, 0x2F, 0xFC, 0x4E, 0x00, 0x00, 0x14,
+};
+constexpr std::array<u8, 24> WEB_CARRY_DONE{
+    0xED, 0x23, 0x40, 0xF9, 0x0D, 0x42, 0x1B, 0xD5, 0xF0, 0x47, 0x41, 0xAD,
+    0xEF, 0x43, 0x41, 0xA9, 0xED, 0x3B, 0xC5, 0xA8, 0xE2, 0xD1, 0xBA, 0x17,
+};
+constexpr std::array WEB_CARRY_RECORDS{
+    BuiltinPatchRecord{0x632D00, WEB_CARRY_HOOK, WEB_CARRY_ORIGINAL},
+    BuiltinPatchRecord{0x177E244, WEB_CARRY_ENTRY,
+                       std::span{WEB_CARRY_PADDING}.first(WEB_CARRY_ENTRY.size())},
+    BuiltinPatchRecord{0x177E2A8, WEB_CARRY_RANGE_CHECK,
+                       std::span{WEB_CARRY_PADDING}.first(WEB_CARRY_RANGE_CHECK.size())},
+    BuiltinPatchRecord{0x177E308, WEB_CARRY_SETUP,
+                       std::span{WEB_CARRY_PADDING}.first(WEB_CARRY_SETUP.size())},
+    BuiltinPatchRecord{0x177E504, WEB_CARRY_LOOKUP,
+                       std::span{WEB_CARRY_PADDING}.first(WEB_CARRY_LOOKUP.size())},
+    BuiltinPatchRecord{0x177E604, WEB_CARRY_MISS,
+                       std::span{WEB_CARRY_PADDING}.first(WEB_CARRY_MISS.size())},
+    BuiltinPatchRecord{0x177E368, WEB_CARRY_HIT,
+                       std::span{WEB_CARRY_PADDING}.first(WEB_CARRY_HIT.size())},
+    BuiltinPatchRecord{0x177E3C8, WEB_CARRY_CALC,
+                       std::span{WEB_CARRY_PADDING}.first(WEB_CARRY_CALC.size())},
+    BuiltinPatchRecord{0x177E428, WEB_CARRY_STORE,
+                       std::span{WEB_CARRY_PADDING}.first(WEB_CARRY_STORE.size())},
+    BuiltinPatchRecord{0x177E568, WEB_CARRY_DONE,
+                       std::span{WEB_CARRY_PADDING}.first(WEB_CARRY_DONE.size())},
+};
+constexpr std::array WEB_CARRY_STATE{BuiltinPatchState{0x4E9D100, 136}};
+
+// Keep the manager's original bit test and both targets. After the first eligible request,
+// require one guest second between requests. The hook preserves x8-x11, SP and NZCV.
+// The KaeGae registry lists these zero-filled alignment slots inside the exact build's text,
+// where the native-execution scanner can also translate the two timer reads.
+constexpr std::string_view TEXTURE_COMPACTION_NAME = "Texture heap compaction interval (built-in)";
+constexpr std::array<u8, 4> TEXTURE_COMPACTION_ORIGINAL{0x88, 0x00, 0x08, 0x36};
+constexpr std::array<u8, 4> TEXTURE_COMPACTION_HOOK{0xD3, 0x1E, 0x40, 0x14};
+constexpr std::array<u8, 28> TEXTURE_COMPACTION_PADDING{};
+constexpr std::array<u8, 28> TEXTURE_COMPACTION_ENTRY{
+    0x88, 0xDD, 0x0F, 0x36, 0xE8, 0x27, 0xBE, 0xA9, 0xEA, 0x2F, 0x01, 0xA9,
+    0x0B, 0x42, 0x3B, 0xD5, 0x08, 0xE0, 0x3B, 0xD5, 0x88, 0xDF, 0xFF, 0xB4,
+    0x93, 0xFE, 0xFF, 0x17,
+};
+constexpr std::array<u8, 24> TEXTURE_COMPACTION_SAMPLE{
+    0x29, 0xE0, 0x3B, 0xD5, 0xEA, 0xB8, 0x01, 0xF0, 0x4A, 0x01, 0x08, 0x91,
+    0x4A, 0x05, 0x40, 0xF9, 0x8A, 0x06, 0x00, 0xB4, 0x1B, 0x00, 0x00, 0x14,
+};
+constexpr std::array<u8, 24> TEXTURE_COMPACTION_ELAPSED{
+    0xEA, 0xB8, 0x01, 0xF0, 0x4A, 0x01, 0x41, 0xF9, 0x2A, 0x01, 0x0A, 0xCB,
+    0x5F, 0x01, 0x08, 0xEB, 0x83, 0x05, 0x00, 0x54, 0x13, 0x00, 0x00, 0x14,
+};
+constexpr std::array<u8, 20> TEXTURE_COMPACTION_RECORD{
+    0xEA, 0xB8, 0x01, 0xF0, 0x4A, 0x01, 0x08, 0x91, 0x28, 0x00, 0x80, 0xD2,
+    0x49, 0x21, 0x00, 0xA9, 0x2C, 0x00, 0x00, 0x14,
+};
+constexpr std::array<u8, 16> TEXTURE_COMPACTION_SKIP{
+    0x0B, 0x42, 0x1B, 0xD5, 0xEA, 0x2F, 0x41, 0xA9, 0xE8, 0x27, 0xC2, 0xA8,
+    0x45, 0xE2, 0xBF, 0x17,
+};
+constexpr std::array<u8, 16> TEXTURE_COMPACTION_ALLOW{
+    0x0B, 0x42, 0x1B, 0xD5, 0xEA, 0x2F, 0x41, 0xA9, 0xE8, 0x27, 0xC2, 0xA8,
+    0x2A, 0xE2, 0xBF, 0x17,
+};
+constexpr std::array TEXTURE_COMPACTION_RECORDS{
+    BuiltinPatchRecord{0x777278, TEXTURE_COMPACTION_HOOK, TEXTURE_COMPACTION_ORIGINAL},
+    BuiltinPatchRecord{0x177EDC4, TEXTURE_COMPACTION_ENTRY, TEXTURE_COMPACTION_PADDING},
+    BuiltinPatchRecord{0x177E828, TEXTURE_COMPACTION_SAMPLE,
+                       std::span{TEXTURE_COMPACTION_PADDING}.first<TEXTURE_COMPACTION_SAMPLE.size()>()},
+    BuiltinPatchRecord{0x177E8A8, TEXTURE_COMPACTION_ELAPSED,
+                       std::span{TEXTURE_COMPACTION_PADDING}.first<TEXTURE_COMPACTION_ELAPSED.size()>()},
+    BuiltinPatchRecord{0x177E908, TEXTURE_COMPACTION_RECORD,
+                       std::span{TEXTURE_COMPACTION_PADDING}.first<TEXTURE_COMPACTION_RECORD.size()>()},
+    BuiltinPatchRecord{0x177E968, TEXTURE_COMPACTION_SKIP,
+                       std::span{TEXTURE_COMPACTION_PADDING}.first<TEXTURE_COMPACTION_SKIP.size()>()},
+    BuiltinPatchRecord{0x177E9C8, TEXTURE_COMPACTION_ALLOW,
+                       std::span{TEXTURE_COMPACTION_PADDING}.first<TEXTURE_COMPACTION_ALLOW.size()>()},
+};
+constexpr std::array TEXTURE_COMPACTION_STATE{BuiltinPatchState{0x4E9D200, 16}};
 
 constexpr std::array BUILTIN_PATCHES{
     // Ocarina of Time takes its "dynamic resolution disabled" path, so the 3D renders at full scale
@@ -338,6 +870,11 @@ constexpr std::array BUILTIN_PATCHES{
         .module = "main",
         .build_id = "E0F3CCFAF50065AE4EA01EB5AEB13B1A45DA3348",
         .records = MAX_RESOLUTION_RECORDS,
+        .off_by_default = MAX_RESOLUTION_OFF_BY_DEFAULT,
+        .description = "Renders the 3D at a fixed 2560x1440 docked (1920x1080 handheld) instead "
+                       "of the game's dynamic resolution, which tops out at 1920x1080 docked. Off "
+                       "by default on macOS, where most GPUs can't keep up at 1440p. Restart the "
+                       "game to apply.",
     },
     // With Max Resolution the guard house outgrows the initial pool and dereferences a null
     // allocation.
@@ -351,16 +888,22 @@ constexpr std::array BUILTIN_PATCHES{
     // Dark's routine with a tail that also lowers the step above 60 fps, so the game keeps real
     // speed at any frame rate limit (Settings frame_rate_limit).
     BuiltinPatch{
-        .name = "FPS Unlock (built-in)",
+        .name = FPS_UNLOCK_NAME,
         .title_id = 0x0400486024DEC000,
         .module = "main",
         .build_id = "E0F3CCFAF50065AE4EA01EB5AEB13B1A45DA3348",
         .records = FPS_UNLOCK_RECORDS,
-        .state_offset = 0x4E9FE00,
-        // Timer state at 0, the water slots to 0x98, the sound gate at 0xA0, the step counters
-        // from 0xB0.
-        .state_size = 0x1C0,
+        .states = FPS_UNLOCK_STATES,
+        .hooks = FPS_UNLOCK_HOOKS,
         .replaces = "Dynamic FPS by Dark (built-in)",
+    },
+    BuiltinPatch{
+        .name = "Epona jump (FPS Unlock)",
+        .title_id = 0x0400486024DEC000,
+        .module = "main",
+        .build_id = "E0F3CCFAF50065AE4EA01EB5AEB13B1A45DA3348",
+        .records = EPONA_JUMP_RECORDS,
+        .requires_patch = FPS_UNLOCK_NAME,
     },
     BuiltinPatch{
         .name = "Dynamic FPS by Dark (built-in)",
@@ -368,8 +911,16 @@ constexpr std::array BUILTIN_PATCHES{
         .module = "main",
         .build_id = "E0F3CCFAF50065AE4EA01EB5AEB13B1A45DA3348",
         .records = DYNAMIC_FPS_RECORDS,
-        .state_offset = 0x4E9FE00,
-        .state_size = 0x98,
+        .states = DYNAMIC_FPS_STATES,
+    },
+    BuiltinPatch{
+        .name = "OoT day/night clock (FPS Unlock)",
+        .title_id = 0x0400486024DEC000,
+        .module = "main",
+        .build_id = "E0F3CCFAF50065AE4EA01EB5AEB13B1A45DA3348",
+        .records = CLOCK_CARRY_RECORDS,
+        .states = CLOCK_CARRY_STATE,
+        .requires_patch = FPS_UNLOCK_NAME,
     },
     // The NVIDIA DLSS quality lowers Ocarina's render resolution under Max Resolution, since DLSS
     // replaces the game's own 1440p -> 4K upscale and takes whatever the game renders.
@@ -397,26 +948,151 @@ constexpr std::array BUILTIN_PATCHES{
         .records = RENDER_ULTRA_RECORDS,
         .dlss_quality = Settings::NvidiaDlssQuality::UltraPerformance,
     },
+    // Text speed: off until checked in Add-Ons; with more than one checked, the fastest wins.
+    BuiltinPatch{
+        .name = "Text Speed Instant (built-in)",
+        .title_id = 0x0400486024DEC000,
+        .module = "main",
+        .build_id = "E0F3CCFAF50065AE4EA01EB5AEB13B1A45DA3348",
+        .records = TEXT_SPEED_INSTANT_RECORDS,
+        .off_by_default = true,
+        .group = "Text Speed",
+    },
+    BuiltinPatch{
+        .name = "Text Speed 4x (built-in)",
+        .title_id = 0x0400486024DEC000,
+        .module = "main",
+        .build_id = "E0F3CCFAF50065AE4EA01EB5AEB13B1A45DA3348",
+        .records = TEXT_SPEED_4X_RECORDS,
+        .off_by_default = true,
+        .group = "Text Speed",
+    },
+    BuiltinPatch{
+        .name = "Text Speed 2x (built-in)",
+        .title_id = 0x0400486024DEC000,
+        .module = "main",
+        .build_id = "E0F3CCFAF50065AE4EA01EB5AEB13B1A45DA3348",
+        .records = TEXT_SPEED_2X_RECORDS,
+        .off_by_default = true,
+        .group = "Text Speed",
+    },
+    BuiltinPatch{
+        .name = "Deku Tree floor web (FPS Unlock)",
+        .title_id = 0x0400486024DEC000,
+        .module = "main",
+        .build_id = "E0F3CCFAF50065AE4EA01EB5AEB13B1A45DA3348",
+        .records = WEB_CARRY_RECORDS,
+        .states = WEB_CARRY_STATE,
+        .requires_patch = FPS_UNLOCK_NAME,
+    },
+    BuiltinPatch{
+        .name = TEXTURE_COMPACTION_NAME,
+        .title_id = 0x0400486024DEC000,
+        .module = "main",
+        .build_id = "E0F3CCFAF50065AE4EA01EB5AEB13B1A45DA3348",
+        .records = TEXTURE_COMPACTION_RECORDS,
+        .states = TEXTURE_COMPACTION_STATE,
+        .off_by_default = true,
+        .skip_on_cheat_overlap = true,
+        .description = "Limits requests for new texture heap compaction rounds to once per guest "
+                       "second. This may increase heap fragmentation. Restart the game to apply.",
+    },
+    BuiltinPatch{
+        .name = "Full Scene Resolution with FXAA (built-in)",
+        .title_id = 0x0400245021D2C000,
+        .module = "main",
+        .build_id = "893C30E75521AFB8B23326EB6AA0E2DC",
+        .records = YOSHI_SCENE_PROFILE_RECORDS,
+        .off_by_default = true,
+        .description = "Yoshi and the Mysterious Book 2.0.0 only. Renders gameplay at full "
+                       "scene resolution with FXAA instead of temporal AA for a sharper image. "
+                       "Expect more aliasing in motion and likely higher GPU cost.",
+    },
+    BuiltinPatch{
+        .name = "60 FPS (built-in)",
+        .title_id = 0x040015100B514001,
+        .module = "main",
+        .build_id = "EC47E6F8846D2A7B6892E2682845C7255F7117AE",
+        .records = WONDER_60FPS_RECORDS,
+        .description = "Runs the game at 60 FPS, as on the console. A PC that can't hold 60 FPS "
+                       "plays slow frames in slow motion; turn this off for the game's own 30 FPS "
+                       "mode. Restart the game to apply.",
+    },
+    BuiltinPatch{
+        .name = FPS_UNLOCK_NAME,
+        .title_id = 0x0400F2C0115B6001,
+        .module = "main",
+        .build_id = "6FC84352F8FF29908D3E708F11BE183A9593C8E6",
+        .records = TOTK_FPS_RECORDS,
+        .states = TOTK_FPS_STATES,
+        .hooks = TOTK_FPS_HOOKS,
+        .unlocks_frame_rate = true,
+        .description = "Steps the game by each frame's real time, so it keeps its speed at any "
+                       "frame rate. Set the frame rate limit (Switch 2) to the frame rate you "
+                       "want; 60 Hz keeps the game's own pacing. Restart the game to apply.",
+    },
 };
 
-enum class TitleVersionFormat : u8 {
-    ThreeElements, ///< vX.Y.Z
-    FourElements,  ///< vX.Y.Z.W
-};
-
-std::string FormatTitleVersion(u32 version,
-                               TitleVersionFormat format = TitleVersionFormat::ThreeElements) {
-    std::array<u8, sizeof(u32)> bytes{};
-    bytes[0] = static_cast<u8>(version % SINGLE_BYTE_MODULUS);
-    for (std::size_t i = 1; i < bytes.size(); ++i) {
-        version /= SINGLE_BYTE_MODULUS;
-        bytes[i] = static_cast<u8>(version % SINGLE_BYTE_MODULUS);
+static_assert([] {
+    for (const auto& cave : SOUND_BGM_RECORDS) {
+        if (cave.original.size() != cave.bytes.size() ||
+            cave.module_offset < SOUND_BGM_ENTRY_OFFSET ||
+            cave.module_offset + cave.bytes.size() > 0x1781060) {
+            return false;
+        }
+        const auto overlaps = [&](size_t offset, size_t size) {
+            return offset < cave.module_offset + cave.bytes.size() &&
+                   cave.module_offset < offset + size;
+        };
+        for (const auto& patch : BUILTIN_PATCHES) {
+            for (const auto& record : patch.records) {
+                if (&record != &cave && overlaps(record.module_offset, record.bytes.size())) {
+                    return false;
+                }
+            }
+            for (const auto& hook : patch.hooks) {
+                if (overlaps(hook.cave_offset, hook.cave.size()) ||
+                    overlaps(hook.function_offset, hook.function_size)) {
+                    return false;
+                }
+            }
+        }
     }
+    return true;
+}());
 
-    if (format == TitleVersionFormat::FourElements) {
-        return fmt::format("v{}.{}.{}.{}", bytes[3], bytes[2], bytes[1], bytes[0]);
+bool IsBuiltinEnabled(const BuiltinPatch& patch, std::span<const std::string> disabled) {
+    if (patch.off_by_default) {
+        return std::ranges::find(disabled, EnabledAddonKey(patch.name)) != disabled.end();
     }
-    return fmt::format("v{}.{}.{}", bytes[3], bytes[2], bytes[1]);
+    return std::ranges::find(disabled, patch.name) == disabled.end();
+}
+
+} // Anonymous namespace
+
+std::string EnabledAddonKey(std::string_view name) {
+    return fmt::format("+{}", name);
+}
+
+std::vector<std::string> StoredDisabledAddons(u64 title_id, std::vector<std::string> unchecked) {
+    for (const auto& patch : BUILTIN_PATCHES) {
+        if (patch.title_id != title_id || !patch.off_by_default) {
+            continue;
+        }
+        const auto it = std::find(unchecked.begin(), unchecked.end(), patch.name);
+        if (it != unchecked.end()) {
+            unchecked.erase(it);
+        } else {
+            unchecked.push_back(EnabledAddonKey(patch.name));
+        }
+    }
+    return unchecked;
+}
+
+namespace {
+
+std::string FormatTitleVersion(u32 version) {
+    return version != 0 ? fmt::format("v{}", version) : std::string{};
 }
 
 // Returns a directory with name matching name case-insensitive. Returns nullptr if directory
@@ -514,7 +1190,73 @@ std::string GetUpdateVersionStringFromSlot(const ContentProvider* provider, u64 
 LICHII_NO_INLINE std::optional<u64> GetParentApplicationId(const ContentProvider* provider, u64 title_id) {
     return provider == nullptr ? std::nullopt : provider->GetParentApplicationId(title_id);
 }
+std::vector<BuiltinCheatOverlap> FindBuiltinCheatOverlaps(
+    u64 title_id, std::span<const std::string_view> applied_patches,
+    std::span<const Core::Memory::CheatEntry> cheats,
+    std::span<const InstalledBuiltinHook> installed_hooks) {
+    const auto stores =
+        Core::Memory::DmntCheatVm::MainStaticStores({cheats.begin(), cheats.end()});
+    std::vector<BuiltinCheatOverlap> overlaps;
+    for (std::size_t index = 0; index < cheats.size(); ++index) {
+        const auto& cheat = cheats[index];
+        std::vector<std::pair<u64, u64>> ranges;
+        for (const auto& store : stores) {
+            if (store.cheat == index) {
+                ranges.emplace_back(store.begin, store.end);
+            }
+        }
+        if (ranges.empty()) {
+            continue;
+        }
+        std::ranges::sort(ranges);
+        std::vector<std::pair<u64, u64>> merged;
+        for (const auto& range : ranges) {
+            if (!merged.empty() && range.first <= merged.back().second) {
+                merged.back().second = std::max(merged.back().second, range.second);
+            } else {
+                merged.push_back(range);
+            }
+        }
+        const std::string name{cheat.definition.readable_name.data(),
+                               strnlen(cheat.definition.readable_name.data(),
+                                       cheat.definition.readable_name.size())};
+        for (const auto& patch : BUILTIN_PATCHES) {
+            if (patch.title_id != title_id || patch.module != "main" ||
+                std::ranges::find(applied_patches, patch.name) == applied_patches.end()) {
+                continue;
+            }
+            const auto check = [&](u64 begin, u64 end, bool state) {
+                for (const auto& [cheat_begin, cheat_end] : merged) {
+                    if (cheat_begin < end && begin < cheat_end) {
+                        overlaps.push_back({name, patch.name, state, cheat_begin, cheat_end, begin,
+                                            end});
+                    }
+                }
+            };
+            for (const auto& record : patch.records) {
+                check(record.module_offset, record.module_offset + record.bytes.size(), false);
+            }
+            for (const auto& state : patch.states) {
+                check(state.offset, state.offset + state.size, true);
+            }
+            for (const auto& hook : installed_hooks) {
+                if (hook.patch == patch.name) {
+                    check(hook.site, hook.site + sizeof(u32), false);
+                    check(hook.cave, hook.cave + hook.cave_size, false);
+                }
+            }
+        }
+    }
+    return overlaps;
+}
+
 } // Anonymous namespace
+
+std::vector<BuiltinCheatOverlap> FindBuiltinCheatOverlaps(
+    u64 title_id, std::span<const std::string_view> applied_patches,
+    std::span<const Core::Memory::CheatEntry> cheats) {
+    return FindBuiltinCheatOverlaps(title_id, applied_patches, cheats, {});
+}
 
 PatchManager::PatchManager(u64 title_id_,
                            const Service::FileSystem::FileSystemController& fs_controller_,
@@ -546,7 +1288,89 @@ std::vector<std::string> PatchManager::GetDisabledAddons() const {
         const auto& shared = Settings::values.disabled_addons[*parent_title_id];
         disabled.insert(disabled.end(), shared.begin(), shared.end());
     }
+    if (!Settings::values.online_service_redirect.GetValue()) {
+        if (const auto load_dir = GetModificationLoadRoot()) {
+            for (const auto& mod : load_dir->GetSubdirectories()) {
+                if (mod->GetName().starts_with(HostRedirectModPrefix)) {
+                    disabled.push_back(mod->GetName());
+                }
+            }
+        }
+    }
     return disabled;
+}
+
+struct PatchManager::SelectedUpdate {
+    const ContentProvider* provider{};
+    u64 title_id{};
+    std::optional<ExternalUpdateEntry> entry;
+
+    VirtualFile Read(ContentRecordType type) const {
+        return entry ? entry->files[static_cast<size_t>(type)]
+                     : provider->GetEntryRaw(title_id, type);
+    }
+
+    std::optional<u32> NumericVersion() const {
+        return entry ? std::optional{entry->version} : provider->GetEntryVersion(title_id);
+    }
+};
+
+std::optional<PatchManager::SelectedUpdate> PatchManager::SelectUpdate(
+    const std::vector<std::string>& disabled) const {
+    if (std::ranges::find(disabled, "Update") != disabled.end()) {
+        return std::nullopt;
+    }
+    const auto update_tid = GetUpdateTitleID(title_id);
+    const auto* content_union = content_provider.AsUnion();
+    if (!content_union) {
+        if (content_provider.HasEntry(update_tid, ContentRecordType::Program)) {
+            return SelectedUpdate{&content_provider, update_tid, std::nullopt};
+        }
+        return std::nullopt;
+    }
+
+    std::vector<ExternalUpdateEntry> versions;
+    if (const auto* external = content_union->GetExternalProvider()) {
+        versions = external->ListUpdateVersions(update_tid);
+    }
+    const auto* manual = static_cast<const ManualContentProvider*>(
+        content_union->GetSlotProvider(ContentProviderUnionSlot::FrontendManual));
+    if (versions.empty() && manual) {
+        versions = manual->ListUpdateVersions(update_tid);
+    }
+    for (auto& version : versions) {
+        if (version.files[static_cast<size_t>(ContentRecordType::Program)] &&
+            !IsVersionedExternalUpdateDisabled(disabled, version.version)) {
+            return SelectedUpdate{nullptr, update_tid, std::move(version)};
+        }
+    }
+
+    for (auto slot : {ContentProviderUnionSlot::SysNAND, ContentProviderUnionSlot::UserNAND,
+                      ContentProviderUnionSlot::SDMC}) {
+        const auto* provider = content_union->GetSlotProvider(slot);
+        const auto name = slot == ContentProviderUnionSlot::SDMC ? "Update (SDMC)" : "Update (NAND)";
+        if (provider && std::ranges::find(disabled, name) == disabled.end() &&
+            provider->HasEntry(update_tid, ContentRecordType::Program)) {
+            return SelectedUpdate{provider, update_tid, std::nullopt};
+        }
+    }
+    // Old frontend scans may have registered an update without a CNMT version.
+    if (versions.empty() && manual && manual->HasEntry(update_tid, ContentRecordType::Program)) {
+        return SelectedUpdate{manual, update_tid, std::nullopt};
+    }
+    return std::nullopt;
+}
+
+std::optional<u64> PatchManager::GetSwitch2ProgramId(std::optional<u64> base) const {
+    const auto update = SelectUpdate(GetDisabledAddons());
+    const auto raw = update ? update->Read(ContentRecordType::Program) : nullptr;
+    const auto exefs = raw ? NCA{raw}.GetExeFS() : nullptr;
+    const auto npdm = exefs != nullptr ? exefs->GetFile("main.npdm") : nullptr;
+    ProgramMetadata metadata;
+    if (npdm == nullptr || metadata.Load(npdm) != Loader::ResultStatus::Success) {
+        return base;
+    }
+    return metadata.IsSwitch2() ? std::optional{metadata.GetTitleID()} : std::nullopt;
 }
 
 VirtualDir PatchManager::PatchExeFS(VirtualDir exefs, bool apply_update) const {
@@ -556,137 +1380,19 @@ VirtualDir PatchManager::PatchExeFS(VirtualDir exefs, bool apply_update) const {
         return exefs;
 
     const auto disabled = GetDisabledAddons();
-
-    bool update_disabled = true;
-    std::optional<u32> enabled_version;
-    bool checked_external = false;
-    bool checked_manual = false;
-
-    const auto* content_union = static_cast<const ContentProviderUnion*>(&content_provider);
-    const auto update_tid = GetUpdateTitleID(title_id);
-
-    if (content_union) {
-        // First, check ExternalContentProvider
-        const auto* external_provider = content_union->GetExternalProvider();
-        if (external_provider) {
-            const auto update_versions = external_provider->ListUpdateVersions(update_tid);
-
-            if (!update_versions.empty()) {
-                checked_external = true;
-                for (const auto& update_entry : update_versions) {
-                    if (!IsVersionedExternalUpdateDisabled(disabled, update_entry.version)) {
-                        update_disabled = false;
-                        enabled_version = update_entry.version;
-                        break;
-                    }
-                }
+    const auto update = SelectUpdate(disabled);
+    if (const auto raw = update ? update->Read(ContentRecordType::Program) : nullptr) {
+        if (const auto update_exefs = NCA{raw}.GetExeFS()) {
+            const auto version = FormatTitleVersion(update->NumericVersion().value_or(0));
+            if (apply_update) {
+                LOG_INFO(Loader, "    ExeFS: Update ({}) applied successfully", version);
+                exefs = update_exefs;
+            } else {
+                LOG_WARNING(Loader,
+                            "    ExeFS: Ignoring installed update ({}) for {:016X}: the container "
+                            "carries its own program and RomFS",
+                            version, title_id);
             }
-        }
-
-        // Also check ManualContentProvider (for Android)
-        if (!checked_external) {
-            const auto* manual_provider = static_cast<const ManualContentProvider*>(
-                content_union->GetSlotProvider(ContentProviderUnionSlot::FrontendManual));
-            if (manual_provider) {
-                const auto manual_update_versions = manual_provider->ListUpdateVersions(update_tid);
-
-                if (!manual_update_versions.empty()) {
-                    checked_manual = true;
-                    for (const auto& update_entry : manual_update_versions) {
-                        if (!IsVersionedExternalUpdateDisabled(disabled, update_entry.version)) {
-                            update_disabled = false;
-                            enabled_version = update_entry.version;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // check for original NAND style
-    // Check NAND if: no external updates exist, OR all external updates are disabled
-    if (!checked_external && !checked_manual) {
-        // Only enable NAND update if it exists AND is not disabled
-        // We need to check if an update actually exists in the content provider
-        const bool has_nand_update = content_provider.HasEntry(update_tid, ContentRecordType::Program);
-
-        if (has_nand_update) {
-            const bool nand_disabled = std::find(disabled.cbegin(), disabled.cend(), "Update (NAND)") != disabled.cend();
-            const bool sdmc_disabled = std::find(disabled.cbegin(), disabled.cend(), "Update (SDMC)") != disabled.cend();
-            const bool generic_disabled = std::find(disabled.cbegin(), disabled.cend(), "Update") != disabled.cend();
-
-            if (!nand_disabled && !sdmc_disabled && !generic_disabled) {
-                update_disabled = false;
-            }
-        }
-    } else if (update_disabled && content_union) {
-        const bool nand_disabled = std::find(disabled.cbegin(), disabled.cend(), "Update (NAND)") != disabled.cend();
-        const bool sdmc_disabled = std::find(disabled.cbegin(), disabled.cend(), "Update (SDMC)") != disabled.cend();
-
-        if (!nand_disabled || !sdmc_disabled) {
-            const auto nand_sdmc_entries = content_union->ListEntriesFilterOrigin(
-                std::nullopt, TitleType::Update, ContentRecordType::Program, update_tid);
-
-            for (const auto& [slot, entry] : nand_sdmc_entries) {
-                if (slot == ContentProviderUnionSlot::UserNAND ||
-                    slot == ContentProviderUnionSlot::SysNAND) {
-                    if (!nand_disabled) {
-                        update_disabled = false;
-                        break;
-                    }
-                } else if (slot == ContentProviderUnionSlot::SDMC) {
-                    if (!sdmc_disabled) {
-                        update_disabled = false;
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    // Game Updates
-    std::unique_ptr<NCA> update = nullptr;
-
-    // If we have a specific enabled version from external provider, use it
-    if (enabled_version.has_value() && content_union) {
-        const auto* external_provider = content_union->GetExternalProvider();
-        if (external_provider) {
-            auto file = external_provider->GetEntryForVersion(update_tid, ContentRecordType::Program, *enabled_version);
-            if (file != nullptr) {
-                update = std::make_unique<NCA>(file);
-            }
-        }
-
-        // Also try ManualContentProvider
-        if (update == nullptr) {
-            const auto* manual_provider = static_cast<const ManualContentProvider*>(
-                content_union->GetSlotProvider(ContentProviderUnionSlot::FrontendManual));
-            if (manual_provider) {
-                auto file = manual_provider->GetEntryForVersion(update_tid, ContentRecordType::Program, *enabled_version);
-                if (file != nullptr) {
-                    update = std::make_unique<NCA>(file);
-                }
-            }
-        }
-    }
-
-    // Fallback to regular content provider if no external update was loaded
-    if (update == nullptr && !update_disabled) {
-        update = content_provider.GetEntry(update_tid, ContentRecordType::Program);
-    }
-
-    if (!update_disabled && update != nullptr && update->GetExeFS() != nullptr) {
-        const auto version =
-            FormatTitleVersion(content_provider.GetEntryVersion(update_tid).value_or(0));
-        if (apply_update) {
-            LOG_INFO(Loader, "    ExeFS: Update ({}) applied successfully", version);
-            exefs = update->GetExeFS();
-        } else {
-            LOG_WARNING(Loader,
-                        "    ExeFS: Ignoring installed update ({}) for {:016X}: the container "
-                        "carries its own program and RomFS",
-                        version, title_id);
         }
     }
 
@@ -747,6 +1453,12 @@ std::vector<VirtualFile> PatchManager::CollectPatches(const std::vector<VirtualD
     for (const auto& subdir : patch_dirs) {
         if (std::find(disabled.cbegin(), disabled.cend(), subdir->GetName()) != disabled.cend())
             continue;
+        if (subdir->GetName().starts_with(HostRedirectModPrefix)) {
+            LOG_WARNING(Loader,
+                        "Host redirect: loading mod \"{}\", which changes how the game checks "
+                        "the servers it connects to",
+                        subdir->GetName());
+        }
 
         auto exefs_dir = FindSubdirectoryCaseless(subdir, "exefs");
         if (exefs_dir != nullptr) {
@@ -768,7 +1480,8 @@ std::vector<VirtualFile> PatchManager::CollectPatches(const std::vector<VirtualD
     return out;
 }
 
-std::vector<u8> PatchManager::PatchNSO(const std::vector<u8>& nso, const std::string& name) const {
+std::vector<u8> PatchManager::PatchNSO(const std::vector<u8>& nso, const std::string& name,
+                                       bool* frame_rate_unlocked) const {
     if (name == "main") {
         Settings::SetAppliedOcarinaRenderScale(std::nullopt);
     }
@@ -832,12 +1545,34 @@ std::vector<u8> PatchManager::PatchNSO(const std::vector<u8>& nso, const std::st
 
     const auto disabled = GetDisabledAddons();
     std::vector<std::string_view> replaced;
+    std::vector<std::string_view> applied_groups;
+    std::vector<std::string_view> applied;
+    std::vector<InstalledBuiltinHook> installed_hooks;
+    std::optional<std::vector<Core::Memory::CheatEntry>> cheats;
+    const auto load_cheats = [&]() -> const auto& {
+        if (!cheats) {
+            cheats = CreateCheatList(header.build_id);
+        }
+        return *cheats;
+    };
     for (const auto& patch : BUILTIN_PATCHES) {
         if (patch.title_id != title_id || patch.module != name) {
             continue;
         }
-        if (std::find(disabled.cbegin(), disabled.cend(), patch.name) != disabled.cend()) {
-            LOG_INFO(Loader, "    - Skipping \"{}\": disabled in Add-Ons", patch.name);
+        if (!patch.requires_patch.empty() &&
+            std::ranges::find(applied, patch.requires_patch) == applied.end()) {
+            continue;
+        }
+        if (!IsBuiltinEnabled(patch, disabled)) {
+            LOG_INFO(Loader, "    - Skipping \"{}\": {}", patch.name,
+                     patch.off_by_default ? "off until enabled in Add-Ons"
+                                          : "disabled in Add-Ons");
+            continue;
+        }
+        if (!patch.group.empty() && std::find(applied_groups.cbegin(), applied_groups.cend(),
+                                              patch.group) != applied_groups.cend()) {
+            LOG_INFO(Loader, "    - Skipping \"{}\": another {} built-in is applied", patch.name,
+                     patch.group);
             continue;
         }
         if (std::find(replaced.cbegin(), replaced.cend(), patch.name) != replaced.cend()) {
@@ -847,9 +1582,10 @@ std::vector<u8> PatchManager::PatchNSO(const std::vector<u8>& nso, const std::st
         }
         if (patch.dlss_quality) {
 #ifdef EGLANTINE_STREAMLINE
+            const auto max_resolution =
+                std::ranges::find(BUILTIN_PATCHES, MAX_RESOLUTION_NAME, &BuiltinPatch::name);
             const bool wanted = Settings::OcarinaDlssRenderScale() == patch.dlss_quality &&
-                                std::find(disabled.cbegin(), disabled.cend(),
-                                          MAX_RESOLUTION_NAME) == disabled.cend();
+                                IsBuiltinEnabled(*max_resolution, disabled);
 #else
             constexpr bool wanted = false;
 #endif
@@ -867,29 +1603,34 @@ std::vector<u8> PatchManager::PatchNSO(const std::vector<u8>& nso, const std::st
                    offset <= data.size() - sizeof(Loader::NSOHeader) &&
                    size <= data.size() - sizeof(Loader::NSOHeader) - offset;
         };
-        if (patch.state_size != 0) {
+        bool apply = true;
+        for (const auto& state : patch.states) {
             const auto& data = header.segments[2];
             const u64 bss_start = u64{data.location} + data.size;
             const u64 bss_end = bss_start + data.bss_size;
-            if (patch.state_offset < bss_start || patch.state_offset > bss_end ||
-                patch.state_size > bss_end - patch.state_offset ||
-                !fits(nso, patch.state_offset, patch.state_size) ||
-                !fits(out, patch.state_offset, patch.state_size)) {
-                LOG_WARNING(Loader, "    - Skipping \"{}\": timer state is outside BSS",
-                            patch.name);
-                continue;
+            if (state.offset < bss_start || state.offset > bss_end ||
+                state.size > bss_end - state.offset || !fits(nso, state.offset, state.size) ||
+                !fits(out, state.offset, state.size)) {
+                LOG_WARNING(Loader, "    - Skipping \"{}\": state at {}+{:#x} is outside BSS",
+                            patch.name, name, state.offset);
+                apply = false;
+                break;
             }
-            const size_t offset = sizeof(Loader::NSOHeader) + patch.state_offset;
-            if (!std::all_of(nso.begin() + offset, nso.begin() + offset + patch.state_size,
+            const size_t offset = sizeof(Loader::NSOHeader) + state.offset;
+            if (!std::all_of(nso.begin() + offset, nso.begin() + offset + state.size,
                              [](u8 byte) { return byte == 0; }) ||
-                !std::equal(nso.begin() + offset, nso.begin() + offset + patch.state_size,
+                !std::equal(nso.begin() + offset, nso.begin() + offset + state.size,
                             out.begin() + offset)) {
-                LOG_WARNING(Loader, "    - Skipping \"{}\": timer state is not zero-filled",
-                            patch.name);
-                continue;
+                LOG_WARNING(Loader,
+                            "    - Skipping \"{}\": state at {}+{:#x} is not zero-filled",
+                            patch.name, name, state.offset);
+                apply = false;
+                break;
             }
         }
-        bool apply = true;
+        if (!apply) {
+            continue;
+        }
         for (const auto& record : patch.records) {
             if (!fits(nso, record.module_offset, record.bytes.size()) ||
                 !fits(out, record.module_offset, record.bytes.size()) ||
@@ -933,17 +1674,111 @@ std::vector<u8> PatchManager::PatchNSO(const std::vector<u8>& nso, const std::st
         if (!apply) {
             continue;
         }
+        if (!patch.requires_patch.empty() || patch.skip_on_cheat_overlap) {
+            const auto overlaps =
+                FindBuiltinCheatOverlaps(title_id, std::span{&patch.name, 1}, load_cheats());
+            if (!overlaps.empty()) {
+                LOG_INFO(Loader, "    - Skipping \"{}\": cheat \"{}\" overlaps the patch",
+                         patch.name, overlaps.front().cheat);
+                continue;
+            }
+        }
         for (const auto& record : patch.records) {
             std::memcpy(out.data() + sizeof(Loader::NSOHeader) + record.module_offset,
                         record.bytes.data(), record.bytes.size());
         }
+        size_t hooks_left_out = 0;
+        for (const auto& hook : patch.hooks) {
+            const auto& text = header.segments[0];
+            const u64 text_end = u64{text.location} + text.size;
+            const u64 executable_end = (text_end + 0xFFF) & ~u64{0xFFF};
+            const u64 function_end =
+                (std::min<u64>)(hook.function_offset + hook.function_size, text_end);
+            size_t site = 0;
+            size_t found = 0;
+            for (u64 at = hook.function_offset;
+                 at + hook.pattern.size() <= function_end && fits(nso, at, hook.pattern.size());
+                 at += sizeof(u32)) {
+                if (std::equal(hook.pattern.begin(), hook.pattern.end(),
+                               nso.begin() + sizeof(Loader::NSOHeader) + at)) {
+                    site = at;
+                    ++found;
+                }
+            }
+            const size_t cave = sizeof(Loader::NSOHeader) + hook.cave_offset;
+            const auto untouched = [&](size_t offset, size_t size) {
+                return std::equal(nso.begin() + offset, nso.begin() + offset + size,
+                                  out.begin() + offset);
+            };
+            const char* problem = nullptr;
+            if (found != 1) {
+                problem = found == 0 ? "its instruction is not in the function"
+                                     : "its instruction is in the function more than once";
+            } else if (hook.cave_offset < text_end ||
+                       hook.cave_offset + hook.cave.size() > executable_end ||
+                       hook.cave_offset + hook.cave.size() > header.segments[1].location ||
+                       !fits(nso, hook.cave_offset, hook.cave.size()) ||
+                       !fits(out, hook.cave_offset, hook.cave.size()) ||
+                       !std::all_of(nso.begin() + cave, nso.begin() + cave + hook.cave.size(),
+                                    [](u8 byte) { return byte == 0; })) {
+                problem = "its code cave is not executable padding";
+            } else if (!fits(out, site, hook.pattern.size()) ||
+                       !untouched(cave, hook.cave.size()) ||
+                       !untouched(sizeof(Loader::NSOHeader) + site, hook.pattern.size())) {
+                problem = "a user mod already patched it";
+            }
+            if (problem != nullptr) {
+                LOG_WARNING(Loader, "    - \"{}\" leaves out its {} hook in {}+{:#x}: {}",
+                            patch.name, hook.name, name, hook.function_offset, problem);
+                ++hooks_left_out;
+                continue;
+            }
+            const auto branch = [](u64 from, u64 to) {
+                const auto words = static_cast<s64>(to - from) >> 2;
+                return static_cast<u32>(0x14000000 | (words & 0x03FFFFFF));
+            };
+            const u64 back = hook.cave_offset + hook.cave.size() - sizeof(u32);
+            const u32 to_cave = branch(site, hook.cave_offset);
+            const u32 to_site = branch(back, site + sizeof(u32));
+            std::memcpy(out.data() + cave, hook.cave.data(), hook.cave.size() - sizeof(u32));
+            std::memcpy(out.data() + sizeof(Loader::NSOHeader) + back, &to_site, sizeof(u32));
+            std::memcpy(out.data() + sizeof(Loader::NSOHeader) + site, &to_cave, sizeof(u32));
+            installed_hooks.push_back({patch.name, site, hook.cave_offset, hook.cave.size()});
+            LOG_INFO(Loader, "    - \"{}\": {} hook at {}+{:#x}", patch.name, hook.name, name,
+                     site);
+        }
         LOG_INFO(Loader, "    - Applying built-in patch \"{}\" ({} records) to {}", patch.name,
                  patch.records.size(), name);
+        applied.push_back(patch.name);
         if (!patch.replaces.empty()) {
             replaced.push_back(patch.replaces);
         }
+        // A frame-rate unlock whose hooks are not all in keeps the game's own step, and its
+        // console frame rate with it.
+        if (patch.unlocks_frame_rate && hooks_left_out == 0 && frame_rate_unlocked != nullptr) {
+            *frame_rate_unlocked = true;
+        } else if (patch.unlocks_frame_rate && hooks_left_out != 0) {
+            LOG_WARNING(Loader, "    - \"{}\" leaves the frame rate locked: {} of its hooks left out",
+                        patch.name, hooks_left_out);
+        }
         if (patch.dlss_quality) {
             Settings::SetAppliedOcarinaRenderScale(patch.dlss_quality);
+        }
+        if (!patch.group.empty()) {
+            applied_groups.push_back(patch.group);
+        }
+    }
+
+    if (!applied.empty()) {
+        for (const auto& overlap :
+             FindBuiltinCheatOverlaps(title_id, applied, load_cheats(), installed_hooks)) {
+            LOG_WARNING(Loader,
+                        "Cheat \"{}\" writes {}+{:#x}..{:#x}, which built-in patch \"{}\" uses "
+                        "for its {} at {}+{:#x}..{:#x}. The cheat still runs and overwrites it; "
+                        "turn one of them off if the game misbehaves",
+                        overlap.cheat, name, overlap.cheat_begin, overlap.cheat_end, overlap.patch,
+                        overlap.state ? "state" : "code", name, overlap.patch_begin,
+                        overlap.patch_end);
         }
     }
 
@@ -962,7 +1797,10 @@ bool PatchManager::HasNSOPatch(const BuildID& build_id_, std::string_view name) 
     LOG_INFO(Loader, "Querying NSO patch existence for build_id={}, name={}", build_id, name);
 
     if (std::ranges::any_of(BUILTIN_PATCHES, [&](const BuiltinPatch& patch) {
-            return patch.title_id == title_id && patch.module == name;
+            if (patch.title_id != title_id || patch.module != name || patch.build_id != build_id) {
+                return false;
+            }
+            return !patch.off_by_default || IsBuiltinEnabled(patch, GetDisabledAddons());
         })) {
         return true;
     }
@@ -1112,110 +1950,21 @@ VirtualFile PatchManager::PatchRomFS(const NCA* base_nca, VirtualFile base_romfs
 
     auto romfs = base_romfs;
 
-    // Game Updates
-    const auto update_tid = GetUpdateTitleID(title_id);
     const auto disabled = GetDisabledAddons();
-
-    bool update_disabled = true;
-    std::optional<u32> enabled_version;
-    VirtualFile update_raw = nullptr;
-    bool checked_external = false;
-    bool checked_manual = false;
-
-    const auto* content_union = static_cast<const ContentProviderUnion*>(&content_provider);
-    if (content_union) {
-        // First, check ExternalContentProvider
-        const auto* external_provider = content_union->GetExternalProvider();
-        if (external_provider) {
-            const auto update_versions = external_provider->ListUpdateVersions(update_tid);
-
-            if (!update_versions.empty()) {
-                checked_external = true;
-                for (const auto& update_entry : update_versions) {
-                    if (!IsVersionedExternalUpdateDisabled(disabled, update_entry.version)) {
-                        update_disabled = false;
-                        enabled_version = update_entry.version;
-                        update_raw = external_provider->GetEntryForVersion(update_tid, type, update_entry.version);
-                        break;
-                    }
-                }
-            }
-        }
-
-        if (!checked_external) {
-            const auto* manual_provider = static_cast<const ManualContentProvider*>(
-                content_union->GetSlotProvider(ContentProviderUnionSlot::FrontendManual));
-            if (manual_provider) {
-                const auto manual_update_versions = manual_provider->ListUpdateVersions(update_tid);
-
-                if (!manual_update_versions.empty()) {
-                    checked_manual = true;
-                    for (const auto& update_entry : manual_update_versions) {
-                        if (!IsVersionedExternalUpdateDisabled(disabled, update_entry.version)) {
-                            update_disabled = false;
-                            enabled_version = update_entry.version;
-                            update_raw = manual_provider->GetEntryForVersion(update_tid, type, update_entry.version);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    if (!checked_external && !checked_manual) {
-        const bool nand_disabled = std::find(disabled.cbegin(), disabled.cend(), "Update (NAND)") != disabled.cend();
-        const bool sdmc_disabled = std::find(disabled.cbegin(), disabled.cend(), "Update (SDMC)") != disabled.cend();
-        const bool generic_disabled = std::find(disabled.cbegin(), disabled.cend(), "Update") != disabled.cend();
-
-        if (!nand_disabled && !sdmc_disabled && !generic_disabled) {
-            update_disabled = false;
-        }
-        if (!update_disabled) {
-            update_raw = content_provider.GetEntryRaw(update_tid, type);
-        }
-    } else if (update_disabled && content_union) {
-        const bool nand_disabled = std::find(disabled.cbegin(), disabled.cend(), "Update (NAND)") != disabled.cend();
-        const bool sdmc_disabled = std::find(disabled.cbegin(), disabled.cend(), "Update (SDMC)") != disabled.cend();
-
-        if (!nand_disabled || !sdmc_disabled) {
-            const auto nand_sdmc_entries = content_union->ListEntriesFilterOrigin(
-                std::nullopt, TitleType::Update, type, update_tid);
-
-            for (const auto& [slot, entry] : nand_sdmc_entries) {
-                if (slot == ContentProviderUnionSlot::UserNAND ||
-                    slot == ContentProviderUnionSlot::SysNAND) {
-                    if (!nand_disabled) {
-                        update_disabled = false;
-                        update_raw = content_provider.GetEntryRaw(update_tid, type);
-                        break;
-                    }
-                } else if (slot == ContentProviderUnionSlot::SDMC) {
-                    if (!sdmc_disabled) {
-                        update_disabled = false;
-                        update_raw = content_provider.GetEntryRaw(update_tid, type);
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    if (!update_disabled && update_raw != nullptr && base_nca != nullptr) {
-        const auto new_nca = std::make_shared<NCA>(update_raw, base_nca);
-        if (new_nca->GetStatus() == Loader::ResultStatus::Success &&
-            new_nca->GetRomFS() != nullptr) {
+    const auto update = SelectUpdate(disabled);
+    if (const auto raw = update ? update->Read(type) : nullptr; raw && base_nca) {
+        const NCA patched{raw, base_nca};
+        if (patched.GetStatus() == Loader::ResultStatus::Success && patched.GetRomFS()) {
             LOG_INFO(Loader, "    RomFS: Update ({}) applied successfully",
-                     enabled_version.has_value() ? FormatTitleVersion(*enabled_version) :
-                     FormatTitleVersion(content_provider.GetEntryVersion(update_tid).value_or(0)));
-            romfs = new_nca->GetRomFS();
+                     FormatTitleVersion(update->NumericVersion().value_or(0)));
+            romfs = patched.GetRomFS();
         }
-    } else if (!update_disabled && packed_update_raw != nullptr && base_nca != nullptr) {
-        const auto new_nca = std::make_shared<NCA>(packed_update_raw, base_nca);
-        if (new_nca->GetStatus() == Loader::ResultStatus::Success &&
-            new_nca->GetRomFS() != nullptr) {
+    } else if (!update && packed_update_raw && base_nca &&
+               std::ranges::find(disabled, "Update") == disabled.end()) {
+        const NCA packed{packed_update_raw, base_nca};
+        if (packed.GetStatus() == Loader::ResultStatus::Success && packed.GetRomFS()) {
             LOG_INFO(Loader, "    RomFS: Update (PACKED) applied successfully");
-            romfs = new_nca->GetRomFS();
+            romfs = packed.GetRomFS();
         }
     }
 
@@ -1240,7 +1989,7 @@ std::vector<Patch> PatchManager::GetPatches(VirtualFile update_raw) const {
 
     std::vector<Patch> external_update_patches;
 
-    const auto* content_union = static_cast<const ContentProviderUnion*>(&content_provider);
+    const auto* content_union = content_provider.AsUnion();
 
     if (content_union) {
         // First, check ExternalContentProvider for updates
@@ -1359,8 +2108,8 @@ std::vector<Patch> PatchManager::GetPatches(VirtualFile update_raw) const {
 
             std::string patch_name = "Update" + source_suffix;
 
-            bool update_disabled =
-                std::find(disabled.cbegin(), disabled.cend(), patch_name) != disabled.cend();
+            const bool update_disabled = std::ranges::find(disabled, patch_name) != disabled.end() ||
+                                         std::ranges::find(disabled, "Update") != disabled.end();
 
             Patch update_patch = {.enabled = !update_disabled,
                                   .name = patch_name,
@@ -1504,7 +2253,7 @@ std::vector<Patch> PatchManager::GetPatches(VirtualFile update_raw) const {
     }
 
     for (const auto& patch : BUILTIN_PATCHES) {
-        if (patch.title_id != title_id || patch.dlss_quality) {
+        if (patch.title_id != title_id || patch.dlss_quality || !patch.requires_patch.empty()) {
             continue;
         }
         const auto is_disabled = [&](std::string_view name) {
@@ -1517,7 +2266,7 @@ std::vector<Patch> PatchManager::GetPatches(VirtualFile update_raw) const {
             return other.title_id == title_id && other.replaces == patch.name &&
                    !is_disabled(other.name);
         });
-        out.push_back({.enabled = !is_disabled(patch.name),
+        out.push_back({.enabled = IsBuiltinEnabled(patch, disabled),
                        .name = std::string{patch.name},
                        .version = replacing != BUILTIN_PATCHES.end()
                                       ? fmt::format("IPS, replaced by {} when it applies",
@@ -1526,7 +2275,9 @@ std::vector<Patch> PatchManager::GetPatches(VirtualFile update_raw) const {
                        .type = PatchType::Mod,
                        .program_id = title_id,
                        .title_id = title_id,
-                       .source = PatchSource::Unknown});
+                       .source = PatchSource::Unknown,
+                       .off_by_default = patch.off_by_default,
+                       .description = std::string{patch.description}});
     }
 
     // DLC
@@ -1538,13 +2289,19 @@ std::vector<Patch> PatchManager::GetPatches(VirtualFile update_raw) const {
     const auto dlc_entries_with_origin =
         content_union->ListEntriesFilterOrigin(std::nullopt, TitleType::AOC, ContentRecordType::Data);
 
+    std::vector<u64> add_on_content;
+    add_on_content.reserve(dlc_entries_with_origin.size());
+    for (const auto& [slot, entry] : dlc_entries_with_origin) {
+        add_on_content.push_back(entry.title_id);
+    }
+    const u64 add_on_base = GetAddOnApplicationID(title_id, add_on_content);
+
     dlc_match.reserve(dlc_entries_with_origin.size());
     for (const auto& [slot, entry] : dlc_entries_with_origin) {
         const auto base_tid = GetBaseTitleID(entry.title_id);
-        const bool matches_base = base_tid == title_id;
-        if (!matches_base) {
+        if (base_tid != add_on_base) {
             LOG_DEBUG(Loader, "DLC {:016X} base {:016X} doesn't match title {:016X}",
-                      entry.title_id, base_tid, title_id);
+                      entry.title_id, base_tid, add_on_base);
             continue;
         }
 
@@ -1629,6 +2386,52 @@ std::optional<u32> PatchManager::GetGameVersion() const {
     return version || !parent_title_id ? version : content_provider.GetEntryVersion(*parent_title_id);
 }
 
+std::optional<std::string> PatchManager::GetEnabledUpdateDisplayVersion(
+    bool include_revision) const {
+    const auto update = SelectUpdate(GetDisabledAddons());
+    const auto program = update ? update->Read(ContentRecordType::Program) : nullptr;
+    if (!program) {
+        return std::nullopt;
+    }
+    const NCA nca{program};
+    if (!nca.GetExeFS() && !nca.GetRomFS()) {
+        if (nca.GetStatus() != Loader::ResultStatus::ErrorMissingBKTRBaseRomFS) {
+            return std::nullopt;
+        }
+        const auto base = content_provider.GetEntry(title_id, ContentRecordType::Program);
+        if (!base || !NCA{program, base.get()}.GetRomFS()) {
+            return std::nullopt;
+        }
+    }
+    if (update->entry && !update->entry->version_string.empty()) {
+        return update->entry->version_string;
+    }
+    if (const auto raw = update->Read(ContentRecordType::Control)) {
+        const auto base = content_provider.GetEntry(title_id, ContentRecordType::Control);
+        const NCA control{raw, base.get()};
+        if (const auto metadata = ParseControlRomFS(control.GetRomFS()); metadata.first) {
+            if (auto version = metadata.first->GetVersionString(); !version.empty()) {
+                return version;
+            }
+        }
+    }
+    return include_revision ? FormatTitleVersion(update->NumericVersion().value_or(0))
+                            : std::string{};
+}
+
+std::string PatchManager::GetBaseDisplayVersion() const {
+    const auto read = [this](u64 id) -> std::string {
+        if (const auto control = content_provider.GetEntry(id, ContentRecordType::Control)) {
+            if (const auto metadata = ParseControlRomFS(control->GetRomFS()); metadata.first) {
+                return metadata.first->GetVersionString();
+            }
+        }
+        return {};
+    };
+    auto version = read(title_id);
+    return version.empty() && parent_title_id ? read(*parent_title_id) : version;
+}
+
 PatchManager::Metadata PatchManager::GetControlMetadata() const {
     const auto base_control_nca = content_provider.GetEntry(title_id, ContentRecordType::Control);
     if (base_control_nca == nullptr) {
@@ -1649,7 +2452,19 @@ PatchManager::Metadata PatchManager::ParseControlNCA(const NCA& nca) const {
         return {};
     }
 
-    return ParseControlRomFS(PatchRomFS(&nca, base_romfs, ContentRecordType::Control));
+    auto metadata = ParseControlRomFS(PatchRomFS(&nca, base_romfs, ContentRecordType::Control));
+    if (metadata.first != nullptr && metadata.second == nullptr) {
+        // Once per title: the game list reads a title's control data more than once.
+        static std::mutex logged_mutex;
+        static std::set<u64> logged;
+        std::scoped_lock lock{logged_mutex};
+        if (logged.insert(title_id).second) {
+            LOG_WARNING(Loader,
+                        "Control data for title_id={:016X} has a NACP but no icon_<language>.dat",
+                        title_id);
+        }
+    }
+    return metadata;
 }
 
 PatchManager::Metadata PatchManager::ParseControlRomFS(const VirtualFile& romfs) {

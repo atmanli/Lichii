@@ -6,6 +6,7 @@
 #pragma once
 
 #include <array>
+#include <optional>
 #include <utility>
 #include <vector>
 #include "common/container/unordered_map.h"
@@ -65,6 +66,7 @@ struct ConstBufferAddr {
     u32 secondary_offset;
     u32 secondary_shift_left;
     IR::U32 dynamic_offset;
+    u32 size_shift{}; ///< Byte stride exponent inferred before retaining a guarded Phi.
     u32 count;
     bool has_secondary;
     u32 handle_program{~0U}; ///< index in Info::handle_programs for a handle computed per draw
@@ -115,7 +117,20 @@ public:
 
     [[nodiscard]] virtual u32 TextureBoundBuffer() const = 0;
 
+    /// Whether TextureBoundBuffer() is the launch's bound-buffer register: false when a native
+    /// program's lowering named the bank instead, nullopt when the environment doesn't know. By
+    /// default a native program's environment doesn't know, and any other's is the register.
+    [[nodiscard]] virtual std::optional<bool> TextureBoundBufferIsRegister() const {
+        if (IsNativeProgram()) {
+            return std::nullopt;
+        }
+        return true;
+    }
+
     [[nodiscard]] virtual u32 LocalMemorySize() const = 0;
+
+    /// Native compute local memory allocated at the top of its 24-bit address space.
+    [[nodiscard]] virtual u32 LocalMemoryHighSize() { return 0; }
 
     [[nodiscard]] virtual u32 SharedMemorySize() const = 0;
 

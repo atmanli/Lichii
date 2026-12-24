@@ -7,10 +7,13 @@
 
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstddef>
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <span>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 #include "common/bit_field.h"
@@ -29,6 +32,7 @@ class System;
 }
 
 namespace VideoCommon {
+struct BufferCacheTestAccess;
 class GpuSplit;
 }
 
@@ -38,6 +42,10 @@ struct StateAccess;
 
 namespace Tegra {
 class MemoryManager;
+}
+
+namespace Tegra::Nx2ListIndirect {
+class ComputeFront;
 }
 
 namespace VideoCore {
@@ -62,6 +70,7 @@ extern std::atomic<u32> g_nx2_trace_draws_after_upscale;
     (offsetof(Tegra::Engines::KeplerCompute::LaunchParams, field_name) / sizeof(u32))
 
 class KeplerCompute final : public EngineInterface {
+    friend struct ::VideoCommon::BufferCacheTestAccess;
     friend struct ::VideoCommon::GpuTrace::StateAccess;
 
 public:
@@ -81,7 +90,10 @@ public:
     /// The channel's MME data RAM, shared with its 3D engine.
     void SetNativeDataRam(std::array<u32, 0xc00>* data_ram) { native_data_ram = data_ram; }
     void SetNativeMacroMode(MacroEngine* shared_macro, std::span<u32> positions, NativeMacroContext* context = nullptr) {
-        if (native_context != context) native_compute_uploaded = false;
+        if (native_context != context) {
+            native_compute_uploaded = false;
+            native_compute_positions_bound = false;
+        }
         native_context = context;
         native_mode = shared_macro != nullptr;
         upload_state.SetNativePartialTransfers(native_mode);
@@ -256,6 +268,12 @@ public:
         return indirect_compute;
     }
 
+    /// The slot of GPU-written list words (Nx2ListIndirect) the dispatch being made takes its
+    /// group counts from, indirectly: its QMD's grid is the slot's placeholders.
+    std::optional<u32> GetIndirectListSlot() const {
+        return indirect_list_slot;
+    }
+
     bool IsNativeMode() const { return native_mode; }
     bool ProcessGameDlss(u64 program_id, u64 native_key);
     /// Ocarina of Time with anti-aliasing at No sharpening (oot_network.h): true when this
@@ -275,13 +293,39 @@ public:
     void FrontCallMultiMethod(Core::System& system, VideoCommon::GpuSplit& split, u32 method,
                               const u32* base_start, u32 amount, u32 methods_pending,
                               const GPUVAddr* segment);
+    /// The front, at a GPU-written list of `count` words that are all the parameters of the call
+    /// of macro method `method` about to start: whether the call takes the words as the
+    /// placeholders of `slot` (Nx2ListIndirect), the back's copy of them, instead of the words.
+    bool FrontTakeListWords(VideoCommon::GpuSplit& split, u32 method, u32 count, u32 slot);
+
+    // Replay reads immutable launch-time bytes without modifying guest memory.
+    template <typename T>
+    std::optional<T> ReplayConstant(GPUVAddr address) const {
+        if (replay_constants) [[unlikely]] {
+            return replay_constants->Read<T>(address);
+        }
+        return std::nullopt;
+    }
+
+    std::span<const u8> ReplayUniform(u32 index) const {
+        return replay_constants ? replay_constants->Buffer(index) : std::span<const u8>{};
+    }
 
 private:
     struct FrontState;
     FrontState& Front(VideoCommon::GpuSplit& split);
     void ReleaseFront();
-    void FrontApply(FrontState& state, u32 method, u32 argument);
+    void FrontApply(FrontState& state, u32 method, u32 argument, bool from_macro = false);
+    /// `last_call`: the method's last word (the back's is_last_call; macro writes are their own).
+    void FrontNoteWrites(VideoCommon::GpuSplit& split, FrontState& state, u32 method, u32 argument,
+                         bool last_call);
+    void FrontNoteUpload(VideoCommon::GpuSplit& split, FrontState& state, u32 method, u32 argument,
+                         bool last_call);
+    void FrontNoteUploadBatch(VideoCommon::GpuSplit& split, FrontState& state,
+                              std::span<const u32> words, bool last_call);
     void FrontNoteReport(VideoCommon::GpuSplit& split, const FrontState& state, u32 control);
+    void FrontInlineQmd(VideoCommon::GpuSplit& split, const FrontState& state, u32 last_word);
+    void FrontQmdCheck(VideoCommon::GpuSplit& split);
     MacroEngine& FrontMacroEngine(FrontState& state);
     std::span<u32> FrontMacroPositions(FrontState& state);
     void FrontRunMacro(Core::System& system, VideoCommon::GpuSplit& split, FrontState& state);
@@ -296,6 +340,89 @@ private:
     std::optional<Texture::TICEntry> ConstBuffer0Image(u32 offset) const;
     void RememberDlssMotionVectors();
     bool TryFireEmblemUpscale(bool allow_history = true);
+    bool TryScarletUpscale();
+    /// Only defer the 13 Hogwarts passes after a successful full-frame replacement.
+    struct OutputMotionDispatch {
+        GPUVAddr program{};
+        std::array<u32, 3> grid{};
+        std::array<u32, 3> block{};
+        bool publishes_completion{};
+        bool operator==(const OutputMotionDispatch&) const = default;
+    };
+    struct OutputMotionPass {
+        std::array<f32, 2> jitter{};
+        std::array<f32, 2> scale{};
+        Texture::TICEntry input{};
+        Texture::TICEntry motion{};
+        Texture::TICEntry depth{};
+        Texture::TICEntry output{};
+        u32 width{};
+        u32 height{};
+    };
+    static constexpr size_t OutputMotionHistory = 14; // Network and preceding image store.
+    /// Validates a direct full-viewport 2x output-motion pass before it is dispatched.
+    std::optional<OutputMotionPass> DecodeOutputMotionPass() const;
+    bool TryOutputMotionUpscale(const OutputMotionPass& pass);
+    /// Defers matching network launches until output replacement succeeds or replay is needed.
+    bool ProcessOutputMotionChain(const NativeQmdScheduler::Descriptor& qmd);
+    bool DependsOnOutputMotionChain() const;
+    /// Learns the preceding chain from the recent dispatches, bounded by an image-storing pass.
+    void LearnOutputMotionChain(const OutputMotionDispatch& output);
+    GPUVAddr output_motion_program{};
+    std::vector<OutputMotionDispatch> output_motion_chain;
+    std::array<OutputMotionDispatch, OutputMotionHistory> output_motion_recent{};
+    u32 output_motion_recent_count{};
+    u32 output_motion_recent_head{};
+    // Direct launches only. Keep the bindings that DispatchCompute reads, without
+    // copying the full register file or re-running QMD releases on fallback.
+    struct LaunchConstants {
+        struct Range {
+            GPUVAddr address;
+            u32 offset;
+            u32 size;
+        };
+        std::array<Range, NumConstBuffers> ranges{};
+        u32 active{};
+        std::vector<u8> bytes;
+
+        bool Capture(const LaunchParams& launch, MemoryManager& memory);
+        std::span<const u8> Buffer(u32 index) const {
+            if (!(active & (1U << index))) {
+                return {};
+            }
+            const auto& range = ranges[index];
+            return std::span<const u8>{bytes}.subspan(range.offset, range.size);
+        }
+
+        template <typename T>
+        std::optional<T> Read(GPUVAddr address) const {
+            for (u32 bits = active; bits; bits &= bits - 1) {
+                const auto& range = ranges[std::countr_zero(bits)];
+                const auto delta = address - range.address;
+                if (delta < range.size && sizeof(T) <= range.size - delta) {
+                    T value;
+                    std::memcpy(&value, bytes.data() + range.offset + delta, sizeof(T));
+                    return value;
+                }
+            }
+            return std::nullopt;
+        }
+    };
+    // Indexed by position in the bounded chain. Retain capacity across frames.
+    std::vector<LaunchConstants> launch_constants;
+    const LaunchConstants* replay_constants{};
+    struct DeferredLaunch {
+        LaunchParams launch;
+        decltype(Regs::code_loc) code;
+        decltype(Regs::tic) tic;
+        decltype(Regs::tsc) tsc;
+        u32 tex_cb_index;
+    };
+    std::vector<DeferredLaunch> deferred_launches;
+    bool ReplayOutputMotionChain();
+    bool output_motion_chain_ready{};
+    void CaptureLegendsZAInputs();
+    void TryLegendsZAUpscale();
     bool ScaleDlssRenderRegion(GPUVAddr constants, const std::optional<Texture::TICEntry>& input,
                                const std::optional<Texture::TICEntry>& output,
                                const std::optional<VideoCommon::FireEmblemUpscale::JitterSample>& jitter,
@@ -308,7 +435,7 @@ private:
     [[nodiscard]] bool DlssNetworkDroppedForGood() const;
     [[nodiscard]] VideoCore::GameDlssReason GameDlssBlocker() const;
     void UpdateGameDlssStatus(bool complete, VideoCore::GameDlssReason blocker);
-    std::pair<std::vector<u32>, std::vector<u32>> NativeImageHandles(GPUVAddr program);
+    const std::pair<std::vector<u32>, std::vector<u32>>& NativeImageHandles(GPUVAddr program);
     void RememberNativeUpscaleInput();
 
     /// This frame's DLSS evaluation (Fortune's Weave): whether its passes all ran, and whether
@@ -317,6 +444,7 @@ private:
         bool active{};
         bool spatial_only{};
         bool render_region{};
+        bool adjacent_handles{};
         bool output_pass{};
         u32 rejected{};
         u32 clean_evaluations{};
@@ -360,6 +488,8 @@ private:
     std::optional<Texture::TICEntry> dlss_motion_vectors;
     std::optional<Texture::TICEntry> dlss_depth;
     u32 dlss_contract_trace_count{};
+    /// Native key and grid of each traced dispatch shape, with how many of it were logged.
+    std::vector<std::pair<std::array<u64, 2>, u32>> dlss_contract_shapes;
     GPUVAddr dlss_motion_color{};
     VideoCommon::FireEmblemUpscale::FrameJitter fe_upscale_jitter;
     bool ProcessNativeMethod(Core::System& system, u32 method, u32 argument, bool is_last_call);
@@ -370,6 +500,7 @@ private:
     bool native_mode{};
     NativeMacroContext* native_context{};
     bool native_compute_uploaded{};
+    bool native_compute_positions_bound{};
     MacroEngine* native_macro{};
     std::array<u32, 0x1000> native_registers{};
     /// Native methods that only store their value (no macro, QMD, upload, semaphore or code
@@ -403,8 +534,17 @@ private:
         u32 copy_size;
         bool was_dirty;
     };
+    static constexpr size_t MaxPendingUploads = 4096;
     std::vector<UploadInfo> uploads;
     std::optional<GPUVAddr> indirect_compute{};
+    std::optional<u32> indirect_list_slot{};
+    /// The front's GPU-written list words in this engine's macros (Nx2ListIndirect).
+    std::unique_ptr<Nx2ListIndirect::ComputeFront> list_front;
+    std::unordered_map<GPUVAddr, bool> native_srgb_cache;
+    std::unordered_map<GPUVAddr, std::pair<std::vector<u32>, std::vector<u32>>>
+        native_image_handles_cache;
+    GPUVAddr last_native_handles_program{};
+    const std::pair<std::vector<u32>, std::vector<u32>>* last_native_handles{};
 };
 
 #define ASSERT_REG_POSITION(field_name, position)                                                  \

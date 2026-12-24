@@ -15,7 +15,8 @@ FileType IdentifyTypeImpl(const FileSys::NAX& nax) {
     }
 
     const auto nca = nax.AsNCA();
-    if (nca == nullptr || nca->GetStatus() != ResultStatus::Success) {
+    if (nca == nullptr || nca->GetStatus() != ResultStatus::Success ||
+        nca->GetType() != FileSys::NCAContentType::Program) {
         return FileType::Error;
     }
 
@@ -79,6 +80,10 @@ ResultStatus AppLoader_NAX::ReadProgramId(u64& out_program_id) {
     return nca_loader->ReadProgramId(out_program_id);
 }
 
+bool AppLoader_NAX::BootsInstalledUpdate() const {
+    return nca_loader->BootsInstalledUpdate();
+}
+
 ResultStatus AppLoader_NAX::ReadBanner(std::vector<u8>& buffer) {
     return nca_loader->ReadBanner(buffer);
 }
@@ -89,6 +94,11 @@ ResultStatus AppLoader_NAX::ReadLogo(std::vector<u8>& buffer) {
 
 ResultStatus AppLoader_NAX::ReadNSOModules(Modules& modules) {
     return nca_loader->ReadNSOModules(modules);
+}
+
+ResultStatus AppLoader_NAX::ReadMainBuildId(Core::System& system,
+                                            std::array<u8, 0x20>& build_id) {
+    return nca_loader->ReadMainBuildId(system, build_id);
 }
 
 } // namespace Loader

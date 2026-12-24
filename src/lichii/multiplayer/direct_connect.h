@@ -6,19 +6,23 @@
 #pragma once
 
 #include <memory>
-#include <QDialog>
 #include <QFutureWatcher>
 #include "lichii/multiplayer/validation.h"
+#include "lichii/spotlight/dialog.h"
 
 namespace Ui {
 class DirectConnect;
+}
+
+namespace Multiplayer {
+class RoomForm;
 }
 
 namespace Core {
 class System;
 }
 
-class DirectConnectWindow : public QDialog {
+class DirectConnectWindow : public Spotlight::Dialog {
     Q_OBJECT
 
 public:
@@ -26,6 +30,7 @@ public:
     ~DirectConnectWindow();
 
     void RetranslateUi();
+    void PrepareForShow();
 
 signals:
     /**
@@ -45,6 +50,7 @@ private:
 
     QFutureWatcher<void>* watcher;
     std::unique_ptr<Ui::DirectConnect> ui;
+    std::unique_ptr<Multiplayer::RoomForm> room_form;
     Validation validation;
     Core::System& system;
 };

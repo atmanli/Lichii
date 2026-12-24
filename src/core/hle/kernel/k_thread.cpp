@@ -241,6 +241,7 @@ namespace Kernel {
         } else {
             ResetThreadContext64(m_thread_context, GetInteger(user_stack_top), GetInteger(func), arg);
         }
+        m_context_gen.fetch_add(1, std::memory_order_release);
 
         // Setup the stack parameters.
         StackParameters& sp = this->GetStackParameters();
@@ -443,14 +444,16 @@ namespace Kernel {
             }
         }
 
-        // Acquire the scheduler lock.
-        KScopedSchedulerLock sl{kernel};
-
         // Signal.
-        m_signaled = true;
-        KSynchronizationObject::NotifyAvailable(kernel);
+        {
+            KScopedSchedulerLock sl{kernel};
+            m_signaled = true;
+            KSynchronizationObject::NotifyAvailable(kernel);
+        }
 
-        // Close the thread.
+        // Close the thread outside the scheduler lock: objects are destroyed on their last Close
+        // here (HOS defers that), and if this one is the last, Finalize takes the process's light
+        // locks, which can't block while the scheduler lock is held.
         this->Close(kernel);
     }
 

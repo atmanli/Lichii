@@ -151,7 +151,34 @@ public:
     Asid RegisterProcess(Memory::Memory* memory);
     void UnregisterProcess(Asid id);
 
+    /// Snapshot for unmapped-read reports: the process this device page was last mapped under
+    /// (Asid.id + 1, or 0 when no mapping was recorded). Lock-free and diagnostic-only: a stale
+    /// view would only change a log line.
+    [[nodiscard]] u32 MappingProvenanceForDiagnostics(DAddr address) const {
+        return mapping_asid_plus1.GetOrDefault(address >> page_bits)
+            .load(std::memory_order_acquire);
+    }
+
+    /// Snapshot for unmapped-read reports: how many processes are registered right now.
+    [[nodiscard]] size_t LiveProcessCountForDiagnostics() const {
+        return live_process_count.load(std::memory_order_acquire);
+    }
+
     void UpdatePagesCachedCount(DAddr addr, size_t size, s32 delta);
+
+    /// Whether every page of [addr, addr + size) is cached: guest CPU writes to it reach the
+    /// rasterizer (Core::Memory's write paths) instead of landing unseen.
+    [[nodiscard]] bool IsRangeCached(DAddr addr, size_t size) const;
+
+    /// Whether every page of [addr, addr + size) has no physical backing and no non-zero kept
+    /// writes (so reading it yields all zeros without faulting or copying).
+    [[nodiscard]] bool IsRangeUnbackedZero(DAddr addr, size_t size) const;
+
+    /// Appends contiguous host-memory spans backing [addr, addr + size) without copying.
+    /// Unbacked-zero device pages are skipped; returns false if out of bounds or if any
+    /// unbacked page has non-zero kept writes.
+    [[nodiscard]] bool CollectReadableHostSpans(DAddr addr, size_t size,
+                                                std::vector<std::span<const u8>>& out) const;
 
     // New batch API to update multiple ranges with a single lock acquisition.
     void UpdatePagesCachedBatch(std::span<const std::pair<DAddr, size_t>> ranges, s32 delta);
@@ -199,6 +226,7 @@ private:
 
     // Internal helper that performs the update assuming the caller already holds the necessary lock.
     void UpdatePagesCachedCountNoLock(DAddr addr, size_t size, s32 delta);
+    void UpdatePagesCachedRangesNoLock(std::span<const std::pair<DAddr, size_t>> ranges, s32 delta);
 
 private:
     static constexpr size_t device_virtual_bits = Traits::device_virtual_bits;
@@ -249,11 +277,21 @@ private:
     };
     Common::SparseLargeVector<u32> compressed_device_addr;
     Common::SparseLargeVector<TrackedEntry> tracked_entries;
+    /// Asid.id + 1 of the process the last Map of each device page was attributed to; 0 when no
+    /// mapping was recorded (also the value a never-committed page reads back as). Kept out of
+    /// TrackedEntry so that struct's element size stays a divisor of the host page size, which
+    /// SparseLargeVector::CommitRegion's page math assumes. Atomic because unmapped-read reports
+    /// snapshot it without mapping_guard while Map/Unmap write it holding that guard.
+    Common::SparseLargeVector<std::atomic<u32>> mapping_asid_plus1;
 
     // Process memory interfaces
 
     std::deque<size_t> id_pool;
     std::deque<Memory::Memory*> registered_processes;
+    /// How many processes are registered right now. Atomic because unmapped-read reports read it
+    /// on the read thread while nvdrv session open/close register and unregister processes
+    /// without a lock shared with these reads.
+    std::atomic<size_t> live_process_count{0};
 
     // Memory protection management
 
@@ -311,7 +349,7 @@ private:
     std::atomic<u32> deferred_cached_updates{};
 
     /// Taken before mapping_guard. The pages KeepWrites keeps, by device page; null reads zero.
-    std::mutex kept_mutex;
+    mutable std::mutex kept_mutex;
     std::atomic<size_t> kept_count{};
     using KeptPage = std::array<u8, size_t{1} << page_bits>;
     std::unordered_map<size_t, std::unique_ptr<KeptPage>> kept_pages;

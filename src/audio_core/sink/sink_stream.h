@@ -16,6 +16,7 @@
 #include "audio_core/common/common.h"
 #include "common/bounded_threadsafe_queue.h"
 #include "common/common_types.h"
+#include "common/nx2_activity.h"
 #include "common/polyfill_thread.h"
 #include "common/ring_buffer.h"
 #include "common/thread.h"
@@ -182,7 +183,7 @@ public:
     }
 
     /**
-     * Set the maximum buffer queue size.
+     * Set the nominal buffer queue size, in blocks.
      */
     void SetRingSize(u32 ring_size) {
         max_queue_size = ring_size;
@@ -251,7 +252,7 @@ public:
     /**
      * Waits for free space in the sample ring buffer
      */
-    void WaitFreeSpace(std::stop_token stop_token);
+    void WaitFreeSpace(std::stop_token stop_token, bool pace_bursts);
 
 protected:
     /**
@@ -275,6 +276,18 @@ protected:
     std::string name{};
 
 private:
+    enum ActivityCounter : size_t { Callbacks, Frames, MissingFrames, Queued };
+    /// What a bug report says about this stream
+    Common::Nx2Activity::Meter activity{
+        "audio stream",
+        type == StreamType::Render ? "render"
+        : type == StreamType::Out  ? "out"
+        : type == StreamType::In   ? "in"
+                                   : "sysmix",
+        {"callbacks", "frames asked for", "frames missing", "buffers queued"}};
+
+    u32 PlaybackQueueLimit(u32 minimum_blocks, u32 extra_blocks) const;
+
     /// Ring buffer of the samples waiting to be played or consumed
     /// Samples the ring below holds, across all channels
     static constexpr std::size_t SampleRingCapacity = 0x10000;
@@ -297,9 +310,14 @@ private:
     u64 level_max_missing_frames{};
     /// Number of buffers waiting to be played
     std::atomic<u32> queued_buffers{};
-    /// Largest number of frames the host device has asked for in one callback (sysmix streams)
+    /// Largest host callback in frames: recent for renderer, lifetime for sysmix
     std::atomic<u64> largest_request_frames{};
-    /// The ring size for audio out buffers (usually 4, rarely 2 or 8)
+    std::chrono::steady_clock::time_point next_render{};
+    /// Renderer request history, owned by the host callback
+    u64 request_window_max{};
+    u64 request_previous_max{};
+    u32 request_window_callbacks{};
+    /// Nominal number of queued buffers before adapting to the host
     u32 max_queue_size{};
     /// Locks access to sample count tracking info
     std::mutex sample_count_lock;

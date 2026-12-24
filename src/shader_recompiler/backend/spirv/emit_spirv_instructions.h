@@ -1,11 +1,15 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+// SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #pragma once
 
+#include <array>
 #include <optional>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <sirit/sirit.h>
@@ -43,6 +47,10 @@ void EmitDemoteToHelperInvocation(EmitContext& ctx);
 void EmitBarrier(EmitContext& ctx);
 void EmitWorkgroupMemoryBarrier(EmitContext& ctx);
 void EmitDeviceMemoryBarrier(EmitContext& ctx);
+void EmitWarpSharedMemoryBarrier(EmitContext& ctx);
+void EmitBarrierVoteInit(EmitContext& ctx, u32 offset);
+void EmitBarrierVote(EmitContext& ctx, Id cond, u32 offset, u32 size);
+void EmitVotedBarrier(EmitContext& ctx, u32 offset, u32 size);
 void EmitPrologue(EmitContext& ctx);
 void EmitEpilogue(EmitContext& ctx);
 void EmitEmitVertex(EmitContext& ctx, const IR::Value& stream);
@@ -70,6 +78,7 @@ void EmitSetAttributeIndexed(EmitContext& ctx, Id offset, Id value, Id vertex);
 Id EmitGetPatch(EmitContext& ctx, IR::Patch patch);
 void EmitSetPatch(EmitContext& ctx, IR::Patch patch, Id value);
 Id EmitIsbeRead(EmitContext& ctx, Id address);
+Id EmitIsbeReadOutput(EmitContext& ctx, Id address);
 void EmitIsbeWriteAttribute(EmitContext& ctx, Id address, Id value);
 void EmitIsbeWriteMapU8(EmitContext& ctx, Id address, Id value);
 void EmitIsbeWriteMapU32(EmitContext& ctx, const IR::Value& address, Id value);
@@ -108,16 +117,16 @@ void EmitLoadGlobalU8(EmitContext& ctx);
 void EmitLoadGlobalS8(EmitContext& ctx);
 void EmitLoadGlobalU16(EmitContext& ctx);
 void EmitLoadGlobalS16(EmitContext& ctx);
-Id EmitLoadGlobal32(EmitContext& ctx, Id address);
-Id EmitLoadGlobal64(EmitContext& ctx, Id address);
-Id EmitLoadGlobal128(EmitContext& ctx, Id address);
+Id EmitLoadGlobal32(EmitContext& ctx, IR::Inst* inst, Id address);
+Id EmitLoadGlobal64(EmitContext& ctx, IR::Inst* inst, Id address);
+Id EmitLoadGlobal128(EmitContext& ctx, IR::Inst* inst, Id address);
 void EmitWriteGlobalU8(EmitContext& ctx);
 void EmitWriteGlobalS8(EmitContext& ctx);
-void EmitWriteGlobalU16(EmitContext& ctx);
+void EmitWriteGlobalU16(EmitContext& ctx, IR::Inst* inst, Id address, Id value);
 void EmitWriteGlobalS16(EmitContext& ctx);
-void EmitWriteGlobal32(EmitContext& ctx, Id address, Id value);
-void EmitWriteGlobal64(EmitContext& ctx, Id address, Id value);
-void EmitWriteGlobal128(EmitContext& ctx, Id address, Id value);
+void EmitWriteGlobal32(EmitContext& ctx, IR::Inst* inst, Id address, Id value);
+void EmitWriteGlobal64(EmitContext& ctx, IR::Inst* inst, Id address, Id value);
+void EmitWriteGlobal128(EmitContext& ctx, IR::Inst* inst, Id address, Id value);
 Id EmitLoadStorageU8(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset);
 Id EmitLoadStorageS8(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset);
 Id EmitLoadStorageU16(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset);
@@ -209,12 +218,12 @@ Id EmitPackHalf2x16(EmitContext& ctx, Id value);
 Id EmitUnpackHalf2x16(EmitContext& ctx, Id value);
 Id EmitPackDouble2x32(EmitContext& ctx, Id value);
 Id EmitUnpackDouble2x32(EmitContext& ctx, Id value);
-void EmitGetZeroFromOp(EmitContext& ctx);
-void EmitGetSignFromOp(EmitContext& ctx);
-void EmitGetCarryFromOp(EmitContext& ctx);
-void EmitGetOverflowFromOp(EmitContext& ctx);
-void EmitGetSparseFromOp(EmitContext& ctx);
-void EmitGetInBoundsFromOp(EmitContext& ctx);
+void EmitGetZeroFromOp(EmitContext& ctx, IR::Inst* inst);
+void EmitGetSignFromOp(EmitContext& ctx, IR::Inst* inst);
+void EmitGetCarryFromOp(EmitContext& ctx, IR::Inst* inst);
+void EmitGetOverflowFromOp(EmitContext& ctx, IR::Inst* inst);
+void EmitGetSparseFromOp(EmitContext& ctx, IR::Inst* inst);
+void EmitGetInBoundsFromOp(EmitContext& ctx, IR::Inst* inst);
 Id EmitFPAbs16(EmitContext& ctx, Id value);
 Id EmitFPAbs32(EmitContext& ctx, Id value);
 Id EmitFPAbs64(EmitContext& ctx, Id value);
@@ -356,6 +365,7 @@ Id EmitSharedAtomicAnd32(EmitContext& ctx, Id pointer_offset, Id value);
 Id EmitSharedAtomicOr32(EmitContext& ctx, Id pointer_offset, Id value);
 Id EmitSharedAtomicXor32(EmitContext& ctx, Id pointer_offset, Id value);
 Id EmitSharedAtomicExchange32(EmitContext& ctx, Id pointer_offset, Id value);
+Id EmitSharedAtomicCompareExchange32(EmitContext& ctx, Id pointer_offset, Id comparator, Id value);
 Id EmitSharedAtomicExchange64(EmitContext& ctx, Id pointer_offset, Id value);
 Id EmitSharedAtomicExchange32x2(EmitContext& ctx, Id pointer_offset, Id value);
 Id EmitStorageAtomicIAdd32(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset,
@@ -432,19 +442,19 @@ Id EmitStorageAtomicMaxF16x2(EmitContext& ctx, const IR::Value& binding, const I
                              Id value);
 Id EmitStorageAtomicMaxF32x2(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset,
                              Id value);
-Id EmitGlobalAtomicIAdd32(EmitContext& ctx, const IR::Value& address, Id value);
-Id EmitGlobalAtomicSMin32(EmitContext& ctx, const IR::Value& address, Id value);
-Id EmitGlobalAtomicUMin32(EmitContext& ctx, const IR::Value& address, Id value);
-Id EmitGlobalAtomicSMax32(EmitContext& ctx, const IR::Value& address, Id value);
-Id EmitGlobalAtomicUMax32(EmitContext& ctx, const IR::Value& address, Id value);
-Id EmitGlobalAtomicInc32(EmitContext& ctx, const IR::Value& address, Id value);
-Id EmitGlobalAtomicDec32(EmitContext& ctx, const IR::Value& address, Id value);
-Id EmitGlobalAtomicAnd32(EmitContext& ctx, const IR::Value& address, Id value);
-Id EmitGlobalAtomicOr32(EmitContext& ctx, const IR::Value& address, Id value);
-Id EmitGlobalAtomicXor32(EmitContext& ctx, const IR::Value& address, Id value);
-Id EmitGlobalAtomicExchange32(EmitContext& ctx, const IR::Value& address, Id value);
-Id EmitGlobalAtomicCompareExchange32(EmitContext& ctx, const IR::Value& address, Id comparator,
-                                     Id value);
+Id EmitGlobalAtomicIAdd32(EmitContext& ctx, IR::Inst* inst, const IR::Value& address, Id value);
+Id EmitGlobalAtomicSMin32(EmitContext& ctx, IR::Inst* inst, const IR::Value& address, Id value);
+Id EmitGlobalAtomicUMin32(EmitContext& ctx, IR::Inst* inst, const IR::Value& address, Id value);
+Id EmitGlobalAtomicSMax32(EmitContext& ctx, IR::Inst* inst, const IR::Value& address, Id value);
+Id EmitGlobalAtomicUMax32(EmitContext& ctx, IR::Inst* inst, const IR::Value& address, Id value);
+Id EmitGlobalAtomicInc32(EmitContext& ctx, IR::Inst* inst, const IR::Value& address, Id value);
+Id EmitGlobalAtomicDec32(EmitContext& ctx, IR::Inst* inst, const IR::Value& address, Id value);
+Id EmitGlobalAtomicAnd32(EmitContext& ctx, IR::Inst* inst, const IR::Value& address, Id value);
+Id EmitGlobalAtomicOr32(EmitContext& ctx, IR::Inst* inst, const IR::Value& address, Id value);
+Id EmitGlobalAtomicXor32(EmitContext& ctx, IR::Inst* inst, const IR::Value& address, Id value);
+Id EmitGlobalAtomicExchange32(EmitContext& ctx, IR::Inst* inst, const IR::Value& address, Id value);
+Id EmitGlobalAtomicCompareExchange32(EmitContext& ctx, IR::Inst* inst, const IR::Value& address,
+                                     Id comparator, Id value);
 Id EmitGlobalAtomicIAdd64(EmitContext& ctx);
 Id EmitGlobalAtomicSMin64(EmitContext& ctx);
 Id EmitGlobalAtomicUMin64(EmitContext& ctx);
@@ -467,7 +477,7 @@ Id EmitGlobalAtomicAnd32x2(EmitContext& ctx);
 Id EmitGlobalAtomicOr32x2(EmitContext& ctx);
 Id EmitGlobalAtomicXor32x2(EmitContext& ctx);
 Id EmitGlobalAtomicExchange32x2(EmitContext& ctx);
-Id EmitGlobalAtomicAddF32(EmitContext& ctx, const IR::Value& address, Id value);
+Id EmitGlobalAtomicAddF32(EmitContext& ctx, IR::Inst* inst, const IR::Value& address, Id value);
 Id EmitGlobalAtomicAddF16x2(EmitContext& ctx);
 Id EmitGlobalAtomicAddF32x2(EmitContext& ctx);
 Id EmitGlobalAtomicMinF16x2(EmitContext& ctx);
@@ -498,7 +508,7 @@ Id EmitConvertU64F32(EmitContext& ctx, Id value);
 Id EmitConvertU64F64(EmitContext& ctx, Id value);
 Id EmitConvertU64U32(EmitContext& ctx, Id value);
 Id EmitConvertU32U64(EmitContext& ctx, Id value);
-Id EmitConvertF16F32(EmitContext& ctx, Id value);
+Id EmitConvertF16F32(EmitContext& ctx, IR::Inst* inst, Id value);
 Id EmitConvertF32F16(EmitContext& ctx, Id value);
 Id EmitConvertF32F64(EmitContext& ctx, Id value);
 Id EmitConvertF64F32(EmitContext& ctx, Id value);
@@ -654,8 +664,19 @@ void DefineSoftwareMatrixFunctions(EmitContext& ctx, const IR::Program& program)
 void PatchCooperativeHmma(std::vector<u32>& code, const CooperativeHmmaTypes& types);
 /// Whether a program's K=16 HMMA runs on 16x8x16 cooperative matrices.
 bool UsesCooperativeHmma(const Profile& profile, const IR::Program& program);
-/// Appends the shared memory of the 16x16x16 HMMA path to a program that runs it, and returns the
-/// word where it starts.
+/// Appends the shared memory of the 16x16x16 or 8x16x16 HMMA path to a program that runs it, and
+/// returns the word where it starts.
 std::optional<u32> ReserveCooperativeHmmaScratch(const Profile& profile, IR::Program& program);
+std::unordered_set<const IR::Inst*> FindChainedHmmaResults(const IR::Program& program);
+std::unordered_map<const IR::Inst*, const IR::Inst*> FindHmmaPairs(
+    const IR::Program& program, const std::unordered_set<const IR::Inst*>& chained_results);
+std::unordered_map<const IR::Inst*, std::array<const IR::Inst*, 2>> FindHmmaOperandSources(
+    const IR::Program& program, const std::unordered_map<const IR::Inst*, const IR::Inst*>& pairs);
+/// Whether every multiply-add is emitted after the ones it takes a matrix from (the analyses above
+/// assume it; when it does not hold the shader keeps the plain cooperative path).
+bool HmmaEmissionOrderHolds(
+    const IR::Program& program, const std::unordered_set<const IR::Inst*>& chained_results,
+    const std::unordered_map<const IR::Inst*, const IR::Inst*>& pairs,
+    const std::unordered_map<const IR::Inst*, std::array<const IR::Inst*, 2>>& operand_sources);
 
 } // namespace Shader::Backend::SPIRV

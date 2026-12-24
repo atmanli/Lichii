@@ -14,6 +14,9 @@ enum class Stage : u32;
 struct Profile {
     u32 supported_spirv{0x00010000};
     bool unified_descriptor_binding{};
+    /// Graphics stages put large sampled texture arrays in descriptor set 1
+    /// (IsSeparateTextureArray).
+    bool separate_texture_arrays{};
     bool support_descriptor_aliasing{};
     bool support_int8{};
     bool support_uniform_and_storage_buffer_8bit{};
@@ -46,6 +49,7 @@ struct Profile {
     bool support_workgroup_layout_8bit_access{};
     bool support_workgroup_layout_16bit_access{};
     bool support_shader_quad_control{};
+    bool support_maximal_reconvergence{};
     bool support_quad_shuffles{};
     bool support_vote{};
     bool support_shuffle_relative{};
@@ -59,13 +63,6 @@ struct Profile {
     bool support_derivative_control{};
     bool support_geometry_shader_passthrough{};
     bool support_native_ndc{};
-    bool support_gl_nv_gpu_shader_5{};
-    bool support_gl_amd_gpu_shader_half_float{};
-    bool support_gl_texture_shadow_lod{};
-    bool support_gl_warp_intrinsics{};
-    bool support_gl_variable_aoffi{};
-    bool support_gl_sparse_textures{};
-    bool support_gl_derivative_control{};
     bool support_scaled_attributes{};
     bool support_multi_viewport{};
     bool support_geometry_streams{};
@@ -73,6 +70,12 @@ struct Profile {
     bool support_storage_image_array_nonuniform_indexing{};
     bool support_uniform_texel_buffer_array_nonuniform_indexing{};
     bool support_storage_texel_buffer_array_nonuniform_indexing{};
+    /// Routed global memory accesses pick their storage buffer with OpSelect on a NonUniform
+    /// variable pointer instead of one branch per candidate buffer. NVIDIA's driver hangs on the
+    /// branch chain (#619). AMD lowers the NonUniform access to a waterfall loop, which spills in
+    /// vertex and mesh shaders that already use every register, so it keeps the chain.
+    bool select_global_memory_buffer{};
+    bool route_single_candidates{};
 
     bool warp_size_potentially_larger_than_guest{};
 
@@ -80,8 +83,6 @@ struct Profile {
     /// Fragment outputs have to be declared even if they are not written to avoid undefined values.
     /// See Ori and the Blind Forest's main menu for reference.
     bool need_declared_frag_colors{};
-    /// Prevents fast math optimizations that may cause inaccuracies
-    bool need_fastmath_off{};
     /// Some GPU vendors use a different rounding precision when calculating texture pixel
     /// coordinates with the 16.8 format in the ImageGather instruction than the Maxwell
     /// architecture. Applying an offset does fix this mismatching rounding behaviour.
@@ -101,14 +102,6 @@ struct Profile {
     u32 max_compute_shared_memory_size{};
     /// Declaring fp32 denorm flush to zero miscompiles on some drivers
     bool has_broken_fp32_denorm_flush{};
-    /// Dynamic vec4 indexing is broken on some OpenGL drivers
-    bool has_gl_component_indexing_bug{};
-    /// The precise type qualifier is broken in the fragment stage of some drivers
-    bool has_gl_precise_bug{};
-    /// Some drivers do not properly support floatBitsToUint when used on cbufs
-    bool has_gl_cbuf_ftou_bug{};
-    /// Some drivers poorly optimize boolean variable references
-    bool has_gl_bool_ref_bug{};
     /// Ignores SPIR-V ordered vs unordered using GLSL semantics
     bool ignore_nan_fp_comparisons{};
     /// Some drivers have broken support for OpVectorExtractDynamic on subgroup mask inputs
@@ -119,12 +112,27 @@ struct Profile {
     bool support_cooperative_hmma{};
     /// Without the above, HMMA runs on 16x16x16 cooperative matrices through shared memory
     bool support_cooperative_hmma_16x16x16{};
+    /// Without either, HMMA runs on 8x8x8 cooperative matrices through shared memory (Apple GPUs
+    /// through MoltenVK)
+    bool support_cooperative_hmma_8x8x8{};
+    /// Without 16x16x16, HMMA runs through shared memory as one transposed 8x16x16 cooperative
+    /// matrix product (Intel Xe2)
+    bool support_cooperative_hmma_8x16x16{};
+    /// The driver's compiler crashes when a chain of 16x16x16 multiply-adds starts from a matrix
+    /// built from one scalar, so a zero accumulator is loaded from shared memory instead (AMD's
+    /// own driver on RDNA3 and RDNA3.5)
+    bool has_broken_cooperative_splat_accumulator{};
+    /// The software HMMA reads its operands from shared memory instead of subgroup shuffles,
+    /// where shuffles cost more (Apple GPUs through MoltenVK)
+    bool software_hmma_through_shared_memory{};
     u32 max_subgroup_size{};
-
-    u32 gl_max_compute_smem_size{};
 
     /// Maxwell and earlier nVidia architectures have broken robust support
     bool has_broken_robust{};
+    /// NVIDIA's Pascal-and-older compiler miscompiles accesses that call the non-inlined
+    /// select_global_memory_buffer search: Ocarina's terrain and objects draw black, white or
+    /// with holes (#2382, #2442). Every stage searches inline there, as task and mesh programs do.
+    bool has_broken_global_memory_search_call{};
     /// RADV before Mesa 26.2.5 keeps stale vertex user SGPR state when a mesh shader without the
     /// grid size or draw index is bound, and the next mesh draw hangs the GPU (Mesa MR 45092).
     /// Native mesh shaders read the grid size there so that RADV gives them that SGPR.

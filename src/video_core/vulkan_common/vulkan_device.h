@@ -11,6 +11,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <source_location>
 #include <span>
 #include <string>
 #include "common/container/unordered_map.h"
@@ -20,6 +21,8 @@
 #include "common/logging.h"
 #include "common/settings.h"
 #include "video_core/fsr4_support.h"
+#include "video_core/vulkan_common/descriptor_limits.h"
+#include "video_core/vulkan_common/device_buffer_pool.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
 #include <vulkan/vulkan_beta.h>
@@ -69,6 +72,7 @@ VK_DEFINE_HANDLE(VmaPool)
     FEATURE(EXT, ExtendedDynamicState, EXTENDED_DYNAMIC_STATE, extended_dynamic_state)             \
     FEATURE(EXT, ExtendedDynamicState2, EXTENDED_DYNAMIC_STATE_2, extended_dynamic_state2)         \
     FEATURE(EXT, ExtendedDynamicState3, EXTENDED_DYNAMIC_STATE_3, extended_dynamic_state3)         \
+    FEATURE(EXT, GraphicsPipelineLibrary, GRAPHICS_PIPELINE_LIBRARY, graphics_pipeline_library)   \
     FEATURE(EXT, ImageCompressionControl, IMAGE_COMPRESSION_CONTROL, image_compression_control)    \
     FEATURE(EXT, 4444Formats, 4444_FORMATS, format_a4b4g4r4)                                       \
     FEATURE(EXT, IndexTypeUint8, INDEX_TYPE_UINT8, index_type_uint8)                               \
@@ -78,6 +82,7 @@ VK_DEFINE_HANDLE(VmaPool)
             primitive_topology_list_restart)                                                       \
     FEATURE(EXT, ProvokingVertex, PROVOKING_VERTEX, provoking_vertex)                              \
     FEATURE(EXT, Robustness2, ROBUSTNESS_2, robustness2)                                           \
+    FEATURE(EXT, TexelBufferAlignment, TEXEL_BUFFER_ALIGNMENT, texel_buffer_alignment)             \
     FEATURE(EXT, ShaderFloat8, SHADER_FLOAT8, shader_float8)                                       \
     FEATURE(EXT, TransformFeedback, TRANSFORM_FEEDBACK, transform_feedback)                        \
     FEATURE(EXT, VertexInputDynamicState, VERTEX_INPUT_DYNAMIC_STATE, vertex_input_dynamic_state)  \
@@ -114,6 +119,7 @@ VK_DEFINE_HANDLE(VmaPool)
     EXTENSION(KHR, DEPTH_STENCIL_RESOLVE, depth_stencil_resolve)                                   \
     EXTENSION(KHR, DRAW_INDIRECT_COUNT, draw_indirect_count)                                       \
     EXTENSION(KHR, DRIVER_PROPERTIES, driver_properties)                                           \
+    EXTENSION(KHR, PIPELINE_LIBRARY, pipeline_library)                                             \
     EXTENSION(KHR, PUSH_DESCRIPTOR, push_descriptor)                                               \
     EXTENSION(KHR, SAMPLER_MIRROR_CLAMP_TO_EDGE, sampler_mirror_clamp_to_edge)                     \
     EXTENSION(KHR, SHADER_FLOAT_CONTROLS, shader_float_controls)                                   \
@@ -221,6 +227,10 @@ VK_DEFINE_HANDLE(VmaPool)
     FEATURE_NAME(bit16_storage, uniformAndStorageBuffer16BitAccess)                                \
     FEATURE_NAME(bit8_storage, uniformAndStorageBuffer8BitAccess)
 
+namespace VideoCommon {
+struct FramebufferTestAccess;
+}
+
 namespace Vulkan {
 
 class NsightAftermathTracker;
@@ -231,6 +241,30 @@ enum class FormatType { Linear, Optimal, Buffer };
 /// Subgroup size of the guest emulated hardware (Nvidia has 32 threads per subgroup).
 const u32 GuestWarpSize = 32;
 
+/// The most push descriptors Lichii puts in one set on MoltenVK.
+///
+/// MoltenVK reports maxPushDescriptors as maxPerStageResources (287 on Apple GPUs: 31 buffers and
+/// 256 textures), but it binds a push descriptor set one Metal slot per descriptor, and a stage has
+/// 31 buffer slots. MoltenVK takes slot 0 for push constants, and slots from the top for itself: 4
+/// implicit buffers in compute (27 to 30); in graphics, vertex buffers from slot 30 down and up to 8
+/// implicit buffers below them. A set within the reported limit can then need slots that do not
+/// exist, and its pipeline fails ("goes above the limit 31", KhronosGroup/MoltenVK#2908).
+///
+/// The limit counts every descriptor and only buffers take buffer slots, so 16 holds a push set to
+/// 16 buffer slots: a compute stage keeps 10 slots spare, and a graphics stage fits 6 vertex buffers
+/// with all 8 implicit buffers in use (1 + 16 + 6 + 8 = 31). One limit covers both kinds of pipeline,
+/// and a larger one would fit compute but take the slots graphics needs for vertex buffers.
+/// Ryujinx's MoltenVK fork reported the same 16 (a MoltenVK patch, lost in later versions).
+constexpr u32 MoltenVKMaxPushDescriptors = 16;
+
+/// The maxPushDescriptors Lichii uses for a driver that reports `reported`.
+[[nodiscard]] constexpr u32 UsableMaxPushDescriptors(VkDriverId driver_id, u32 reported) noexcept {
+    if (driver_id == VK_DRIVER_ID_MOLTENVK && reported > MoltenVKMaxPushDescriptors) {
+        return MoltenVKMaxPushDescriptors;
+    }
+    return reported;
+}
+
 enum class NvidiaArchitecture {
     Arch_KeplerOrOlder,
     Arch_Maxwell,
@@ -240,8 +274,16 @@ enum class NvidiaArchitecture {
     Arch_AmpereOrNewer,
 };
 
+/// The flags Device creates its VMA allocator with. Never
+/// VMA_ALLOCATOR_CREATE_EXTERNALLY_SYNCHRONIZED_BIT: with the render thread on, the GPU back
+/// (buffer cache) and GPURender (texture cache) allocate at once, under different locks, so VMA
+/// keeps its own.
+[[nodiscard]] VkFlags AllocatorCreateFlags(bool memory_budget, bool buffer_device_address);
+
 /// Handles data specific to a physical device.
 class Device {
+    friend struct VideoCommon::FramebufferTestAccess;
+
 public:
     explicit Device(VkInstance instance, vk::PhysicalDevice physical, VkSurfaceKHR surface,
                     const vk::InstanceDispatch& dld);
@@ -261,8 +303,14 @@ public:
     bool IsFormatSupported(VkFormat wanted_format, VkFormatFeatureFlags wanted_usage,
                            FormatType format_type) const;
 
-    /// Reports a device loss.
-    void ReportLoss() const;
+    /// Logs a device loss and what the driver knows about it, then ends the process. Nothing can
+    /// run on a lost device, and the vk::Exception a caller would throw ends it anyway, as an
+    /// unhandled exception on whichever thread saw the loss (#1934).
+    [[noreturn]] void ReportLoss(std::source_location location = std::source_location::current()) const;
+
+    /// Ends the process when submitted GPU work stopped making progress without the driver
+    /// reporting a loss (EDEN_NX2_GPU_WATCHDOG). Makes no Vulkan calls.
+    [[noreturn]] void ReportUnresponsive() const;
 
     /// Logs what VK_EXT_device_fault reports about a device loss.
     void ReportDeviceFault() const;
@@ -289,7 +337,11 @@ public:
         SparsePages,
         DeviceBuffers,
     };
-    static constexpr VkDeviceSize SeparatePoolBlockSize = 16ULL << 20;
+    static constexpr VkDeviceSize SeparatePoolBlockSize = DefaultSeparatePoolBlockSize;
+
+    VkDeviceSize GetDeviceBufferPoolBlockSize() const noexcept {
+        return device_buffer_pool_block_size;
+    }
 
     /// The pool of that kind for a memory type, created on first use (null if that failed).
     VmaPool GetSeparatePool(SeparatePool kind, u32 memory_type) const;
@@ -405,6 +457,13 @@ public:
         return GetDriverID() != VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS;
     }
 
+    /// Whether a reused command buffer keeps drawing through the task shader path when its last
+    /// recording ended on a pipeline with a task shader. AMD's RDNA4 driver did before 2.0.373
+    /// (Adrenalin 25.11.1), and crashed on the next draw of a pipeline with only a mesh shader.
+    bool HasStaleTaskDrawsInReusedCommandBuffers() const {
+        return stale_task_draws;
+    }
+
     /// Returns true for tile-based deferred renderers.
     bool IsTiler() const {
         switch (GetDriverID()) {
@@ -435,9 +494,24 @@ public:
         return properties.properties.limits.maxStorageBufferRange;
     }
 
+    u32 GetMaxTexelBufferElements() const {
+        return properties.properties.limits.maxTexelBufferElements;
+    }
+
+    VkDeviceSize GetTexelBufferOffsetAlignment(VkDeviceSize texel_alignment) const;
+
     std::array<u32, 3> GetMaxComputeWorkGroupCount() const {
         const auto& count = properties.properties.limits.maxComputeWorkGroupCount;
         return {count[0], count[1], count[2]};
+    }
+
+    u32 GetMaxComputeWorkGroupInvocations() const {
+        return properties.properties.limits.maxComputeWorkGroupInvocations;
+    }
+
+    std::array<u32, 3> GetMaxComputeWorkGroupSize() const {
+        const auto& size = properties.properties.limits.maxComputeWorkGroupSize;
+        return {size[0], size[1], size[2]};
     }
 
     /// Returns the maximum size for push constants.
@@ -451,6 +525,7 @@ public:
     FN_MAX_LIMIT_ELEM(PerStageDescriptorStorageBuffers) \
     FN_MAX_LIMIT_ELEM(PerStageResources) \
     FN_MAX_LIMIT_ELEM(PerStageDescriptorSamplers) \
+    FN_MAX_LIMIT_ELEM(SamplerAllocationCount) \
     FN_MAX_LIMIT_ELEM(DescriptorSetSamplers) \
     FN_MAX_LIMIT_ELEM(DescriptorSetUniformBuffers) \
     FN_MAX_LIMIT_ELEM(DescriptorSetUniformBuffersDynamic) \
@@ -459,6 +534,7 @@ public:
     FN_MAX_LIMIT_ELEM(DescriptorSetSampledImages) \
     FN_MAX_LIMIT_ELEM(DescriptorSetStorageImages) \
     FN_MAX_LIMIT_ELEM(DescriptorSetInputAttachments) \
+    FN_MAX_LIMIT_ELEM(ImageDimension2D) \
     FN_MAX_LIMIT_ELEM(FramebufferWidth) \
     FN_MAX_LIMIT_ELEM(FramebufferHeight) \
     FN_MAX_LIMIT_ELEM(FramebufferLayers)
@@ -511,6 +587,12 @@ FN_MAX_LIMIT_LIST
 
     bool IsStorageTexelBufferArrayNonUniformIndexingSupported() const {
         return features.descriptor_indexing.shaderStorageTexelBufferArrayNonUniformIndexing;
+    }
+
+    /// Returns true if storage buffer pointers can be chosen per invocation and decorated NonUniform.
+    bool IsNonUniformStorageBufferPointerSupported() const {
+        return features.variable_pointer.variablePointersStorageBuffer &&
+               (instance_version >= VK_API_VERSION_1_2 || extensions.descriptor_indexing);
     }
 
     /// Returns true if the device supports float64 natively.
@@ -596,6 +678,17 @@ FN_MAX_LIMIT_LIST
         return properties.push_descriptor.maxPushDescriptors;
     }
 
+    SampledDescriptorLimits CoreSampledLimits() const {
+        return CoreSampledDescriptorLimits(properties.properties.limits);
+    }
+
+    /// Returns the sampled descriptor limits of sets from update-after-bind pools, when they are
+    /// larger than the core limits.
+    std::optional<SampledDescriptorLimits> UpdateAfterBindSampledLimits() const {
+        return UpdateAfterBindSampledDescriptorLimits(properties.properties.limits,
+                                                      properties.descriptor_indexing);
+    }
+
     /// Returns true if robust buffer access is enabled on the device.
     bool IsRobustBufferAccessEnabled() const {
         return features.features.robustBufferAccess == VK_TRUE;
@@ -616,9 +709,11 @@ FN_MAX_LIMIT_LIST
         return extensions.buffer_device_address;
     }
 
-    /// Returns true if formatless image load is supported.
+    /// Returns true if formatless image load is supported. EDEN_NX2_NO_FORMATLESS_READS=1 turns it
+    /// off, so the path of devices without it (Kepler) runs anywhere, lavapipe included.
     bool IsFormatlessImageLoadSupported() const {
-        return features.features.shaderStorageImageReadWithoutFormat;
+        static const bool disabled{std::getenv("EDEN_NX2_NO_FORMATLESS_READS") != nullptr};
+        return features.features.shaderStorageImageReadWithoutFormat && !disabled;
     }
 
     /// Returns true if storage images of the extended formats (e.g. R16F, RG16F, R8) are supported.
@@ -686,6 +781,23 @@ FN_MAX_LIMIT_LIST
         return extensions.swapchain_mutable_format;
     }
 
+    /// Returns true if presents can carry an id and be waited for, through either version of
+    /// the extensions. A swapchain may still have neither (Swapchain::HasPresentIds).
+    bool IsPresentWaitEnabled() const {
+        return IsKhrPresentWaitEnabled() || IsKhrPresentWait2Enabled();
+    }
+
+    /// Returns true if VK_KHR_present_id and VK_KHR_present_wait are enabled.
+    bool IsKhrPresentWaitEnabled() const {
+        return present_id_features.presentId && present_wait_features.presentWait;
+    }
+
+    /// Returns true if VK_KHR_present_id2 and VK_KHR_present_wait2 are enabled. The surface still
+    /// has to support them.
+    bool IsKhrPresentWait2Enabled() const {
+        return present_id2_features.presentId2 && present_wait2_features.presentWait2;
+    }
+
     /// Returns true if VK_EXT_hdr_metadata is enabled.
     bool IsExtHdrMetadataEnabled() const {
         return extensions.hdr_metadata;
@@ -723,6 +835,31 @@ FN_MAX_LIMIT_LIST
     /// matrices of 16-bit floats, with compute subgroups forced to the guest's 32 lanes.
     bool IsCooperativeHmma16x16x16Supported() const {
         return cooperative_hmma_16x16x16;
+    }
+
+    /// Returns true if the driver's compiler crashes on chained 16x16x16 multiply-adds whose first
+    /// accumulator is built from one scalar.
+    bool HasBrokenCooperativeSplatAccumulator() const {
+        return broken_cooperative_splat_accumulator;
+    }
+
+    /// Returns true if the guest's HMMA can run through shared memory on 8x8x8 cooperative
+    /// matrices with fp16 inputs and an fp32 accumulator.
+    bool IsCooperativeHmma8x8x8Supported() const {
+        return cooperative_hmma_8x8x8;
+    }
+
+    /// Returns true if the guest's HMMA can run through shared memory as one transposed 8x16x16
+    /// cooperative matrix product of 16-bit floats, with compute subgroups forced to the guest's
+    /// 32 lanes.
+    bool IsCooperativeHmma8x16x16Supported() const {
+        return cooperative_hmma_8x16x16;
+    }
+
+    /// Returns true if the device supports VK_KHR_shader_maximal_reconvergence.
+    bool IsKhrShaderMaximalReconvergenceSupported() const {
+        return extensions.shader_maximal_reconvergence &&
+               features.shader_maximal_reconvergence.shaderMaximalReconvergence;
     }
 
     /// Returns true if the device supports VK_KHR_shader_quad_control.
@@ -1081,6 +1218,18 @@ FN_MAX_LIMIT_LIST
         return has_renderdoc || has_nsight_graphics || has_radeon_gpu_profiler;
     }
 
+    /// Whether resources get debug names: for an attached tool, or for the device address map
+    /// (EDEN_NX2_FAULT_MAP) to name what a fault hit.
+    bool NamesObjects() const {
+        return HasDebuggingToolAttached() || address_binding_report;
+    }
+
+    /// Returns true when RADV saves a GPU hang report (RADV_DEBUG=hang), which keeps the SPIR-V of
+    /// the pipelines bound at the hang.
+    bool HasRadvHangReport() const {
+        return radv_hang_report;
+    }
+
     /// @returns True if compute pipelines can cause crashing.
     bool HasBrokenCompute() const {
         return has_broken_compute;
@@ -1089,6 +1238,13 @@ FN_MAX_LIMIT_LIST
     /// Returns true when the device does not properly support cube compatibility.
     bool HasBrokenCubeImageCompatibility() const {
         return has_broken_cube_compatibility;
+    }
+
+    /// Returns true for AMD GCN4 and older (Polaris and earlier, found by device ID or by the
+    /// lack of float16) on AMD's own drivers (CheezyEmu 132cc46c9e). Their driver uses a lot of
+    /// RAM per compile of a large Switch 2 shader, so pipelines build on fewer threads there.
+    bool IsAmdLegacyGcn() const {
+        return is_amd_legacy_gcn;
     }
 
     /// Returns true if parallel shader compiling has issues with the current driver.
@@ -1116,6 +1272,11 @@ FN_MAX_LIMIT_LIST
         return main_heap_size;
     }
 
+    /// The largest single allocation the device accepts, 0 when it does not report one.
+    u64 GetMaxMemoryAllocationSize() const {
+        return properties.maintenance3.maxMemoryAllocationSize;
+    }
+
     bool CanReportMemoryUsage() const {
         return extensions.memory_budget;
     }
@@ -1130,6 +1291,12 @@ FN_MAX_LIMIT_LIST
 
     /// GetDeviceMemoryBudget() before the cap an integrated GPU gets: the heap's own budget.
     u64 GetDeviceHeapMemoryBudget() const;
+
+    /// Whether GetDeviceMemoryBudget() caps the heap's budget to the share an integrated GPU
+    /// gets. Elsewhere the two are the same figure, though two reads of it may differ.
+    bool CapsDeviceMemoryBudget() const {
+        return is_integrated && !IsMoltenVK();
+    }
 
     /// Memory the allocator holds from the driver in the main device-local heap but has no
     /// allocation in (the unused part of its blocks). GetDeviceMemoryUsage() does not count it,
@@ -1208,6 +1375,10 @@ FN_MAX_LIMIT_LIST
         return extensions.pipeline_binary;
     }
 
+    bool IsExtGraphicsPipelineLibraryEnabled() const {
+        return extensions.graphics_pipeline_library;
+    }
+
     /// Returns true if the device supports VK_KHR_maintenance5.
     bool IsKhrMaintenance5Supported() const {
         return extensions.maintenance5;
@@ -1278,8 +1449,20 @@ FN_MAX_LIMIT_LIST
     /// emulator keeps none on top: a VkPipelineCache only kept every pipeline the title ever built
     /// in host memory (title 1: a 245 MB file, ~0.35 GB of RAM for the session) and copied it whole
     /// at each save, which stalled frames, and pipelines built no slower without it. RADV keeps
-    /// one too through Mesa's shader cache, unless it is disabled.
+    /// one too through Mesa's shader cache, unless it is disabled. On MoltenVK, Metal's own shader
+    /// cache keeps what its compiler built, and a VkPipelineCache costs far more than it saves.
     bool DriverCachesPipelines() const noexcept;
+
+    /// Apple's PCI vendor ID, which its own GPUs report (not Intel or AMD GPUs in a Mac).
+    static constexpr u32 VendorApple = 0x106B;
+
+    /// Whether the GPU pays for a render pass's area even where nothing is drawn: Apple's GPUs
+    /// through MoltenVK. Narrower than IsTiler on purpose: only measured there (a 1x1 draw in a
+    /// 32768x32768 pass, 2.7 ms on an M6), and the other tilers' drivers may bound the area
+    /// themselves.
+    bool HasRenderAreaCost() const noexcept {
+        return IsMoltenVK() && GetVendorID() == VendorApple;
+    }
 
     bool IsMoltenVK() const noexcept {
         return properties.driver.driverID == VK_DRIVER_ID_MOLTENVK;
@@ -1399,10 +1582,14 @@ private:
         VkPhysicalDeviceSubgroupProperties subgroup_properties{};
         VkPhysicalDeviceFloatControlsProperties float_controls{};
         VkPhysicalDevicePushDescriptorPropertiesKHR push_descriptor{};
+        VkPhysicalDeviceDescriptorIndexingProperties descriptor_indexing{};
         VkPhysicalDeviceDescriptorBufferPropertiesEXT descriptor_buffer{};
+        VkPhysicalDeviceGraphicsPipelineLibraryPropertiesEXT graphics_pipeline_library{};
         VkPhysicalDeviceSubgroupSizeControlProperties subgroup_size_control{};
+        VkPhysicalDeviceTexelBufferAlignmentProperties texel_buffer_alignment{};
         VkPhysicalDeviceTransformFeedbackPropertiesEXT transform_feedback{};
         VkPhysicalDeviceMaintenance5PropertiesKHR maintenance5{};
+        VkPhysicalDeviceMaintenance3Properties maintenance3{};
         VkPhysicalDevicePipelineBinaryPropertiesKHR pipeline_binary{};
         VkPhysicalDeviceDepthStencilResolveProperties depth_stencil_resolve{};
         VkPhysicalDeviceCustomBorderColorPropertiesEXT custom_border_color{};
@@ -1418,6 +1605,12 @@ private:
 
     VkPhysicalDeviceFeatures2 features2{};
     VkPhysicalDeviceFaultFeaturesEXT device_fault_features{};
+    VkPhysicalDeviceAddressBindingReportFeaturesEXT address_binding_report_features{};
+    bool address_binding_report{};
+    VkPhysicalDevicePresentIdFeaturesKHR present_id_features{};
+    VkPhysicalDevicePresentWaitFeaturesKHR present_wait_features{};
+    VkPhysicalDevicePresentId2FeaturesKHR present_id2_features{};
+    VkPhysicalDevicePresentWait2FeaturesKHR present_wait2_features{};
     /// Enabled as the driver reports them (VK_KHR_portability_subset devices only).
     VkPhysicalDevicePortabilitySubsetFeaturesKHR portability_subset_features{};
     VkPhysicalDeviceProperties2 properties2{};
@@ -1430,6 +1623,10 @@ private:
     bool float16_math{};                       ///< Shaders may do float16 arithmetic.
     bool cooperative_hmma_16x8x16{};           ///< HMMA runs on the guest's matrix shape.
     bool cooperative_hmma_16x16x16{};          ///< HMMA runs on 16x16x16 matrices.
+    bool cooperative_hmma_8x8x8{};             ///< HMMA runs on 8x8x8 matrices.
+    bool cooperative_hmma_8x16x16{};           ///< HMMA runs on transposed 8x16x16 products.
+    bool broken_cooperative_splat_accumulator{}; ///< Crashes compiling chained zero accumulators.
+    bool stale_task_draws{};                     ///< Reused command buffers keep task draws.
     bool fp8_matrix_shapes{}; ///< 16x16x16 FP16 and FP8 matrices with FP32 results (fsr4-vk).
     bool is_integrated{};                      ///< Is GPU an iGPU.
     bool is_virtual{};                         ///< Is GPU a virtual GPU.
@@ -1439,9 +1636,11 @@ private:
     bool host_float16_supported{};             ///< shaderFloat16 for host-only shaders
     bool has_broken_descriptor_aliasing{};     ///< Miscompiles descriptors aliased on one binding
     bool has_broken_parallel_compiling{};      ///< Has broken parallel shader compiling.
+    bool is_amd_legacy_gcn{};                  ///< AMD GCN4 or older on an AMD driver.
     bool has_renderdoc{};                      ///< Has RenderDoc attached
     bool has_nsight_graphics{};                ///< Has Nsight Graphics attached
     bool has_radeon_gpu_profiler{};            ///< Has Radeon GPU Profiler attached.
+    bool radv_hang_report{};                   ///< RADV_DEBUG=hang is set.
     bool supports_d24_depth{};                 ///< Supports D24 depth buffers.
     bool must_emulate_scaled_formats{};        ///< Requires scaled vertex format emulation
     bool dynamic_state3_blending{};            ///< Has blending features of dynamic_state3.
@@ -1468,6 +1667,7 @@ private:
     size_t main_heap{};       ///< Largest device-local heap, where images live.
     u64 heap_size_limit{};    ///< EDEN_NX2_VRAM_LIMIT_MIB for device-local heaps, 0 if unset.
     u64 main_heap_size{};     ///< Size of main_heap, with heap_size_limit applied.
+    VkDeviceSize device_buffer_pool_block_size{SeparatePoolBlockSize};
 
     /// Format properties dictionary.
     ::Common::unordered_map<VkFormat, VkFormatProperties> format_properties;

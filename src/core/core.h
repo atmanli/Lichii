@@ -56,6 +56,7 @@ namespace Service {
 
 namespace Account {
 class ProfileManager;
+enum class ProfileStorage;
 } // namespace Account
 
 namespace AM {
@@ -123,6 +124,9 @@ extern std::atomic<u64> g_nx2_present_count;
 /// Steady-clock time of each guest present, by present count, for the debug server's frame_times
 /// tool and bug reports.
 extern std::array<std::atomic<u64>, 4096> g_nx2_present_times_ns;
+/// Called by RecordGuestPresent with each new count, right after the count, while set. Only the
+/// debug server's frame-step input sets it.
+extern std::atomic<void (*)(u64)> g_nx2_present_hook;
 void RecordGuestPresent();
 
 class CpuManager;
@@ -133,6 +137,7 @@ class GPUDirtyMemoryManager;
 class PerfStats;
 class Reporter;
 class SpeedLimiter;
+class System;
 
 struct PerfStatsResults;
 
@@ -142,6 +147,11 @@ FileSys::VirtualFile GetGameFileFromPath(const FileSys::VirtualFilesystem& vfs,
 /// The id of the Switch 2 program in a game file, or nothing for any other program.
 std::optional<u64> FindSwitch2Program(const FileSys::VirtualFile& file, u64 program_id,
                                       std::size_t program_index);
+
+/// The id of the Switch 2 program a game file boots, or nothing for any other program. An NCA, NSP
+/// or XCI program boots the ExeFS of its enabled installed update, so that update's NPDM decides.
+std::optional<u64> FindSwitch2Program(const System& system, const FileSys::VirtualFile& file,
+                                      u64 program_id, std::size_t program_index);
 
 /// Enumeration representing the return values of the System Initialize and Load process.
 enum class SystemResultStatus : u32 {
@@ -161,6 +171,7 @@ public:
     using CurrentBuildProcessID = std::array<u8, 0x20>;
 
     explicit System();
+    explicit System(Service::Account::ProfileStorage profile_storage);
 
     ~System();
 
@@ -240,6 +251,9 @@ public:
      * @returns True if the emulated system is powered on, otherwise false.
      */
     [[nodiscard]] bool IsPoweredOn() const;
+#ifdef HAS_HYPERVISOR
+    [[nodiscard]] bool IsHypervisorAllowedForLoad() const;
+#endif
 
     /// Prepare the core emulation for a reschedule
     void PrepareReschedule(u32 core_index);
@@ -397,6 +411,7 @@ public:
 
     [[nodiscard]] Service::Account::ProfileManager& GetProfileManager();
     [[nodiscard]] const Service::Account::ProfileManager& GetProfileManager() const;
+    [[nodiscard]] std::shared_ptr<Service::Account::ProfileManager> GetScratchProfileManager() const;
 
     [[nodiscard]] Core::Debugger& GetDebugger();
     [[nodiscard]] const Core::Debugger& GetDebugger() const;
@@ -443,6 +458,17 @@ public:
      * @param program_index Specifies the index within the application of the program to launch.
      */
     void ExecuteProgram(std::size_t program_index);
+
+    struct NewSessionLaunch {
+        u64 program_id{};
+        std::vector<std::vector<u8>> preselected_user_parameters{};
+        std::function<void()> on_rejected{};
+    };
+    using LaunchInNewSessionCallback = std::function<void(NewSessionLaunch)>;
+    void RegisterLaunchInNewSessionCallback(LaunchInNewSessionCallback&& callback);
+
+    /// Queues a launch in the frontend. False when it has no handoff callback.
+    bool LaunchInNewSession(NewSessionLaunch launch);
 
     [[nodiscard]] std::vector<std::vector<u8>>& GetUserChannel();
     [[nodiscard]] std::vector<std::vector<u8>>& GetGeneralChannel();

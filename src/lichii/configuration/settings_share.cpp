@@ -6,23 +6,24 @@
 #include <map>
 #include <set>
 #include <string_view>
+#include <QAbstractButton>
 #include <QApplication>
 #include <QByteArray>
 #include <QClipboard>
 #include <QDialog>
-#include <QDialogButtonBox>
 #include <QInputDialog>
-#include <QMenu>
 #include <QMessageBox>
-#include <QPushButton>
 #include <QRegularExpression>
 #include <QStringList>
 #include <QUrl>
 #include <fmt/format.h>
 #include "common/settings.h"
-#include "qt_common/config/uisettings.h"
+#include "frontend_common/config.h"
 #include "lichii/configuration/settings_share.h"
 #include "lichii/configuration/shared_widget.h"
+#include "lichii/spotlight/menu.h"
+#include "lichii/spotlight/theme.h"
+#include "qt_common/config/uisettings.h"
 
 namespace SettingsShare {
 
@@ -45,18 +46,14 @@ const std::vector<Section>& Sections() {
             {"gen", QT_TRANSLATE_NOOP("SettingsShare", "General"), {Category::UiGeneral}},
             {"sys",
              QT_TRANSLATE_NOOP("SettingsShare", "System"),
-             {Category::Core, Category::System}},
-            {"app", QT_TRANSLATE_NOOP("SettingsShare", "Applets"), {Category::LibraryApplet}},
+             {Category::Core, Category::System, Category::LibraryApplet}},
             {"cpu",
              QT_TRANSLATE_NOOP("SettingsShare", "CPU"),
              {Category::Cpu, Category::CpuUnsafe}},
-            {"gfx", QT_TRANSLATE_NOOP("SettingsShare", "Graphics"), {Category::Renderer}},
-            {"gfxa",
-             QT_TRANSLATE_NOOP("SettingsShare", "Advanced Graphics"),
-             {Category::RendererAdvanced}},
-            {"gfxx",
-             QT_TRANSLATE_NOOP("SettingsShare", "Graphics Extensions"),
-             {Category::RendererExtensions, Category::RendererHacks}},
+            {"gfx",
+             QT_TRANSLATE_NOOP("SettingsShare", "Graphics"),
+             {Category::Renderer, Category::RendererAdvanced, Category::RendererExtensions,
+              Category::RendererHacks}},
             {"aud",
              QT_TRANSLATE_NOOP("SettingsShare", "Audio"),
              {Category::Audio, Category::SystemAudio, Category::UiAudio}},
@@ -67,6 +64,9 @@ const std::vector<Section>& Sections() {
                                   section.categories.end());
         }
         list.push_back(std::move(all));
+        // Its own page in a game's settings, part of System in the global ones.
+        list.push_back(
+            {"app", QT_TRANSLATE_NOOP("SettingsShare", "Applets"), {Category::LibraryApplet}});
         return list;
     }();
     return sections;
@@ -102,6 +102,13 @@ const std::set<std::string> machine_keys{
 
 bool IsShareable(const BasicSetting& setting) {
     return setting.Save() && !machine_keys.contains(setting.GetLabel());
+}
+
+/// Whether a game's settings can override this one.
+bool IsPerGame(const BasicSetting& setting) {
+    const auto& global_only = Config::desktop_global_only_settings;
+    return setting.Switchable() &&
+           std::ranges::find(global_only, setting.GetLabel()) == global_only.end();
 }
 
 /// Shareable settings of a section, in a stable order.
@@ -188,7 +195,7 @@ Plan MakePlan(const Decoded& code, const Section& section,
             listed.erase(it);
         }
 
-        if (per_game && !setting->Switchable()) {
+        if (per_game && !IsPerGame(*setting)) {
             if (is_listed) {
                 skip(setting->GetLabel(), QT_TRANSLATE_NOOP("SettingsShare", "global only"));
             }
@@ -249,8 +256,8 @@ Plan MakePlan(const Decoded& code, const Section& section,
         if (checkbox == nullptr || checkbox == change.setting) {
             continue;
         }
-        const bool checkbox_staged = std::any_of(
-            plan.changes.begin(), plan.changes.end(), [&](const Change& staged) {
+        const bool checkbox_staged =
+            std::any_of(plan.changes.begin(), plan.changes.end(), [&](const Change& staged) {
                 return staged.widget == change.widget && staged.setting == checkbox &&
                        !staged.to_global;
             });
@@ -296,6 +303,25 @@ void CopyCode(QWidget* parent, const Section& section, const DialogHooks& hooks)
     box.exec();
 }
 
+struct ReadCode {
+    Decoded code;
+    const Section* section;
+};
+
+std::optional<ReadCode> Read(const QString& text, QString& error) {
+    auto code = Decode(text, error);
+    if (!code) {
+        return std::nullopt;
+    }
+    const auto* section = FindSection(code->section);
+    if (section == nullptr) {
+        error = Tr("This code is for a part of the settings this Lichii does not know. Update "
+                   "Lichii to paste it.");
+        return std::nullopt;
+    }
+    return ReadCode{std::move(*code), section};
+}
+
 void PasteCode(QDialog* dialog, const DialogHooks& hooks) {
     const auto clip = QApplication::clipboard()->text().trimmed();
     bool ok = false;
@@ -307,19 +333,18 @@ void PasteCode(QDialog* dialog, const DialogHooks& hooks) {
     }
 
     QString error;
-    const auto code = Decode(text, error);
-    const auto* section = code ? FindSection(code->section) : nullptr;
-    if (code && section == nullptr) {
-        error = Tr("This code is for a part of the settings this Lichii does not know. Update "
-                   "Lichii to paste it.");
-    }
-    if (section == nullptr) {
+    const auto read = Read(text, error);
+    if (!read) {
         QMessageBox::warning(dialog, Tr("Paste settings code"), error);
         return;
     }
 
     const bool per_game = !Settings::IsConfiguringGlobal();
-    const auto plan = MakePlan(*code, *section, *hooks.builder, per_game);
+    if (hooks.build_fields) {
+        hooks.build_fields();
+    }
+    const auto* const section = read->section;
+    const auto plan = MakePlan(read->code, *section, *hooks.builder, per_game);
 
     QStringList details;
     for (const auto& change : plan.changes) {
@@ -347,8 +372,8 @@ void PasteCode(QDialog* dialog, const DialogHooks& hooks) {
                     Tr("Set %1 to match this code? %n setting(s) change.", int(plan.changes.size()))
                         .arg(SectionName(*section)),
                     QMessageBox::Yes | QMessageBox::Cancel, dialog);
-    QString info = Tr("Your GPU, audio devices, paths and accounts are never changed. Nothing is "
-                      "saved until you press OK or Apply; Cancel drops it.");
+    QString info = Tr("Your GPU, audio devices, paths and accounts are never changed. You can "
+                      "still edit the fields; closing Settings saves them.");
     if (!plan.skipped.isEmpty()) {
         info += QLatin1Char(' ') +
                 Tr("%n setting(s) in the code will be skipped.", int(plan.skipped.size()));
@@ -419,24 +444,46 @@ std::optional<Decoded> Decode(const QString& code, QString& error) {
     return result;
 }
 
-void AddShareButton(QDialog* dialog, QDialogButtonBox* box, DialogHooks hooks) {
-    auto* button = box->addButton(Tr("Share settings"), QDialogButtonBox::ResetRole);
-    auto* menu = new QMenu(button);
-    auto* copy_tab = menu->addAction(QString{});
-    auto* copy_all = menu->addAction(Tr("Copy code for all settings"));
-    menu->addSeparator();
-    auto* paste = menu->addAction(Tr("Paste code..."));
-    button->setMenu(menu);
-    button->setToolTip(Tr("Copy these settings as a short code to share or keep, or paste one. "
-                          "Pasting only fills in the fields."));
+QString CodeFor(const QString& section_id, const ConfigurationShared::Builder& builder) {
+    const auto* section = FindSection(section_id);
+    return section == nullptr ? QString{} : Encode(section_id, Collect(*section, builder));
+}
 
-    QObject::connect(menu, &QMenu::aboutToShow, menu, [copy_tab, hooks] {
-        const auto* section = FindSection(hooks.current_section());
-        copy_tab->setEnabled(section != nullptr);
-        copy_tab->setText(section == nullptr ? Tr("Copy code for this tab (none here)")
-                                             : Tr("Copy code for %1").arg(SectionName(*section)));
+std::optional<int> FillFields(const QString& text, const ConfigurationShared::Builder& builder,
+                              QString& error) {
+    const auto read = Read(text, error);
+    if (!read) {
+        return std::nullopt;
+    }
+    const auto plan =
+        MakePlan(read->code, *read->section, builder, !Settings::IsConfiguringGlobal());
+    Stage(plan);
+    return static_cast<int>(plan.changes.size());
+}
+
+void AddShareButton(QDialog* dialog, QAbstractButton* button, DialogHooks hooks) {
+    auto* menu = new Spotlight::Menu(button);
+    const auto icon = [](QStringView name) {
+        return Spotlight::Icon(name, Spotlight::Color::MenuInk(), 16);
+    };
+    auto* copy_page = menu->addAction(icon(u"copy"), QString{});
+    auto* copy_all = menu->addAction(icon(u"copy"), Tr("Copy code for all settings"));
+    menu->addSeparator();
+    auto* paste = menu->addAction(icon(u"clipboard-text"), Tr("Paste code..."));
+    button->setToolTip(Tr("Copy these settings as a short code to share or keep, or paste one"));
+    button->show();
+
+    QObject::connect(button, &QAbstractButton::clicked, menu, [button, menu] {
+        menu->popup(button->mapToGlobal(QPoint(0, button->height())));
     });
-    QObject::connect(copy_tab, &QAction::triggered, dialog, [dialog, hooks] {
+    QObject::connect(menu, &QMenu::aboutToShow, menu, [copy_page, hooks] {
+        const auto* section = FindSection(hooks.current_section());
+        copy_page->setVisible(section != nullptr);
+        if (section != nullptr) {
+            copy_page->setText(Tr("Copy code for %1").arg(SectionName(*section)));
+        }
+    });
+    QObject::connect(copy_page, &QAction::triggered, dialog, [dialog, hooks] {
         if (const auto* section = FindSection(hooks.current_section())) {
             CopyCode(dialog, *section, hooks);
         }

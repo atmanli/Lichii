@@ -7,6 +7,8 @@
 
 #include <array>
 #include <cstddef>
+#include <optional>
+#include <span>
 #include <vector>
 
 #include "common/bit_field.h"
@@ -63,10 +65,29 @@ struct Parameters {
 };
 static_assert(sizeof(Parameters) == 24);
 
+enum class RemapKind : u8 {
+    Identity = 0,
+    /// 4x1B byte rotate right: dst=(W,X,Y,Z), converting D24_UNORM_S8_UINT -> S8_UINT_D24_UNORM.
+    RotateRight1 = 1,
+    /// 4x1B byte rotate left: dst=(Y,Z,W,X), converting S8_UINT_D24_UNORM -> D24_UNORM_S8_UINT.
+    RotateLeft1 = 2,
+};
+
 struct ImageOperand {
     u32 bytes_per_pixel;
     Parameters params;
     GPUVAddr address;
+    RemapKind remap = RemapKind::Identity;
+    std::optional<u32> origin_x{};
+    std::optional<u32> origin_y{};
+
+    [[nodiscard]] constexpr u32 OriginX() const noexcept {
+        return origin_x.value_or(params.origin.x.Value());
+    }
+
+    [[nodiscard]] constexpr u32 OriginY() const noexcept {
+        return origin_y.value_or(params.origin.y.Value());
+    }
 };
 
 struct BufferOperand {
@@ -93,6 +114,18 @@ public:
 
     virtual bool BufferToImage(const DMA::ImageCopy& copy_info, const DMA::BufferOperand& src,
                                const DMA::ImageOperand& dst) = 0;
+
+    /// Whether a cached image at `address` is read in the Maxwell GOB order, so block-linear
+    /// copies done in guest memory must use that order too.
+    virtual bool UsesMaxwellGobLayout([[maybe_unused]] GPUVAddr address,
+                                      [[maybe_unused]] size_t size) {
+        return false;
+    }
+
+    /// Record that a software block-linear DMA write placed native-order bytes into
+    /// `[address, address + size)`, restoring native layout provenance after write invalidation.
+    virtual void MarkNativeLayout([[maybe_unused]] GPUVAddr address, [[maybe_unused]] size_t size) {
+    }
 };
 
 /**
@@ -247,7 +280,93 @@ public:
     };
     static_assert(sizeof(RemapConst) == 12);
 
+    struct AcceleratedRemap {
+        u32 bytes_per_pixel{};
+        DMA::RemapKind kind{DMA::RemapKind::Identity};
+    };
+
+    /// Classifies `remap` when it can be executed on the accelerated image-copy path: either an
+    /// identity component copy of 1/2/4/8/16 bytes, or a 4x1B byte rotation (D24S8 <-> S8D24).
+    [[nodiscard]] static constexpr std::optional<AcceleratedRemap> ClassifyAcceleratedRemap(
+        const RemapConst& remap) noexcept {
+        const u32 num_src = remap.num_src_components_minus_one + 1;
+        const u32 num_dst = remap.num_dst_components_minus_one + 1;
+        if (num_src != num_dst) {
+            return std::nullopt;
+        }
+        const u32 comp_size = remap.component_size_minus_one + 1;
+        const std::array<RemapConst::Swizzle, 4> swizzles{
+            remap.dst_x,
+            remap.dst_y,
+            remap.dst_z,
+            remap.dst_w,
+        };
+        bool is_identity = true;
+        for (u32 i = 0; i < num_dst; ++i) {
+            if (static_cast<u32>(swizzles[i]) != i) {
+                is_identity = false;
+                break;
+            }
+        }
+        const u32 bpp = num_dst * comp_size;
+        if (is_identity) {
+            switch (bpp) {
+            case 1:
+            case 2:
+            case 4:
+            case 8:
+            case 16:
+                return AcceleratedRemap{bpp, DMA::RemapKind::Identity};
+            default:
+                return std::nullopt;
+            }
+        }
+        if (comp_size == 1 && num_dst == 4) {
+            if (swizzles[0] == RemapConst::Swizzle::SRC_W &&
+                swizzles[1] == RemapConst::Swizzle::SRC_X &&
+                swizzles[2] == RemapConst::Swizzle::SRC_Y &&
+                swizzles[3] == RemapConst::Swizzle::SRC_Z) {
+                return AcceleratedRemap{4, DMA::RemapKind::RotateRight1};
+            }
+            if (swizzles[0] == RemapConst::Swizzle::SRC_Y &&
+                swizzles[1] == RemapConst::Swizzle::SRC_Z &&
+                swizzles[2] == RemapConst::Swizzle::SRC_W &&
+                swizzles[3] == RemapConst::Swizzle::SRC_X) {
+                return AcceleratedRemap{4, DMA::RemapKind::RotateLeft1};
+            }
+        }
+        return std::nullopt;
+    }
+
+    /// Apply a 4-byte cyclic remap (RotateRight1 / RotateLeft1) in-place across linear rows.
+    static void ApplyAcceleratedRemapRows(std::span<u8> dst, u32 width_pixels, u32 height,
+                                          u32 pitch, DMA::RemapKind kind) noexcept;
+
     void BindRasterizer(VideoCore::RasterizerInterface* rasterizer);
+
+    /// The methods of the register file (CallMethod ignores the ones past it).
+    static constexpr u32 RegisterCount = 0x800;
+
+    /// Writes `value` into `registers[method]` and keeps packed 16-bit and Ampere 32-bit
+    /// source/destination origin registers synchronized.
+    static void WriteRegister(std::span<u32, RegisterCount> registers, u32 method,
+                              u32 value) noexcept;
+
+    /// Synchronizes Ampere 32-bit origin registers from legacy packed 16-bit origins when
+    /// restoring a snapshot recorded before 32-bit origin mirroring existed.
+    static void SyncLegacyOrigins(std::span<u32, RegisterCount> registers) noexcept;
+    /// Guest memory [address, address + size) a launch writes (size 0: none).
+    struct WriteRange {
+        GPUVAddr address{};
+        u64 size{};
+    };
+    struct LaunchWrites {
+        WriteRange destination; ///< Every byte Launch() may write, whatever layout it picks
+        WriteRange semaphore;   ///< ReleaseSemaphore's
+    };
+    /// What a launch with register file `registers` writes (the split GPU thread's front keeps a
+    /// copy of the registers to place the copies the back makes).
+    [[nodiscard]] static LaunchWrites WritesOfLaunch(std::span<const u32, RegisterCount> registers);
 
     explicit MaxwellDMA(MemoryManager& memory_manager_);
     ~MaxwellDMA() override;
@@ -266,6 +385,10 @@ private:
     void CopyBlockLinearToPitch();
 
     void CopyPitchToBlockLinear();
+
+    /// Whether block-linear data in [address, address + size) is in the native (Switch 2) GOB
+    /// order.
+    bool NativeTilingAt(GPUVAddr address, size_t size);
 
     void CopyBlockLinearToBlockLinear();
 
@@ -308,7 +431,12 @@ private:
                 DMA::Parameters dst_params;
                 INSERT_PADDING_BYTES_NOINIT(0x4);
                 DMA::Parameters src_params;
-                INSERT_PADDING_BYTES_NOINIT(0x9D4);
+                INSERT_PADDING_BYTES_NOINIT(0x4);
+                u32 src_origin_x;
+                u32 src_origin_y;
+                u32 dst_origin_x;
+                u32 dst_origin_y;
+                INSERT_PADDING_BYTES_NOINIT(0x9C0);
                 u32 pm_trigger_end;
                 INSERT_PADDING_BYTES_NOINIT(0xEE8);
             };
@@ -334,10 +462,15 @@ private:
     ASSERT_REG_POSITION(remap_const, 0x700);
     ASSERT_REG_POSITION(dst_params, 0x70C);
     ASSERT_REG_POSITION(src_params, 0x728);
+    ASSERT_REG_POSITION(src_origin_x, 0x744);
+    ASSERT_REG_POSITION(src_origin_y, 0x748);
+    ASSERT_REG_POSITION(dst_origin_x, 0x74C);
+    ASSERT_REG_POSITION(dst_origin_y, 0x750);
     ASSERT_REG_POSITION(pm_trigger_end, 0x1114);
 #undef ASSERT_REG_POSITION
     static_assert(SemaphoreMethod * sizeof(u32) == offsetof(Regs, semaphore));
     static_assert(LaunchDmaMethod * sizeof(u32) == offsetof(Regs, launch_dma));
+    static_assert(RegisterCount == NUM_REGS);
 };
 
 } // namespace Tegra::Engines

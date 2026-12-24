@@ -132,7 +132,7 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "description": {"type": "string"},
-                "size_limit_mib": {"type": "integer", "minimum": 1, "maximum": 100},
+                "size_limit_mib": {"type": "integer", "minimum": 1, "maximum": 256},
                 "timeout_s": {"type": "integer", "minimum": 5, "maximum": 600},
                 "index": {"type": "boolean"},
             },
@@ -268,6 +268,13 @@ TOOLS = [
         "description": "Turns the per-second 'HostTiming wait' log line (EDEN_NX2_HOSTTIMING_STATS) "
                        "on or off; read it with log_tail. Returns the previous and current state.",
         "inputSchema": {"type": "object", "properties": {"stats": {"type": "boolean"}}},
+    },
+    {
+        "name": "render_follower",
+        "description": "With EDEN_NX2_RENDER_FOLLOWER=1, stops (on: false) or resumes (on: true) "
+                       "posting draws to GPURender, to time one scene both ways. Returns the "
+                       "previous and current state.",
+        "inputSchema": {"type": "object", "properties": {"on": {"type": "boolean"}}},
     },
     {
         "name": "trace_record",

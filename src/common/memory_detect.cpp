@@ -7,6 +7,7 @@
 #include <psapi.h>
 // clang-format on
 #else
+#include <sys/resource.h>
 #include <sys/types.h>
 #if defined(__APPLE__) || defined(__FreeBSD__)
 #include <sys/sysctl.h>
@@ -34,6 +35,19 @@
 #include "common/memory_detect.h"
 
 namespace Common {
+
+#ifdef __MINGW32__
+namespace {
+// MinGW's psapi.h does not declare PROCESS_MEMORY_COUNTERS_EX2 (Windows 10 1809 and later):
+// the Windows SDK's layout, spelled out.
+struct PROCESS_MEMORY_COUNTERS_EX2 : PROCESS_MEMORY_COUNTERS_EX {
+    SIZE_T PrivateWorkingSetSize;
+    ULONG64 SharedCommitUsage;
+};
+static_assert(sizeof(PROCESS_MEMORY_COUNTERS_EX2) ==
+              sizeof(PROCESS_MEMORY_COUNTERS_EX) + sizeof(SIZE_T) + sizeof(ULONG64));
+} // Anonymous namespace
+#endif
 
 // Detects the RAM and Swapfile sizes
 static MemoryInfo Detect() {
@@ -188,34 +202,49 @@ ProcessMemoryUsage GetProcessMemoryUsage() {
     return usage;
 }
 
-std::optional<u64> GetSystemCommitRoom() {
+u64 GetProcessPageFaults() {
 #ifdef _WIN32
-    PERFORMANCE_INFORMATION performance{};
-    performance.cb = sizeof(performance);
-    if (GetPerformanceInfo(&performance, sizeof(performance))) {
-        const u64 limit = performance.CommitLimit;
-        const u64 committed = performance.CommitTotal;
-        return (committed < limit ? limit - committed : 0) * performance.PageSize;
+    PROCESS_MEMORY_COUNTERS counters{};
+    counters.cb = sizeof(counters);
+    if (!GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters))) {
+        return 0;
+    }
+    return counters.PageFaultCount;
+#else
+    rusage usage{};
+    if (getrusage(RUSAGE_SELF, &usage) != 0) {
+        return 0;
+    }
+    return static_cast<u64>(usage.ru_minflt) + static_cast<u64>(usage.ru_majflt);
+#endif
+}
+
+std::optional<u64> GetProcessCommitRoom() {
+#ifdef _WIN32
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    if (GlobalMemoryStatusEx(&status)) {
+        return status.ullAvailPageFile;
     }
 #endif
     return std::nullopt;
 }
 
-u64 GetAvailablePhysicalMemory() {
+std::optional<u64> GetAvailablePhysicalMemory() {
 #ifdef _WIN32
     MEMORYSTATUSEX memorystatus;
     memorystatus.dwLength = sizeof(memorystatus);
     if (!GlobalMemoryStatusEx(&memorystatus)) {
-        return 0;
+        return std::nullopt;
     }
     return memorystatus.ullAvailPhys;
 #elif defined(__linux__)
     // MemAvailable counts the page cache the kernel can drop, which sysinfo's freeram doesn't.
     std::FILE* const file = std::fopen("/proc/meminfo", "r");
     if (file == nullptr) {
-        return 0;
+        return std::nullopt;
     }
-    u64 available_kib = 0;
+    std::optional<u64> available_kib;
     char line[128];
     while (std::fgets(line, sizeof(line), file) != nullptr) {
         unsigned long long value = 0;
@@ -225,9 +254,12 @@ u64 GetAvailablePhysicalMemory() {
         }
     }
     std::fclose(file);
-    return available_kib * 1024;
+    if (!available_kib) {
+        return std::nullopt;
+    }
+    return *available_kib * 1024;
 #else
-    return 0;
+    return std::nullopt;
 #endif
 }
 

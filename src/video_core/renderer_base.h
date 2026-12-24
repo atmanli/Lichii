@@ -49,6 +49,7 @@ enum class FrameGenState : u8 {
     UnsupportedSurface,
     MissingLosslessDll,
     NvidiaFrameGen,
+    MissingFlyHigh,
 };
 
 struct FrameGenStatus {
@@ -102,12 +103,14 @@ public:
         return {};
     }
 
-    /// Asks for one host GPU time sample of an upcoming frame
-    virtual void RequestGpuBusySample() {}
-
     /// Host GPU busy time of the last sampled frame, nullopt when it isn't measured
     [[nodiscard]] virtual std::optional<double> GetGpuBusyMs() const {
         return std::nullopt;
+    }
+
+    /// The GPU memory in use, a line per heap group. Can wait for the allocator's lock.
+    [[nodiscard]] virtual std::vector<std::string> DescribeMemory() const {
+        return {};
     }
 
     [[nodiscard]] const RendererDeviceInfo& GetDeviceInfo() const {

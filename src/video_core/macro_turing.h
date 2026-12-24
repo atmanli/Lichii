@@ -262,6 +262,12 @@ public:
         bool methods_known{true};
         bool data_ram{};
         std::vector<Word> instructions; ///< The PCs a call can run, ascending
+        /// The data RAM words DREAD can read and the registers MME_READ can read, ascending, each
+        /// once; not all of them where `..._known` is false (an address the code computes).
+        std::vector<Word> data_ram_reads;
+        bool data_ram_reads_known{true};
+        std::vector<Word> register_reads;
+        bool register_reads_known{true};
     };
 
     static Effects AnalyzeEffects(std::span<const Word> code, Word start) {
@@ -421,7 +427,13 @@ public:
                     case 17: case 18: case 19: case 20: case 21:
                         value = both ? known(taken(d.op[lane]) ? ~0U : 0) : unknown;
                         break;
-                    case 22: value = unknown; break; // A register
+                    case 22: // A register
+                        value = unknown;
+                        if (both)
+                            effects.register_reads.push_back((a + b) & 0xffff);
+                        else
+                            effects.register_reads_known = false;
+                        break;
                     case 23:
                         if (imm < 2) break;
                         // Entered, or skipped with a count of 0. Its last instruction may start
@@ -454,7 +466,14 @@ public:
                         if (!both || !jumps) flow[flow_count++] = {Flow::Next, 0, false};
                         break;
                     }
-                    case 30: effects.data_ram = true; value = unknown; break;
+                    case 30:
+                        effects.data_ram = true;
+                        value = unknown;
+                        if (x.known)
+                            effects.data_ram_reads.push_back(a);
+                        else
+                            effects.data_ram_reads_known = false;
+                        break;
                     case 31: effects.data_ram = true; break;
                     default: break; // 7: the load barrier
                     }
@@ -514,16 +533,14 @@ public:
                 }
             }
         }
-        std::ranges::sort(effects.methods);
-        effects.methods.erase(std::unique(effects.methods.begin(), effects.methods.end()),
-                              effects.methods.end());
         for (const auto& reached : states) {
             effects.instructions.push_back(reached.first / 2);
         }
-        std::ranges::sort(effects.instructions);
-        effects.instructions.erase(
-            std::unique(effects.instructions.begin(), effects.instructions.end()),
-            effects.instructions.end());
+        for (std::vector<Word>* list : {&effects.methods, &effects.instructions,
+                                        &effects.data_ram_reads, &effects.register_reads}) {
+            std::ranges::sort(*list);
+            list->erase(std::unique(list->begin(), list->end()), list->end());
+        }
         return effects;
     }
 
@@ -548,6 +565,39 @@ public:
     /// Instructions a call may run before it fails.
     Word step_limit{1000000};
     using DataRam = std::array<Word, 0xc00>;
+
+    /// Applies an Ampere MME_DMA_REDUCTION (method 0x15a): bits 2:0 select the op
+    /// (ADD/MIN/MAX/INC/DEC/AND/OR/XOR), bits 5:4 select the format (0=unsigned, 1=signed).
+    template <typename Unsigned, typename Signed>
+    static constexpr Unsigned ApplyDmaReduction(Word control, Unsigned current,
+                                                Unsigned operand) noexcept {
+        const Word op = control & 7;
+        const bool is_signed = ((control >> 4) & 3) == 1;
+        switch (op) {
+        case 0: // ADD
+            return current + operand;
+        case 1: // MIN
+            return is_signed ? static_cast<Unsigned>(std::min(static_cast<Signed>(current),
+                                                              static_cast<Signed>(operand)))
+                             : std::min(current, operand);
+        case 2: // MAX
+            return is_signed ? static_cast<Unsigned>(std::max(static_cast<Signed>(current),
+                                                              static_cast<Signed>(operand)))
+                             : std::max(current, operand);
+        case 3: // INC (wrapping at operand)
+            return current >= operand ? Unsigned{0} : current + 1;
+        case 4: // DEC (wrapping at operand)
+            return (current == 0 || current > operand) ? operand : current - 1;
+        case 5: // AND
+            return current & operand;
+        case 6: // OR
+            return current | operand;
+        case 7: // XOR
+            return current ^ operand;
+        default:
+            return current;
+        }
+    }
     DataRam dram{};
     // The data RAM DREAD/DWRITE use: a channel's own copy when the caller sets one. Macro code is
     // shared by the channels of a process, but each channel keeps its own data RAM (title 1's

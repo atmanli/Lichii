@@ -3,14 +3,19 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <mutex>
 #include <QApplication>
 #include <QDialogButtonBox>
 #include <QHeaderView>
 #include <QLabel>
 #include <QLineEdit>
+#include <QPainter>
+#include <QPainterPath>
+#include <QPushButton>
 #include <QScrollArea>
 #include <QStandardItemModel>
+#include <QStyledItemDelegate>
 #include <QTreeView>
 #include <QVBoxLayout>
 #include "common/fs/path_util.h"
@@ -19,8 +24,12 @@
 #include "core/core.h"
 #include "core/hle/service/acc/profile_manager.h"
 #include "lichii/applets/qt_profile_select.h"
+#include "lichii/game_dialog_layout.h"
 #include "lichii/main_window.h"
 #include "lichii/util/controller_navigation.h"
+#include "lichii/spotlight/dialog.h"
+#include "lichii/spotlight/theme.h"
+#include "lichii/spotlight/widgets.h"
 
 namespace {
 QString FormatUserEntryText(const QString& username, Common::UUID uuid) {
@@ -48,33 +57,187 @@ QPixmap GetIcon(Common::UUID uuid) {
 
     return icon.scaled(64, 64, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
 }
+
+constexpr int NameRole = Qt::UserRole + 1;
+constexpr int UuidRole = Qt::UserRole + 2;
+constexpr int VisibleUserRows = 5;
+
+class UserDelegate final : public QStyledItemDelegate {
+public:
+    UserDelegate(QTreeView* parent, Spotlight::GameDialogLayout layout_)
+        : QStyledItemDelegate(parent), metrics(layout_) {}
+
+    int RowHeight() const {
+        return metrics.active ? metrics.Px(86, 64) : 58;
+    }
+
+    QSize sizeHint(const QStyleOptionViewItem& option, const QModelIndex&) const override {
+        return {option.rect.width(), RowHeight()};
+    }
+
+    void paint(QPainter* painter, const QStyleOptionViewItem& option,
+               const QModelIndex& index) const override {
+        painter->save();
+        painter->setRenderHint(QPainter::Antialiasing);
+        const auto* view = qobject_cast<const QAbstractItemView*>(option.widget);
+        QRect row = option.rect;
+        if (view && !metrics.active) {
+            row.setWidth(view->viewport()->width() - row.left());
+        }
+        const bool first = metrics.active || index.row() == 0;
+        const bool last = metrics.active || index.row() + 1 == index.model()->rowCount();
+        const bool selected = option.state & QStyle::State_Selected;
+        if (metrics.active || selected || option.state & QStyle::State_MouseOver) {
+            const int inset = metrics.active ? metrics.Px(3, 2) : 1;
+            const QRectF area = QRectF(row).adjusted(inset, inset, -inset, -inset);
+            const qreal top = first ? Spotlight::Radius::Inset - 2 : 0;
+            const qreal bottom = last ? Spotlight::Radius::Inset - 2 : 0;
+            QPainterPath path;
+            path.moveTo(area.left(), area.top() + top);
+            path.arcTo(area.left(), area.top(), top * 2, top * 2, 180, -90);
+            path.lineTo(area.right() - top, area.top());
+            path.arcTo(area.right() - top * 2, area.top(), top * 2, top * 2, 90, -90);
+            path.lineTo(area.right(), area.bottom() - bottom);
+            path.arcTo(area.right() - bottom * 2, area.bottom() - bottom * 2, bottom * 2,
+                       bottom * 2, 0, -90);
+            path.lineTo(area.left() + bottom, area.bottom());
+            path.arcTo(area.left(), area.bottom() - bottom * 2, bottom * 2, bottom * 2, 270, -90);
+            path.closeSubpath();
+            if (selected) {
+                painter->setPen(QPen(Spotlight::Color::Accent(), metrics.Px(3, 2)));
+                painter->setBrush(Spotlight::Color::AccentSoft());
+            } else {
+                painter->setPen(Qt::NoPen);
+                painter->setBrush(Spotlight::Color::FillFaint());
+            }
+            painter->drawPath(path);
+        }
+        const bool next_selected =
+            view && view->selectionModel()->isRowSelected(index.row() + 1, {});
+        if (!last && !selected && !next_selected) {
+            painter->fillRect(QRect(row.left() + 18, row.bottom(), row.width() - 36, 1),
+                              Spotlight::Color::Divider());
+        }
+        const int pad = metrics.Px(20, metrics.phone ? 9 : 14);
+        const int icon = metrics.Px(38, metrics.phone ? 28 : 38);
+        const int check = metrics.Px(25, 16);
+        const int gap = metrics.Px(16, metrics.phone ? 8 : 12);
+        const QRectF avatar(row.left() + pad, row.top() + (row.height() - icon) / 2.0, icon, icon);
+        Spotlight::PaintWholeIcon(*painter, avatar,
+                                  index.data(Qt::DecorationRole).value<QIcon>().pixmap(64, 64),
+                                  Spotlight::Radius::Row);
+        const int text_left = row.left() + pad + icon + gap;
+        const int text_right = row.right() - pad - (selected ? check + gap : 0);
+        const int text_width = text_right - text_left;
+        const QFont name_font = Spotlight::Font(metrics.Px(21, metrics.active ? 16 : 14), 600);
+        const QFont uuid_font = Spotlight::Font(metrics.Px(18, metrics.active ? 13 : 12), 400);
+        const int name_h = metrics.Px(27, metrics.active ? 21 : 19);
+        const int uuid_h = metrics.Px(24, metrics.active ? 18 : 16);
+        const int text_top = row.top() + (row.height() - name_h - 2 - uuid_h) / 2;
+        painter->setFont(name_font);
+        painter->setPen(Spotlight::Color::Text());
+        painter->drawText(QRect(text_left, text_top, text_width, name_h),
+                          Qt::AlignLeft | Qt::AlignVCenter,
+                          QFontMetrics(name_font).elidedText(index.data(NameRole).toString(),
+                                                             Qt::ElideRight, text_width));
+        painter->setFont(uuid_font);
+        painter->setPen(Spotlight::Color::TextSecondary());
+        painter->drawText(QRect(text_left, text_top + name_h + 2, text_width, uuid_h),
+                          Qt::AlignLeft | Qt::AlignVCenter,
+                          QFontMetrics(uuid_font).elidedText(index.data(UuidRole).toString(),
+                                                             Qt::ElideRight, text_width));
+        if (selected) {
+            const qreal ratio = painter->device()->devicePixelRatioF();
+            painter->drawPixmap(
+                QPointF(row.right() - pad - check, row.top() + (row.height() - check) / 2.0),
+                Spotlight::IconPixmap(u"check", check, Spotlight::Color::Accent(), ratio));
+        }
+        painter->restore();
+    }
+
+private:
+    const Spotlight::GameDialogLayout metrics;
+};
 } // Anonymous namespace
 
 QtProfileSelectionDialog::QtProfileSelectionDialog(
     Core::System& system, QWidget* parent,
     const Core::Frontend::ProfileSelectParameters& parameters)
-    : QDialog(parent), profile_manager{system.GetProfileManager()} {
+    : Spotlight::Dialog(parent), profile_manager{system.GetProfileManager()} {
+    const Spotlight::GameDialogLayout metrics(this);
+    SetIcon(u"users", metrics.active ? Spotlight::Color::Accent() : Spotlight::Color::Info());
+    SetCardWidth(425);
     outer_layout = new QVBoxLayout(this);
+    outer_layout->setContentsMargins(0, 0, 0, 0);
+    outer_layout->setSpacing(0);
 
-    instruction_label = new QLabel();
+    users_label = new QLabel(tr("Users"));
+    users_label->setFont(Spotlight::Font(13, 600));
+    Spotlight::SetTextColor(users_label, Spotlight::Color::TextSecondary());
 
     scroll_area = new QScrollArea;
+    scroll_area->setFrameShape(QFrame::NoFrame);
 
     buttons = new QDialogButtonBox(QDialogButtonBox::Cancel | QDialogButtonBox::Ok);
+    if (metrics.active) {
+        const auto update_hints = [this, side = metrics.Px(24, 18)] {
+            using namespace Spotlight;
+            for (const auto choice : {QDialogButtonBox::Cancel, QDialogButtonBox::Ok}) {
+                auto* button = buttons->button(choice);
+                const bool accept = choice == QDialogButtonBox::Ok;
+                button->setIconSize({side, side});
+                button->setIcon(ControllerGlyphPixmap(
+                    accept ? ControllerGlyph::A : ControllerGlyph::B, side,
+                    accept ? Color::OnAccent() : Color::Text(),
+                    accept ? Color::Accent() : Color::InverseInk(), devicePixelRatioF()));
+            }
+        };
+        connect(&Spotlight::ControllerHints::Instance(), &Spotlight::ControllerHints::Changed,
+                this, update_hints);
+        update_hints();
+    }
     connect(buttons, &QDialogButtonBox::accepted, this, &QtProfileSelectionDialog::accept);
     connect(buttons, &QDialogButtonBox::rejected, this, &QtProfileSelectionDialog::reject);
 
-    outer_layout->addWidget(instruction_label);
+    outer_layout->addWidget(users_label);
+    if (!metrics.active) {
+        outer_layout->addSpacing(8);
+    }
     outer_layout->addWidget(scroll_area);
+    if (metrics.phone) {
+        outer_layout->addStretch();
+    }
+    if (!metrics.active) {
+        outer_layout->addSpacing(14);
+    }
     outer_layout->addWidget(buttons);
 
     layout = new QVBoxLayout(scroll_area);
     tree_view = new QTreeView;
     item_model = new QStandardItemModel(tree_view);
     tree_view->setModel(item_model);
+    setProperty("ownsControllerNavigation", true);
     controller_navigation = new ControllerNavigation(system.HIDCore(), this);
 
-    tree_view->setAlternatingRowColors(true);
+    tree_view->setHeaderHidden(true);
+    if (metrics.active) {
+        tree_view->header()->setStretchLastSection(false);
+        tree_view->header()->setSectionResizeMode(QHeaderView::Stretch);
+    }
+    tree_view->setRootIsDecorated(false);
+    auto* delegate = new UserDelegate(tree_view, metrics);
+    tree_view->setItemDelegate(delegate);
+    tree_view->setMouseTracking(true);
+    tree_view->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    const auto style = metrics.active
+                           ? QStringLiteral("QTreeView { background: transparent; border: 0; "
+                                            "padding: 0; }")
+                           : QStringLiteral("QTreeView { background-color: @fillFaint@; border: "
+                                            "1px solid @strokeSubtle@; border-radius: 18px; "
+                                            "padding: 0; }");
+    tree_view->setStyleSheet(Spotlight::ResolveStyleSheet(
+        style + QStringLiteral("QTreeView::item:hover, QTreeView::item:selected { "
+                               "background: transparent; }")));
     tree_view->setSelectionMode(QHeaderView::SingleSelection);
     tree_view->setSelectionBehavior(QHeaderView::SelectRows);
     tree_view->setVerticalScrollMode(QHeaderView::ScrollPerPixel);
@@ -97,10 +260,13 @@ QtProfileSelectionDialog::QtProfileSelectionDialog(
     layout->addWidget(tree_view);
 
     connect(tree_view, &QTreeView::clicked, this, &QtProfileSelectionDialog::SelectUser);
+    connect(tree_view->selectionModel(), &QItemSelectionModel::currentChanged, this,
+            &QtProfileSelectionDialog::SelectUser);
     connect(tree_view, &QTreeView::doubleClicked, this, &QtProfileSelectionDialog::accept);
     connect(controller_navigation, &ControllerNavigation::TriggerKeyboardEvent,
             [this](Qt::Key key) {
-                if (!this->isActiveWindow()) {
+                if (!isActiveWindow() &&
+                    (!Spotlight::IsBigPictureActive() || QApplication::activeModalWidget() != this)) {
                     return;
                 }
                 QKeyEvent* event = new QKeyEvent(QEvent::KeyPress, key, Qt::NoModifier);
@@ -117,16 +283,24 @@ QtProfileSelectionDialog::QtProfileSelectionDialog(
         const auto username = Common::StringFromFixedZeroTerminatedBuffer(
             reinterpret_cast<const char*>(profile.username.data()), profile.username.size());
 
-        list_items.push_back(QList<QStandardItem*>{new QStandardItem{
-            GetIcon(user), FormatUserEntryText(QString::fromStdString(username), user)}});
+        auto* item = new QStandardItem{GetIcon(user),
+                                       FormatUserEntryText(QString::fromStdString(username), user)};
+        item->setData(QString::fromStdString(username), NameRole);
+        item->setData(QString::fromStdString(user.FormattedString()), UuidRole);
+        list_items.push_back(QList<QStandardItem*>{item});
     }
 
     for (const auto& item : list_items)
         item_model->appendRow(item);
 
+    tree_view->ensurePolished();
+    const int rows = std::clamp(item_model->rowCount(), 1, VisibleUserRows);
+    tree_view->setFixedHeight(rows * delegate->RowHeight() + 2 * tree_view->frameWidth());
+    scroll_area->setFixedHeight(tree_view->height());
+    tree_view->setCurrentIndex(item_model->index(user_index, 0));
+
     SetWindowTitle(parameters);
     SetDialogPurpose(parameters);
-    resize(550, 400);
 }
 
 QtProfileSelectionDialog::~QtProfileSelectionDialog() {
@@ -138,6 +312,13 @@ int QtProfileSelectionDialog::exec() {
     if (profile_manager.GetUserCount() == 1) {
         user_index = 0;
         return QDialog::Accepted;
+    }
+    if (Spotlight::IsBigPictureActive()) {
+        const bool wayland = QGuiApplication::platformName().startsWith(QStringLiteral("wayland"));
+        setWindowFlags((wayland ? Qt::ToolTip : Qt::Dialog) | Qt::FramelessWindowHint);
+        tree_view->setFocus(Qt::TabFocusReason);
+    } else {
+        setWindowFlag(Qt::FramelessWindowHint);
     }
     return QDialog::exec();
 }
@@ -196,35 +377,35 @@ void QtProfileSelectionDialog::SetDialogPurpose(
 
     switch (parameters.purpose) {
     case UserSelectionPurpose::GameCardRegistration:
-        instruction_label->setText(tr("Who will receive the points?"));
+        SetSubtitle(tr("Who will receive the points?"));
         return;
     case UserSelectionPurpose::EShopLaunch:
-        instruction_label->setText(tr("Who is using Nintendo eShop?"));
+        SetSubtitle(tr("Who is using Nintendo eShop?"));
         return;
     case UserSelectionPurpose::EShopItemShow:
-        instruction_label->setText(tr("Who is making this purchase?"));
+        SetSubtitle(tr("Who is making this purchase?"));
         return;
     case UserSelectionPurpose::PicturePost:
-        instruction_label->setText(tr("Who is posting?"));
+        SetSubtitle(tr("Who is posting?"));
         return;
     case UserSelectionPurpose::NintendoAccountLinkage:
-        instruction_label->setText(tr("Select a user to link to a Nintendo Account."));
+        SetSubtitle(tr("Select a user to link to a Nintendo Account."));
         return;
     case UserSelectionPurpose::SettingsUpdate:
-        instruction_label->setText(tr("Change settings for which user?"));
+        SetSubtitle(tr("Change settings for which user?"));
         return;
     case UserSelectionPurpose::SaveDataDeletion:
-        instruction_label->setText(tr("Format data for which user?"));
+        SetSubtitle(tr("Format data for which user?"));
         return;
     case UserSelectionPurpose::UserMigration:
-        instruction_label->setText(tr("Which user will be transferred to another console?"));
+        SetSubtitle(tr("Which user will be transferred to another console?"));
         return;
     case UserSelectionPurpose::SaveDataTransfer:
-        instruction_label->setText(tr("Send save data for which user?"));
+        SetSubtitle(tr("Send save data for which user?"));
         return;
     case UserSelectionPurpose::General:
     default:
-        instruction_label->setText(tr("Select a user:"));
+        SetSubtitle(tr("Select a user:"));
         return;
     }
 }

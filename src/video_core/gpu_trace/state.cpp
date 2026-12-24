@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
 #include <cstring>
 #include <mutex>
 #include <vector>
@@ -171,7 +172,8 @@ void StateAccess::CaptureChannel(Writer& writer, ChannelState& channel) {
                            : 0;
         }
         bytes.Put(types);
-        bytes.Put(pusher.dma_semaphore);
+        bytes.Put(pusher.dma_registers);
+        bytes.Put(pusher.inline_to_memory_registers);
         bytes.Put(pusher.puller.regs);
         bytes.Put(pusher.puller.bound_engines);
         Emit(writer, StateKind::Pusher, id, bytes);
@@ -193,7 +195,10 @@ void StateAccess::CaptureChannel(Writer& writer, ChannelState& channel) {
         bytes.Put(compute.regs);
         bytes.Put(compute.launch_description);
         bytes.Put(compute.native_registers);
-        bytes.Put(static_cast<u32>(compute.native_compute_uploaded ? 1 : 0));
+        // Bit 2 marks split flags: bit 0 = compute code uploaded, bit 1 = compute positions bound.
+        const u32 uploaded_flags = 4U | (compute.native_compute_uploaded ? 1U : 0U) |
+                                   (compute.native_compute_positions_bound ? 2U : 0U);
+        bytes.Put(uploaded_flags);
         bytes.Put(compute.native_bind_pointer);
         Emit(writer, StateKind::KeplerCompute, id, bytes);
     }
@@ -229,7 +234,7 @@ void StateAccess::CaptureGlobals(Writer& writer, ChannelState* any_channel,
     }
     {
         Bytes bytes;
-        for (const auto& [address, state] : Tegra::NativeQmdScheduler::states) {
+        for (const auto& [address, state] : Tegra::NativeQmdScheduler::shared_states) {
             bytes.Put(address);
             bytes.Put(state);
         }
@@ -253,8 +258,8 @@ void StateAccess::CaptureGlobals(Writer& writer, ChannelState* any_channel,
     }
 }
 
-bool StateAccess::Restore(const Record& record, ChannelState* channel, ChannelState* any_channel,
-                          Tegra::Host1x::SyncpointManager& syncpoints) {
+bool StateAccess::Restore(const Record& record, u32 version, ChannelState* channel,
+                          ChannelState* any_channel, Tegra::Host1x::SyncpointManager& syncpoints) {
     if (!HasPayload(record, sizeof(StateRecord))) {
         return false;
     }
@@ -273,9 +278,28 @@ bool StateAccess::Restore(const Record& record, ChannelState* channel, ChannelSt
         auto& pusher = payload.dma_pusher;
         u32 increment_once{};
         std::array<u32, 8> types{};
-        if (!cursor.Get(pusher.dma_state) || !cursor.Get(increment_once) || !cursor.Get(types) ||
-            !cursor.Get(pusher.dma_semaphore) || !cursor.Get(pusher.puller.regs) ||
-            !cursor.Get(pusher.puller.bound_engines) || !cursor.Done()) {
+        if (!cursor.Get(pusher.dma_state) || !cursor.Get(increment_once) || !cursor.Get(types)) {
+            return false;
+        }
+        if (version == 1) {
+            // The copy engine's semaphore address (high, low) and payload, the only engine
+            // registers the pusher kept.
+            std::array<u32, 3> semaphore{};
+            if (!cursor.Get(semaphore)) {
+                return false;
+            }
+            pusher.dma_registers.fill(0);
+            pusher.inline_to_memory_registers.fill(0);
+            std::ranges::copy(semaphore, pusher.dma_registers.begin() +
+                                             Tegra::Engines::MaxwellDMA::SemaphoreMethod);
+        } else if (!cursor.Get(pusher.dma_registers) ||
+                   !cursor.Get(pusher.inline_to_memory_registers)) {
+            return false;
+        } else {
+            Tegra::Engines::MaxwellDMA::SyncLegacyOrigins(pusher.dma_registers);
+        }
+        if (!cursor.Get(pusher.puller.regs) || !cursor.Get(pusher.puller.bound_engines) ||
+            !cursor.Done()) {
             return false;
         }
         pusher.dma_increment_once = increment_once != 0;
@@ -310,11 +334,18 @@ bool StateAccess::Restore(const Record& record, ChannelState* channel, ChannelSt
             !cursor.Get(compute.native_bind_pointer) || !cursor.Done()) {
             return false;
         }
-        compute.native_compute_uploaded = uploaded != 0;
+        if ((uploaded & 4U) != 0) {
+            compute.native_compute_uploaded = (uploaded & 1U) != 0;
+            compute.native_compute_positions_bound = (uploaded & 2U) != 0;
+        } else {
+            // Legacy trace format encoded both states in a single boolean flag.
+            compute.native_compute_uploaded = uploaded != 0;
+            compute.native_compute_positions_bound = uploaded != 0;
+        }
         if (auto* context = compute.native_context) {
             compute.native_macro =
                 compute.native_compute_uploaded ? &context->compute_engine : &context->engine;
-            compute.native_macro_positions = compute.native_compute_uploaded
+            compute.native_macro_positions = compute.native_compute_positions_bound
                                                  ? std::span<u32>{context->compute_positions}
                                                  : std::span<u32>{context->positions};
         }
@@ -348,7 +379,12 @@ bool StateAccess::Restore(const Record& record, ChannelState* channel, ChannelSt
     case StateKind::Fermi2D:
         return GetRegs(cursor, channel->payload->fermi_2d.regs);
     case StateKind::MaxwellDMA:
-        return GetRegs(cursor, channel->payload->maxwell_dma.regs);
+        if (!GetRegs(cursor, channel->payload->maxwell_dma.regs)) {
+            return false;
+        }
+        Tegra::Engines::MaxwellDMA::SyncLegacyOrigins(
+            channel->payload->maxwell_dma.regs.reg_array);
+        return true;
     case StateKind::KeplerMemory:
         return GetRegs(cursor, channel->payload->kepler_memory.regs);
     case StateKind::MacroContext: {
@@ -365,12 +401,15 @@ bool StateAccess::Restore(const Record& record, ChannelState* channel, ChannelSt
                cursor.Get(context->compute_positions) && cursor.Done();
     }
     case StateKind::QmdStates: {
-        auto& states = Tegra::NativeQmdScheduler::states;
+        auto& states = Tegra::NativeQmdScheduler::shared_states;
         states.clear();
         while (!cursor.Done()) {
             Tegra::NativeQmdScheduler::Address address{};
             Tegra::NativeQmdScheduler::State state{};
-            if (!cursor.Get(address) || !cursor.Get(state)) {
+            // Format 1 kept each QMD's descriptor before its state: the scheduler reads it again.
+            Tegra::NativeQmdScheduler::Descriptor descriptor{};
+            if (!cursor.Get(address) || (version == 1 && !cursor.Get(descriptor)) ||
+                !cursor.Get(state)) {
                 return false;
             }
             states.insert_or_assign(address, state);

@@ -1,4 +1,39 @@
-# Eglantine CI and release guide
+# CI and release guide
+
+## Lichii release builds
+
+Run `release-binaries` on the desired branch. Set `publish_release`, `include_whats_new`, `nsight_aftermath`, and `pgo_train` to false for an unpublished test of the full release matrix. The PGO mismatch summary runs only for the Linux x86_64 and Windows x86_64 PGO jobs. It counts compiler warnings: functions that lost their profile data, how many of them had nonzero counts, and how many warn that a function has no profile data. The same counts appear in the job log as a `PGO profile <file>` notice, with a warning when they pass `PGO_MISMATCH_MAX` or `PGO_MISSING_MAX`. `pgo_train` builds instrumented binaries for training a profile instead (see [Training a PGO profile](#training-a-pgo-profile)).
+
+Linux ARM64 PGO installations with the fallback updater (starting with build 116) select the standard ARM64 package on their next update to a release without PGO: AppImage for AppImage installations, `.tar.gz` for unpacked installations. A writable AppImage can be replaced in place, and so can a writable unpacked tarball (the update is unpacked with the system `tar` and installed over the folder, which keeps the previous version in `.update-backup` for **Help › Restore Previous Version**). Builds 75 and 83 match only PGO assets and can first update through an existing PGO release such as [build 386](https://github.com/zortos293/Lichii/releases/tag/build-386) while the updater still lists it. If no update appears, or if you use build 70, which shipped without an updater, download the standard ARM64 package from [GitHub Releases](https://github.com/zortos293/Lichii/releases).
+
+### Display labels
+
+`release-binaries` uses the run's original UTC `created_at` for every platform and every retry. On `nx2`, the first new stable release in a month is `Lichii YYYY.MM.1`, the second is `.2`, and so on. Keep that GitHub title when editing the notes or promoting a pre-release. The next build reads those titles across all pages of `build-N` releases, including pre-releases but excluding drafts. Old titles such as `Lichii nx2 build 650 (4c0e80c)` don't count. Missing or ambiguous metadata falls back to the original build identity.
+
+A published nightly shows the run time, for example `Nightly · 15 Dec 2026 · 12:50 UTC`. A manual run with publishing off shows `Test build N`. These labels don't change the updater's `build-N` or `nightly` tag. Use **Help → About** for the tag and commit.
+
+### Symbols
+
+Every run keeps the symbols of its programs as an artifact for 90 days, and a published stable build also adds them to the unpublished `symbols` draft release. See [Symbols of released builds](nx2/symbols.md).
+
+## Nightly builds
+
+To publish the latest `nx2` commit now, open [Actions → nightly](https://github.com/zortos293/Lichii/actions/workflows/nightly.yml), choose **Run workflow**, keep `nx2` and the default options, then click **Run workflow**. This rebuilds even an unchanged or previously failed commit. Open the run summary for a link to the `release-binaries` run. Check its **Publish release** job to confirm publication.
+
+`nightly.yml` runs every 4 hours at :41 (00:41, 04:41 and so on, UTC), since a build takes about an hour. It starts `release-binaries` on `nx2` with `nightly` and `publish_release` set whenever `nx2` moved since the last nightly, or once per UTC day even when `nx2` is unchanged. That run builds the usual matrix with `LICHII_BUILD_TAG=nightly` and `tools/ci/publish-nightly.sh` maintains one visible nightly pre-release per UTC day:
+
+- **Same UTC day:** updates today's `nightly` pre-release in place. Files upload as `<file>.next` and each replaces its old copy only after all uploads succeed, then the `nightly` tag and notes update.
+- **New UTC day (or first publish):** uploads all assets into a private `nightly-staging` draft first so a failed upload leaves the live `nightly` untouched. Once every asset is uploaded, it archives the previous day's `nightly` release in place under `nightly-YYYY-MM-DD` (keeping its assets downloadable and rewriting its note links to the dated tag), moves the `nightly` tag to the new commit, and publishes the staged draft as today's `nightly` pre-release with a fresh GitHub publication date. Because GitHub has no multi-release transaction, there is a brief metadata-swap window between archiving the old release and publishing the draft; if tag update or draft publication fails after retries, the script rolls the previous release back to `nightly`.
+
+The release is never marked latest, and a nightly run makes no `build-N` tag or release. Its asset names stay `lichii-<platform>.<ext>`, so installed clients querying `/releases/tags/nightly` and permanent `releases/download/nightly/<file>` links keep working. The notes name the full commit SHA and UTC build time (`built YYYY-MM-DD HH:MM UTC`); the in-app updater compares commits only, so a same-SHA daily refresh does not prompt users already running that commit to reinstall.
+
+Scheduled runs and manual runs with `force` cleared use `tools/ci/nightly-check.sh` to read the commit SHA and UTC build date from the `nightly` notes (not GitHub's `published_at`). It skips when today's nightly already published `nx2`'s head, when a publishing nightly run (`release-binaries nightly <sha>`) is queued or running (including one started before UTC midnight), or when a non-cancelled publishing run of that head already ran on the current UTC day. A same-day failure is not retried every 4 hours, but automatically retries on the next UTC day (or sooner when `nx2` moves or `force` is used)—unless `/releases/tags/nightly` is missing (404) while archived `nightly-YYYY-MM-DD` releases exist, in which case the next 4-hour check recovers the missing endpoint automatically. Cancelled runs and unpublished test runs (`release-binaries nightly test <sha>`) never block. Select `dry_run` to see the scheduled decision without starting a build, regardless of `force`.
+
+Nightly runs queue in their own concurrency group, so they never replace a queued stable build. They save and prune `nx2`'s caches like any `nx2` build, so they add no cache entries (see [Build caches](#build-caches)). A nightly is published only from `nx2`; in `release-binaries`, `nightly` with `publish_release` cleared builds nightly-identified test packages on any branch.
+
+`python3 -B tools/ci/test_nightly.py` runs both scripts and `prune-caches.sh` against a fake `gh`.
+
+## Eglantine pipeline design (not Lichii's active workflow)
 
 This document describes the split GitHub Actions pipeline added with this change. It is not yet a live workflow until the files have been merged to the required branches and the repository settings below have been applied.
 
@@ -55,7 +90,7 @@ Open Actions → `ci` → Run workflow. Select the branch to build and choose:
 
 - **kind**: `branch` for a test build, or `daily` for a forced daily build of `nx2` only.
 - **platforms**: `all`, `linux`, `windows`, or `macos`. A single-platform run produces a partial release with only that platform's assets.
-- **pgo**: `none` or `both`. For manual runs, `none` is the default. `both` adds PGO variants where supported (Linux x86_64/ARM64 and Windows x86_64); macOS has no PGO variant.
+- **pgo**: `none` or `both`. For manual runs, `none` is the default. `both` adds the Linux x86_64 and Windows x86_64 PGO variants. Linux ARM64 and macOS have no PGO variant.
 - **publish**: enabled by default. Disable it to keep the build as workflow artifacts without creating/updating a GitHub release.
 
 For automatic `nx2` version releases and scheduled daily builds, the workflow requests both PGO variants by default. Label-triggered PR builds default to non-PGO to keep test builds quicker.
@@ -79,7 +114,7 @@ Both the scheme-preparation job and the publishing job check out CI helper scrip
 | Platform            | Default output               | Optional PGO output    |
 | ------------------- | ---------------------------- | ---------------------- |
 | Linux x86_64        | AppImage and `.tar.gz`       | AppImage and `.tar.gz` |
-| Linux aarch64       | AppImage and `.tar.gz`       | AppImage and `.tar.gz` |
+| Linux aarch64       | AppImage and `.tar.gz`       | Not built              |
 | Windows x86_64      | clang-cl + ThinLTO `.zip`    | clang-cl + ThinLTO + PGO `.zip` |
 | macOS Apple Silicon | App bundle `.zip` and `.dmg` | Not built              |
 
@@ -87,18 +122,65 @@ The existing build steps use the repository's current CMake targets (`lichii` an
 
 Build artifacts are retained for seven days. Published GitHub Release assets remain available until a release is deleted. Daily releases are pruned to approximately the seven most recent; branch releases are rolling and are cleaned up when no longer needed.
 
+## Build caches
+
+`build-check.yml` and `release-binaries.yml` cache compiler objects (ccache on every platform, plus lld's ThinLTO cache for the Windows release builds), CPM downloads (shared per OS), Qt 6.8.3 (restored directly before `install-qt-action`), minimal Windows LLVM 22, CMake feature-probe preload scripts (`tools/ci/cmake_probe_cache.py`), x86-64 apt packages, `linuxdeploy`, and `fsr4-vk`. A run can restore caches saved on its own ref and on `nx2`, the default branch, and the repository holds 10 GB of caches before GitHub evicts the least recently used.
+
+So only `nx2` saves caches (including `linux-arm64-nce`). Pull requests and branch release builds restore `nx2`'s entries and save none: their own entries helped only that ref, and with one per pull request push they filled the 10 GB and evicted the release caches, whose builds then compiled from scratch. After each save, `tools/ci/prune-caches.sh` deletes the `nx2` entries of the same family created before the saved one (so a stable and a nightly build pruning at once both keep the newest), and each build evicts the ccache entries it didn't use, so a family's entry stays one build's size. A run on `nx2` doesn't save when it was cancelled.
+
+The daily scheduled `release-binaries` run (03:17 UTC) builds `nx2` without publishing to keep those caches close to `nx2`'s head. It skips a commit that already has a successful `nx2` build.
+
+All Windows clang-cl jobs build without precompiled headers (`-DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON`): ccache cannot cache clang-cl PCH consumers (`/Yu`), which previously left all 305 SDL3 files uncached on every build, and could restore a stale PCH timestamp in PGO builds. Windows release builds also scope `/Z7 -gcodeview-ghash -flto=thin` (and PGO flags) to `src/` via `LICHII_SRC_COMPILE_OPTIONS` so bundled third-party externals compile as cached native objects instead of entering ThinLTO or PDB type merging, pair `-gcodeview-ghash` with `/DEBUG:GHASH /DEBUG:FULL`, serialize linking with `CMAKE_JOB_POOL_LINK`, and pass `prune_interval=0s:prune_after=1h:cache_size_bytes=1600m` so `.lto-cache` prunes on every run.
+
+## Linux PGO profile
+
+`linux-x86_64-pgo` is the `linux-x86_64` build compiled by clang (`PGO_LLVM_VERSION`) with `-fprofile-use=eglantine.profdata`. That profile was trained on Eglantine's tree, so on this one it covers only the functions that still match. It was trained against libstdc++ 14 or later (it holds `std::vector::_M_realloc_append`, which GCC 13's headers lack).
+
+A profile names a file-local function (static, or in an anonymous namespace) by the path of its source file. The job passes `-mllvm -static-func-strip-dirname-prefix=N`, with N computed in the source root as
+
+```sh
+strip_n=$(( $(printf '%s' "$PWD" | tr -cd / | wc -c) + 1 ))
+```
+
+so the build names those functions from `src/`, and a profile trained with the same option in any checkout matches the runner's. It is an internal LLVM option, verified with clang 23.1.6; if a later LLVM drops it, the build fails on the unknown option.
+
+`eglantine.profdata` was trained without the option, so its local functions were named by its author's checkout (`/home/Djihad/Eglantine/...`) and matched nothing. Its 9,676 local names were rewritten to source-root paths with `tools/pgo/remap_profile_paths.py` (`--map '/home/Djihad/Eglantine/build-gen/=build/release/' --map '/home/Djihad/Eglantine/='`, with `llvm-profdata-23`). The counts are unchanged. On the same tree, the missing-profile warnings fell from 35,793 to 27,812. Functions that lost data rose from 6,181 to 6,547 (with counts: 1,806 to 1,926), because local functions that changed since training are now found and reported as changed instead of missing. Of the 476 local functions among its 3,000 hottest, 368 had no data before and 421 match now. Use the same script for any profile trained without the option.
+
+An older profile only produces warnings, and code it never reached is compiled as in the normal build. The job summary, and the notice in the job log, count functions whose code changed since training (hash mismatches, template and inline functions included through `-mllvm -no-pgo-warn-mismatch-comdat-weak=false`, which changes only diagnostics) and missing-profile warnings (`-mllvm -pgo-warn-missing-function`, one per function and translation unit the profile has no entry for). It warns when the missing-profile count is 0, because the flags that report them did not reach the build and the summary would show nothing. It also warns, without failing the job, when the missing-profile count passes `PGO_MISSING_MAX` or the functions that lost data with counts pass `PGO_MISMATCH_MAX`. The Windows job counts the same way.
+
+The limits are 3000 and 100. A profile trained here, in one checkout and built in another, gave 1,282 missing-profile warnings and one function with counts lost (`lichii-cmd`'s `main`, which shares the name of `lichii`'s). The Windows profile had lost 336 functions with counts, and about half of its gain, a week after it was trained (#2526). So 3000 leaves room for new code, and 100 flags a profile before it has lost much. Both committed profiles are far past both limits, so every run warns until they are retrained. The missing-profile warnings, one per function and translation unit, make the build log much longer with a stale profile.
+
+Training and the job must agree on three things, or functions lose their profile data as "hash mismatch" warnings:
+
+- **The clang build.** The job installs `clang-$PGO_LLVM_VERSION` from apt.llvm.org, which keeps only the newest snapshot of each major, so the exact build cannot be pinned without the install failing once it moves. The job prints it, and warns when it differs from `PGO_CLANG_BUILD`, the build that trained the profile. That is empty for `eglantine.profdata`, whose build is not known. A profile trained here uses the job's package (an Ubuntu 24.04 container with apt.llvm.org's `llvm-toolchain-noble-$PGO_LLVM_VERSION`) and sets `PGO_CLANG_BUILD` to it.
+- **The standard library headers.** A function's hash covers the std:: code inlined into it, and clang compiles against the newest GCC it finds. The job passes `--gcc-install-dir` for GCC `PGO_GCC_MAJOR` to compiling and linking, prints the GCC it selected, and fails early if that GCC's headers are missing. It is 14 for `eglantine.profdata`, the newest GCC on the image, which clang picked by itself before the pin; the job installs it, so an image without it cannot stop the release. A profile trained here sets it to the GCC it was trained with. A release build of a fork of this job was compiled against libstdc++ 14 with a profile trained against 13, and lost the profile of 308 functions, among them the renderer's state updates and the macro engine.
+- **The configuration.** The training build uses the job's CMake options and Release build type; only `LICHII_BUILD_TAG` and `LICHII_USE_PENDING_RELEASE_NOTES` may differ, as they change no code the profile covers.
+
+**Measure the binary the job builds.** A measurement that backs a profile, or a change to how the job builds, is taken on a binary built with the job's own steps, on the job's runner image or in a container shown to hold the same toolchain: the same clang build, the same standard library headers, and the same source paths the profile keys use. The same flags on another machine are not enough. The fork's build above was measured on a build that used GCC 13's libstdc++, while the runner's clang used GCC 14's, and the measurement could not show the 308 functions the published package lost. Compare the job's PGO summary (hash mismatches and missing-profile warnings) with the measured build's: a difference means the measurement was not of the job's binary.
+
+A profile ages with the tree. Once one trained here is committed, retrain when the summary's count of functions that lost data with counts passes `PGO_MISMATCH_MAX`, or names code that matters: that count, not the number of commits, is the signal.
+
 ## Windows PGO profile
 
 `windows-x86_64-pgo` is the `windows-x86_64` build plus `-fprofile-use=lichii-windows.profdata`. The profile is an LLVM indexed IR profile from clang-cl, so its function names use the MSVC ABI. Linux's `eglantine.profdata` uses Itanium names, and clang-cl cannot use it. The committed profile comes from about six minutes of Ocarina of Time gameplay. Code that run never reached gets no profile data, so other games gain less.
 
-A profile older than the source only produces warnings. Functions whose code changed since training lose their profile data and are compiled as in the ThinLTO build. Retrain when those warnings cover code that matters, or when the LLVM version changes. clang-cl reads only the indexed format its own LLVM writes, so use the version that `tools/windows/install-llvm.ps1` installs.
+A profile older than the source only produces warnings. Functions whose code changed since training lose their profile data and are compiled as in the ThinLTO build. Retrain when those warnings cover code that matters, or when the LLVM version changes. clang-cl reads only the indexed format its own LLVM writes, so use the version that `tools/windows/install-llvm.ps1` installs. The job passes Linux's warning flags, so its summary and limits count the same things.
 
-To retrain:
+File-local functions are named as on Linux. The job passes `-mllvm -static-func-strip-dirname-prefix=N`, with N counted on the Windows form of the source root (`cygpath -m "$PWD"`, one more than its `/` count), so the `<path>;` prefix starts at `src\`. MSVC-ABI names have a second copy of the path: clang-cl names an anonymous namespace `?A0x<hash>@`, where the hash is the low 32 bits of the xxh3 of the main source file's path. The job passes `-fmacro-prefix-map=<root>/=`, which LLVM 23 applies before hashing. clang-cl 22.1.8, the version CI uses, hashes the path as CMake passed it, so these names still contain `D:\a\Lichii\Lichii\`. Every Windows runner, and so every `pgo_train` build, uses that same path. A profile trained in another checkout with LLVM 22 loses its anonymous-namespace functions unless it is remapped.
 
-1. Configure a Release build as the `windows-x86_64` job does, adding `-fprofile-generate=<dir> -fprofile-update=atomic` to `CMAKE_C_FLAGS` and `CMAKE_CXX_FLAGS`, and build `lichii`.
-2. Run `lichii.exe` with `LLVM_PROFILE_FILE=<dir>/lichii-%m-%p.profraw`, play the scenes the profile should cover, and exit normally. Counters are written only at exit.
-3. Merge with that LLVM: `llvm-profdata merge -o lichii-windows.profdata <dir>/*.profraw`.
-4. Check that `llvm-profdata show --all-functions lichii-windows.profdata` lists names starting with `?`, then replace the file in the repository root.
+The committed profile was trained in `C:\lx\src-PGO`, with the build in `C:\lx\build-instr-PGO`, and without the strip. Its 12,650 local names were rewritten with `tools/pgo/remap_profile_paths.py` (`--map 'C:\lx\build-instr-PGO\=build\release\' --map 'C:\lx\src-PGO\=' --anon-prefix 'D:\a\Lichii\Lichii\'`, with LLVM 22's `llvm-profdata`, the script needing Python's `xxhash`). 3,745 of them are anonymous-namespace names. On nx2 69cbd3a06b, the original profile gave 1,646 functions that lost data (696 with counts) and 30,882 missing-profile warnings. Adding the strip alone changed nothing (1,648, 696 and 30,880), because the profile's keys still held the training path. With the rewritten profile, missing-profile warnings fell to 20,914. Functions that lost data rose to 1,790 (758 with counts), because changed local functions are now found and reported as changed. Of the 464 local functions among the profile's 3,000 hottest, 419 had no data with the original profile. With the rewritten one, 444 match and 20 report changed code.
+
+Retrain as in [Training a PGO profile](#training-a-pgo-profile).
+
+## Training a PGO profile
+
+A profile is trained on the tree that will be released, and the release is built from that same commit. Each profile needs a device run with the game: an instrumented build counts what the gameplay executes.
+
+1. Run `release-binaries` on the branch with `pgo_train` set and `publish_release` cleared. It builds only `linux-x86_64-pgo` and `windows-x86_64-pgo`, with the release jobs' toolchain, CMake options, strip and prefix map, replacing `-fprofile-use` with `-fprofile-generate -fprofile-update=atomic`. It saves no compiler cache, and its artifacts are named `lichii-<platform>-instrumented-<commit>`. For Linux, note the `clang-23 package build` line in the "Install clang for PGO" step.
+2. On the device, use a portable user directory, and set `LLVM_PROFILE_FILE=<dir>/lichii-%m-%p.profraw` (`%p` gives each process its own file). Play the scenes the profile should cover, about six minutes, and exit through the menu: counters are written only when the program exits normally. The Windows package comes from a Windows PC. The Linux AppImage needs a Linux machine with a real GPU: lavapipe exercises the wrong code.
+3. Merge with the LLVM that built the binary: `tools/pgo/merge-profile.sh <llvm-profdata> <profile> <dir>`. For Linux, use `llvm-profdata-23` from apt.llvm.org (`PGO_LLVM_VERSION`), writing `eglantine.profdata`. For Windows, use the `llvm-profdata` of the LLVM that `tools/windows/install-llvm.ps1` installs (22.1.8), writing `lichii-windows.profdata`. A raw profile can be merged on any host with that LLVM. The script prints the totals and refuses a profile whose local functions are keyed by an absolute path.
+4. Commit the profile. For Linux, set `PGO_CLANG_BUILD` to the package build from step 1 and keep `PGO_GCC_MAJOR`.
+5. Run `release-binaries` without publishing on that commit. Both PGO notices should be far under `PGO_MISSING_MAX` and `PGO_MISMATCH_MAX`. Then publish the release from the same commit.
 
 ## Release naming
 

@@ -145,6 +145,10 @@ HLERequestContext::~HLERequestContext() {
     }
 }
 
+u64 HLERequestContext::GetCallerProcessId() const {
+    return thread->GetOwnerProcess()->GetProcessId();
+}
+
 void HLERequestContext::ParseCommandBuffer(u32_le* src_cmdbuf, bool incoming) {
     IPC::RequestParser rp(src_cmdbuf);
     command_header = rp.PopRaw<IPC::CommandHeader>();
@@ -451,6 +455,23 @@ std::size_t HLERequestContext::WriteBufferC(const void* buffer, std::size_t size
 
     memory.WriteBlock(BufferDescriptorC()[buffer_index].Address(), buffer, size);
     return size;
+}
+
+void HLERequestContext::ReadWriteBufferContents(std::span<u8> out, bool buffer_b,
+                                                std::size_t buffer_index) const {
+    if (buffer_b) {
+        if (buffer_index < BufferDescriptorB().size()) {
+            const auto& descriptor = BufferDescriptorB()[buffer_index];
+            memory.ReadBlock(descriptor.Address(), out.data(),
+                             (std::min)(out.size(), static_cast<std::size_t>(descriptor.Size())));
+        }
+        return;
+    }
+    if (buffer_index < BufferDescriptorC().size()) {
+        const auto& descriptor = BufferDescriptorC()[buffer_index];
+        memory.ReadBlock(descriptor.Address(), out.data(),
+                         (std::min)(out.size(), static_cast<std::size_t>(descriptor.Size())));
+    }
 }
 
 std::size_t HLERequestContext::GetReadBufferSize(std::size_t buffer_index) const {

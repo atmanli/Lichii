@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include <atomic>
+
 #include <algorithm>
 #include <array>
 #include <optional>
@@ -60,8 +62,31 @@ enum class ImageFlagBits : u32 {
     /// device memory when the guest memory under it can hold data (Image::BindTiles), and only
     /// the parts written are uploaded.
     SparseTiles = 1 << 23,
+    /// Its own address space mapped it to more than one device range when it was made (with
+    /// Sparse only when the texture says so).
+    NonContiguous = 1 << 24,
+    GuestReplacedContents = 1 << 25,
+    CompactLayers = 1 << 26,
+    /// A large array over the dense limit that the allocator backed anyway (a unified-memory device
+    /// has nowhere else to put it): its layers are uploaded as they are written like the sparse
+    /// ones, where a full upload of it is over a gigabyte.
+    StreamedLayers = 1 << 27,
 };
 DECLARE_ENUM_FLAG_OPERATORS(ImageFlagBits)
+
+/// A layer is found by its offset from the image's start, which an image the guest mapped in more
+/// than one piece does not have: its writes upload whole.
+[[nodiscard]] constexpr bool LayersByOffset(ImageFlagBits flags) noexcept {
+    return False(flags & ImageFlagBits::NonContiguous);
+}
+
+/// A large array the allocator admitted over the dense limit streams the layers it is written to,
+/// as the sparse ones do, unless the host holds it in a format the guest did not write.
+[[nodiscard]] constexpr bool UploadsAdmittedLayers(ImageFlagBits flags) noexcept {
+    constexpr ImageFlagBits excluded = ImageFlagBits::Converted | ImageFlagBits::Unbacked |
+                                       ImageFlagBits::Sparse | ImageFlagBits::Remapped;
+    return True(flags & ImageFlagBits::StreamedLayers) && False(flags & excluded);
+}
 
 struct ImageViewInfo;
 
@@ -104,7 +129,7 @@ struct ImageBase {
 
     ImageInfo info;
 
-    u32 guest_size_bytes = 0;
+    u64 guest_size_bytes = 0;
     u32 unswizzled_size_bytes = 0;
     u32 converted_size_bytes = 0;
     u32 scale_rating = 0;
@@ -115,6 +140,11 @@ struct ImageBase {
     /// SparseTiles images: the guest byte ranges (offset, size) written since the last upload while
     /// CpuModified. Empty while CpuModified means all of it that can hold data.
     std::vector<std::pair<u64, u64>> dirty_ranges;
+    /// Layers / guest byte ranges replaced by guest CPU writes while gpu_written remained true
+    /// (UploadsByLayer / SparseTiles). Survive RefreshContents because host uploads read guest
+    /// memory without rewriting it; cleared on MarkModification or when gpu_written is cleared.
+    std::vector<u64> cpu_replaced_layers;
+    std::vector<std::pair<u64, u64>> cpu_replaced_ranges;
     u64 scale_tick = 0;
     bool has_scaled = false;
 
@@ -123,6 +153,10 @@ struct ImageBase {
     size_t address_space = 0;
 
     ImageFlagBits flags = ImageFlagBits::CpuModified;
+    /// The host image came from the image pool (EDEN_NX2_IMAGE_POOL) and still holds its previous
+    /// user's contents: cleared at the image's first definition (its first refresh, or the join's
+    /// clear or copies that write it whole). A refresh whose definition throws keeps it set.
+    bool recycled = false;
 
     GPUVAddr gpu_addr = 0;
     VAddr cpu_addr = 0;
@@ -133,18 +167,35 @@ struct ImageBase {
     /// At least the newest modification_tick among aliased_images (raised when an alias's tick is
     /// set or an alias is added): SynchronizeAliases has nothing to do while it is not newer.
     u64 newest_alias_tick = 0;
+    /// The cache's modification counter when the image took its contents from guest memory or
+    /// other images (made, or uploaded again), or a clear replaced all of them: write-backs noted
+    /// after it are bytes it holds older copies of, unless it rendered over them itself (which the
+    /// cache can't tell from a render elsewhere in it).
+    u64 load_tick = 0;
+    /// frame_tick + 1 of the first frame a render pass other than a clear wrote it, or 0.
+    u64 first_written_frame = 0;
+    bool xenoblade_gob_view = false;
+    /// The GPU wrote this image (MarkModification). Unlike GpuModified, a flush back to guest
+    /// memory keeps it: those bytes stay in this image's GOB order.
+    bool gpu_written = false;
+    /// Levels whose every layer a shader last wrote through a storage view. Any other GPU write
+    /// (render pass, clear, copy, alias copy) and an upload from guest memory clear them.
+    u32 storage_written_levels = 0;
     size_t lru_index = SIZE_MAX;
+    u64 last_lru_tick = ~u64{0};
 
     std::array<u32, MAX_MIP_LEVELS> mip_level_offsets{};
 
-    std::vector<ImageViewInfo> image_view_infos;
-    std::vector<ImageViewId> image_view_ids;
+    boost::container::small_vector<ImageViewInfo, 4> image_view_infos;
+    boost::container::small_vector<ImageViewId, 4> image_view_ids;
+    boost::container::small_vector<ImageViewInfo, 4> alternate_image_view_infos;
+    boost::container::small_vector<ImageViewId, 4> alternate_image_view_ids;
 
     boost::container::small_vector<u32, 16> slice_offsets;
     boost::container::small_vector<SubresourceBase, 16> slice_subresources;
 
-    std::vector<AliasedImage> aliased_images;
-    std::vector<ImageId> overlapping_images;
+    boost::container::small_vector<AliasedImage, 2> aliased_images;
+    boost::container::small_vector<ImageId, 2> overlapping_images;
     ImageMapId map_view_id{};
 };
 
@@ -176,10 +227,31 @@ struct ImageAllocBase {
 
 bool AddImageAlias(ImageBase& lhs, ImageBase& rhs, ImageId lhs_id, ImageId rhs_id);
 
+/// Records a shader's storage write through `range`, given the levels written before it: a write
+/// over every layer adds its levels, a partial one keeps what the other layers held.
+void NoteStorageWrite(ImageBase& image, u32 levels_before, const SubresourceRange& range) noexcept;
+
+/// Whether every level `range` covers holds a shader's storage writes and nothing newer.
+[[nodiscard]] bool HoldsStorageWrites(const ImageBase& image,
+                                      const SubresourceRange& range) noexcept;
+
+/// Bumped whenever an image may start to need PrepareImage before it is sampled: marked CPU
+/// modified, aliased, or a newer alias written (SamplingChangesImage). Views checked to need no
+/// preparation stay so while it is the same.
+inline std::atomic<u64> g_sampling_change_serial{};
+
+inline void NoteSamplingChange() noexcept {
+    g_sampling_change_serial.fetch_add(1, std::memory_order_relaxed);
+}
+
 /// Sets an image's modification tick and raises its aliases' newest_alias_tick to it.
 template <typename Images>
 void SetModificationTick(Images& images, ImageBase& image, u64 tick) {
+    image.flags &= ~ImageFlagBits::GuestReplacedContents;
     image.modification_tick = tick;
+    if (!image.aliased_images.empty()) {
+        NoteSamplingChange();
+    }
     for (const AliasedImage& alias : image.aliased_images) {
         u64& newest = images[alias.id].newest_alias_tick;
         newest = (std::max)(newest, tick);

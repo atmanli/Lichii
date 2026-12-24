@@ -13,11 +13,11 @@
 #include <QComboBox>
 #include <QCoreApplication>
 #include <QDirIterator>
-#include <QFileDialog>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
 #include <QLocale>
+#include <QPushButton>
 #include <QString>
 #include <QToolButton>
 #include <QTranslator>
@@ -29,8 +29,10 @@
 #include "common/settings_enums.h"
 #include "core/core.h"
 #include "core/frontend/framebuffer_layout.h"
+#include "lichii/configuration/iidb_key_dialog.h"
 #include "ui_configure_ui.h"
 
+#include "qt_common/abstract/file_picker.h"
 #include "qt_common/config/uisettings.h"
 #include "qt_common/qt_compat.h"
 
@@ -61,11 +63,54 @@ QString GetTranslatedRowTextName(size_t index) {
     return QCoreApplication::translate("ConfigureUI", row_text_names[index]);
 }
 
-/// A translation's name in the language list, e.g. "German (Germany)" for "de".
-QString LanguageName(const QString& locale) {
+/// A language by its own name, as language lists show them ("Español", "Deutsch").
+QString NativeLanguageName(const QLocale& language) {
+    QString name = language.nativeLanguageName();
+    if (name.isEmpty()) {
+        return QLocale::languageToString(language.language());
+    }
+    // Qt names the locale's variant ("español de España" for es): keep the language.
+    // " de <territory>" is how Spanish names a variant; of the 27 languages in dist/languages,
+    // Spanish is the only one whose native name has a variant this way. A language added later
+    // that names its variant otherwise keeps it.
+    const QString variant = QStringLiteral(" de ") + language.nativeTerritoryName();
+    if (name.endsWith(variant)) {
+        name.chop(variant.size());
+    }
+    name[0] = name[0].toUpper();
+    return name;
+}
+
+/// A translation's name in the language list, e.g. "Deutsch" for "de". The territory its locale
+/// names is added only where another of `listed` would read the same (vi_VN beside vi): pt_BR and
+/// pt_PT, zh_CN and zh_TW have their own names already.
+QString LanguageName(const QString& locale, const QStringList& listed) {
     const QLocale language(locale);
-    return QStringLiteral("%1 (%2)").arg(QLocale::languageToString(language.language()),
-                                         QLocale::territoryToString(language.territory()));
+    if (language.language() == QLocale::C) {
+        return locale;
+    }
+    const QString name = NativeLanguageName(language);
+    if (locale.contains(u'_')) {
+        for (const QString& other : listed) {
+            if (other != locale && NativeLanguageName(QLocale(other)) == name) {
+                return QStringLiteral("%1 (%2)").arg(name, language.nativeTerritoryName());
+            }
+        }
+    }
+    return name;
+}
+
+/// The locales of the translations built in, from their files' names (de, pt_BR...).
+QStringList BuiltInLanguages() {
+    QStringList locales;
+    QDirIterator it(QStringLiteral(":/languages"), QDirIterator::NoIteratorFlags);
+    while (it.hasNext()) {
+        QString locale = it.next();
+        locale.truncate(locale.lastIndexOf(QLatin1Char{'.'}));
+        locale.remove(0, locale.lastIndexOf(QLatin1Char{'/'}) + 1);
+        locales.append(locale);
+    }
+    return locales;
 }
 } // Anonymous namespace
 
@@ -104,19 +149,28 @@ ConfigureUi::ConfigureUi(Core::System& system_, QWidget* parent)
       ratio{Settings::values.aspect_ratio.GetValue()},
       resolution_setting{Settings::values.resolution_setup.GetValue()}, system{system_} {
     ui->setupUi(this);
+    connect(ui->iidb_api_key, &QPushButton::clicked, this, [this] { IiDB::ConfigureKey(this); });
 
-    // Optional SteamGridDB artwork lookup for games without artwork; off while the key is empty.
+    // Banners and missing icons from SteamGridDB, through Lichii's proxy unless a key is set.
     {
+        steamgriddb_auto_art = new QCheckBox(tr("Download artwork automatically"), this);
+        steamgriddb_auto_art->setObjectName(QStringLiteral("steamgriddb_auto_art"));
+        steamgriddb_auto_art->setToolTip(
+            tr("Looks up a banner for every game, and an icon for games without one, on "
+               "steamgriddb.com. Art you choose yourself is never replaced, and art already "
+               "downloaded is kept when this is off."));
+        ui->GeneralVerticalLayout->addWidget(steamgriddb_auto_art);
+
         auto* const key_layout = new QHBoxLayout;
         auto* const key_label = new QLabel(tr("SteamGridDB API key:"), this);
         steamgriddb_key_edit = new QLineEdit(this);
+        steamgriddb_key_edit->setObjectName(QStringLiteral("steamgriddb_api_key"));
         steamgriddb_key_edit->setEchoMode(QLineEdit::Password);
-        steamgriddb_key_edit->setPlaceholderText(tr("Empty: no online lookup"));
+        steamgriddb_key_edit->setPlaceholderText(tr("Optional"));
         steamgriddb_key_edit->setClearButtonEnabled(true);
         const QString tooltip =
-            tr("Artwork is looked up on steamgriddb.com only when a key is set, for games that "
-               "have no icon and no custom artwork. The picture is saved as the game's custom "
-               "artwork, so you can still replace it in Configure Game.");
+            tr("Optional. Without a key, artwork comes through a shared proxy that needs none. "
+               "With your own key, Lichii asks steamgriddb.com directly.");
         key_label->setToolTip(tooltip);
         steamgriddb_key_edit->setToolTip(tooltip);
         auto* const key_link = new QLabel(
@@ -145,19 +199,6 @@ ConfigureUi::ConfigureUi(Core::System& system_, QWidget* parent)
 
     SetConfiguration();
 
-    // Force game list reload if any of the relevant settings are changed.
-    connect(ui->show_add_ons, &QCheckBox::STATE_CHANGED, this, &ConfigureUi::RequestGameListUpdate);
-    connect(ui->show_size, &QCheckBox::STATE_CHANGED, this, &ConfigureUi::RequestGameListUpdate);
-    connect(ui->show_types, &QCheckBox::STATE_CHANGED, this, &ConfigureUi::RequestGameListUpdate);
-    connect(ui->show_play_time, &QCheckBox::STATE_CHANGED, this,
-            &ConfigureUi::RequestGameListUpdate);
-    connect(ui->folder_icon_size_combobox, QOverload<int>::of(&QComboBox::currentIndexChanged),
-            this, &ConfigureUi::RequestGameListUpdate);
-    connect(ui->row_1_text_combobox, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
-            &ConfigureUi::RequestGameListUpdate);
-    connect(ui->row_2_text_combobox, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
-            &ConfigureUi::RequestGameListUpdate);
-
     // Update text ComboBoxes after user interaction.
     connect(ui->row_1_text_combobox, QOverload<int>::of(&QComboBox::activated),
             [this] { ConfigureUi::UpdateSecondRowComboBox(); });
@@ -166,10 +207,10 @@ ConfigureUi::ConfigureUi(Core::System& system_, QWidget* parent)
 
     // Set screenshot path to user specification.
     connect(ui->screenshot_path_button, &QToolButton::pressed, this, [this] {
-        auto dir =
-            QFileDialog::getExistingDirectory(this, tr("Select Screenshots Path..."),
-                                              QString::fromStdString(Common::FS::GetEdenPathString(
-                                                  Common::FS::EdenPath::ScreenshotsDir)));
+        auto dir = QtCommon::FilePicker::GetExistingDirectory(
+            this, tr("Select Screenshots Path..."),
+            QString::fromStdString(
+                Common::FS::GetEdenPathString(Common::FS::EdenPath::ScreenshotsDir)));
         if (!dir.isEmpty()) {
             if (dir.back() != QChar::fromLatin1('/')) {
                 dir.append(QChar::fromLatin1('/'));
@@ -193,11 +234,14 @@ void ConfigureUi::ApplyConfiguration() {
     UISettings::values.show_size = ui->show_size->isChecked();
     UISettings::values.show_types = ui->show_types->isChecked();
     UISettings::values.show_play_time = ui->show_play_time->isChecked();
+    UISettings::values.show_library_banner = ui->show_library_banner->isChecked();
+    UISettings::values.show_console_badges = ui->show_console_badges->isChecked();
     UISettings::values.folder_icon_size = ui->folder_icon_size_combobox->currentData().toUInt();
     UISettings::values.row_1_text_id = ui->row_1_text_combobox->currentData().toUInt();
     UISettings::values.row_2_text_id = ui->row_2_text_combobox->currentData().toUInt();
     UISettings::values.steamgriddb_api_key =
         steamgriddb_key_edit->text().trimmed().toStdString();
+    UISettings::values.steamgriddb_auto_art = steamgriddb_auto_art->isChecked();
 
     UISettings::values.enable_screenshot_save_as = ui->enable_screenshot_save_as->isChecked();
     Common::FS::SetEdenPath(Common::FS::EdenPath::ScreenshotsDir,
@@ -206,17 +250,13 @@ void ConfigureUi::ApplyConfiguration() {
     const u32 height = ScreenshotDimensionToInt(ui->screenshot_height->currentText());
     UISettings::values.screenshot_height.SetValue(height);
 
-    RequestGameListUpdate();
     system.ApplySettings();
-}
-
-void ConfigureUi::RequestGameListUpdate() {
-    UISettings::values.is_game_list_reload_pending.exchange(true);
 }
 
 void ConfigureUi::SetConfiguration() {
     steamgriddb_key_edit->setText(
         QString::fromStdString(UISettings::values.steamgriddb_api_key.GetValue()));
+    steamgriddb_auto_art->setChecked(UISettings::values.steamgriddb_auto_art.GetValue());
     ui->theme_combobox->setCurrentIndex(
         ui->theme_combobox->findData(QString::fromStdString(UISettings::values.theme)));
     const QString language = QString::fromStdString(UISettings::values.language.GetValue());
@@ -225,7 +265,7 @@ void ConfigureUi::SetConfiguration() {
         // chosen. It is marked missing only if the main window's load fails too: that load falls
         // back to the base language (de.qm for de_AT), and shows English without one.
         QTranslator probe;
-        QString name = LanguageName(language);
+        QString name = LanguageName(language, BuiltInLanguages());
         if (!probe.load(language, QStringLiteral(":/languages/"))) {
             name = tr("%1 - not in this build").arg(name);
         }
@@ -236,6 +276,8 @@ void ConfigureUi::SetConfiguration() {
     ui->show_size->setChecked(UISettings::values.show_size.GetValue());
     ui->show_types->setChecked(UISettings::values.show_types.GetValue());
     ui->show_play_time->setChecked(UISettings::values.show_play_time.GetValue());
+    ui->show_library_banner->setChecked(UISettings::values.show_library_banner.GetValue());
+    ui->show_console_badges->setChecked(UISettings::values.show_console_badges.GetValue());
     ui->folder_icon_size_combobox->setCurrentIndex(
         ui->folder_icon_size_combobox->findData(UISettings::values.folder_icon_size.GetValue()));
 
@@ -280,13 +322,11 @@ void ConfigureUi::RetranslateUI() {
 
 void ConfigureUi::InitializeLanguageComboBox() {
     ui->language_combobox->addItem(tr("<System>"), QString{});
-    ui->language_combobox->addItem(tr("English"), QStringLiteral("en"));
-    QDirIterator it(QStringLiteral(":/languages"), QDirIterator::NoIteratorFlags);
-    while (it.hasNext()) {
-        QString locale = it.next();
-        locale.truncate(locale.lastIndexOf(QLatin1Char{'.'}));
-        locale.remove(0, locale.lastIndexOf(QLatin1Char{'/'}) + 1);
-        ui->language_combobox->addItem(LanguageName(locale), locale);
+    const QStringList locales = BuiltInLanguages();
+    // By its own name, as the others are (Qt's native name for "en" is "American English").
+    ui->language_combobox->addItem(QStringLiteral("English"), QStringLiteral("en"));
+    for (const QString& locale : locales) {
+        ui->language_combobox->addItem(LanguageName(locale, locales), locale);
     }
 
     // Unlike other configuration changes, interface language changes need to be reflected on the

@@ -14,29 +14,30 @@ Before touching the settings, see the game boots with stock options. We try our 
 
 ## Recommended settings
 
-Lichii can switch to the developer's recommended settings. It never asks on its own: use the Help menu. They only change performance options on the Graphics (Advanced and Extras), System and CPU pages. Language, region, resolution, graphics backend and per-game settings stay as they are.
+Open **Settings → Quick settings** and choose **Save & review** next to **Apply recommended settings**. Lichii saves your current edits and shows the proposed global changes. Choose **Not now** to keep your edits without applying the recommendations.
 
-- `Help/Apply Recommended Settings...`: Asks whether to use them, then lists what changed.
-- `Help/Restore My Previous Settings`: Puts back the values you had before you first applied the recommended ones. It appears once the recommended settings have changed something.
+**Use recommended** applies the developer's Graphics, System and CPU settings to every game. It resets per-game overrides for those settings only. Language, region, resolution and graphics backend stay as they are.
+
+You can also open the review from **Tools & help → Help → Apply Recommended Settings**. Choose **Help → Restore My Previous Settings** to bring back the earliest value Lichii backed up for each global setting and per-game override.
 
 Neither is available while a game runs.
 
 ## Sharing settings
 
-The **Share settings** button at the bottom of Configure and of a game's Properties turns settings into a short line of text (a code) you can paste in a chat, keep as a backup, or move between games.
+**Share**, next to **Reset settings** at the top of Settings and of a game's own settings, turns settings into a short line of text (a code) you can paste in a chat, keep as a backup, or move between games. It is not shown in Big Picture.
 
-- `Copy code for <tab>`: every setting of the tab you are on (General, System, Applets, CPU, Graphics, Advanced Graphics, Graphics Extensions, Audio), as the fields show them.
-- `Copy code for all settings`: every tab above in one code.
-- `Paste code...`: sets that tab's fields to match the code exactly, after showing what will change (Show Details lists each setting). Nothing is saved until you press OK or Apply; Cancel drops it.
+- **Copy code for (page) settings**: every setting of the page you are on (Graphics, System, CPU, Audio or General; Applets in a game's settings), as the fields show them. Other pages have nothing to copy.
+- **Copy code for all settings**: every page above in one code.
+- **Paste code...**: sets that page's fields to match the code exactly, after showing what will change (**Show Details** lists each setting with its old value). As with any other edit, the settings are saved when you close Settings.
 
-To stay short, a code only writes out the values that differ from the defaults; everything it leaves out is a default, so pasting puts those back to default too. A Graphics code with one change reads like `LX1.gfx.anti_aliasing=0`; long codes are compressed. In a game's Properties, a pasted value equal to your global one stays global.
+To stay short, a code only writes out the values that differ from the defaults; everything it leaves out is a default, so pasting puts those back to default too. A Graphics code with one change reads like `LX1.gfx.anti_aliasing=0`; long codes are compressed. In a game's settings, a pasted value equal to your global one stays global.
 
-A code never carries your GPU or audio device, paths, accounts or controller setup, and pasting never changes them. Settings that only exist globally are skipped in a game's Properties, and fields locked while a game runs are skipped too. A code from a newer Lichii asks you to update.
+A code never carries your GPU or audio device, paths, accounts or controller setup, and pasting never changes them. Settings that only exist globally are skipped in a game's settings, and fields locked while a game runs are skipped too. A code from a newer Lichii asks you to update.
 
 ## General
 
 - `General/Force X11 as Graphics Backend`: Wayland on *NIX has prominent issues that are unlikely to be resolved; the kind that are "not our fault, it's Wayland issue", this "temporary" hack forces X11 as the backend, regardless of the desktop manager's default.
-- `General/Enable Gamemode`: This only does anything when you have Feral Interactive's Gamemode library installed somewhere, if you do, this will help boost FPS by telling the OS to explicitly prioritize *this* application for "gaming" - only for *NIX systems.
+- `General/Enable Gamemode`: Uses Feral Interactive's GameMode on Linux/*NIX when `libgamemode.so` is findable on `LD_LIBRARY_PATH` (you can also launch via `gamemode <program>`; see the [Arch Wiki: GameMode](https://wiki.archlinux.org/title/GameMode)).
 - `Hotkeys`: Deceptively to remove a hotkey you must right click and a menu will appear to remove that specific hotkey.
 - `UI/Language`: Changes language *of the interface* NOT the emulated program!
 - `Debug/Enable Auto Stub`: May help to "fix" some games by just lying and saying that everything they do returns "success" instead of outright crashing for any function/service that is NOT implemented.

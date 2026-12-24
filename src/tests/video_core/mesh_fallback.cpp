@@ -14,6 +14,7 @@
 #include <utility>
 #include <vector>
 #include <catch2/catch_test_macros.hpp>
+#include <spirv/unified1/GLSL.std.450.h>
 #define SPV_ENABLE_UTILITY_CODE
 #include <spirv/unified1/spirv.hpp11>
 
@@ -137,7 +138,8 @@ Profile MakeProfile() {
 // With lane_id the mesh program writes its lane as the vertex's first attribute word.
 std::vector<u32> EmitProgram(Stage stage, bool as_compute, bool with_task,
                              Profile profile = MakeProfile(), bool lane_id = false,
-                             bool culled = false) {
+                             bool culled = false, const MeshInfo& mesh = TriangleMesh(),
+                             u32 task_payload_stride = 0) {
     ObjectPool<IR::Inst> pool;
     IR::Block block{pool};
     IR::Program program;
@@ -147,7 +149,10 @@ std::vector<u32> EmitProgram(Stage stage, bool as_compute, bool with_task,
     program.post_order_blocks = {&block};
     program.syntax_list = {{{.block = &block}, IR::AbstractSyntaxNode::Type::Block},
                            {{}, IR::AbstractSyntaxNode::Type::Return}};
-    program.mesh = TriangleMesh();
+    program.mesh = mesh;
+    for (const u32 line : mesh.primitive_lines) {
+        program.info.stores.Set(static_cast<IR::Attribute>(line), true);
+    }
     program.info.is_task = stage == Stage::Task;
     program.info.is_mesh = stage == Stage::Mesh;
     program.info.uses_workgroup_id = true;
@@ -158,6 +163,12 @@ std::vector<u32> EmitProgram(Stage stage, bool as_compute, bool with_task,
         const IR::U32 index{lane_id ? ir.LaneId() : ir.IsbeRead(ir.Imm32(0))};
         program.info.uses_subgroup_invocation_id = lane_id;
         ir.IsbeWriteAttribute(ir.Imm32(0), index);
+        if (!mesh.primitive_lines.empty()) {
+            // The first primitive's first line, after the vertex groups.
+            const u32 vertex_groups{(mesh.max_vertices + 31) / 32};
+            const u32 base{vertex_groups * static_cast<u32>(mesh.vertex_lines.size()) * 32};
+            ir.IsbeWriteAttribute(ir.Imm32(base * 4), index);
+        }
         ir.IsbeWriteMapU8(ir.Imm32(4), ir.Imm32(0));
         ir.IsbeWriteMapU32(ir.Imm32(3), ir.Imm32(1));
     } else if (!culled) {
@@ -172,7 +183,8 @@ std::vector<u32> EmitProgram(Stage stage, bool as_compute, bool with_task,
         runtime_info.mesh_task_payload_binding = PAYLOAD_BINDING;
         runtime_info.mesh_task_offsets_binding = OFFSETS_BINDING;
         runtime_info.mesh_task_args_binding = ARGS_BINDING;
-        runtime_info.mesh_task_payload_stride = program.mesh.payload_words;
+        runtime_info.mesh_task_payload_stride =
+            task_payload_stride != 0 ? task_payload_stride : program.mesh.payload_words;
     }
     Backend::Bindings bindings;
     return SPIRV::EmitSPIRV(profile, runtime_info, program, bindings);
@@ -199,6 +211,23 @@ TEST_CASE("Mesh fallback leaves native task and mesh programs as mesh shaders",
     Dump(task, "native-task");
     REQUIRE(Model(task) == spv::ExecutionModel::TaskEXT);
     REQUIRE(UsesStorageClass(task, spv::StorageClass::TaskPayloadWorkgroupEXT));
+}
+
+TEST_CASE("Native task programs bound their mesh workgroup count",
+          "[video_core][spirv][mesh_fallback][native_mesh_bounds]") {
+    const std::vector<u32> task{EmitProgram(Stage::Task, false, false)};
+    const auto instructions{Instructions(task)};
+    const auto emit{std::ranges::find(instructions, spv::Op::OpEmitMeshTasksEXT, &Instruction::op)};
+    REQUIRE(emit != instructions.end());
+    const auto clamp{std::ranges::find_if(instructions, [&](const Instruction& inst) {
+        return inst.op == spv::Op::OpExtInst && inst.operands[1] == emit->operands[0] &&
+               inst.operands[3] == GLSLstd450UMin;
+    })};
+    REQUIRE(clamp != instructions.end());
+    REQUIRE(std::ranges::any_of(instructions, [&](const Instruction& inst) {
+        return inst.op == spv::Op::OpConstant && inst.operands[1] == clamp->operands[5] &&
+               inst.operands[2] == 65535;
+    }));
 }
 
 TEST_CASE("Native task programs zero the mesh workgroup count before the guest runs",
@@ -321,6 +350,25 @@ bool HasBuiltIn(const std::vector<u32>& code, spv::BuiltIn builtin) {
 }
 } // Anonymous namespace
 
+TEST_CASE("Native point, line and triangle programs can cull out-of-range primitives",
+          "[video_core][spirv][mesh_fallback][native_mesh_bounds]") {
+    for (const u32 topology : {0U, 1U, 4U}) {
+        MeshInfo mesh{TriangleMesh()};
+        mesh.topology = topology;
+        const auto code{EmitProgram(Stage::Mesh, false, false, MakeProfile(), false, false, mesh)};
+        Dump(code, "native-mesh-topology-" + std::to_string(topology));
+        REQUIRE(HasBuiltIn(code, spv::BuiltIn::CullPrimitiveEXT));
+        const auto instructions{Instructions(code)};
+        const auto outputs{std::ranges::find(instructions, spv::Op::OpSetMeshOutputsEXT,
+                                             &Instruction::op)};
+        REQUIRE(outputs != instructions.end());
+        CHECK(std::ranges::count_if(instructions, [&](const Instruction& inst) {
+                  return inst.op == spv::Op::OpUGreaterThanEqual &&
+                         inst.operands[3] == outputs->operands[0];
+              }) == mesh.PrimitiveVertices());
+    }
+}
+
 TEST_CASE("Mesh fallback blocks hold one index per point and two per line",
           "[video_core][spirv][mesh_fallback]") {
     MeshInfo mesh{TriangleMesh()};
@@ -333,12 +381,13 @@ TEST_CASE("Mesh fallback blocks hold one index per point and two per line",
     REQUIRE(SPIRV::MeshEmulationBlockWords(mesh) == vertex_words + 8);
 }
 
-TEST_CASE("Mesh fallback vertex shader gives points a size and culls unused points and lines",
+TEST_CASE("Mesh fallback vertex shader gives points a size and clips unused primitives",
           "[video_core][spirv][mesh_fallback]") {
     MeshInfo mesh{TriangleMesh()};
-    REQUIRE_FALSE(HasBuiltIn(
-        SPIRV::EmitMeshEmulationVertex(MakeProfile(), mesh, OUTPUT_BINDING, ~0U, false),
-        spv::BuiltIn::PointSize));
+    const auto triangles{
+        SPIRV::EmitMeshEmulationVertex(MakeProfile(), mesh, OUTPUT_BINDING, ~0U, false)};
+    REQUIRE_FALSE(HasBuiltIn(triangles, spv::BuiltIn::PointSize));
+    REQUIRE(HasBuiltIn(triangles, spv::BuiltIn::ClipDistance));
     mesh.topology = 1;
     const std::vector<u32> lines{
         SPIRV::EmitMeshEmulationVertex(MakeProfile(), mesh, OUTPUT_BINDING, ~0U, false)};
@@ -387,4 +436,377 @@ TEST_CASE("Mesh fallback reserves auxiliary storage buffers in the descriptor se
     // No limit is represented by zero. Reject huge inputs without addition overflow.
     REQUIRE(FitsStorageBufferSetLimit(200, 4, 0));
     REQUIRE_FALSE(FitsStorageBufferSetLimit((std::numeric_limits<size_t>::max)(), 4, 8));
+}
+
+namespace {
+// A triangle mesh with a per-primitive generic (Generic1X), Layer and PrimitiveId.
+MeshInfo PerPrimitiveMesh() {
+    MeshInfo mesh{TriangleMesh()};
+    mesh.max_primitives = 4;
+    for (const IR::Attribute attribute :
+         {IR::Attribute::PrimitiveId, IR::Attribute::Layer, IR::Attribute::Generic1X}) {
+        mesh.primitive_lines.push_back(static_cast<u32>(attribute));
+    }
+    return mesh;
+}
+
+bool HasDecoration(const std::vector<u32>& code, spv::Decoration decoration) {
+    return std::ranges::any_of(Instructions(code), [&](const Instruction& inst) {
+        return inst.op == spv::Op::OpDecorate && inst.operands[1] == static_cast<u32>(decoration);
+    });
+}
+
+// Ids decorated with decoration (and, when given, that decoration's operand).
+std::vector<u32> Decorated(const std::vector<u32>& code, spv::Decoration decoration,
+                           std::optional<u32> value = std::nullopt) {
+    std::vector<u32> ids;
+    for (const Instruction& inst : Instructions(code)) {
+        if (inst.op == spv::Op::OpDecorate && inst.operands[1] == static_cast<u32>(decoration) &&
+            (!value || (inst.operands.size() > 2 && inst.operands[2] == *value))) {
+            ids.push_back(inst.operands[0]);
+        }
+    }
+    return ids;
+}
+
+// A pixel program after a mesh program writing Generic1X and PrimitiveId per primitive.
+std::vector<u32> EmitPixelProgram(bool emulated) {
+    ObjectPool<IR::Inst> pool;
+    IR::Block block{pool};
+    IR::Program program;
+    program.stage = Stage::Fragment;
+    program.blocks = {&block};
+    program.post_order_blocks = {&block};
+    program.syntax_list = {{{.block = &block}, IR::AbstractSyntaxNode::Type::Block},
+                           {{}, IR::AbstractSyntaxNode::Type::Return}};
+    program.info.loads.Set(IR::Attribute::Generic1X, true);
+    program.info.loads.Set(IR::Attribute::PrimitiveId, true);
+    program.info.stores_frag_color[0] = true;
+    IR::IREmitter ir{block};
+    ir.Prologue();
+    ir.SetFragColor(0, 0, ir.GetAttribute(IR::Attribute::Generic1X));
+    ir.SetFragColor(0, 1, ir.BitCast<IR::F32>(ir.GetAttributeU32(IR::Attribute::PrimitiveId)));
+    ir.Epilogue();
+
+    RuntimeInfo runtime_info;
+    runtime_info.previous_stage_stores.Set(IR::Attribute::Generic1X, true);
+    runtime_info.previous_stage_stores.Set(IR::Attribute::PrimitiveId, true);
+    runtime_info.per_primitive_generics.set(1);
+    if (emulated) {
+        runtime_info.per_primitive_flat = true;
+        runtime_info.primitive_id_location = 5;
+    }
+    Backend::Bindings bindings;
+    return SPIRV::EmitSPIRV(MakeProfile(), runtime_info, program, bindings);
+}
+} // Anonymous namespace
+
+TEST_CASE("Mesh fallback blocks hold each primitive's lines after the indices",
+          "[video_core][spirv][mesh_fallback]") {
+    const MeshInfo mesh{PerPrimitiveMesh()};
+    const u32 vertex_words{mesh.max_vertices * static_cast<u32>(mesh.vertex_lines.size())};
+    REQUIRE(SPIRV::MeshEmulationBlockWords(mesh) == vertex_words + 4 * 3 + 4 * 3);
+}
+
+TEST_CASE("Mesh fallback emits mesh programs with per-primitive outputs as compute shaders",
+          "[video_core][spirv][mesh_fallback]") {
+    const MeshInfo mesh{PerPrimitiveMesh()};
+    const std::vector<u32> code{
+        EmitProgram(Stage::Mesh, true, false, MakeProfile(), false, false, mesh)};
+    Dump(code, "fallback-mesh-per-primitive");
+    RequireNoMeshShading(code);
+    REQUIRE_FALSE(HasDecoration(code, spv::Decoration::PerPrimitiveEXT));
+    REQUIRE_FALSE(HasCapability(code, spv::Capability::ShaderViewportIndexLayerEXT));
+    REQUIRE(Bindings(code) == std::vector<u32>{OUTPUT_BINDING});
+
+    const std::vector<u32> native{
+        EmitProgram(Stage::Mesh, false, false, MakeProfile(), false, false, mesh)};
+    REQUIRE(Model(native) == spv::ExecutionModel::MeshEXT);
+    REQUIRE(HasDecoration(native, spv::Decoration::PerPrimitiveEXT));
+}
+
+TEST_CASE("Mesh fallback vertex shader gives each vertex its primitive's outputs",
+          "[video_core][spirv][mesh_fallback]") {
+    const MeshInfo mesh{PerPrimitiveMesh()};
+    const std::vector<u32> code{SPIRV::EmitMeshEmulationVertex(MakeProfile(), mesh, OUTPUT_BINDING,
+                                                               ARGS_BINDING, false, 1.0f, 5)};
+    Dump(code, "fallback-vertex-per-primitive");
+    REQUIRE(Model(code) == spv::ExecutionModel::Vertex);
+    REQUIRE(Decorated(code, spv::Decoration::Location, 1).size() == 1);
+    REQUIRE(Decorated(code, spv::Decoration::Location, 5).size() == 1);
+    REQUIRE(HasBuiltIn(code, spv::BuiltIn::Layer));
+    REQUIRE_FALSE(HasBuiltIn(code, spv::BuiltIn::PrimitiveId));
+    REQUIRE(HasCapability(code, spv::Capability::ShaderViewportIndexLayerEXT));
+    REQUIRE(HasExtension(code, "SPV_EXT_shader_viewport_index_layer"));
+
+    const std::vector<u32> without_id{
+        SPIRV::EmitMeshEmulationVertex(MakeProfile(), mesh, OUTPUT_BINDING, ~0U, false)};
+    Dump(without_id, "fallback-vertex-per-primitive-without-id");
+    REQUIRE(Decorated(without_id, spv::Decoration::Location, 1).size() == 1);
+    REQUIRE(Decorated(without_id, spv::Decoration::Location, 5).empty());
+}
+
+TEST_CASE("Mesh fallback pixel programs read per-primitive outputs flat",
+          "[video_core][spirv][mesh_fallback]") {
+    const std::vector<u32> emulated{EmitPixelProgram(true)};
+    Dump(emulated, "fallback-pixel-per-primitive");
+    REQUIRE(Model(emulated) == spv::ExecutionModel::Fragment);
+    REQUIRE_FALSE(HasCapability(emulated, spv::Capability::MeshShadingEXT));
+    REQUIRE_FALSE(HasExtension(emulated, "SPV_EXT_mesh_shader"));
+    REQUIRE_FALSE(HasDecoration(emulated, spv::Decoration::PerPrimitiveEXT));
+    REQUIRE_FALSE(HasBuiltIn(emulated, spv::BuiltIn::PrimitiveId));
+    const auto flat{Decorated(emulated, spv::Decoration::Flat)};
+    for (const u32 location : {1U, 5U}) {
+        const auto ids{Decorated(emulated, spv::Decoration::Location, location)};
+        REQUIRE(ids.size() == 1);
+        REQUIRE(std::ranges::find(flat, ids[0]) != flat.end());
+    }
+
+    const std::vector<u32> native{EmitPixelProgram(false)};
+    REQUIRE(HasDecoration(native, spv::Decoration::PerPrimitiveEXT));
+    REQUIRE(HasBuiltIn(native, spv::BuiltIn::PrimitiveId));
+}
+
+namespace {
+// What the emitted prologue does: every store before the first control barrier, with the constants,
+// payload accesses and selects they use. The prologue ends with that barrier.
+struct PrologueScan {
+    struct Store {
+        u32 pointer;
+        u32 value;
+    };
+    struct Select {
+        u32 condition;
+        u32 on_true;
+        u32 on_false;
+    };
+    std::unordered_map<u32, u32> constants;
+    std::unordered_map<u32, u32> chain_bases;
+    std::unordered_map<u32, std::pair<u32, u32>> less_than;
+    std::unordered_map<u32, std::pair<u32, u32>> umins;
+    std::unordered_map<u32, Select> selects;
+    std::vector<Store> stores;
+    bool barrier_seen{};
+};
+
+PrologueScan ScanPrologue(const std::vector<u32>& code) {
+    const auto instructions{Instructions(code)};
+    const auto entry_point{
+        std::ranges::find(instructions, spv::Op::OpEntryPoint, &Instruction::op)};
+    REQUIRE(entry_point != instructions.end());
+    const auto function = [&](u32 id) {
+        const auto it{std::ranges::find_if(instructions, [&](const Instruction& inst) {
+            return inst.op == spv::Op::OpFunction && inst.operands[1] == id;
+        })};
+        REQUIRE(it != instructions.end());
+        return it;
+    };
+    auto prologue{function(entry_point->operands[1])};
+    if (entry_point->operands[0] == static_cast<u32>(spv::ExecutionModel::GLCompute)) {
+        REQUIRE((instructions.end() - prologue) > 2);
+        const auto& call{prologue[2]};
+        REQUIRE(call.op == spv::Op::OpFunctionCall);
+        prologue = function(call.operands[2]);
+    }
+
+    PrologueScan scan;
+    for (const Instruction& inst : instructions) {
+        if (inst.op == spv::Op::OpConstant) {
+            scan.constants[inst.operands[1]] = inst.operands[2];
+        }
+    }
+    for (auto it{prologue + 1};
+         it != instructions.end() && it->op != spv::Op::OpFunctionEnd && !scan.barrier_seen; ++it) {
+        const auto& inst{*it};
+        switch (inst.op) {
+        case spv::Op::OpControlBarrier:
+            scan.barrier_seen = true;
+            break;
+        case spv::Op::OpAccessChain:
+            if (inst.operands.size() == 4) {
+                scan.chain_bases[inst.operands[1]] = inst.operands[2];
+            }
+            break;
+        case spv::Op::OpULessThan:
+            scan.less_than[inst.operands[1]] = {inst.operands[2], inst.operands[3]};
+            break;
+        case spv::Op::OpExtInst:
+            if (inst.operands[3] == 38) { // GLSL.std.450 UMin
+                scan.umins[inst.operands[1]] = {inst.operands[4], inst.operands[5]};
+            }
+            break;
+        case spv::Op::OpSelect:
+            scan.selects[inst.operands[1]] = {inst.operands[2], inst.operands[3],
+                                              inst.operands[4]};
+            break;
+        case spv::Op::OpStore:
+            scan.stores.push_back({inst.operands[0], inst.operands[1]});
+            break;
+        default:
+            break;
+        }
+    }
+    return scan;
+}
+
+// The ids that OpName gives this debug name.
+std::vector<u32> IdsNamed(const std::vector<u32>& code, std::string_view name) {
+    std::vector<u32> ids;
+    for (const Instruction& inst : Instructions(code)) {
+        if (inst.op == spv::Op::OpName &&
+            std::string_view{reinterpret_cast<const char*>(inst.operands.data() + 1)} == name) {
+            ids.push_back(inst.operands[0]);
+        }
+    }
+    return ids;
+}
+
+bool IsConstant(const PrologueScan& scan, u32 id, u32 value) {
+    const auto it{scan.constants.find(id)};
+    return it != scan.constants.end() && it->second == value;
+}
+
+// Prologue stores whose pointer is an access chain into the named workgroup payload variable.
+std::vector<PrologueScan::Store> PayloadStores(const std::vector<u32>& code,
+                                               const PrologueScan& scan) {
+    const std::vector<u32> payload{IdsNamed(code, "task_payload")};
+    REQUIRE(payload.size() == 1);
+    std::vector<PrologueScan::Store> result;
+    for (const PrologueScan::Store& store : scan.stores) {
+        const auto chain{scan.chain_bases.find(store.pointer)};
+        if (chain != scan.chain_bases.end() && chain->second == payload[0]) {
+            result.push_back(store);
+        }
+    }
+    return result;
+}
+
+bool StoresZeroToPrimitiveCount(const std::vector<u32>& code) {
+    const PrologueScan scan{ScanPrologue(code)};
+    REQUIRE(scan.barrier_seen);
+    const std::vector<u32> count{IdsNamed(code, "isbe_primitive_count")};
+    REQUIRE(count.size() == 1);
+    return std::ranges::any_of(scan.stores, [&](const PrologueScan::Store& store) {
+        return store.pointer == count[0] && IsConstant(scan, store.value, 0);
+    });
+}
+} // Anonymous namespace
+
+TEST_CASE("Mesh programs zero the primitive count before the guest runs",
+          "[video_core][spirv][mesh_fallback]") {
+    // A mesh program that never writes its primitive count must read zero, not the previous
+    // workgroup's count.
+    for (const bool as_compute : {false, true}) {
+        const std::vector<u32> mesh{EmitProgram(Stage::Mesh, as_compute, false)};
+        Dump(mesh, as_compute ? "prologue-mesh-compute" : "prologue-mesh-native");
+        REQUIRE(StoresZeroToPrimitiveCount(mesh));
+    }
+    const std::vector<u32> after_task{EmitProgram(Stage::Mesh, true, true)};
+    Dump(after_task, "prologue-mesh-after-task");
+    REQUIRE(StoresZeroToPrimitiveCount(after_task));
+}
+
+TEST_CASE("Mesh emulation copies the task payload clamped to its stride and zero-fills past it",
+          "[video_core][spirv][mesh_fallback]") {
+    constexpr u32 stride{8};
+    const MeshInfo mesh{TriangleMesh()};
+    REQUIRE(mesh.payload_words > stride);
+    const std::vector<u32> code{
+        EmitProgram(Stage::Mesh, true, true, MakeProfile(), false, false, mesh, stride)};
+    Dump(code, "prologue-mesh-payload-copy");
+    const PrologueScan scan{ScanPrologue(code)};
+    REQUIRE(scan.barrier_seen);
+    const std::vector<PrologueScan::Store> stores{PayloadStores(code, scan)};
+    REQUIRE_FALSE(stores.empty());
+    for (const PrologueScan::Store& store : stores) {
+        // value = word < stride ? task payload word : 0
+        const auto select{scan.selects.find(store.value)};
+        REQUIRE(select != scan.selects.end());
+        REQUIRE(IsConstant(scan, select->second.on_false, 0));
+        const auto compare{scan.less_than.find(select->second.condition)};
+        REQUIRE(compare != scan.less_than.end());
+        REQUIRE(IsConstant(scan, compare->second.second, stride));
+    }
+    // The source word is clamped to the stride's last word, so the load never leaves the block.
+    const bool clamped_source{std::ranges::any_of(scan.umins, [&](const auto& umin) {
+        return IsConstant(scan, umin.second.second, stride - 1);
+    })};
+    REQUIRE(clamped_source);
+}
+
+TEST_CASE("Mesh fallback zeroes the payload region when no task fills it",
+          "[video_core][spirv][mesh_fallback]") {
+    // The task's own output, and a mesh program with no task, start from zeroed workgroup memory.
+    const std::vector<u32> task{EmitProgram(Stage::Task, true, true)};
+    const std::vector<u32> mesh{EmitProgram(Stage::Mesh, true, false)};
+    Dump(task, "prologue-task-compute-zero");
+    Dump(mesh, "prologue-mesh-compute-zero");
+    for (const std::vector<u32>* const code : {&task, &mesh}) {
+        const PrologueScan scan{ScanPrologue(*code)};
+        REQUIRE(scan.barrier_seen);
+        const std::vector<PrologueScan::Store> stores{PayloadStores(*code, scan)};
+        REQUIRE_FALSE(stores.empty());
+        for (const PrologueScan::Store& store : stores) {
+            REQUIRE(IsConstant(scan, store.value, 0));
+        }
+    }
+}
+
+TEST_CASE("Mesh fallback initialization preserves entry-block phi predecessors",
+          "[video_core][spirv][mesh_fallback]") {
+    using NodeType = IR::AbstractSyntaxNode::Type;
+    ObjectPool<IR::Inst> pool;
+    IR::Block entry{pool}, body{pool}, merge{pool};
+    IR::IREmitter start{entry}, end{merge};
+    entry.AddBranch(&body);
+    entry.AddBranch(&merge);
+    body.AddBranch(&merge);
+    start.Prologue();
+    const auto pred{start.IEqual(start.LocalInvocationIdX(), start.Imm32(0))};
+    merge.AppendNewInst(IR::Opcode::Phi, {});
+    auto& phi{merge.back()};
+    phi.SetFlags(IR::Type::U32);
+    phi.AddPhiOperand(&entry, start.Imm32(0U));
+    phi.AddPhiOperand(&body, start.Imm32(1U));
+    end.IsbeWriteMapU32(end.Imm32(3), IR::U32{IR::Value{&phi}});
+    end.Epilogue();
+
+    IR::Program program;
+    program.stage = Stage::Mesh;
+    program.workgroup_size = {32, 1, 1};
+    program.blocks = {&entry, &body, &merge};
+    program.post_order_blocks = {&merge, &body, &entry};
+    program.syntax_list = {
+        {{.block = &entry}, NodeType::Block}, {{.if_node{pred, &body, &merge}}, NodeType::If},
+        {{.block = &body}, NodeType::Block},  {{.end_if{&merge}}, NodeType::EndIf},
+        {{.block = &merge}, NodeType::Block}, {{}, NodeType::Return},
+    };
+    program.mesh = TriangleMesh();
+    program.info.is_mesh = true;
+    program.info.uses_workgroup_id = true;
+    program.info.uses_local_invocation_id = true;
+    RuntimeInfo runtime;
+    runtime.mesh_as_compute = true;
+    runtime.mesh_output_binding = OUTPUT_BINDING;
+    Backend::Bindings bindings;
+    const auto code{SPIRV::EmitSPIRV(MakeProfile(), runtime, program, bindings)};
+    Dump(code, "prologue-mesh-phi");
+
+    const u32 entry_id{entry.Definition<u32>()};
+    const u32 merge_id{merge.Definition<u32>()};
+    u32 label{};
+    bool entry_branches_to_merge{};
+    bool phi_uses_entry{};
+    for (const auto& inst : Instructions(code)) {
+        if (inst.op == spv::Op::OpLabel) {
+            label = inst.operands[0];
+        } else if (inst.op == spv::Op::OpBranchConditional && label == entry_id) {
+            entry_branches_to_merge = inst.operands[2] == merge_id;
+        } else if (inst.op == spv::Op::OpPhi && label == merge_id) {
+            REQUIRE(inst.operands.size() == 6);
+            phi_uses_entry = inst.operands[3] == entry_id || inst.operands[5] == entry_id;
+        }
+    }
+    CHECK(entry_branches_to_merge);
+    CHECK(phi_uses_entry);
 }

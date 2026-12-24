@@ -3,6 +3,8 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+
 #include "common/logging.h"
 #include "input_common/main.h"
 #include "qt_config.h"
@@ -48,7 +50,7 @@ const std::array<int, 2> QtConfig::default_ringcon_analogs{{
 
 QtConfig::QtConfig(const std::string& config_name, const ConfigType config_type)
     : Config(config_type) {
-
+    desktop_global_only = true;
     Initialize(config_name);
     if (config_type != ConfigType::InputProfile) {
         ReadQtValues();
@@ -71,6 +73,79 @@ void QtConfig::ReloadAllValues() {
 void QtConfig::SaveAllValues() {
     SaveValues();
     SaveQtValues();
+}
+
+bool QtConfig::IsAutoGraphicsPreset() {
+    BeginGroup(Settings::TranslateCategory(Settings::Category::Ui));
+    const bool enabled = ReadBooleanSetting("spotlight_auto_graphics_preset", false);
+    EndGroup();
+    return enabled;
+}
+
+void QtConfig::SetAutoGraphicsPreset(bool enabled) {
+    BeginGroup(Settings::TranslateCategory(Settings::Category::Ui));
+    WriteBooleanSetting("spotlight_auto_graphics_preset", enabled);
+    EndGroup();
+}
+
+void QtConfig::SaveLastSeenRelease(u32 build) {
+    UISettings::values.last_seen_release = build;
+    BeginGroup(Settings::TranslateCategory(Settings::Category::Ui));
+    WriteSettingGeneric(&UISettings::values.last_seen_release);
+    EndGroup();
+    WriteToIni();
+}
+
+void QtConfig::SaveAutomaticReports(bool on) {
+    UISettings::values.automatic_reports = on;
+    UISettings::values.automatic_reports_asked = true;
+    BeginGroup(Settings::TranslateCategory(Settings::Category::Ui));
+    WriteSettingGeneric(&UISettings::values.automatic_reports);
+    WriteSettingGeneric(&UISettings::values.automatic_reports_asked);
+    EndGroup();
+    WriteToIni();
+}
+
+void QtConfig::SaveShowFullscreenHint(bool show) {
+    UISettings::values.show_fullscreen_hint = show;
+    BeginGroup(Settings::TranslateCategory(Settings::Category::Ui));
+    WriteSettingGeneric(&UISettings::values.show_fullscreen_hint);
+    EndGroup();
+    WriteToIni();
+}
+
+bool QtConfig::SetAddonEnabled(u64 title_id, const std::string& name, bool enabled) {
+    if (!global) {
+        return false;
+    }
+    auto& addons = Settings::values.disabled_addons;
+    const auto previous = addons.find(title_id);
+    auto disabled = previous == addons.end() ? std::vector<std::string>{} : previous->second;
+    if (enabled) {
+        if (std::erase(disabled, name) == 0) {
+            return true;
+        }
+    } else {
+        if (std::ranges::find(disabled, name) != disabled.end()) {
+            return true;
+        }
+        disabled.push_back(name);
+        std::ranges::sort(disabled);
+    }
+    auto [it, inserted] = addons.try_emplace(title_id);
+    it->second.swap(disabled);
+    SaveDisabledAddOnValues();
+    if (WriteToIni()) {
+        return true;
+    }
+
+    if (inserted) {
+        addons.erase(it);
+    } else {
+        it->second.swap(disabled);
+    }
+    SaveDisabledAddOnValues();
+    return false;
 }
 
 void QtConfig::ReadQtValues() {
@@ -273,9 +348,9 @@ void QtConfig::ReadShortcutValues() {
 void QtConfig::ReadUIValues() {
     BeginGroup(Settings::TranslateCategory(Settings::Category::Ui));
 
-    UISettings::values.theme = ReadStringSetting(
+    UISettings::values.theme = UISettings::ThemeFromConfig(ReadStringSetting(
         std::string("theme"),
-        std::string(UISettings::themes[static_cast<size_t>(UISettings::default_theme)].second));
+        std::string(UISettings::themes[static_cast<size_t>(UISettings::default_theme)].second)));
 
     ReadUIGamelistValues();
     ReadUILayoutValues();
@@ -286,6 +361,12 @@ void QtConfig::ReadUIValues() {
 
     ReadCategory(Settings::Category::Ui);
     ReadCategory(Settings::Category::UiGeneral);
+
+    auto& mod_store_url = UISettings::values.mod_store_api_url;
+    const auto url_key = mod_store_url.GetLabel();
+    mod_store_url.LoadString(ReadBooleanSetting(url_key + "\\default", true)
+                                 ? std::string{}
+                                 : ReadStringSetting(url_key));
 
     EndGroup();
 }
@@ -343,8 +424,9 @@ void QtConfig::ReadMultiplayerValues() {
     size = BeginArray(std::string("ip_ban_list"));
     UISettings::values.multiplayer_ban_list.second.resize(size);
     for (int i = 0; i < size; ++i) {
+        SetArrayIndex(i);
         UISettings::values.multiplayer_ban_list.second[i] =
-            ReadStringSetting("username", std::string(""));
+            ReadStringSetting(std::string("ip"), std::string(""));
     }
     EndArray();
 
@@ -498,6 +580,12 @@ void QtConfig::SaveUIValues() {
 
     WriteCategory(Settings::Category::Ui);
     WriteCategory(Settings::Category::UiGeneral);
+
+    const auto& mod_store_url = UISettings::values.mod_store_api_url;
+    const auto url_key = mod_store_url.GetLabel();
+    const auto url = mod_store_url.ToString();
+    WriteBooleanSetting(url_key + "\\default", url == mod_store_url.DefaultToString());
+    config->SetValue(GetSection().c_str(), GetFullKey(url_key, false).c_str(), url.c_str());
 
     WriteStringSetting(
         std::string("theme"), UISettings::values.theme,

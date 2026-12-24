@@ -5,7 +5,9 @@
 
 #include <QTreeView>
 
-class GameListModel;
+#include "lichii/spotlight/big_picture.h"
+
+class QPainter;
 
 class GameTree : public QTreeView {
     Q_OBJECT
@@ -13,21 +15,22 @@ class GameTree : public QTreeView {
 public:
     explicit GameTree(QWidget* parent = nullptr);
 
-    void SetModel(GameListModel* model);
-
-    QString GetLastFilterResultItem() const;
-    int FilterClosedResultCount(GameListModel* model);
-    void ApplyFilter(const QString& edit_filter_text, GameListModel* model);
+    void SetModel(QAbstractItemModel* model);
+    void UpdateIconSize();
+    void SetFormFactor(Spotlight::BigPictureFormFactor factor, qreal tv_scale);
+    int SideMargin() const;
+    void SetConsoleBadges(bool shown);
 
     void SaveInterfaceLayout();
     void LoadInterfaceLayout();
 
-    void UpdateColumnVisibility(GameListModel* model);
+    void UpdateColumnVisibility();
 
-signals:
-    void ItemExpandedChanged(const QModelIndex& item);
-    void FilterResultReady(int visible, int total);
+protected:
+    void drawRow(QPainter* painter, const QStyleOptionViewItem& option,
+                 const QModelIndex& index) const override;
+    void resizeEvent(QResizeEvent* event) override;
 
-private slots:
-    void OnItemExpanded(const QModelIndex& item);
+private:
+    QByteArray desktop_header;
 };

@@ -8,6 +8,7 @@
 
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include "common/container/unordered_map.h"
 #include <utility>
@@ -214,6 +215,7 @@ struct VibrationStatus {
     f32 high_frequency{};
     VibrationAmplificationType type;
     VibrationSide side{VibrationSide::Both};
+    bool nx2_mode2{};
 };
 
 // Physical controller LED pattern
@@ -306,6 +308,10 @@ enum class ButtonNames {
     ButtonForward,
     ButtonTask,
     ButtonExtra,
+
+    // Joy-Con 2 charging grip
+    ButtonGL,
+    ButtonGR,
 };
 
 // Callback data consisting of an input type and the equivalent data status
@@ -338,20 +344,33 @@ public:
     // Force input device to update data regardless of the current state
     virtual void ForceUpdate() {}
 
-    // Sets the function to be triggered when input changes
+    // Sets the function to be triggered when input changes. The device may already be delivering
+    // input from another thread (an input engine's polling thread) when this is called.
     void SetCallback(InputCallback callback_) {
-        callback = std::move(callback_);
+        auto next = std::make_shared<const InputCallback>(std::move(callback_));
+        {
+            std::scoped_lock lock{callback_mutex};
+            callback.swap(next);
+        }
+        // The previous callback is released here, outside the lock.
     }
 
     // Triggers the function set in the callback
     void TriggerOnChange(const CallbackStatus& status) {
-        if (callback.on_change) {
-            callback.on_change(status);
+        std::shared_ptr<const InputCallback> current;
+        {
+            std::scoped_lock lock{callback_mutex};
+            current = callback;
+        }
+        // Called outside the lock, so a callback may set callbacks or trigger other devices.
+        if (current && current->on_change) {
+            current->on_change(status);
         }
     }
 
 private:
-    InputCallback callback;
+    std::mutex callback_mutex;
+    std::shared_ptr<const InputCallback> callback;
 };
 
 /// An abstract class template for an output device (rumble, LED pattern, polling mode).
@@ -374,6 +393,13 @@ public:
     // True when the device smooths vibrations itself and takes every update without a rate limit
     virtual bool IsVibrationStreamed() {
         return false;
+    }
+
+    // False when the device dropped the vibration it was last given on this side (for example a
+    // driver that forgets it when vibration is turned off), so an identical request must be sent
+    // again
+    virtual bool HoldsVibration([[maybe_unused]] VibrationSide side) {
+        return true;
     }
 
     virtual DriverResult SetPollingMode([[maybe_unused]] PollingMode polling_mode) {

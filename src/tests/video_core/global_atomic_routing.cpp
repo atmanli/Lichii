@@ -56,7 +56,7 @@ std::vector<std::vector<u32>> Instructions(const std::vector<u32>& code, u32 opc
 
 // A compute program whose atomic address comes from global memory, so the storage buffer pass
 // tracks the load but not the atomic.
-std::vector<u32> EmitUntrackedAtomic(IR::Opcode opcode) {
+std::vector<u32> EmitUntrackedAtomic(IR::Opcode opcode, bool select) {
     ObjectPool<IR::Inst> pool;
     IR::Block block{pool};
     IR::IREmitter ir{block};
@@ -97,12 +97,13 @@ std::vector<u32> EmitUntrackedAtomic(IR::Opcode opcode) {
     profile.support_descriptor_aliasing = true;
     profile.unified_descriptor_binding = true;
     profile.min_ssbo_alignment = 16;
+    profile.select_global_memory_buffer = select;
     return Backend::SPIRV::EmitSPIRV(profile, program);
 }
 
 // A compute program with two tracked pointers in constant buffer 0 and, through the pointer loaded
 // from the first one, untracked accesses of every width, an atomic and a compare-exchange.
-std::vector<u32> EmitUntrackedAccesses(bool native, u32 min_ssbo_alignment) {
+std::vector<u32> EmitUntrackedAccesses(bool native, u32 min_ssbo_alignment, bool select) {
     ObjectPool<IR::Inst> pool;
     IR::Block block{pool};
     IR::IREmitter ir{block};
@@ -152,6 +153,7 @@ std::vector<u32> EmitUntrackedAccesses(bool native, u32 min_ssbo_alignment) {
     profile.support_descriptor_aliasing = true;
     profile.unified_descriptor_binding = true;
     profile.min_ssbo_alignment = min_ssbo_alignment;
+    profile.select_global_memory_buffer = select;
     return Backend::SPIRV::EmitSPIRV(profile, program);
 }
 } // namespace
@@ -168,7 +170,7 @@ TEST_CASE("Global memory helpers branch per buffer and return only from their la
         for (const u32 alignment : {16U, 4U}) {
             CAPTURE(native, alignment);
             std::vector<u32> code;
-            REQUIRE_NOTHROW(code = EmitUntrackedAccesses(native, alignment));
+            REQUIRE_NOTHROW(code = EmitUntrackedAccesses(native, alignment, false));
             const auto entry_points = Instructions(code, OpEntryPoint);
             REQUIRE(entry_points.size() == 1);
             const u32 main_id = entry_points[0][1];
@@ -201,6 +203,106 @@ TEST_CASE("Global memory helpers branch per buffer and return only from their la
     }
 }
 
+TEST_CASE("Global memory helpers on the NVIDIA path dispatch with OpSwitch without variable pointers",
+          "[shader_recompiler][global_memory]") {
+    constexpr u32 OpCapability = 17;
+    constexpr u32 OpTypePointer = 32;
+    constexpr u32 OpEntryPoint = 15;
+    constexpr u32 OpFunction = 54;
+    constexpr u32 OpFunctionEnd = 56;
+    constexpr u32 OpFunctionCall = 57;
+    constexpr u32 OpLoad = 61;
+    constexpr u32 OpStore = 62;
+    constexpr u32 OpSelect = 169;
+    constexpr u32 OpAtomicExchange = 229;
+    constexpr u32 OpAtomicXor = 242;
+    constexpr u32 OpSelectionMerge = 247;
+    constexpr u32 OpBranchConditional = 250;
+    constexpr u32 OpSwitch = 251;
+    constexpr u32 OpReturn = 253;
+    constexpr u32 OpReturnValue = 254;
+    constexpr u32 VariablePointersStorageBuffer = 4441;
+    constexpr u32 VariablePointers = 4442;
+    for (const bool native : {true, false}) {
+        for (const u32 alignment : {16U, 4U}) {
+            CAPTURE(native, alignment);
+            std::vector<u32> code;
+            REQUIRE_NOTHROW(code = EmitUntrackedAccesses(native, alignment, true));
+            const auto has_capability = [&](u32 capability) {
+                return std::ranges::any_of(Instructions(code, OpCapability),
+                                           [&](const auto& ops) { return ops[0] == capability; });
+            };
+            CHECK_FALSE(has_capability(VariablePointersStorageBuffer));
+            CHECK_FALSE(has_capability(VariablePointers));
+            CHECK_FALSE(Instructions(code, OpSwitch).empty());
+
+            std::vector<u32> pointer_types;
+            for (const auto& ops : Instructions(code, OpTypePointer)) {
+                pointer_types.push_back(ops[0]);
+            }
+            for (const auto& ops : Instructions(code, OpSelect)) {
+                CHECK(std::ranges::find(pointer_types, ops[0]) == pointer_types.end());
+            }
+
+            const u32 main_id = Instructions(code, OpEntryPoint)[0][1];
+            size_t loads{};
+            size_t writes{};
+            u32 function_id{};
+            u32 branches{};
+            u32 switches{};
+            u32 merges{};
+            u32 returns{};
+            u32 search_id{};
+            bool accesses_before_switch{};
+            bool writes_memory{};
+            for (size_t i = 5; i < code.size();) {
+                const u32 count = code[i] >> 16;
+                const u32 opcode = code[i] & 0xffff;
+                REQUIRE(count > 0);
+                if (opcode == OpFunction) {
+                    function_id = code[i + 2];
+                    branches = switches = merges = returns = 0;
+                    accesses_before_switch = writes_memory = false;
+                } else if (opcode == OpBranchConditional) {
+                    ++branches;
+                } else if (opcode == OpSwitch) {
+                    ++switches;
+                } else if (opcode == OpSelectionMerge) {
+                    ++merges;
+                } else if (opcode == OpReturn || opcode == OpReturnValue) {
+                    ++returns;
+                } else if (opcode == OpStore ||
+                           (opcode == OpFunctionCall && code[i + 3] != search_id) ||
+                           (opcode >= OpAtomicExchange && opcode <= OpAtomicXor)) {
+                    writes_memory = true;
+                    accesses_before_switch |= switches == 0;
+                } else if (opcode == OpLoad && switches == 0 && search_id != 0) {
+                    accesses_before_switch = true;
+                } else if (opcode == OpFunctionEnd && function_id != main_id && switches == 0 &&
+                           !writes_memory && search_id == 0) {
+                    // The buffer search the helpers call: no access, so no switch.
+                    search_id = function_id;
+                } else if (opcode == OpFunctionEnd && function_id != main_id) {
+                    CAPTURE(function_id);
+                    CHECK(returns == 1);
+                    CHECK(switches == 1);
+                    CHECK(merges == 1);
+                    CHECK(branches == 0);
+                    CHECK_FALSE(accesses_before_switch);
+                    if (writes_memory) {
+                        ++writes;
+                    } else {
+                        ++loads;
+                    }
+                }
+                i += count;
+            }
+            CHECK(loads == 3);
+            CHECK(writes >= 5);
+        }
+    }
+}
+
 TEST_CASE("Untracked 32-bit global atomics route to their storage buffer",
           "[shader_recompiler][global_memory]") {
     constexpr u32 OpFunctionCall = 57;
@@ -221,11 +323,13 @@ TEST_CASE("Untracked 32-bit global atomics route to their storage buffer",
         {IR::Opcode::GlobalAtomicDec32, OpAtomicCompareExchange},
         {IR::Opcode::GlobalAtomicAddF32, OpAtomicCompareExchange},
     }};
-    for (const auto& [opcode, atomic] : cases) {
-        CAPTURE(static_cast<u32>(opcode));
-        std::vector<u32> code;
-        REQUIRE_NOTHROW(code = EmitUntrackedAtomic(opcode));
-        CHECK_FALSE(Instructions(code, atomic).empty());
-        CHECK_FALSE(Instructions(code, OpFunctionCall).empty());
+    for (const bool select : {false, true}) {
+        for (const auto& [opcode, atomic] : cases) {
+            CAPTURE(select, static_cast<u32>(opcode));
+            std::vector<u32> code;
+            REQUIRE_NOTHROW(code = EmitUntrackedAtomic(opcode, select));
+            CHECK_FALSE(Instructions(code, atomic).empty());
+            CHECK_FALSE(Instructions(code, OpFunctionCall).empty());
+        }
     }
 }

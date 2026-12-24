@@ -36,6 +36,8 @@
 #include "common/literals.h"
 #include "common/logging.h"
 #include "common/memory_detect.h"
+#include "common/nextendo.h"
+#include "common/npln_patch_catalog.h"
 #include "common/scm_rev.h"
 #include "common/settings.h"
 #include "common/string_util.h"
@@ -47,7 +49,10 @@
 #include "core/file_sys/nup_writer.h"
 #include "core/file_sys/registered_cache.h"
 #include "core/file_sys/vfs/vfs_real.h"
+#include "core/hle/service/acc/nextendo_id_token.h"
+#include "core/hle/service/acc/profile_manager.h"
 #include "core/hle/service/am/applet_manager.h"
+#include "core/hle/service/bcat/backend/nextendo.h"
 #include "core/hle/service/filesystem/filesystem.h"
 #include "core/loader/loader.h"
 #include "frontend_common/config.h"
@@ -63,9 +68,7 @@
 #include "video_core/renderer_base.h"
 #include "video_core/shader_warm/shader_warm_builder.h"
 #include "lichii_cmd/emu_window/emu_window_sdl3.h"
-#ifdef HAS_OPENGL
-#include "lichii_cmd/emu_window/emu_window_sdl3_gl.h"
-#endif
+#include "lichii_cmd/key_script.h"
 #include "lichii_cmd/emu_window/emu_window_sdl3_null.h"
 #include "lichii_cmd/emu_window/emu_window_sdl3_vk.h"
 
@@ -483,17 +486,27 @@ static bool BuildWarm(Core::System& system, int argc, char** argv) {
 }
 
 /// GPU trace replay (docs/nx2/gpu-trace.md):
-///   eden-cli --replay <trace> --out <dir> [--frames N] [--device N]
+///   eden-cli --replay <trace> --out <dir> [--frames N] [--device N] [--gpu-accuracy low|high]
+///                     [--render-thread on|off]
 ///                     [--record <trace> --record-from <present> --record-presents N]
 ///   eden-cli --gpu-trace-sample <trace>: writes the synthetic trace.
+///   eden-cli --gpu-trace-sample-draws <trace>: writes the synthetic trace of 3D draws.
+///   eden-cli --gpu-trace-sample-uploads <trace>: the draws with buffer uploads between them.
 static bool ReplayGpuTrace(Core::System& system, int argc, char** argv) {
     namespace GpuTrace = VideoCommon::GpuTrace;
-    if (std::string_view{argv[1]} == "--gpu-trace-sample") {
+    const std::string_view command{argv[1]};
+    if (command == "--gpu-trace-sample" || command == "--gpu-trace-sample-draws" ||
+        command == "--gpu-trace-sample-uploads") {
         if (argc < 3) {
-            fmt::print(stderr, "usage: --gpu-trace-sample <trace>\n");
+            fmt::print(stderr, "usage: {} <trace>\n", command);
             return false;
         }
-        return GpuTrace::WriteSampleTrace(Common::FS::ToU8String(argv[2]));
+        const auto path = Common::FS::ToU8String(argv[2]);
+        if (command == "--gpu-trace-sample") {
+            return GpuTrace::WriteSampleTrace(path);
+        }
+        return command == "--gpu-trace-sample-draws" ? GpuTrace::WriteDrawSampleTrace(path)
+                                                     : GpuTrace::WriteUploadSampleTrace(path);
     }
     GpuTrace::ReplayOptions options;
     for (int i = 2; i < argc; ++i) {
@@ -511,6 +524,12 @@ static bool ReplayGpuTrace(Core::System& system, int argc, char** argv) {
             options.record_presents = static_cast<u32>(std::strtoul(argv[++i], nullptr, 10));
         } else if (argument == "--device" && has_value) {
             Settings::values.vulkan_device.SetValue(std::atoi(argv[++i]));
+        } else if (argument == "--gpu-accuracy" && has_value) {
+            Settings::values.gpu_accuracy.SetValue(std::string_view{argv[++i]} == "low"
+                                                       ? Settings::GpuAccuracy::Low
+                                                       : Settings::GpuAccuracy::High);
+        } else if (argument == "--render-thread" && has_value) {
+            Settings::values.render_thread.SetValue(std::string_view{argv[++i]} != "off");
         } else if (options.trace.empty()) {
             options.trace = Common::FS::ToU8String(argv[i]);
         } else {
@@ -519,7 +538,8 @@ static bool ReplayGpuTrace(Core::System& system, int argc, char** argv) {
         }
     }
     if (options.trace.empty() || options.out.empty()) {
-        fmt::print(stderr, "usage: --replay <trace> --out <dir> [--frames N] [--device N]\n");
+        fmt::print(stderr, "usage: --replay <trace> --out <dir> [--frames N] [--device N] "
+                           "[--gpu-accuracy low|high] [--render-thread on|off]\n");
         return false;
     }
     std::string error;
@@ -576,7 +596,9 @@ extern "C" SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
         return BuildWarm(state->system, argc, argv) ? SDL_APP_SUCCESS : SDL_APP_FAILURE;
     }
     if (argc > 1 && (std::string_view{argv[1]} == "--replay" ||
-                     std::string_view{argv[1]} == "--gpu-trace-sample")) {
+                     std::string_view{argv[1]} == "--gpu-trace-sample" ||
+                     std::string_view{argv[1]} == "--gpu-trace-sample-draws" ||
+                     std::string_view{argv[1]} == "--gpu-trace-sample-uploads")) {
         return ReplayGpuTrace(state->system, argc, argv) ? SDL_APP_SUCCESS : SDL_APP_FAILURE;
     }
 
@@ -635,18 +657,11 @@ extern "C" SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
     state->system.ApplySettings();
 
     switch (Settings::values.renderer_backend.GetValue()) {
-#ifdef HAS_OPENGL
-    case Settings::RendererBackend::OpenGL_GLSL:
-    case Settings::RendererBackend::OpenGL_GLASM:
-    case Settings::RendererBackend::OpenGL_SPIRV:
-        state->emu_window = std::make_unique<EmuWindow_SDL3_GL>(&state->input_subsystem, state->system, lp.fullscreen);
-        break;
-#endif
     case Settings::RendererBackend::Vulkan:
-        state->emu_window = std::make_unique<EmuWindow_SDL3_VK>(&state->input_subsystem, state->system, lp.fullscreen);
+        state->emu_window = std::make_unique<EmuWindow_SDL3_VK>(&state->input_subsystem, state->system, lp.fullscreen, lp.display_index);
         break;
     case Settings::RendererBackend::Null:
-        state->emu_window = std::make_unique<EmuWindow_SDL3_Null>(&state->input_subsystem, state->system, lp.fullscreen);
+        state->emu_window = std::make_unique<EmuWindow_SDL3_Null>(&state->input_subsystem, state->system, lp.fullscreen, lp.display_index);
         break;
     default:
         LOG_CRITICAL(Frontend, "Invalid renderer backend");
@@ -665,6 +680,21 @@ extern "C" SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
                                           &manual_provider);
     state->system.SetFilesystem(std::make_shared<FileSys::RealVfsFilesystem>());
     state->system.GetFileSystemController().CreateFactories(*state->system.GetFilesystem());
+    // The booted NSP's or XCI's control data (NACP) comes from this provider, which the Qt game
+    // list fills; without it the game reads an empty NACP.
+    if (const auto file =
+            state->system.GetFilesystem()->OpenFile(lp.filepath, FileSys::OpenMode::Read)) {
+        switch (Loader::IdentifyFile(file)) {
+        case Loader::FileType::NSP:
+        case Loader::FileType::NSZ:
+        case Loader::FileType::XCI:
+        case Loader::FileType::XCZ:
+            void(manual_provider.AddEntriesFromContainer(file));
+            break;
+        default:
+            break;
+        }
+    }
     state->system.GetUserChannel().clear();
 
     Service::AM::FrontendAppletParameters load_parameters{
@@ -687,6 +717,32 @@ extern "C" SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
         load_parameters.previous_program_index = handoff->previous_program_index;
         LOG_INFO(Frontend, "Restarted by the game: program index {}, {} user channel entries",
                  handoff->program_index, state->system.GetUserChannel().size());
+    }
+    // SdlState read the profiles before the config named the NAND.
+    auto& profile_manager = state->system.GetProfileManager();
+    profile_manager.ResetUserSaveFile();
+    if (!lp.selected_user_name.empty()) {
+        // -u <name> was looked up in those profiles; look it up again in these.
+        if (const auto index = profile_manager.GetUserIndex(lp.selected_user_name);
+            index && static_cast<s32>(*index) != Settings::values.current_user.GetValue()) {
+            Settings::values.current_user = static_cast<s32>(*index);
+            profile_manager.ResetUserSaveFile();
+        } else if (!index) {
+            LOG_ERROR(Frontend, "Invalid user argument '{}'", lp.selected_user_name);
+        }
+    }
+    if (Common::Nextendo::OnlinePlayActive()) {
+        Common::Nextendo::MigrateAccountFile(
+            Service::Account::Nextendo::CurrentProfile(state->system));
+        const auto loader = Loader::GetLoader(
+            state->system, Core::GetGameFileFromPath(state->system.GetFilesystem(), lp.filepath),
+            load_parameters.program_id, load_parameters.program_index);
+        u64 title_id{};
+        if (loader && loader->ReadProgramId(title_id) == Loader::ResultStatus::Success) {
+            Common::NplnPatchCatalog::PrepareForGame(
+                title_id, [&] { return loader->ReadMainBuildIdHex(state->system); });
+            Service::BCAT::Nextendo::PrepareForGame(title_id);
+        }
     }
     const Core::SystemResultStatus load_result = state->system.Load(*state->emu_window, lp.filepath, load_parameters);
     switch (load_result) {
@@ -797,7 +853,9 @@ extern "C" SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
         LOG_INFO(Frontend, "Reloading disk shader cache for {:016X}", changed_program_id);
 
         state->system.Pause();
-        state->system.GPU().WaitForIdle();
+        if (!state->system.GPU().WaitForIdle()) {
+            return;
+        }
         state->system.GPU().ObtainContext();
 
         state->system.Renderer().ReadRasterizer()->LoadDiskResources(
@@ -814,17 +872,13 @@ extern "C" SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
     return SDL_APP_CONTINUE;
 }
 // EDEN_NX2_KEY_SCRIPT="seconds:code,seconds:-code,..." (or "@<file>"): press (code) or release (-code) keyboard
-// keys, by SDL scancode, that many seconds after start. Lets hidden test runs drive menus.
+// keys, by SDL scancode, that many seconds after start ("f<frame>:code": after that many presents; "g<seconds>:code":
+// after EDEN_NX2_KEY_GO appears). Lets hidden test runs drive menus. Parsing: lichii_cmd/key_script.h.
 double Nx2KeyClockSeconds(); // emu_window_sdl3.cpp
 
 static void RunKeyScript(InputCommon::InputSubsystem& input_subsystem) {
-    struct KeyEvent {
-        double seconds; // when frame is 0
-        u64 frame;      // "f<frame>:code": after that many presents
-        int code;
-    };
-    static const std::vector<KeyEvent> script = [] {
-        std::vector<KeyEvent> events;
+    static const KeyScript::Script script = [] {
+        KeyScript::Script parsed;
         if (const char* text = std::getenv("EDEN_NX2_KEY_SCRIPT")) {
             // "@<file>" reads the list from a file: long scripts in the environment slow down
             // every getenv in the process.
@@ -833,43 +887,94 @@ static void RunKeyScript(InputCommon::InputSubsystem& input_subsystem) {
                 std::ifstream file{list.substr(1)};
                 list.assign(std::istreambuf_iterator<char>{file}, {});
             }
-            size_t start = 0;
-            while (start < list.size()) {
-                const size_t end = (std::min)(list.find(',', start), list.size());
-                const std::string item = list.substr(start, end - start);
-                if (const size_t colon = item.find(':'); colon != std::string::npos) {
-                    const std::string when = item.substr(0, colon);
-                    const int code = std::stoi(item.substr(colon + 1));
-                    if (!when.empty() && when[0] == 'f') {
-                        events.push_back({0.0, std::stoull(when.substr(1)), code});
-                    } else {
-                        events.push_back({std::stod(when), 0, code});
-                    }
-                }
-                start = end + 1;
+            parsed = KeyScript::Parse(list);
+            if (parsed.malformed != 0) {
+                LOG_ERROR(Frontend, "Key script: {} malformed item(s) skipped", parsed.malformed);
             }
         }
-        return events;
+        return parsed;
     }();
-    static size_t next = 0;
-    const double elapsed = Nx2KeyClockSeconds();
-    const u64 frame = Core::g_nx2_present_count.load();
-    while (next < script.size() && (script[next].frame != 0 ? script[next].frame <= frame
-                                                            : script[next].seconds <= elapsed)) {
-        const int code = script[next].code;
-        LOG_INFO(Frontend, "Key script: {} key {} at {:.1f} s (frame {})",
-                 code < 0 ? "release" : "press", code < 0 ? -code : code, elapsed, frame);
-        if (code < 0) {
-            input_subsystem.GetKeyboard()->ReleaseKey(static_cast<std::size_t>(-code));
-        } else {
-            input_subsystem.GetKeyboard()->PressKey(static_cast<std::size_t>(code));
+    static const char* const go_path = std::getenv("EDEN_NX2_KEY_GO");
+    static const bool go_missing = [] {
+        const bool missing = !script.go.empty() && go_path == nullptr;
+        if (missing) {
+            LOG_ERROR(Frontend, "Key script: {} 'g' event(s) never run: EDEN_NX2_KEY_GO is not set",
+                      script.go.size());
         }
-        ++next;
+        return missing;
+    }();
+    (void)go_missing;
+    const auto dispatch = [&input_subsystem](int code, const char* source, double elapsed) {
+        LOG_INFO(Frontend, "Key {}: {} key {} at {:.1f} s", source,
+                 code < 0 ? "release" : "press", code < 0 ? -code : code, elapsed);
+        if (code < 0) {
+            input_subsystem.GetKeyboard()->ReleaseKey(-code);
+        } else {
+            input_subsystem.GetKeyboard()->PressKey(code);
+        }
+    };
+    const double elapsed = Nx2KeyClockSeconds();
+    // EDEN_NX2_KEY_PIPE=<file>: keys a test driver appends while the game runs ("code," presses,
+    // "-code," releases; read every 100 ms), so it can press until a screenshot shows the game.
+    static const char* const pipe_path = std::getenv("EDEN_NX2_KEY_PIPE");
+    if (pipe_path != nullptr) {
+        static double pipe_checked = -1.0;
+        static std::streamoff pipe_read = 0;
+        static KeyScript::PipeDecoder pipe;
+        if (elapsed - pipe_checked >= 0.1) {
+            pipe_checked = elapsed;
+            std::ifstream file{pipe_path, std::ios::binary};
+            if (file && file.seekg(0, std::ios::end)) {
+                const std::streamoff size = file.tellg();
+                if (size > pipe_read && file.seekg(pipe_read)) {
+                    std::string text(static_cast<size_t>(size - pipe_read), '\0');
+                    file.read(text.data(), static_cast<std::streamsize>(text.size()));
+                    // Only what was read counts as consumed: a short or failed read is read
+                    // again at the next poll.
+                    const std::streamsize got = file.gcount();
+                    if (got > 0) {
+                        pipe_read += got;
+                        text.resize(static_cast<size_t>(got));
+                        const std::size_t malformed = pipe.Malformed();
+                        pipe.Feed(text, [&](int code) { dispatch(code, "pipe", elapsed); });
+                        if (pipe.Malformed() != malformed) {
+                            LOG_ERROR(Frontend, "Key pipe: {} malformed item(s) skipped",
+                                      pipe.Malformed() - malformed);
+                        }
+                    }
+                }
+            }
+        }
     }
+    static KeyScript::Player player;
+    if (player.Done(script)) {
+        return;
+    }
+    // "g<seconds>:code": that many seconds after the file named by EDEN_NX2_KEY_GO appears (a
+    // driver creates it once it sees the game; checked every 100 ms). The go events have their
+    // own cursor: waiting for GO never holds back a later start-up event.
+    static double go_at = -1.0;
+    static double go_checked = -1.0;
+    if (go_path != nullptr && !script.go.empty() && go_at < 0.0 && elapsed - go_checked >= 0.1) {
+        go_checked = elapsed;
+        std::error_code ec;
+        if (std::filesystem::exists(go_path, ec)) {
+            go_at = elapsed;
+            LOG_INFO(Frontend, "Key script: go at {:.1f} s", elapsed);
+        }
+    }
+    const u64 frame = Core::g_nx2_present_count.load();
+    player.Run(script, elapsed, frame,
+               go_at >= 0.0 ? std::optional<double>{elapsed - go_at} : std::nullopt,
+               [&](int code) { dispatch(code, "script", elapsed); });
 }
 
 extern "C" SDL_AppResult SDL_AppIterate(void *appstate) {
     SdlState *state = (SdlState *)appstate;
+    if (state->system.IsPoweredOn() && state->system.GPU().HasSyncRequestFailed()) {
+        std::fputs("Stopping emulation: GPU sync request failed; see the Lichii log\n", stderr);
+        return SDL_APP_FAILURE;
+    }
     RunKeyScript(state->input_subsystem);
     if (state->emu_window) {
         state->emu_window->ApplyPendingTitle();
@@ -903,7 +1008,7 @@ extern "C" void SDL_AppQuit(void *appstate, SDL_AppResult result) {
     if (network_initialized) {
         Network::Shutdown();
     }
-    if (restart_requested) {
+    if (result == SDL_APP_SUCCESS && restart_requested) {
         // SDL3 maps SDL_APP_SUCCESS to exit code 0; quit SDL ourselves to return the restart code.
         SDL_Quit();
         std::exit(kRestartExitCode);

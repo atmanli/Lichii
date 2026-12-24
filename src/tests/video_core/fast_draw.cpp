@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <memory>
 #include <thread>
+#include <utility>
 #include <vector>
 #include <catch2/catch_test_macros.hpp>
 
@@ -36,12 +38,22 @@ public:
 class SerialRasterizer final : public VideoCore::RasterizerInterface {
 public:
     std::vector<u64> draws;
+    /// Each counter reset with the number of draws before it.
+    std::vector<std::pair<VideoCommon::QueryType, size_t>> resets;
+    bool accelerate_conditional = false;
+    u32 conditions = 0;
 
     void Draw(bool, u32) override { draws.push_back(FastDraw::Serial()); }
     void DrawTexture() override {}
     void Clear(u32) override {}
     void DispatchCompute() override {}
-    void ResetCounter(VideoCommon::QueryType) override {}
+    void ResetCounter(VideoCommon::QueryType type) override {
+        resets.emplace_back(type, draws.size());
+    }
+    bool AccelerateConditionalRendering() override {
+        ++conditions;
+        return accelerate_conditional;
+    }
     void Query(GPUVAddr, VideoCommon::QueryType, VideoCommon::QueryPropertiesFlags, u32,
                u32) override {}
     void BindGraphicsUniformBuffer(size_t, u32, GPUVAddr, u32) override {}
@@ -162,6 +174,105 @@ TEST_CASE("Fast draw breaks reuse on anything that changes what a draw binds", "
     CHECK(breaks([&] { FastDraw::Break(FastDraw::Reason::Fence); }));
 }
 
+TEST_CASE("Fast draw keeps draw reuse across occlusion counter resets, which reach the counter",
+          "[fast_draw]") {
+    FastDrawFixture f;
+    constexpr u32 clear_report = MAXWELL3D_REG_INDEX(clear_report_value);
+    constexpr u32 z_pass = static_cast<u32>(Maxwell3D::Regs::ClearReport::ZPassPixelCount);
+    constexpr u32 primitives = static_cast<u32>(Maxwell3D::Regs::ClearReport::PrimitivesGenerated);
+    using Reset = std::pair<VideoCommon::QueryType, size_t>;
+    f.DrawArrays(0, 3);
+    f.Write(clear_report, z_pass);
+    CHECK(f.rasterizer.resets ==
+          std::vector<Reset>{{VideoCommon::QueryType::ZPassPixelCount64, 1}});
+    f.DrawArrays(3, 3);
+    CHECK(f.Reusable());
+    // The same value again and another counter: each reset still runs, the chain still holds.
+    f.Write(clear_report, z_pass);
+    f.Write(clear_report, primitives);
+    f.DrawArrays(6, 3);
+    CHECK(f.Reusable());
+    CHECK(f.rasterizer.resets ==
+          std::vector<Reset>{{VideoCommon::QueryType::ZPassPixelCount64, 1},
+                             {VideoCommon::QueryType::ZPassPixelCount64, 2},
+                             {VideoCommon::QueryType::PrimitivesGenerated, 2}});
+}
+
+TEST_CASE("Fast draw keeps draw reuse across render enable modes, which the next draw obeys",
+          "[fast_draw]") {
+    using Mode = Maxwell3D::Regs::RenderEnable::Mode;
+    FastDrawFixture f;
+    // Unmapped, so the CPU reads a condition of zeros: Conditional fails (no initial sequence),
+    // IfEqual passes and IfNotEqual fails.
+    constexpr GPUVAddr condition = 0x600000;
+    f.Write(MAXWELL3D_REG_INDEX(render_enable.address_high), 0);
+    f.Write(MAXWELL3D_REG_INDEX(render_enable.address_low), static_cast<u32>(condition));
+    // Whether a draw after a mode write runs, and if so whether it could reuse the last one.
+    const auto draws_after = [&](Mode mode) {
+        f.Write(MAXWELL3D_REG_INDEX(render_enable.mode), static_cast<u32>(mode));
+        const size_t before = f.rasterizer.draws.size();
+        f.DrawArrays(0, 3);
+        const bool drawn = f.rasterizer.draws.size() != before;
+        if (drawn) {
+            CHECK(f.Reusable());
+        }
+        return drawn;
+    };
+    f.Write(MAXWELL3D_REG_INDEX(render_enable.mode), static_cast<u32>(Mode::True));
+    f.DrawArrays(0, 3);
+    REQUIRE(f.rasterizer.draws.size() == 1);
+    CHECK_FALSE(draws_after(Mode::False));
+    CHECK(draws_after(Mode::True));
+    CHECK_FALSE(draws_after(Mode::Conditional));
+    CHECK(draws_after(Mode::IfEqual));
+    CHECK_FALSE(draws_after(Mode::IfNotEqual));
+    CHECK(draws_after(Mode::IfEqual));
+    CHECK_FALSE(draws_after(Mode::False));
+    CHECK(draws_after(Mode::True));
+    // With host conditional rendering the rasterizer takes every mode and the draws run.
+    f.rasterizer.accelerate_conditional = true;
+    const u32 conditions = f.rasterizer.conditions;
+    CHECK(draws_after(Mode::False));
+    CHECK(draws_after(Mode::IfEqual));
+    CHECK(f.rasterizer.conditions == conditions + 2);
+}
+
+TEST_CASE("Fast draw still breaks reuse on state changed beside a counter reset or render mode",
+          "[fast_draw]") {
+    FastDrawFixture f;
+    constexpr u32 blend = MAXWELL3D_REG_INDEX(blend.enable[0]);
+    constexpr u32 clear_report = MAXWELL3D_REG_INDEX(clear_report_value);
+    constexpr u32 mode = MAXWELL3D_REG_INDEX(render_enable.mode);
+    constexpr u32 z_pass = static_cast<u32>(Maxwell3D::Regs::ClearReport::ZPassPixelCount);
+    constexpr u32 always = static_cast<u32>(Maxwell3D::Regs::RenderEnable::Mode::True);
+    const auto breaks = [&](auto&& change) {
+        f.DrawArrays(0, 3);
+        change();
+        f.DrawArrays(0, 3);
+        return !f.Reusable();
+    };
+    CHECK(breaks([&] {
+        f.Write(blend, f.Reg(blend) ^ 1);
+        f.Write(clear_report, z_pass);
+    }));
+    CHECK(breaks([&] {
+        f.Write(clear_report, z_pass);
+        f.Write(blend, f.Reg(blend) ^ 1);
+    }));
+    CHECK(breaks([&] {
+        f.Write(blend, f.Reg(blend) ^ 1);
+        f.Write(mode, always);
+    }));
+    CHECK(breaks([&] {
+        f.Write(mode, always);
+        f.Write(blend, f.Reg(blend) ^ 1);
+    }));
+    CHECK_FALSE(breaks([&] {
+        f.Write(clear_report, z_pass);
+        f.Write(mode, always);
+    }));
+}
+
 TEST_CASE("Fast draw serial never moves while disabled", "[fast_draw]") {
     FastDrawFixture f;
     FastDrawFixture::SetSwitch(false);
@@ -240,6 +351,40 @@ TEST_CASE("Fast draw takes the delta's ranges in use and clears it", "[fast_draw
     FastDraw::TakeDelta(out);
     CHECK(out.Empty());
     CHECK(out.num_device_writes == 0);
+}
+
+TEST_CASE("Fast draw tracks report writes without breaking unrelated draws", "[fast_draw]") {
+    DeltaFixture f;
+    f.Write(MAXWELL3D_REG_INDEX(tex_header.address_high), 0);
+    f.Write(MAXWELL3D_REG_INDEX(tex_header.address_low), 0x40000);
+    f.Write(MAXWELL3D_REG_INDEX(tex_header.limit), 7);
+
+    const auto report = [&](u32 address, bool short_query) {
+        f.Write(MAXWELL3D_REG_INDEX(report_semaphore.address_high), 0);
+        f.Write(MAXWELL3D_REG_INDEX(report_semaphore.address_low), address);
+        f.Write(MAXWELL3D_REG_INDEX(report_semaphore.payload), 1);
+        Maxwell3D::Regs::ReportSemaphore semaphore{};
+        semaphore.query.operation.Assign(Maxwell3D::Regs::ReportSemaphore::Operation::Release);
+        semaphore.query.short_query.Assign(short_query);
+        f.Write(MAXWELL3D_REG_INDEX(report_semaphore.query), semaphore.query.raw);
+    };
+
+    f.DrawArrays(0, 3);
+    const u64 serial = FastDraw::Serial();
+    FastDraw::g_delta = {};
+    report(0x30000, false);
+    report(0x31000, true);
+    CHECK(FastDraw::Serial() == serial);
+    REQUIRE(FastDraw::g_delta.num_writes == 2);
+    CHECK(FastDraw::g_delta.write_begin[0] == 0x30000);
+    CHECK(FastDraw::g_delta.write_end[0] == 0x30010);
+    CHECK(FastDraw::g_delta.write_begin[1] == 0x31000);
+    CHECK(FastDraw::g_delta.write_end[1] == 0x31004);
+    f.DrawArrays(3, 3);
+    CHECK(f.Reusable());
+
+    report(0x40020, false);
+    CHECK(FastDraw::Serial() != serial);
 }
 
 TEST_CASE("Fast draw breaks on state and texture headers", "[fast_draw]") {
@@ -411,6 +556,7 @@ TEST_CASE("Fast draw keeps base vertex and instance as draw parameters", "[fast_
             f.Reg(MAXWELL3D_REG_INDEX(global_base_vertex_index)) + 64);
     f.Write(MAXWELL3D_REG_INDEX(global_base_instance_index),
             f.Reg(MAXWELL3D_REG_INDEX(global_base_instance_index)) + 1);
+    f.Write(MAXWELL3D_REG_INDEX(vertex_id_base), f.Reg(MAXWELL3D_REG_INDEX(vertex_id_base)) + 64);
     f.DrawArrays(0, 3);
     CHECK(f.Reusable());
 }
@@ -434,6 +580,32 @@ TEST_CASE("Fast draw keeps vertex stream addresses and sizes light", "[fast_draw
     CHECK_FALSE(light(stream(0, 0)));     // stride and enable
     CHECK_FALSE(light(stream(0, 3)));     // frequency
     CHECK_FALSE(light(0x600 / 4 + 64));   // past the sizes
+}
+
+TEST_CASE("Fast draw keeps vertex stream strides and divisors light only where they are dynamic",
+          "[fast_draw]") {
+    DeltaFixture f;
+    const auto stream = [](u32 index, u32 word) {
+        return static_cast<u32>(MAXWELL3D_REG_INDEX(vertex_streams) + index * 4 + word);
+    };
+    const auto light = [&](u32 method) {
+        FastDraw::g_delta = {};
+        const u64 serial = FastDraw::Serial();
+        f.Write(method, f.Reg(method) + 0x4);
+        return FastDraw::Serial() == serial;
+    };
+    const bool previous = FastDraw::g_dynamic_vertex_streams.exchange(false);
+    CHECK_FALSE(light(stream(0, 0))); // in the pipeline key
+    FastDraw::g_dynamic_vertex_streams.store(true);
+    CHECK(light(stream(0, 0)));  // stride and enable
+    CHECK(light(stream(31, 0)));
+    CHECK(light(stream(2, 3)));  // frequency
+    CHECK_FALSE(light(stream(31, 4))); // past the streams
+    f.DrawArrays(0, 3);
+    f.Write(stream(0, 0), f.Reg(stream(0, 0)) + 0x4);
+    f.DrawArrays(3, 3);
+    CHECK(f.Reusable());
+    FastDraw::g_dynamic_vertex_streams.store(previous);
 }
 
 TEST_CASE("Fast draw keeps vertex attribute formats light only with dynamic vertex input",
@@ -484,6 +656,29 @@ TEST_CASE("Fast draw breaks skip the add only on the drawing thread, after its f
     CHECK(current() == again + 1);
 }
 
+TEST_CASE("Syncs skip the add only on the thread that reads the sync serial, after its first",
+          "[fast_draw]") {
+    const auto current = [] { return FastDraw::g_sync_serial.load(std::memory_order_relaxed); };
+    const u64 read = FastDraw::SyncSerial();
+    FastDraw::Break(FastDraw::Reason::OtherEngine);
+    CHECK(current() == read + 1);
+    // More syncs before the next read change nothing the reader compares.
+    FastDraw::Break(FastDraw::Reason::OtherEngine);
+    FastDraw::NoteSync();
+    CHECK(current() == read + 1);
+    // A thread that never reads it (the front's puller) bumps every time.
+    std::thread other{[] {
+        FastDraw::NoteSync();
+        FastDraw::NoteSync();
+    }};
+    other.join();
+    CHECK(current() == read + 3);
+    const u64 again = FastDraw::SyncSerial();
+    CHECK(again == read + 3);
+    FastDraw::NoteSync();
+    CHECK(current() == again + 1);
+}
+
 TEST_CASE("Unsplit callbacks end draw reuse before they execute", "[fast_draw][unsplit_fast_draw]") {
     const bool previous_reads_serial = FastDraw::t_reads_serial;
     const bool previous_serial_bumped = FastDraw::t_serial_bumped;
@@ -492,7 +687,8 @@ TEST_CASE("Unsplit callbacks end draw reuse before they execute", "[fast_draw][u
         FastDraw::t_serial_bumped = previous_serial_bumped;
     };
     FastDrawFixture f;
-    VideoCommon::GpuSplit split;
+    const auto split_owner = std::make_unique<VideoCommon::GpuSplit>(); // Too big for the stack
+    VideoCommon::GpuSplit& split = *split_owner;
     REQUIRE_FALSE(split.Active());
     f.DrawArrays(0, 3);
     const u64 before = f.rasterizer.draws.back();
@@ -506,4 +702,61 @@ TEST_CASE("Unsplit callbacks end draw reuse before they execute", "[fast_draw][u
     REQUIRE(calls == 1);
     REQUIRE(inside != before);
     REQUIRE_FALSE(f.Reusable());
+}
+
+TEST_CASE("Fast draw keeps unread, front-only DMA and enabled dynamic state registers light",
+          "[fast_draw]") {
+    using Bit = FastDraw::DynamicStateBit;
+    DeltaFixture f;
+    const u8 previous = FastDraw::g_dynamic_state_mask.exchange(0);
+    SCOPE_EXIT { FastDraw::g_dynamic_state_mask.store(previous); };
+    const auto light = [&](u32 method) {
+        FastDraw::g_delta = {};
+        const u64 serial = FastDraw::Serial();
+        f.Write(method, f.Reg(method) + 1);
+        return FastDraw::Serial() == serial;
+    };
+
+    // Always light: MME DMA read registers, unread const_color_rendering, pipeline register_count.
+    constexpr u32 pipe_words = sizeof(Maxwell3D::Regs::Pipeline) / sizeof(u32);
+    constexpr u32 reg_count_word =
+        offsetof(Maxwell3D::Regs::Pipeline, register_count) / sizeof(u32);
+    constexpr u32 reserved1_word =
+        offsetof(Maxwell3D::Regs::Pipeline, reserved) / sizeof(u32) + 1;
+    constexpr u32 reserved2_word =
+        offsetof(Maxwell3D::Regs::Pipeline, reserved) / sizeof(u32) + 2;
+    CHECK(light(0x154));
+    CHECK(light(0x155));
+    CHECK(light(0x156));
+    CHECK(light(0x157));
+    CHECK(light(0x158));
+    CHECK(light(MAXWELL3D_REG_INDEX(const_color_rendering)));
+    CHECK(light(MAXWELL3D_REG_INDEX(pipelines) + 1 * pipe_words + reg_count_word));
+    CHECK(light(MAXWELL3D_REG_INDEX(pipelines) + 5 * pipe_words + reg_count_word));
+    CHECK(light(MAXWELL3D_REG_INDEX(pipelines) + 5 * pipe_words + reserved2_word));
+    // Actual shader address / enable words must still break.
+    CHECK_FALSE(light(MAXWELL3D_REG_INDEX(pipelines) + 5 * pipe_words + reserved1_word));
+
+    // Dynamic states stay breaking until their capability bit is enabled.
+    constexpr u32 vp_width = MAXWELL3D_REG_INDEX(viewports);
+    constexpr u32 vp_swizzle =
+        MAXWELL3D_REG_INDEX(viewport_transform) +
+        offsetof(Maxwell3D::Regs::ViewportTransform, swizzle) / sizeof(u32);
+    constexpr u32 cull_face = MAXWELL3D_REG_INDEX(gl_cull_face);
+    constexpr u32 rast_en = MAXWELL3D_REG_INDEX(rasterize_enable);
+    constexpr u32 blend_en = MAXWELL3D_REG_INDEX(blend.enable[0]);
+    CHECK_FALSE(light(vp_width));
+    CHECK_FALSE(light(cull_face));
+    CHECK_FALSE(light(rast_en));
+    CHECK_FALSE(light(blend_en));
+
+    FastDraw::g_dynamic_state_mask.store(Bit::Core | Bit::Ext1 | Bit::Ext2 | Bit::Ext3Blend);
+    CHECK(light(vp_width));
+    CHECK(light(ViewportScaleX));
+    CHECK_FALSE(light(vp_swizzle)); // swizzle is in FixedPipelineState
+    CHECK(light(cull_face));
+    CHECK(light(MAXWELL3D_REG_INDEX(gl_cull_test_enabled)));
+    CHECK(light(rast_en));
+    CHECK(light(blend_en));
+    CHECK(light(MAXWELL3D_REG_INDEX(blend_per_target[0].color_op)));
 }

@@ -6,16 +6,20 @@
 #pragma once
 
 #include <memory>
-#include <QDialog>
 #include <QSortFilterProxyModel>
 #include <QStandardItemModel>
 #include <QVariant>
-#include "network/network.h"
 #include "lichii/multiplayer/chat_room.h"
 #include "lichii/multiplayer/validation.h"
+#include "lichii/spotlight/dialog.h"
+#include "network/network.h"
 
 namespace Ui {
 class HostRoom;
+}
+
+namespace Multiplayer {
+class RoomForm;
 }
 
 namespace Core {
@@ -28,11 +32,15 @@ class ComboBoxProxyModel;
 
 class ChatMessage;
 
+namespace Spotlight {
+class SegmentedControl;
+}
+
 namespace Network::VerifyUser {
 class Backend;
 };
 
-class HostRoomWindow : public QDialog {
+class HostRoomWindow : public Spotlight::Dialog {
     Q_OBJECT
 
 public:
@@ -47,6 +55,7 @@ public:
      */
     void UpdateGameList(QStandardItemModel* list);
     void RetranslateUi();
+    void PrepareForShow();
 
 signals:
     void SaveConfig();
@@ -56,9 +65,11 @@ private:
     std::unique_ptr<Network::VerifyUser::Backend> CreateVerifyBackend(bool use_validation) const;
 
     std::unique_ptr<Ui::HostRoom> ui;
+    std::unique_ptr<Multiplayer::RoomForm> room_form;
     std::weak_ptr<Core::AnnounceMultiplayerSession> announce_multiplayer_session;
     QStandardItemModel* game_list;
     ComboBoxProxyModel* proxy;
+    Spotlight::SegmentedControl* host_type;
     Validation validation;
     Core::System& system;
 };

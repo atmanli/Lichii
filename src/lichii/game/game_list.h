@@ -10,8 +10,10 @@
 #include <QLineEdit>
 #include <QHash>
 #include <QList>
-#include <QSet>
+#include <QPersistentModelIndex>
+#include <QPixmap>
 #include <QPushButton>
+#include <QSet>
 #include <QStandardItemModel>
 #include <QString>
 #include <QThreadPool>
@@ -19,11 +21,14 @@
 #include <QVector>
 #include <atomic>
 #include <memory>
+#include <vector>
 #include <QWidget>
 
 #include "common/common_types.h"
 #include "core/core.h"
 #include "frontend_common/play_time_manager.h"
+#include "lichii/game/common.h"
+#include "lichii/spotlight/big_picture.h"
 #include "qt_common/config/uisettings.h"
 #include "qt_common/game_list/model.h"
 #include "qt_common/util/game.h"
@@ -35,14 +40,20 @@ class GameListModel;
 class GameTree;
 class GameGrid;
 class GameListSearchField;
+class GameListViewModel;
 class ControllerNavigation;
 class GameListWorker;
 class GameListDir;
+
 class MainWindow;
 enum class AmLaunchType;
 enum class StartGameType;
 
 class GameCarousel;
+
+namespace Spotlight {
+class Menu;
+}
 
 class QAbstractItemView;
 namespace Core {
@@ -74,15 +85,27 @@ public:
                       MainWindow* parent = nullptr);
     ~GameList() override;
 
-    QString GetLastFilterResultItem() const;
-    void ClearFilter();
     void SetFilterFocus();
-    void SetFilterVisible(bool visibility);
-    bool IsEmpty() const;
+    GameListSearchField* SearchField() const;
+    void SetFilterText(const QString& text);
+    void SetPlatform(Lichii::LibraryPlatform platform);
+    void SetLibrarySort(Lichii::LibrarySort sort);
+    void RefreshLibraryOrder();
+    void PlaySelected();
+    QModelIndex SelectedGame() const;
+    /// Selects the program's library entry, when the current view shows it.
+    void SelectProgram(u64 program_id);
+    void PlaySingleResult();
+    void ShowSelectedGameMenu(const QPoint& global_position);
+    bool IsPopulating() const;
+    bool IsVerifyingVisibleRows() const;
 
     void PopulateAsync(QVector<UISettings::GameDir>& game_dirs);
-    void SetScanEnabled(bool enabled);
+    void SetScanEnabled(bool enabled, bool stop_worker = true);
+    bool IsScanEnabled() const;
     void SetReportableProgramId(u64 program_id);
+    /// The File menu's NAND install action: while it is disabled an install is running.
+    void SetInstallAction(QAction* action);
 
     void SaveInterfaceLayout();
     void LoadInterfaceLayout();
@@ -93,18 +116,53 @@ public:
     void UnloadController();
 
     void ResetViewMode();
+    void SetBigPictureViewOverride(bool enabled);
+    void SetBigPictureViewMode(Settings::GameListMode mode);
+    [[nodiscard]] Settings::GameListMode EffectiveViewMode() const {
+        return game_list_mode;
+    }
+    [[nodiscard]] bool IsCarouselMode() const {
+        return game_list_mode == Settings::GameListMode::CarouselView;
+    }
+    [[nodiscard]] int BigPictureCarouselGlowPad() const;
+    [[nodiscard]] int BigPictureCarouselTileSize() const;
+    [[nodiscard]] int BigPictureCarouselBadgeRow() const;
+    void SetFormFactor(Spotlight::BigPictureFormFactor factor, qreal tv_scale = 1.0);
+    [[nodiscard]] Lichii::LibraryPlatform CurrentPlatform() const {
+        return platform;
+    }
+    [[nodiscard]] Lichii::LibrarySort CurrentSort() const;
+    QAbstractItemView* CurrentView() const {
+        return m_currentView;
+    }
+    ControllerNavigation* Navigation() const {
+        return controller_navigation;
+    }
+    struct BootGameItem {
+        QPersistentModelIndex index;
+        QPixmap artwork;
+    };
+    /// The games the Big Picture boot shows: those on screen in Home, then the ones around them.
+    std::vector<BootGameItem> BootGames(int max_games) const;
+    /// A game's artwork in the current view's viewport, or an empty rectangle in the list.
+    QRect ArtworkRect(const QModelIndex& game) const;
 
 public slots:
     void SetNupConversionRunning(bool running);
     void SetNxToolRunning(bool running);
-    void RefreshGameDirectory();
+    void RefreshPresentation();
+    void RefreshContent(bool reload_keys = false);
+    void InvalidateCache();
+    void RefreshPath(const QString& path);
+    void UpdatePlayTime(u64 program_id);
     /// Shows a new name for every library entry of the program, without a rescan.
     void SetGameTitle(u64 program_id, const QString& title);
     /// The user saved or removed the program's custom artwork: a lookup still running for it
     /// does not replace that choice.
     void OnCustomArtworkChanged(u64 program_id);
-    void RefreshExternalContent();
     void UpdateIconSizes();
+    /// Shows the console badges in the All library while the setting is on.
+    void UpdateConsoleBadges();
     void OnPopulate();
 
 signals:
@@ -116,6 +174,8 @@ signals:
     void OpenTransferableShaderCacheRequested(u64 program_id);
     void PrepareShaderWarmRequested(u64 program_id, const std::string& game_path);
     void DeleteShaderWarmRequested(u64 program_id);
+    void PrecompileShadersRequested(u64 program_id, const std::string& game_path, bool on);
+    void InstallContentRequested(u64 program_id);
     void RemoveInstalledEntryRequested(u64 program_id, QtCommon::Game::InstalledEntryType type);
     void RemoveFileRequested(u64 program_id, QtCommon::Game::GameListRemoveTarget target,
                              const std::string& game_path);
@@ -133,22 +193,28 @@ signals:
     void CopyTIDRequested(u64 program_id);
     void CreateShortcut(u64 program_id, const std::string& game_path,
                         const QtCommon::Game::ShortcutTarget target);
-    void OpenPerGameGeneralRequested(const std::string& file);
+    void OpenPerGameGeneralRequested(u64 program_id, const std::string& file);
+    void OpenGameModsRequested(u64 program_id, const std::string& file);
     void LinkToRyujinxRequested(const u64& program_id);
     void OpenDirectory(const QString& directory);
     void AddDirectory();
     void ShowList(bool show);
     void PopulatingCompleted();
     void SaveConfig();
+    void LibraryChanged(const QModelIndex& game, int count);
+    void LibrarySortChanged(const QString& column_name);
+    void LibraryEnabledChanged(bool enabled);
 
 private slots:
-    void OnTextChanged(const QString& new_text);
-    void OnFilterCloseClicked();
-    void OnPopulatingCompleted(const QStringList& watch_list);
+    void OnRowsReady();
 
 private:
     void SetupViews();
     void SetupScrollAnimation();
+    void ApplyFilter();
+    void ApplySort();
+    void RememberSelection();
+    void UpdateLibrary();
     bool eventFilter(QObject* obj, QEvent* event) override;
     void changeEvent(QEvent*) override;
 
@@ -157,14 +223,12 @@ private:
     void ToggleFavorite(u64 program_id);
 
     void PopupContextMenu(const QPoint& menu_location);
-    void AddGamePopup(QMenu& context_menu, u64 program_id, const std::string& path);
-    void AddCustomDirPopup(QMenu& context_menu, QModelIndex selected);
-    void AddPermDirPopup(QMenu& context_menu, QModelIndex selected);
-    void AddFavoritesPopup(QMenu& context_menu);
+    void AddGamePopup(Spotlight::Menu& context_menu, u64 program_id, const std::string& path);
 
     void RetranslateUI();
 
-    /// Queues a SteamGridDB lookup for every game without artwork, once per game per session.
+    /// Queues a SteamGridDB lookup for every game without artwork and a banner prefetch for every
+    /// game, once per game per session, while automatic artwork is on.
     void QueueArtworkLookups();
     /// Queues one game; forced lookups run again and replace existing custom artwork.
     void QueueArtworkLookup(u64 program_id, const QString& title, bool forced);
@@ -172,8 +236,6 @@ private:
     /// Shows the program's custom artwork in every library entry of it, without a rescan.
     void ShowCustomArtwork(u64 program_id);
     QString GameTitle(u64 program_id) const;
-
-    friend class GameListSearchField;
 
     std::shared_ptr<FileSys::VfsFilesystem> vfs;
     FileSys::ManualContentProvider* provider;
@@ -185,7 +247,9 @@ private:
     GameGrid* grid_view = nullptr;
     GameCarousel* carousel_view = nullptr;
     GameListModel* item_model = nullptr;
+    GameListViewModel* library_model = nullptr;
     Settings::GameListMode game_list_mode;
+    std::optional<Settings::GameListMode> big_picture_mode_override;
 
     ControllerNavigation* controller_navigation = nullptr;
 
@@ -199,10 +263,18 @@ private:
 
     bool m_isTreeMode = true;
     bool m_populating = false;
+    bool library_update_pending = false;
+    bool refocus_view = false;
+    QString selected_path;
     bool nup_conversion_running{};
     bool nx_tool_running{};
     u64 reportable_program_id{};
+    QAction* install_action{};
     QAbstractItemView* m_currentView = nullptr;
+    QPersistentModelIndex first_result;
+    int result_count = 0;
+    QString filter_text;
+    Lichii::LibraryPlatform platform = Lichii::LibraryPlatform::All;
 
     struct ArtworkLookup {
         u64 program_id;

@@ -36,11 +36,12 @@ public:
     void RetranslateUi();
     void SetPlayerList(const Network::RoomMember::MemberList& member_list);
     void Clear();
-    void AppendStatusMessage(const QString& msg);
+    void AppendStatusMessage(const QString& msg, bool success = false);
     ~ChatRoom();
 
     void SetModPerms(bool is_mod);
     void UpdateIconDisplay();
+    void PrepareForShow(QSize host_size);
 
 public slots:
     void OnRoomUpdate(const Network::RoomInformation& info);
@@ -60,10 +61,12 @@ signals:
 private:
     static constexpr u32 max_chat_lines = 1000;
     void AppendChatMessage(const QString&);
+    void AddIconResources();
     bool ValidateMessage(const std::string&);
     void SendModerationRequest(Network::RoomMessageTypes type, const std::string& nickname);
 
     bool has_mod_perms = false;
+    QByteArray desktop_splitter;
     QStandardItemModel* player_list;
     std::unique_ptr<Ui::ChatRoom> ui;
     ::Common::unordered_set<std::string> block_list;

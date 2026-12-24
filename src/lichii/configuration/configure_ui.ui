@@ -105,6 +105,20 @@
          </widget>
         </item>
         <item>
+         <widget class="QCheckBox" name="show_library_banner">
+          <property name="text">
+           <string>Show Game Banner</string>
+          </property>
+         </widget>
+        </item>
+        <item>
+         <widget class="QCheckBox" name="show_console_badges">
+          <property name="text">
+           <string>Show Console Badges</string>
+          </property>
+         </widget>
+        </item>
+        <item>
          <layout class="QHBoxLayout" name="folder_icon_size_qhbox_layout_2">
           <item>
            <widget class="QLabel" name="folder_icon_size_label">
@@ -145,6 +159,16 @@
            <widget class="QComboBox" name="row_2_text_combobox"/>
           </item>
          </layout>
+        </item>
+        <item alignment="Qt::AlignLeft">
+         <widget class="QPushButton" name="iidb_api_key">
+          <property name="text">
+           <string>iiDB Artwork API Key...</string>
+          </property>
+          <property name="toolTip">
+           <string>Set, test or forget the personal key for browsing iiDB artwork in game Properties.</string>
+          </property>
+         </widget>
         </item>
        </layout>
       </item>

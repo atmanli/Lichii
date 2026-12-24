@@ -5,8 +5,10 @@
 
 #pragma once
 
+#include <array>
 #include <memory>
 #include <string>
+#include <string_view>
 #include "common/settings.h"
 
 // May be defined on command line by system provided packages (FreeBSD devel/simpleini)
@@ -46,13 +48,46 @@ public:
 
     [[nodiscard]] bool Exists(const std::string& section, const std::string& key) const;
 
+    /// Saves one setting in a game's config (custom/<config_name>.ini) as the game's own value,
+    /// leaving the rest of that file and the loaded settings as they are.
+    static void SaveGameValue(const std::string& config_name, const Settings::BasicSetting& setting,
+                              const std::string& value);
+
+    /// Switchable settings that desktop Game settings has no row for. A desktop game config
+    /// ignores the value an older build saved for them and follows the global one.
+    static constexpr auto desktop_global_only_settings = std::to_array<std::string_view>({
+        "frame_gen_dump_flow",
+        "use_asynchronous_gpu_emulation",
+        "bg_red",
+        "bg_green",
+        "bg_blue",
+        "native_compute_write_mark",
+        "use_disk_shader_cache",
+        "use_vulkan_driver_pipeline_cache",
+        "barrier_feedback_loops",
+        "vertex_input_dynamic_state",
+        "async_presentation",
+        "gpu_unswizzle_texture_size",
+        "gpu_unswizzle_stream_size",
+        "gpu_unswizzle_chunk_size",
+        "emulate_bgr565",
+        "cpuopt_unsafe_host_mmu",
+        "cpuopt_unsafe_unfuse_fma",
+        "cpuopt_unsafe_reduce_fp_error",
+        "cpuopt_unsafe_ignore_standard_fpcr",
+        "cpuopt_unsafe_inaccurate_nan",
+        "cpuopt_unsafe_fastmem_check",
+        "cpuopt_unsafe_ignore_global_monitor",
+        "sound_index",
+    });
+
 protected:
     explicit Config(ConfigType config_type = ConfigType::GlobalConfig);
 
     void Initialize(const std::string& config_name = "config");
     void Initialize(std::optional<std::string> config_path);
 
-    void WriteToIni() const;
+    bool WriteToIni() const;
 
     void SetUpIni();
     [[nodiscard]] bool IsCustomConfig() const;
@@ -220,6 +255,8 @@ protected:
     std::unique_ptr<CSimpleIniA> config;
     std::string config_loc;
     const bool global;
+    /// Set by desktop frontends before Initialize: see desktop_global_only_settings.
+    bool desktop_global_only = false;
 
 private:
     void WritePreparedSetting(const std::string& key, const std::string& adjusted_value,

@@ -53,6 +53,8 @@ private:
     Result GetJoyXpadIds(Out<s64> out_basic_xpad_id_count);
     Result ActivateSixAxisSensor(u32 joy_xpad_id);
     Result DeactivateSixAxisSensor(u32 joy_xpad_id);
+    void TraceImuCommand(HLERequestContext& ctx);
+
     Result GetSixAxisSensorLifoHandle(OutCopyHandle<Kernel::KSharedMemory> out_shared_memory_handle,
                                       u32 joy_xpad_id);
     Result ActivateJoySixAxisSensor(u32 joy_xpad_id);
@@ -108,6 +110,22 @@ private:
                                                    ClientAppletResourceUserId aruid);
     Result ActivateGesture(u32 basic_gesture_id, ClientAppletResourceUserId aruid);
     Result SetGestureOutputRanges(u32 param1, u32 param2, u32 param3, u32 param4);
+    Result InitializeJcms(CallerAppletResourceUserId aruid, u64 size,
+                          InCopyHandle<Kernel::KTransferMemory> memory);
+    Result FinalizeJcms(CallerAppletResourceUserId aruid);
+    Result StartJcms(u32 handle, CallerAppletResourceUserId aruid);
+    Result StopJcms(u32 handle, CallerAppletResourceUserId aruid);
+    Result InitializeNmouse(u8 pointer_type, s32 width, s32 height,
+                           CallerAppletResourceUserId aruid, u64 size,
+                           InCopyHandle<Kernel::KTransferMemory> memory);
+    Result InitializeNmouse2(u8 pointer_type, s32 width, s32 height, u32 flags,
+                            CallerAppletResourceUserId aruid, u64 size,
+                            InCopyHandle<Kernel::KTransferMemory> memory);
+    Result FinalizeNmouse(CallerAppletResourceUserId aruid);
+    Result SetNmousePointerRanges(s32 width, s32 height, CallerAppletResourceUserId aruid);
+    Result GetNmousePointerRanges(Out<s32> width, Out<s32> height,
+                                 CallerAppletResourceUserId aruid);
+    Result SetNmousePointerPosition(s32 x, s32 y, CallerAppletResourceUserId aruid, u64 handle);
     Result SetSupportedNpadStyleSet(Core::HID::NpadStyleSet supported_style_set,
                                     ClientAppletResourceUserId aruid);
     Result GetSupportedNpadStyleSet(Out<Core::HID::NpadStyleSet> out_supported_style_set,

@@ -13,6 +13,7 @@
 #include <QApplication>
 #include <QDir>
 #include <QFileInfo>
+#include <QFutureWatcher>
 #include <QHeaderView>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -20,11 +21,14 @@
 #include <QList>
 #include <QListView>
 #include <QMenu>
+#include <QPainter>
 #include <QScrollBar>
 #include <QScroller>
 #include <QScrollerProperties>
-#include <QToolButton>
-#include <QFutureWatcher>
+#include <QShortcut>
+#include <QSignalBlocker>
+#include <QSortFilterProxyModel>
+#include <QTimer>
 #include <QVariantAnimation>
 #include <QtConcurrent/QtConcurrentRun>
 #include <qlayoutitem.h>
@@ -39,26 +43,128 @@
 #endif
 #include "core/file_sys/patch_manager.h"
 #include "core/file_sys/registered_cache.h"
-#include "qt_common/config/uisettings.h"
-#include "qt_common/game_list/game_list_p.h"
-#include "qt_common/game_list/model.h"
-#include "qt_common/qt_common.h"
-#include "qt_common/util/game.h"
+#include "frontend_common/content_manager.h"
+#include "lichii/game/artwork_image.h"
 #include "lichii/game/carousel.h"
+#include "lichii/game/console_badge.h"
 #include "lichii/game/game_grid.h"
 #include "lichii/game/game_list.h"
 #include "lichii/game/game_tree.h"
 #include "lichii/game/search_field.h"
 #include "lichii/main_window.h"
 #include "lichii/shader_warm_dialog.h"
+#include "lichii/spotlight/hero_art.h"
+#include "lichii/spotlight/menu.h"
+#include "lichii/spotlight/theme.h"
+#include "lichii/spotlight/widgets.h"
 #include "lichii/util/controller_navigation.h"
 #include "lichii/util/icon_search.h"
+#include "lichii/util/steamgriddb.h"
 #include "lichii/util/util.h"
+#include "qt_common/config/uisettings.h"
+#include "qt_common/game_list/game_list_p.h"
+#include "qt_common/game_list/model.h"
+#include "qt_common/qt_common.h"
+#include "qt_common/util/game.h"
 
 namespace {
 // A few at a time keeps SteamGridDB happy and the scan of a large library short.
 constexpr int MaxParallelLookups = 2;
 } // namespace
+
+class GameListViewModel final : public QSortFilterProxyModel {
+public:
+    explicit GameListViewModel(GameListModel* source, QObject* parent)
+        : QSortFilterProxyModel(parent), library(source) {
+        setSourceModel(source);
+        setSortRole(GameListItem::SortRole);
+        setSortCaseSensitivity(Qt::CaseInsensitive);
+        sort(0);
+    }
+
+    /// Names the game's console to screen readers, which can't see the console badge.
+    QVariant data(const QModelIndex& index, int role) const override {
+        if (role == Qt::AccessibleDescriptionRole && index.column() == 0) {
+            const auto console = Lichii::PlatformOf(index);
+            return console == Lichii::LibraryPlatform::All ? QVariant{}
+                                                           : ConsoleBadge::Name(console);
+        }
+        return QSortFilterProxyModel::data(index, role);
+    }
+
+    void SetFilter(const QString& text, Lichii::LibraryPlatform platform) {
+        query = text;
+        platform_filter = platform;
+        invalidateRowsFilter();
+    }
+
+    bool HasFilter() const {
+        return !query.isEmpty() || platform_filter != Lichii::LibraryPlatform::All;
+    }
+
+    void SortLibrary(int column, Qt::SortOrder order, bool recent) {
+        recent_first = recent;
+        if (sortColumn() == column && sortOrder() == order) {
+            invalidate();
+        } else {
+            sort(column, order);
+        }
+    }
+
+protected:
+    bool filterAcceptsRow(int row, const QModelIndex& parent) const override {
+        const QModelIndex item = library->index(row, 0, parent);
+        switch (item.data(GameListItem::TypeRole).value<GameListItemType>()) {
+        case GameListItemType::Game: {
+            return (platform_filter == Lichii::LibraryPlatform::All ||
+                    platform_filter == Lichii::PlatformOf(item)) &&
+                   Lichii::FilterMatches(query, library->itemFromIndex(item));
+        }
+        case GameListItemType::Favorites:
+            return !HasFilter() && library->rowCount(item) > 0;
+        default:
+            if (!HasFilter()) {
+                return true;
+            }
+            for (int i = 0; i < library->rowCount(item); ++i) {
+                if (filterAcceptsRow(i, item)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    bool lessThan(const QModelIndex& left, const QModelIndex& right) const override {
+        const QModelIndex lhs = left.siblingAtColumn(0);
+        const QModelIndex rhs = right.siblingAtColumn(0);
+        if (lhs.data(GameListItem::TypeRole).value<GameListItemType>() != GameListItemType::Game) {
+            return sortOrder() == Qt::AscendingOrder ? left.row() < right.row()
+                                                     : left.row() > right.row();
+        }
+        if (recent_first) {
+            const auto rank = [](const QModelIndex& item) {
+                const auto& recent = UISettings::values.recent_files;
+                const qsizetype row =
+                    recent.indexOf(item.data(GameListItemPath::FullPathRole).toString());
+                return row < 0 ? recent.size() : row;
+            };
+            if (const auto a = rank(lhs), b = rank(rhs); a != b) {
+                return a < b;
+            }
+            return QString::localeAwareCompare(lhs.data(GameListItemPath::TitleRole).toString(),
+                                               rhs.data(GameListItemPath::TitleRole).toString()) <
+                   0;
+        }
+        return QSortFilterProxyModel::lessThan(left, right);
+    }
+
+private:
+    GameListModel* library;
+    QString query;
+    Lichii::LibraryPlatform platform_filter = Lichii::LibraryPlatform::All;
+    bool recent_first = true;
+};
 
 GameList::GameList(FileSys::VirtualFilesystem vfs_, FileSys::ManualContentProvider* provider_,
                    PlayTime::PlayTimeManager& play_time_manager_, Core::System& system_,
@@ -66,6 +172,7 @@ GameList::GameList(FileSys::VirtualFilesystem vfs_, FileSys::ManualContentProvid
     : QWidget{parent}, vfs{std::move(vfs_)}, provider{provider_},
       play_time_manager{play_time_manager_}, system{system_} {
 
+    setObjectName(QStringLiteral("spotlightGameList"));
     this->main_window = parent;
     artwork_pool.setMaxThreadCount(MaxParallelLookups);
     layout = new QVBoxLayout;
@@ -74,27 +181,35 @@ GameList::GameList(FileSys::VirtualFilesystem vfs_, FileSys::ManualContentProvid
     setLayout(layout);
 
     item_model = new GameListModel(vfs, provider, play_time_manager, system, this);
+    item_model->SetFlat(true);
+    library_model = new GameListViewModel(item_model, this);
 
     SetupViews();
 
     search_field = new GameListSearchField(this);
-    layout->addWidget(search_field);
+    connect(search_field, &QLineEdit::textChanged, this, &GameList::SetFilterText);
+    connect(search_field, &GameListSearchField::Submitted, this, &GameList::PlaySingleResult);
 
     controller_navigation = new ControllerNavigation(system.HIDCore(), this);
 
     SetupScrollAnimation();
 
-    connect(tree_view, &QTreeView::activated, this, &GameList::ValidateEntry);
+    connect(tree_view, &QTreeView::doubleClicked, this, &GameList::ValidateEntry);
     connect(tree_view, &QTreeView::customContextMenuRequested, this, &GameList::PopupContextMenu);
 
-    connect(grid_view, &QListView::activated, this, &GameList::ValidateEntry);
+    connect(grid_view, &QListView::doubleClicked, this, &GameList::ValidateEntry);
+    connect(grid_view, &GameGrid::PlayRequested, this, &GameList::ValidateEntry);
     connect(grid_view, &QListView::customContextMenuRequested, this, &GameList::PopupContextMenu);
 
-    connect(carousel_view, &QListView::activated, this, &GameList::ValidateEntry);
+    connect(carousel_view, &QListView::doubleClicked, this, &GameList::ValidateEntry);
+    connect(carousel_view, &GameGrid::PlayRequested, this, &GameList::ValidateEntry);
     connect(carousel_view, &QListView::customContextMenuRequested, this, &GameList::PopupContextMenu);
 
     connect(controller_navigation, &ControllerNavigation::TriggerKeyboardEvent, this,
             [this](Qt::Key key) {
+                if (Spotlight::IsBigPictureActive()) {
+                    return;
+                }
                 if (system.IsPoweredOn()) {
                     return;
                 }
@@ -105,16 +220,27 @@ GameList::GameList(FileSys::VirtualFilesystem vfs_, FileSys::ManualContentProvid
                 QCoreApplication::postEvent(m_currentView, event);
             });
 
+    connect(item_model, &GameListModel::RowsReady, this, &GameList::OnRowsReady);
+    connect(item_model, &GameListModel::RowsAdded, this, [this] {
+        if (!std::exchange(library_update_pending, true)) {
+            QTimer::singleShot(250, this, [this] {
+                library_update_pending = false;
+                UpdateLibrary();
+            });
+        }
+    });
     connect(item_model, &GameListModel::PopulatingCompleted, this,
-            &GameList::OnPopulatingCompleted);
+            &GameList::PopulatingCompleted);
 
     connect(item_model, &GameListModel::ShowList, this, &GameList::ShowList);
     connect(item_model, &GameListModel::SaveConfig, this, &GameList::SaveConfig);
     connect(item_model, &GameListModel::PopulatingStarted, this, &GameList::OnPopulate);
 
-    // TODO: impl on grid/carousel
-    connect(tree_view, &GameTree::FilterResultReady, search_field,
-            [this](int visible, int total) { search_field->setFilterResult(visible, total); });
+    connect(library_model, &QAbstractItemModel::dataChanged, this, [this] {
+        if (!m_populating) {
+            emit LibraryChanged(SelectedGame(), result_count);
+        }
+    });
 
     qRegisterMetaType<QList<QStandardItem*>>("QList<QStandardItem*>");
 
@@ -142,40 +268,208 @@ void GameList::SetupViews() {
     grid_view = new GameGrid(this);
     carousel_view = new GameCarousel(this);
 
-    tree_view->SetModel(item_model);
-    grid_view->SetModel(item_model);
-    carousel_view->SetModel(item_model);
-}
+    tree_view->SetModel(library_model);
+    grid_view->setModel(library_model);
+    carousel_view->setModel(library_model);
 
-QString GameList::GetLastFilterResultItem() const {
-    return tree_view->GetLastFilterResultItem();
-}
+    connect(tree_view->header(), &QHeaderView::sortIndicatorChanged, this, &GameList::ApplySort);
 
-void GameList::ClearFilter() {
-    search_field->clear();
-}
-
-void GameList::SetFilterFocus() {
-    if (item_model->rowCount() > 0) {
-        search_field->setFocus();
+    for (auto* view : std::array<QAbstractItemView*, 3>{tree_view, grid_view, carousel_view}) {
+        view->installEventFilter(this);
+        view->viewport()->installEventFilter(this);
+        view->viewport()->setAttribute(Qt::WA_Hover);
+        view->setMouseTracking(true);
+        connect(view->selectionModel(), &QItemSelectionModel::currentChanged, this, [this, view] {
+            if (view == m_currentView && !m_populating) {
+                RememberSelection();
+                emit LibraryChanged(SelectedGame(), result_count);
+            }
+        });
+        auto* properties = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_E), view);
+        properties->setContext(Qt::WidgetWithChildrenShortcut);
+        connect(properties, &QShortcut::activated, this, [this] {
+            const auto game = SelectedGame();
+            if (game.isValid()) {
+                emit OpenPerGameGeneralRequested(
+                    game.data(GameListItemPath::ProgramIdRole).toULongLong(),
+                    game.data(GameListItemPath::FullPathRole).toString().toStdString());
+            }
+        });
+        auto* remove = new QShortcut(QKeySequence(Qt::Key_Delete), view);
+        remove->setContext(Qt::WidgetWithChildrenShortcut);
+        connect(remove, &QShortcut::activated, this, [this] {
+            const u64 id = SelectedGame().data(GameListItemPath::ProgramIdRole).toULongLong();
+            if (id != 0) {
+                emit RemoveInstalledEntryRequested(id, QtCommon::Game::InstalledEntryType::Game);
+            }
+        });
+        auto* favorite = new QShortcut(QKeySequence(Qt::Key_F), view);
+        favorite->setContext(Qt::WidgetWithChildrenShortcut);
+        connect(favorite, &QShortcut::activated, this, [this] {
+            const u64 id = SelectedGame().data(GameListItemPath::ProgramIdRole).toULongLong();
+            if (id != 0) {
+                ToggleFavorite(id);
+            }
+        });
     }
 }
 
-void GameList::SetFilterVisible(bool visibility) {
-    search_field->setVisible(visibility);
+void GameList::SetFilterFocus() {
+    if (search_field->isVisible()) {
+        search_field->setFocus(Qt::ShortcutFocusReason);
+    }
 }
 
-bool GameList::IsEmpty() const {
-    return item_model->IsEmpty();
+GameListSearchField* GameList::SearchField() const {
+    return search_field;
+}
+
+void GameList::SetFilterText(const QString& text) {
+    filter_text = text.toLower();
+    ApplyFilter();
+}
+
+void GameList::SetPlatform(Lichii::LibraryPlatform new_platform) {
+    platform = new_platform;
+    ApplyFilter();
+    Spotlight::FadeIn(m_currentView);
+}
+
+Lichii::LibrarySort GameList::CurrentSort() const {
+    const int column = tree_view->header()->sortIndicatorSection();
+    if (column < 0) {
+        return Lichii::LibrarySort::Recent;
+    }
+    if (column == GameListModel::COLUMN_PLAY_TIME) {
+        return Lichii::LibrarySort::PlayTime;
+    }
+    if (column == GameListModel::COLUMN_SIZE) {
+        return Lichii::LibrarySort::Size;
+    }
+    return Lichii::LibrarySort::Name;
+}
+
+void GameList::SetLibrarySort(Lichii::LibrarySort sort) {
+    using enum Lichii::LibrarySort;
+    int column = sort == Recent ? -1 : GameListModel::COLUMN_NAME;
+    if (sort == PlayTime) {
+        column = GameListModel::COLUMN_PLAY_TIME;
+    } else if (sort == Size) {
+        column = GameListModel::COLUMN_SIZE;
+    }
+    const auto order =
+        (sort == PlayTime || sort == Size) ? Qt::DescendingOrder : Qt::AscendingOrder;
+    {
+        const QSignalBlocker blocked(tree_view->header());
+        tree_view->header()->setSortIndicator(column, order);
+    }
+    ApplySort();
+}
+
+void GameList::ApplySort() {
+    const auto* header = tree_view->header();
+    const int column = header->sortIndicatorSection();
+    library_model->SortLibrary(std::max(0, column), header->sortIndicatorOrder(), column < 0);
+    emit LibrarySortChanged(
+        column < 0 ? QString{} : library_model->headerData(column, Qt::Horizontal).toString());
+    UpdateLibrary();
+}
+
+void GameList::RefreshLibraryOrder() {
+    library_model->invalidate();
+    UpdateLibrary();
+}
+
+QModelIndex GameList::SelectedGame() const {
+    if (!m_currentView) {
+        return {};
+    }
+    const auto current = m_currentView->currentIndex().siblingAtColumn(0);
+    return current.data(GameListItem::TypeRole).value<GameListItemType>() == GameListItemType::Game
+               ? current
+               : QModelIndex{};
+}
+
+void GameList::PlaySelected() {
+    ValidateEntry(SelectedGame());
+}
+
+void GameList::SelectProgram(u64 program_id) {
+    const auto* model = m_currentView->model();
+    const auto find = [&](const QModelIndex& parent, const auto& self) -> QModelIndex {
+        for (int row = 0; row < model->rowCount(parent); ++row) {
+            const QModelIndex index = model->index(row, 0, parent);
+            if (index.data(GameListItem::TypeRole).value<GameListItemType>() ==
+                    GameListItemType::Game &&
+                index.data(GameListItemPath::ProgramIdRole).toULongLong() == program_id) {
+                return index;
+            }
+            if (const QModelIndex child = self(index, self); child.isValid()) {
+                return child;
+            }
+        }
+        return {};
+    };
+    if (const QModelIndex index = find({}, find); index.isValid()) {
+        m_currentView->setCurrentIndex(index);
+        m_currentView->scrollTo(index);
+        m_currentView->setFocus();
+    }
+}
+
+void GameList::PlaySingleResult() {
+    if (result_count == 1 && !m_populating) {
+        ValidateEntry(first_result);
+    }
+}
+
+void GameList::ShowSelectedGameMenu(const QPoint& position) {
+    if (IsVerifyingVisibleRows()) {
+        return;
+    }
+    const auto game = SelectedGame();
+    if (!game.isValid()) {
+        return;
+    }
+    Spotlight::Menu menu(this);
+    menu.setMinimumWidth(270);
+    const auto program_id = game.data(GameListItemPath::ProgramIdRole).toULongLong();
+    QString subtitle = game.data(GameListItemPath::TitleRole).toString();
+    if (program_id != 0) {
+        if (!subtitle.isEmpty()) {
+            subtitle += QStringLiteral(" · ");
+        }
+        subtitle += QStringLiteral("%1").arg(program_id, 16, 16, QLatin1Char('0')).toUpper();
+    }
+    menu.setTitle(tr("Game actions"));
+    menu.setProperty("spotlightSubtitle", subtitle);
+    AddGamePopup(menu, program_id, game.data(GameListItemPath::FullPathRole).toString().toStdString());
+    menu.exec(position);
+}
+
+bool GameList::IsPopulating() const {
+    return m_populating || item_model->IsVerifying();
+}
+
+bool GameList::IsVerifyingVisibleRows() const {
+    return !m_populating && item_model->IsVerifying() && !item_model->IsContentReady();
 }
 
 void GameList::OnPopulate() {
     m_populating = true;
+    first_result = QModelIndex{};
+    result_count = 0;
+    emit LibraryChanged({}, 0);
+    const QWidget* focus = window()->focusWidget();
+    refocus_view = focus == nullptr || focus == m_currentView;
+    if (refocus_view) {
+        window()->setFocus();
+    }
     m_currentView->setEnabled(false);
 
     switch (game_list_mode) {
     case Settings::GameListMode::TreeView:
-        tree_view->UpdateColumnVisibility(item_model);
+        tree_view->UpdateColumnVisibility();
         break;
     case Settings::GameListMode::GridView:
         grid_view->UpdateIconSize();
@@ -190,8 +484,12 @@ void GameList::PopulateAsync(QVector<UISettings::GameDir>& game_dirs) {
     item_model->PopulateAsync(game_dirs);
 }
 
-void GameList::SetScanEnabled(bool enabled) {
-    item_model->SetScanEnabled(enabled);
+bool GameList::IsScanEnabled() const {
+    return item_model->IsScanEnabled();
+}
+
+void GameList::SetScanEnabled(bool enabled, bool stop_worker) {
+    item_model->SetScanEnabled(enabled, stop_worker);
 }
 
 void GameList::SaveInterfaceLayout() {
@@ -199,7 +497,9 @@ void GameList::SaveInterfaceLayout() {
 }
 
 void GameList::LoadInterfaceLayout() {
+    const QSignalBlocker blocked(tree_view->header());
     tree_view->LoadInterfaceLayout();
+    ApplySort();
 }
 
 QStandardItemModel* GameList::GetModel() const {
@@ -210,9 +510,90 @@ void GameList::UnloadController() {
     controller_navigation->UnloadController();
 }
 
+void GameList::SetFormFactor(Spotlight::BigPictureFormFactor factor, qreal tv_scale) {
+    grid_view->SetFormFactor(factor, tv_scale);
+    carousel_view->SetFormFactor(factor, tv_scale);
+    tree_view->SetFormFactor(factor, tv_scale);
+    if (m_currentView == tree_view && Spotlight::IsBigPictureActive()) {
+        const int side = tree_view->SideMargin();
+        layout->setContentsMargins(side, 0, side, 0);
+    }
+}
+
+int GameList::BigPictureCarouselGlowPad() const {
+    return carousel_view->BigPictureCarouselGlowPad();
+}
+
+int GameList::BigPictureCarouselTileSize() const {
+    return carousel_view->BigPictureCarouselTileSize();
+}
+
+int GameList::BigPictureCarouselBadgeRow() const {
+    return carousel_view->BigPictureCarouselBadgeRow();
+}
+
+std::vector<GameList::BootGameItem> GameList::BootGames(int max_games) const {
+    std::vector<BootGameItem> result;
+    const auto* grid = qobject_cast<const GameGrid*>(m_currentView);
+    const QRect screen = m_currentView->viewport()->rect();
+    int first = 0;
+    int games = 0;
+    for (const int rows = library_model->rowCount(); games < rows; ++games) {
+        const auto index = library_model->index(games, 0);
+        if (index.data(GameListItem::TypeRole).value<GameListItemType>() !=
+            GameListItemType::Game) {
+            break;
+        }
+        if (first == games && grid != nullptr && !grid->ArtworkRect(index).intersects(screen)) {
+            ++first;
+        }
+    }
+    const int count = std::min(games, max_games);
+    first = std::min(first, games - count);
+    result.reserve(count);
+    for (int row = first; row < first + count; ++row) {
+        const auto index = library_model->index(row, 0);
+        QPixmap artwork = index.data(Qt::DecorationRole).value<QPixmap>();
+        if (!index.data(GameListItemPath::HasIconRole).toBool() || artwork.isNull()) {
+            artwork = QPixmap(256, 256);
+            artwork.fill(Qt::transparent);
+            QPainter painter(&artwork);
+            painter.setRenderHint(QPainter::Antialiasing);
+            ArtworkImage::PaintMissingArt(painter, artwork.rect(), 0);
+        }
+        result.push_back({index, artwork});
+    }
+    return result;
+}
+
+QRect GameList::ArtworkRect(const QModelIndex& game) const {
+    const auto* grid = qobject_cast<const GameGrid*>(m_currentView);
+    return grid != nullptr && game.isValid() ? grid->ArtworkRect(game) : QRect{};
+}
+
+void GameList::SetBigPictureViewOverride(bool enabled) {
+    const auto next =
+        enabled ? std::optional{Settings::GameListMode::CarouselView} : std::nullopt;
+    if (big_picture_mode_override == next) {
+        return;
+    }
+    big_picture_mode_override = next;
+    ResetViewMode();
+}
+
+void GameList::SetBigPictureViewMode(Settings::GameListMode mode) {
+    if (!big_picture_mode_override.has_value() || *big_picture_mode_override == mode) {
+        return;
+    }
+    big_picture_mode_override = mode;
+    ResetViewMode();
+}
+
 void GameList::ResetViewMode() {
-    const auto mode = UISettings::values.game_list_mode.GetValue();
+    const auto mode = big_picture_mode_override.value_or(UISettings::values.game_list_mode.GetValue());
     game_list_mode = mode;
+    const bool view_focused = m_currentView && m_currentView->hasFocus();
+    const QModelIndex selected = SelectedGame();
 
     if (m_currentView)
         layout->removeWidget(m_currentView);
@@ -248,18 +629,29 @@ void GameList::ResetViewMode() {
     carousel_view->setEnabled(false);
 
     m_currentView->setVisible(true);
+    Spotlight::FadeIn(m_currentView);
+    const int side_margin = newTreeMode ? tree_view->SideMargin() : 0;
+    const int overlap =
+        newTreeMode && !Spotlight::IsBigPictureActive() ? GameGrid::HeaderOverlap : 0;
+    layout->setContentsMargins(side_margin, overlap, side_margin, 0);
     // MainWindow switches the view right after starting the first populate; keep it disabled
     // until that finishes, as OnPopulate does for every other populate.
     m_currentView->setEnabled(!m_populating);
     layout->insertWidget(0, m_currentView);
+    UpdateIconSizes();
+    if (selected.isValid()) {
+        m_currentView->setCurrentIndex(selected);
+    }
+    if (view_focused) {
+        m_currentView->setFocus();
+    }
 
     auto view = m_currentView->viewport();
-    view->installEventFilter(this);
 
     view->grabGesture(Qt::SwipeGesture);
     view->grabGesture(Qt::PanGesture);
 
-    QScroller::grabGesture(view, QScroller::LeftMouseButtonGesture);
+    QScroller::grabGesture(view, QScroller::TouchGesture);
 
     auto scroller = QScroller::scroller(view);
     QScrollerProperties props;
@@ -269,116 +661,82 @@ void GameList::ResetViewMode() {
                           QScrollerProperties::OvershootAlwaysOff);
     scroller->setScrollerProperties(props);
 
-    if (m_isTreeMode != newTreeMode) {
-        m_isTreeMode = newTreeMode;
-        item_model->SetFlat(!m_isTreeMode);
-        if (!UISettings::values.game_dirs.empty()) {
-            item_model->PopulateAsync(UISettings::values.game_dirs);
-        }
+    m_isTreeMode = newTreeMode;
+    if (!m_populating) {
+        ApplyFilter();
     }
 }
 
-void GameList::OnTextChanged(const QString& new_text) {
-    const QString edit_filter_text = new_text.toLower();
+void GameList::UpdateConsoleBadges() {
+    const bool shown = platform == Lichii::LibraryPlatform::All &&
+                       UISettings::values.show_console_badges.GetValue();
+    tree_view->SetConsoleBadges(shown);
+    grid_view->SetConsoleBadges(shown);
+    carousel_view->SetConsoleBadges(shown);
+}
 
-    if (m_isTreeMode) {
-        tree_view->ApplyFilter(edit_filter_text, item_model);
-    } else {
-        grid_view->ApplyFilter(edit_filter_text, item_model);
+void GameList::ApplyFilter() {
+    UpdateConsoleBadges();
+    library_model->SetFilter(filter_text, platform);
+    UpdateLibrary();
+}
+
+void GameList::RememberSelection() {
+    if (const auto game = SelectedGame(); game.isValid()) {
+        selected_path = game.data(GameListItemPath::FullPathRole).toString();
     }
 }
 
-void GameList::OnFilterCloseClicked() {
-    main_window->filterBarSetChecked(false);
-}
-
-void GameList::OnPopulatingCompleted(const QStringList& watch_list) {
-    emit ShowList(!item_model->IsEmpty());
-
-    // favorites row
-    if (m_isTreeMode) {
-        tree_view->setRowHidden(0, item_model->invisibleRootItem()->index(),
-                                UISettings::values.favorited_ids.size() == 0);
-        tree_view->setExpanded(item_model->invisibleRootItem()->child(0)->index(),
-                               UISettings::values.favorites_expanded.GetValue());
+void GameList::UpdateLibrary() {
+    if (m_populating || !m_currentView) {
+        return;
     }
 
-    // restore collapsed/expanded flags
-    if (m_isTreeMode) {
-        const auto* root = item_model->invisibleRootItem();
-        for (int i = 1; i < root->rowCount() - 1; ++i) {
-            const auto* dir_item = root->child(i);
-            const auto type = dir_item->data(GameListItem::TypeRole).value<GameListItemType>();
-            if (type == GameListItemType::CustomDir || type == GameListItemType::SdmcDir ||
-                type == GameListItemType::UserNandDir || type == GameListItemType::SysNandDir) {
-                const int dir_index = dir_item->data(GameListDir::GameDirRole).toInt();
-                if (dir_index >= 0 && dir_index < UISettings::values.game_dirs.size()) {
-                    tree_view->setExpanded(dir_item->index(),
-                                           UISettings::values.game_dirs[dir_index].expanded);
+    result_count = 0;
+    first_result = QModelIndex{};
+    QModelIndex first_visible;
+    QModelIndex previous;
+    const auto visit = [&](const auto& self, const QModelIndex& parent, bool expanded) -> void {
+        for (int row = 0; row < library_model->rowCount(parent); ++row) {
+            const auto item = library_model->index(row, 0, parent);
+            const auto type = item.data(GameListItem::TypeRole).value<GameListItemType>();
+            if (type == GameListItemType::Game) {
+                if (!first_result.isValid()) {
+                    first_result = item;
                 }
-            }
-        }
-    }
-
-    // Watcher updates
-    auto* watcher = item_model->GetWatcher();
-    auto current_watch_list = watcher->directories();
-
-    constexpr qsizetype LIMIT_WATCH_DIRECTORIES = 5000;
-    constexpr int SLICE_SIZE = 25;
-
-    QStringList to_remove, to_add;
-
-    const auto slice = [&](const QStringList& list, std::function<void(const QStringList&)> callback) {
-        const int len = (std::min)(list.size(), LIMIT_WATCH_DIRECTORIES);
-        for (int i = 0; i < len; i += SLICE_SIZE) {
-            auto chunk = list.mid(i, SLICE_SIZE);
-            if (!chunk.isEmpty()) {
-                callback(chunk);
+                if (expanded && !first_visible.isValid()) {
+                    first_visible = item;
+                }
+                if (expanded && !previous.isValid() && !selected_path.isEmpty() &&
+                    item.data(GameListItemPath::FullPathRole).toString() == selected_path) {
+                    previous = item;
+                }
+                ++result_count;
+            } else if (type != GameListItemType::Favorites) {
+                self(self, item, expanded && tree_view->isExpanded(item));
             }
         }
     };
-
-    // remove any paths not in the new watch list
-    for (const auto& path : std::as_const(current_watch_list)) {
-        if (!watch_list.contains(path)) {
-            to_remove.emplaceBack(path);
-        }
+    visit(visit, {}, true);
+    if (!SelectedGame().isValid() && first_visible.isValid()) {
+        m_currentView->setCurrentIndex(previous.isValid() ? previous : first_visible);
     }
+    RememberSelection();
+    emit LibraryChanged(SelectedGame(), result_count);
+}
 
-    slice(to_remove, [watcher](const QStringList& chunk) { watcher->removePaths(chunk); });
-
-    // add any paths not in the old watch list
-    for (const auto& path : std::as_const(watch_list)) {
-        if (!current_watch_list.contains(path)) {
-            to_add.emplaceBack(path);
-        }
-    }
-
-    slice(to_add, [watcher](const QStringList& chunk) { watcher->addPaths(chunk); });
+void GameList::OnRowsReady() {
+    grid_view->SetFolderRow(item_model->HasLibraryFolderNames());
+    carousel_view->SetFolderRow(item_model->HasLibraryFolderNames());
+    UpdateIconSizes();
 
     m_populating = false;
     m_currentView->setEnabled(true);
-
-    int children_total = 0;
-    for (int i = 1; i < item_model->rowCount() - 1; ++i) {
-        children_total += item_model->item(i, 0)->rowCount();
+    ApplyFilter();
+    if (refocus_view && window()->focusWidget() == window()) {
+        m_currentView->setFocus();
     }
-
-    search_field->setFilterResult(children_total, children_total);
-    if (children_total > 0) {
-        search_field->setFocus();
-    }
-
-    // TODO: carousel/grid impl.
-    item_model->sort(tree_view->header()->sortIndicatorSection(),
-                     tree_view->header()->sortIndicatorOrder());
-
-    // A repopulate (a directory removed, deep scan toggled) replaces the rows: apply the search
-    // text the user still has typed to them.
-    if (!search_field->filterText().isEmpty()) {
-        OnTextChanged(search_field->filterText());
-    }
+    refocus_view = false;
 
     // Artwork a lookup saved while this scan ran can be missing from rows added after the save.
     for (const u64 program_id : std::as_const(artwork_saved)) {
@@ -386,7 +744,6 @@ void GameList::OnPopulatingCompleted(const QStringList& watch_list) {
     }
     artwork_saved.clear();
 
-    emit PopulatingCompleted();
     QueueArtworkLookups();
 }
 
@@ -408,7 +765,31 @@ QString GameList::GameTitle(u64 program_id) const {
 }
 
 void GameList::QueueArtworkLookups() {
-    if (UISettings::values.steamgriddb_api_key.GetValue().empty()) {
+    if (!UISettings::values.steamgriddb_auto_art.GetValue()) {
+        // Automatic lookups are dropped, and running ones save nothing; lookups the user asked
+        // for still run. Turning it back on looks the dropped games up again.
+        artwork_queue.removeIf([this](const ArtworkLookup& queued) {
+            if (queued.forced) {
+                return false;
+            }
+            // A running forced lookup keeps the newest entry, which a rename looks for.
+            if (artwork_newest.value(queued.program_id) == queued.serial &&
+                !artwork_forced.contains(queued.program_id)) {
+                artwork_newest.remove(queued.program_id);
+            }
+            artwork_attempted.remove(queued.program_id);
+            return true;
+        });
+        QSet<u64> forced_ids = artwork_forced;
+        for (const auto& queued : artwork_queue) {
+            forced_ids.insert(queued.program_id);
+        }
+        for (const u64 program_id : artwork_newest.keys()) {
+            if (!forced_ids.contains(program_id)) {
+                artwork_newest.remove(program_id);
+                artwork_attempted.remove(program_id);
+            }
+        }
         return;
     }
     const std::function<void(const QStandardItem*)> visit = [&](const QStandardItem* parent) {
@@ -416,11 +797,13 @@ void GameList::QueueArtworkLookups() {
             const QStandardItem* item = parent->child(row);
             if (item->data(GameListItem::TypeRole).value<GameListItemType>() ==
                 GameListItemType::Game) {
+                const u64 program_id = item->data(GameListItemPath::ProgramIdRole).toULongLong();
+                const QString title = item->data(GameListItemPath::TitleRole).toString();
                 // Games with an icon in the file or custom artwork already have a picture.
                 if (!item->data(GameListItemPath::HasIconRole).toBool()) {
-                    QueueArtworkLookup(item->data(GameListItemPath::ProgramIdRole).toULongLong(),
-                                       item->data(GameListItemPath::TitleRole).toString(), false);
+                    QueueArtworkLookup(program_id, title, false);
                 }
+                Spotlight::HeroArt::Instance().Prefetch(program_id, title);
             } else {
                 visit(item);
             }
@@ -431,7 +814,9 @@ void GameList::QueueArtworkLookups() {
 
 void GameList::QueueArtworkLookup(u64 program_id, const QString& title, bool forced) {
     const std::string& key = UISettings::values.steamgriddb_api_key.GetValue();
-    if (program_id == 0 || title.trimmed().isEmpty() || key.empty()) {
+    if (program_id == 0 || title.trimmed().isEmpty() ||
+        (!forced && (!UISettings::values.steamgriddb_auto_art.GetValue() ||
+                     SteamGridDb::ArtworkDeclined(program_id)))) {
         return;
     }
     // A new key gives the games looked up with the old one another try.
@@ -483,11 +868,18 @@ void GameList::StartArtworkLookups() {
                 artwork_forced.remove(lookup.program_id);
             }
             // An automatic lookup only fills a game without artwork: artwork the user set while
-            // it ran stays.
+            // it ran stays. Once automatic artwork was turned off it saves nothing, and the game
+            // is looked up again when it is turned back on.
+            const bool auto_off =
+                !lookup.forced && !UISettings::values.steamgriddb_auto_art.GetValue();
+            if (auto_off && newest) {
+                artwork_attempted.remove(lookup.program_id);
+            }
             std::error_code ec;
             const bool artwork_added =
                 !lookup.forced &&
-                std::filesystem::exists(QtCommon::Game::CustomArtworkPath(lookup.program_id), ec);
+                (auto_off ||
+                 std::filesystem::exists(QtCommon::Game::CustomArtworkPath(lookup.program_id), ec));
             // A lookup whose key was cleared or replaced while it ran saves nothing.
             const bool key_current =
                 lookup.key == UISettings::values.steamgriddb_api_key.GetValue();
@@ -495,11 +887,15 @@ void GameList::StartArtworkLookups() {
                 key_current) {
                 if (QtCommon::Game::SaveCustomArtwork(lookup.program_id, result.image)) {
                     LOG_INFO(Frontend, "SteamGridDB artwork saved for {:016X}", lookup.program_id);
+                    if (lookup.forced) {
+                        SteamGridDb::SetArtworkDeclined(lookup.program_id, false);
+                    }
                     artwork_saved.insert(lookup.program_id);
                     ShowCustomArtwork(lookup.program_id);
                 }
             } else if (newest && result.status != ArtworkLookupStatus::Found &&
                        result.status != ArtworkLookupStatus::Cancelled &&
+                       result.status != ArtworkLookupStatus::ProxyUnavailable &&
                        !artwork_failure_logged) {
                 // A found picture that was dropped is no failure, and neither is the result of a
                 // lookup replaced by a newer one, so the one log stays free.
@@ -527,8 +923,10 @@ void GameList::StartArtworkLookups() {
         const bool prefer_newest = (lookup.program_id >> 56) == 0x04;
         watcher->setFuture(QtConcurrent::run(
             &artwork_pool, [title = lookup.title.toStdString(), key = lookup.key,
-                            cancel = artwork_cancel, prefer_newest] {
-                return LookUpSteamGridDbArtwork(title, key, *cancel, prefer_newest);
+                            cancel = artwork_cancel, prefer_newest, program_id = lookup.program_id] {
+                return LookUpSteamGridDbArtwork(title, key, *cancel, prefer_newest,
+                                                SteamGridDbArt::Square,
+                                                SteamGridDb::ChosenGame(program_id));
             }));
     }
 }
@@ -592,16 +990,7 @@ void GameList::SetGameTitle(u64 program_id, const QString& title) {
             copy->setData(sort, GameListItem::SortRole);
         }
     }
-    // A list sorted by name puts the renamed game in its new place. This only reorders the rows
-    // already shown: no rescan.
-    if (display.isValid() || !copies.isEmpty()) {
-        item_model->sort(tree_view->header()->sortIndicatorSection(),
-                         tree_view->header()->sortIndicatorOrder());
-    }
-    // A new name can match the search text, or stop matching it.
-    if (!search_field->filterText().isEmpty()) {
-        OnTextChanged(search_field->filterText());
-    }
+    ApplyFilter();
     // A waiting artwork lookup searches the new name. A running one searched the old name, so
     // its result is dropped and the new name is looked up instead.
     const QString search_title = title.trimmed();
@@ -619,9 +1008,14 @@ void GameList::SetGameTitle(u64 program_id, const QString& title) {
     const bool forced = artwork_forced.contains(program_id);
     artwork_newest.remove(program_id);
     artwork_forced.remove(program_id);
-    // An automatic lookup only fills a game that still has no artwork.
+    // An automatic lookup only fills a game that still has no artwork. One dropped because
+    // automatic artwork is off runs again when it is turned back on.
+    if (!forced && !UISettings::values.steamgriddb_auto_art.GetValue()) {
+        artwork_attempted.remove(program_id);
+        return;
+    }
     std::error_code ec;
-    if (search_title.isEmpty() || UISettings::values.steamgriddb_api_key.GetValue().empty() ||
+    if (search_title.isEmpty() ||
         (!forced && std::filesystem::exists(QtCommon::Game::CustomArtworkPath(program_id), ec))) {
         return;
     }
@@ -632,6 +1026,10 @@ void GameList::SetGameTitle(u64 program_id, const QString& title) {
 }
 
 void GameList::OnCustomArtworkChanged(u64 program_id) {
+    // Artwork the user removed is not looked up again on its own.
+    std::error_code ec;
+    SteamGridDb::SetArtworkDeclined(
+        program_id, !std::filesystem::exists(QtCommon::Game::CustomArtworkPath(program_id), ec));
     // A running lookup's result is dropped and a waiting one is not started.
     artwork_newest.remove(program_id);
     artwork_forced.remove(program_id);
@@ -639,12 +1037,29 @@ void GameList::OnCustomArtworkChanged(u64 program_id) {
         [program_id](const ArtworkLookup& queued) { return queued.program_id == program_id; });
 }
 
-void GameList::RefreshGameDirectory() {
-    item_model->RefreshGameDirectory();
+void GameList::RefreshPresentation() {
+    tree_view->UpdateColumnVisibility();
+    UpdateIconSizes();
+    ApplyFilter();
+    m_currentView->viewport()->update();
+    QueueArtworkLookups();
 }
 
-void GameList::RefreshExternalContent() {
-    item_model->RefreshExternalContent();
+void GameList::RefreshContent(bool reload_keys) {
+    item_model->RefreshContent(reload_keys);
+}
+
+void GameList::InvalidateCache() {
+    item_model->InvalidateCache();
+}
+
+void GameList::RefreshPath(const QString& path) {
+    item_model->QueuePathChange(path);
+}
+
+void GameList::UpdatePlayTime(u64 program_id) {
+    item_model->UpdatePlayTime(program_id);
+    UpdateLibrary();
 }
 
 void GameList::UpdateIconSizes() {
@@ -656,6 +1071,7 @@ void GameList::UpdateIconSizes() {
         carousel_view->UpdateIconSize();
         break;
     case Settings::GameListMode::TreeView:
+        tree_view->UpdateIconSize();
         break;
     }
 }
@@ -697,116 +1113,92 @@ void GameList::ValidateEntry(const QModelIndex& item) {
 
 void GameList::ToggleFavorite(u64 program_id) {
     item_model->ToggleFavorite(program_id);
-
-    if (UISettings::values.favorited_ids.contains(program_id)) {
-        tree_view->setRowHidden(0, item_model->invisibleRootItem()->index(),
-                                !search_field->filterText().isEmpty());
-        item_model->sort(tree_view->header()->sortIndicatorSection(),
-                         tree_view->header()->sortIndicatorOrder());
-    } else {
-        if (UISettings::values.favorited_ids.size() == 0) {
-            tree_view->setRowHidden(0, item_model->invisibleRootItem()->index(), true);
-        }
-    }
+    ApplyFilter();
+    m_currentView->viewport()->update();
 }
 
 void GameList::PopupContextMenu(const QPoint& menu_location) {
-    QModelIndex item = m_currentView->indexAt(menu_location);
-    if (!item.isValid()) {
-        if (m_isTreeMode)
-            return;
-
-        QMenu blank_menu;
-        QAction* addGameDirAction = blank_menu.addAction(tr("&Add New Game Directory"));
-        addGameDirAction->setIcon(MenuIcon("plus"));
-
-        connect(addGameDirAction, &QAction::triggered, this, &GameList::AddDirectory);
-        blank_menu.exec(m_currentView->viewport()->mapToGlobal(menu_location));
+    const QModelIndex item = m_currentView->indexAt(menu_location);
+    const QPoint position = m_currentView->viewport()->mapToGlobal(menu_location);
+    if (item.isValid()) {
+        m_currentView->setCurrentIndex(item.siblingAtColumn(0));
+        ShowSelectedGameMenu(position);
         return;
     }
-
-    const auto selected = item.sibling(item.row(), 0);
-    QMenu context_menu;
-    switch (selected.data(GameListItem::TypeRole).value<GameListItemType>()) {
-    case GameListItemType::Game:
-        AddGamePopup(context_menu, selected.data(GameListItemPath::ProgramIdRole).toULongLong(),
-                     selected.data(GameListItemPath::FullPathRole).toString().toStdString());
-        break;
-    case GameListItemType::CustomDir:
-        AddPermDirPopup(context_menu, selected);
-        AddCustomDirPopup(context_menu, selected);
-        break;
-    case GameListItemType::SdmcDir:
-    case GameListItemType::UserNandDir:
-    case GameListItemType::SysNandDir:
-        AddPermDirPopup(context_menu, selected);
-        break;
-    case GameListItemType::Favorites:
-        AddFavoritesPopup(context_menu);
-        break;
-    default:
-        break;
-    }
-    context_menu.exec(m_currentView->viewport()->mapToGlobal(menu_location));
+    Spotlight::Menu blank_menu;
+    QAction* add_directory = blank_menu.addAction(tr("&Add New Game Directory"));
+    connect(add_directory, &QAction::triggered, this, &GameList::AddDirectory);
+    blank_menu.exec(position);
 }
 
 void GameList::SetReportableProgramId(u64 program_id) {
     reportable_program_id = program_id;
 }
 
-void GameList::AddGamePopup(QMenu& context_menu, u64 program_id, const std::string& path) {
-    // TODO(crueter): Refactor this and make it less bad
-    QAction* favorite = context_menu.addAction(tr("Favorite"));
+void GameList::SetInstallAction(QAction* action) {
+    install_action = action;
+}
+
+void GameList::AddGamePopup(Spotlight::Menu& context_menu, u64 program_id, const std::string& path) {
+    const auto group = [](Spotlight::Menu& parent, const QString& label, QStringView icon,
+                          const QColor& color = Spotlight::Color::MenuInk()) {
+        return parent.AddSubmenu(Spotlight::Icon(icon, color, 16), label);
+    };
+    const auto add = [](QMenu& parent, const QString& label, QStringView icon) {
+        return parent.addAction(Spotlight::Icon(icon, Spotlight::Color::MenuInk(), 16), label);
+    };
+    QAction* start_game = add(context_menu, tr("Play\tEnter"), u"play-fill");
+    QMenu* custom_setup =
+        group(context_menu, tr("Play with a custom setup"), u"sliders-horizontal");
+    QAction* start_game_global = custom_setup->addAction(tr("Play with global settings"));
     context_menu.addSeparator();
-    QAction* start_game = context_menu.addAction(tr("Start Game"));
-    QAction* start_game_global =
-        context_menu.addAction(tr("Start Game without Custom Configuration"));
-    context_menu.addSeparator();
-    QAction* open_save_location = context_menu.addAction(tr("Open Save Data Location"));
-    QAction* open_mod_location = context_menu.addAction(tr("Open Mod Data Location"));
+    QAction* properties = add(context_menu, tr("Game settings\tCtrl+E"), u"gear-six");
+    QAction* mods = add(context_menu, tr("Mods and cheats"), u"puzzle-piece");
+    mods->setVisible(program_id != 0);
+    connect(mods, &QAction::triggered, this,
+            [this, program_id, path] { emit OpenGameModsRequested(program_id, path); });
+    QMenu* open_folder = group(context_menu, tr("Open folder"), u"folder-open");
+    open_folder->menuAction()->setVisible(program_id != 0);
+    QAction* open_save_location = open_folder->addAction(tr("Save data"));
+    QAction* open_mod_location = open_folder->addAction(tr("Mods"));
     QAction* open_transferable_shader_cache =
-        context_menu.addAction(tr("Open Transferable Pipeline Cache"));
-    const bool has_shader_warm = ShaderWarmFilesExist(program_id);
-    QAction* prepare_shaders = context_menu.addAction(
-        has_shader_warm ? tr("Rebuild Shader Precache") : tr("Build Shader Precache"));
-    QAction* delete_shader_warm = nullptr;
-    if (has_shader_warm) {
-        delete_shader_warm = context_menu.addAction(tr("Delete Shader Precache"));
+        open_folder->addAction(tr("Transferable pipeline cache"));
+    QMenu* updates = group(context_menu, tr("Updates and DLC"), u"cloud-arrow-down");
+    updates->menuAction()->setVisible(program_id != 0);
+    QAction* install_content = updates->addAction(tr("Install update or DLC…"));
+    updates->addSeparator();
+    QAction* remove_update = updates->addAction(tr("Remove installed update"));
+    QAction* remove_dlc = updates->addAction(tr("Remove all installed DLC"));
+    // While an install writes the NAND, its contents can't be read or removed here.
+    const bool installing = install_action != nullptr && !install_action->isEnabled();
+    if (install_action != nullptr) {
+        install_content->setEnabled(install_action->isEnabled());
+        connect(install_action, &QAction::changed, install_content,
+                [install_content, source = install_action] {
+                    install_content->setEnabled(source->isEnabled());
+                });
     }
-    QAction* ryujinx = context_menu.addAction(tr("Link to Ryujinx"));
-    context_menu.addSeparator();
-    QMenu* remove_menu = context_menu.addMenu(tr("Remove"));
-    QAction* remove_update = remove_menu->addAction(tr("Remove Installed Update"));
-    QAction* remove_dlc = remove_menu->addAction(tr("Remove All Installed DLC"));
-    QAction* remove_custom_config = remove_menu->addAction(tr("Remove Custom Configuration"));
-    QAction* remove_cache_storage = remove_menu->addAction(tr("Remove Cache Storage"));
-    QAction* remove_gl_shader_cache = remove_menu->addAction(tr("Remove OpenGL Pipeline Cache"));
-    QAction* remove_vk_shader_cache = remove_menu->addAction(tr("Remove Vulkan Pipeline Cache"));
-    remove_menu->addSeparator();
-    QAction* remove_shader_cache = remove_menu->addAction(tr("Remove All Pipeline Caches"));
-    QAction* remove_all_content = remove_menu->addAction(tr("Remove All Installed Contents"));
-    QMenu* play_time_menu = context_menu.addMenu(tr("Manage Play Time"));
-    QAction* set_play_time = play_time_menu->addAction(tr("Edit Play Time Data"));
-    QAction* remove_play_time_data = play_time_menu->addAction(tr("Remove Play Time Data"));
+    if (program_id != 0 && !installing) {
+        remove_update->setEnabled(
+            ContentManager::HasInstalledUpdate(system.GetFileSystemController(), program_id));
+        remove_dlc->setEnabled(ContentManager::HasInstalledDLC(system, program_id));
+    } else {
+        remove_update->setEnabled(false);
+        remove_dlc->setEnabled(false);
+    }
+    // NUP and NX archives: conversion, and the title and icon stored in the file.
     const bool is_loose_dump =
         FileSys::Nup::DumpRootFromMain(std::filesystem::path{Common::FS::ToU8String(path)})
             .has_value();
-    const bool is_nup_archive =
-        !is_loose_dump &&
-        QString::fromStdString(path).endsWith(QStringLiteral(".nup"), Qt::CaseInsensitive);
-    QAction* extract_nup = nullptr;
-    if (is_nup_archive) {
-        extract_nup = context_menu.addAction(tr("Dump NUP..."));
-        extract_nup->setEnabled(!nup_conversion_running);
-    }
-    QMenu* dump_romfs_menu = context_menu.addMenu(tr("Dump RomFS"));
-    QAction* dump_romfs = dump_romfs_menu->addAction(tr("Dump RomFS"));
-    QAction* dump_romfs_sdmc = dump_romfs_menu->addAction(tr("Dump RomFS to SDMC"));
-    QAction* verify_integrity = context_menu.addAction(tr("Verify Integrity"));
-    QAction* copy_tid = context_menu.addAction(tr("Copy Title ID to Clipboard"));
+    const QString suffix = QFileInfo(QString::fromStdString(path)).suffix().toLower();
+    const bool is_nup_archive = !is_loose_dump && suffix == QStringLiteral("nup");
+    const bool can_convert_nup =
+        is_loose_dump || suffix == QStringLiteral("nsp") || suffix == QStringLiteral("xci") ||
+        suffix == QStringLiteral("nca");
+    auto* archive = group(context_menu, tr("Archive"), u"archive");
     QAction* convert_nup = nullptr;
-    if (is_loose_dump) {
-        convert_nup = context_menu.addAction(tr("Convert to NUP..."));
+    if (can_convert_nup) {
+        convert_nup = archive->addAction(tr("Convert to NUP…"));
         convert_nup->setEnabled(!nup_conversion_running);
     }
     QAction* convert_nx = nullptr;
@@ -815,69 +1207,87 @@ void GameList::AddGamePopup(QMenu& context_menu, u64 program_id, const std::stri
     QAction* edit_nx_metadata = nullptr;
 #ifdef LICHII_NX_TOOLS
     if (NxTools::CanConvert(path)) {
-        convert_nx = context_menu.addAction(tr("Convert to NX..."));
+        convert_nx = archive->addAction(tr("Convert to NX…"));
         convert_nx->setEnabled(!nx_tool_running);
     }
-    if (NxTools::IsNxArchive(path)) {
-        QMenu* nx_menu = context_menu.addMenu(tr("Manage NX Archive"));
-        add_to_nx = nx_menu->addAction(tr("Add Update or DLC..."));
-        remove_from_nx = nx_menu->addAction(tr("Remove Update or DLC..."));
-        nx_menu->addSeparator();
-        edit_nx_metadata = nx_menu->addAction(tr("Edit Title and Icon..."));
-        nx_menu->setEnabled(!nx_tool_running);
-        nx_menu->menuAction()->setIcon(MenuIcon("archive"));
-    }
 #endif
-#if !defined(__APPLE__)
-    QMenu* shortcut_menu = context_menu.addMenu(tr("Create Shortcut"));
-    shortcut_menu->menuAction()->setIcon(MenuIcon("share"));
-    QAction* create_desktop_shortcut = shortcut_menu->addAction(tr("Add to Desktop"));
-    QAction* create_applications_menu_shortcut =
-        shortcut_menu->addAction(tr("Add to Applications Menu"));
-#endif
-    context_menu.addSeparator();
+    QAction* extract_nup = nullptr;
     QAction* edit_nup = nullptr;
     if (is_nup_archive) {
-        edit_nup = context_menu.addAction(tr("Edit NUP Metadata..."));
+        extract_nup = archive->addAction(tr("Dump NUP…"));
+        extract_nup->setEnabled(!nup_conversion_running);
+        edit_nup = archive->addAction(tr("Edit title and icon…"));
         edit_nup->setEnabled(!nup_conversion_running);
     }
-    QAction* lookup_artwork = context_menu.addAction(tr("Look up artwork on SteamGridDB"));
-    lookup_artwork->setVisible(program_id != 0);
-    lookup_artwork->setEnabled(!UISettings::values.steamgriddb_api_key.GetValue().empty());
-    QAction* properties = context_menu.addAction(tr("Configure Game"));
+#ifdef LICHII_NX_TOOLS
+    if (NxTools::IsNxArchive(path)) {
+        edit_nx_metadata = archive->addAction(tr("Edit title and icon…"));
+        QMenu* nx_menu = archive->AddSubmenu({}, tr("Manage NX archive"));
+        add_to_nx = nx_menu->addAction(tr("Add update or DLC…"));
+        remove_from_nx = nx_menu->addAction(tr("Remove update or DLC…"));
+        edit_nx_metadata->setEnabled(!nx_tool_running);
+        nx_menu->setEnabled(!nx_tool_running);
+    }
+#endif
+    archive->menuAction()->setVisible(!archive->isEmpty());
+#if !defined(__APPLE__)
+    QMenu* shortcut_menu = group(context_menu, tr("Add to desktop"), u"push-pin");
+    QAction* create_desktop_shortcut = shortcut_menu->addAction(tr("Desktop"));
+    QAction* create_applications_menu_shortcut = shortcut_menu->addAction(tr("Applications menu"));
+#endif
+    context_menu.addSeparator();
+    QAction* favorite = context_menu.addAction(tr("Add to favourites\tF"));
+    QAction* copy_tid = add(context_menu, tr("Copy title ID"), u"copy");
+    auto* dump_verify = group(context_menu, tr("Dump and verify"), u"cube");
+    auto* more = group(context_menu, tr("More"), u"dots-three");
+    QMenu* shaders = group(*more, tr("Shaders"), u"cpu");
+    const bool has_shader_warm = ShaderWarmFilesExist(program_id);
+    QAction* prepare_shaders = shaders->addAction(has_shader_warm ? tr("Rebuild Shader Precache")
+                                                                  : tr("Build Shader Precache"));
+    QAction* precompile_shaders = shaders->addAction(tr("Precompile All Shaders"));
+    precompile_shaders->setCheckable(true);
+    precompile_shaders->setChecked(ShaderWarmRequested(program_id));
+    QAction* delete_shader_warm = nullptr;
+    if (has_shader_warm) {
+        delete_shader_warm = shaders->addAction(tr("Delete Shader Precache"));
+    }
+    shaders->addSeparator();
+    QAction* remove_vk_shader_cache = shaders->addAction(tr("Remove Vulkan Pipeline Cache"));
+    QAction* remove_shader_cache = shaders->addAction(tr("Remove All Pipeline Caches"));
+    QAction* ryujinx = add(*more, tr("Link to Ryujinx"), u"link");
+    QMenu* play_time_menu = group(*more, tr("Play time"), u"clock");
+    QAction* set_play_time = play_time_menu->addAction(tr("Set play time"));
+    QAction* remove_play_time_data = play_time_menu->addAction(tr("Remove play time"));
+    QAction* dump_romfs = dump_verify->addAction(tr("Dump RomFS"));
+    QAction* dump_romfs_sdmc = dump_verify->addAction(tr("Dump RomFS to SDMC"));
+    QAction* verify_integrity = dump_verify->addAction(tr("Verify integrity"));
+    QMenu* artwork = group(*more, tr("Artwork"), u"image");
+    artwork->menuAction()->setVisible(program_id != 0);
+    QAction* lookup_artwork = artwork->addAction(tr("Look up artwork on SteamGridDB"));
     if (program_id != 0 && program_id == reportable_program_id) {
-        auto* report = context_menu.addAction(tr("Submit compatibility report…"));
+        auto* report = add(*more, tr("Submit compatibility report…"), u"bug");
         connect(report, &QAction::triggered, this,
                 [this, program_id] { emit ReportCompatibilityRequested(program_id); });
     }
 
-    const std::array<std::pair<QAction*, const char*>, 20> icons{{
-        {favorite, "star"},
-        {start_game, "play"},
-        {start_game_global, "play"},
-        {open_save_location, "folder"},
-        {open_mod_location, "puzzle"},
-        {open_transferable_shader_cache, "layers"},
-        {prepare_shaders, "cpu"},
-        {delete_shader_warm, "trash"},
-        {ryujinx, "link"},
-        {remove_menu->menuAction(), "trash"},
-        {play_time_menu->menuAction(), "clock"},
-        {extract_nup, "archive"},
-        {dump_romfs_menu->menuAction(), "hdd"},
-        {verify_integrity, "check"},
-        {copy_tid, "copy"},
-        {convert_nup, "archive"},
-        {convert_nx, "archive"},
-        {edit_nx_metadata, "edit"},
-        {edit_nup, "edit"},
-        {properties, "sliders"},
-    }};
-    for (const auto& [action, name] : icons) {
-        if (action != nullptr) {
-            action->setIcon(MenuIcon(name));
-        }
-    }
+    QAction* clear_favorites = add(*more, tr("Clear favourites"), u"star");
+    clear_favorites->setVisible(!UISettings::values.favorited_ids.empty());
+    connect(clear_favorites, &QAction::triggered, this, [this] {
+        UISettings::values.favorited_ids.clear();
+        m_currentView->viewport()->update();
+        emit SaveConfig();
+    });
+
+    context_menu.addSeparator();
+    QAction* remove_all_content = context_menu.addAction(
+        Spotlight::Icon(u"trash", Spotlight::Color::AccentLight(), 16),
+        tr("Remove from library\tDel"));
+    remove_all_content->setProperty("spotlightDestructive", true);
+    QMenu* remove_menu =
+        group(context_menu, tr("Remove data"), u"x", Spotlight::Color::AccentLight());
+    remove_menu->menuAction()->setProperty("spotlightDestructive", true);
+    QAction* remove_custom_config = remove_menu->addAction(tr("Remove Custom Configuration"));
+    QAction* remove_cache_storage = remove_menu->addAction(tr("Remove Cache Storage"));
 
     favorite->setVisible(program_id != 0);
     favorite->setCheckable(true);
@@ -888,7 +1298,6 @@ void GameList::AddGamePopup(QMenu& context_menu, u64 program_id, const std::stri
     prepare_shaders->setVisible(program_id != 0);
     remove_update->setVisible(program_id != 0);
     remove_dlc->setVisible(program_id != 0);
-    remove_gl_shader_cache->setVisible(program_id != 0);
     remove_vk_shader_cache->setVisible(program_id != 0);
     remove_shader_cache->setVisible(program_id != 0);
     remove_all_content->setVisible(program_id != 0);
@@ -909,6 +1318,9 @@ void GameList::AddGamePopup(QMenu& context_menu, u64 program_id, const std::stri
             [this, program_id]() { emit OpenTransferableShaderCacheRequested(program_id); });
     connect(prepare_shaders, &QAction::triggered, this,
             [this, program_id, path]() { emit PrepareShaderWarmRequested(program_id, path); });
+    connect(precompile_shaders, &QAction::toggled, this, [this, program_id, path](bool checked) {
+        emit PrecompileShadersRequested(program_id, path, checked);
+    });
     if (delete_shader_warm) {
         connect(delete_shader_warm, &QAction::triggered, this,
                 [this, program_id]() { emit DeleteShaderWarmRequested(program_id); });
@@ -916,16 +1328,14 @@ void GameList::AddGamePopup(QMenu& context_menu, u64 program_id, const std::stri
     connect(remove_all_content, &QAction::triggered, this, [this, program_id]() {
         emit RemoveInstalledEntryRequested(program_id, QtCommon::Game::InstalledEntryType::Game);
     });
+    connect(install_content, &QAction::triggered, this,
+            [this, program_id]() { emit InstallContentRequested(program_id); });
     connect(remove_update, &QAction::triggered, this, [this, program_id]() {
         emit RemoveInstalledEntryRequested(program_id, QtCommon::Game::InstalledEntryType::Update);
     });
     connect(remove_dlc, &QAction::triggered, this, [this, program_id]() {
         emit RemoveInstalledEntryRequested(program_id,
                                            QtCommon::Game::InstalledEntryType::AddOnContent);
-    });
-    connect(remove_gl_shader_cache, &QAction::triggered, this, [this, program_id, path]() {
-        emit RemoveFileRequested(program_id, QtCommon::Game::GameListRemoveTarget::GlShaderCache,
-                                 path);
     });
     connect(remove_vk_shader_cache, &QAction::triggered, this, [this, program_id, path]() {
         emit RemoveFileRequested(program_id, QtCommon::Game::GameListRemoveTarget::VkShaderCache,
@@ -991,7 +1401,7 @@ void GameList::AddGamePopup(QMenu& context_menu, u64 program_id, const std::stri
             });
 #endif
     connect(properties, &QAction::triggered, this,
-            [this, path]() { emit OpenPerGameGeneralRequested(path); });
+            [this, program_id, path]() { emit OpenPerGameGeneralRequested(program_id, path); });
     connect(lookup_artwork, &QAction::triggered, this, [this, program_id] {
         QueueArtworkLookup(program_id, GameTitle(program_id), true);
     });
@@ -1000,88 +1410,15 @@ void GameList::AddGamePopup(QMenu& context_menu, u64 program_id, const std::stri
             [this, program_id]() { emit LinkToRyujinxRequested(program_id); });
 };
 
-void GameList::AddCustomDirPopup(QMenu& context_menu, QModelIndex selected) {
-    UISettings::GameDir& game_dir =
-        UISettings::values.game_dirs[selected.data(GameListDir::GameDirRole).toInt()];
-
-    QAction* deep_scan = context_menu.addAction(tr("Scan Subfolders"));
-    QAction* delete_dir = context_menu.addAction(tr("Remove Game Directory"));
-    delete_dir->setIcon(MenuIcon("x"));
-
-    deep_scan->setCheckable(true);
-    deep_scan->setChecked(game_dir.deep_scan);
-
-    connect(deep_scan, &QAction::triggered, this, [this, &game_dir] {
-        game_dir.deep_scan = !game_dir.deep_scan;
-        PopulateAsync(UISettings::values.game_dirs);
-    });
-    connect(delete_dir, &QAction::triggered, this, [this, &game_dir] {
-        UISettings::values.game_dirs.removeOne(game_dir);
-        // Repopulate instead of removing the row: a running worker adds games under the
-        // directory rows it created, and the other rows' GameDirRole indices would shift.
-        PopulateAsync(UISettings::values.game_dirs);
-    });
-}
-
-void GameList::AddPermDirPopup(QMenu& context_menu, QModelIndex selected) {
-    const int game_dir_index = selected.data(GameListDir::GameDirRole).toInt();
-
-    QAction* move_up = context_menu.addAction(tr("\u25B2 Move Up"));
-    QAction* move_down = context_menu.addAction(tr("\u25bc Move Down"));
-    QAction* open_directory_location = context_menu.addAction(tr("Open Directory Location"));
-    open_directory_location->setIcon(MenuIcon("folder"));
-
-    const int row = selected.row();
-
-    move_up->setEnabled(row > 1);
-    move_down->setEnabled(row < item_model->rowCount() - 2);
-
-    connect(move_up, &QAction::triggered, this, [this, selected, row, game_dir_index] {
-        const int other_index = selected.sibling(row - 1, 0).data(GameListDir::GameDirRole).toInt();
-        std::swap(UISettings::values.game_dirs[game_dir_index],
-                  UISettings::values.game_dirs[other_index]);
-        item_model->setData(selected, QVariant(other_index), GameListDir::GameDirRole);
-        item_model->setData(selected.sibling(row - 1, 0), QVariant(game_dir_index),
-                            GameListDir::GameDirRole);
-        QList<QStandardItem*> items = item_model->takeRow(row);
-        item_model->invisibleRootItem()->insertRow(row - 1, items);
-        tree_view->setExpanded(selected.sibling(row - 1, 0),
-                               UISettings::values.game_dirs[other_index].expanded);
-    });
-
-    connect(move_down, &QAction::triggered, this, [this, selected, row, game_dir_index] {
-        const int other_index = selected.sibling(row + 1, 0).data(GameListDir::GameDirRole).toInt();
-        std::swap(UISettings::values.game_dirs[game_dir_index],
-                  UISettings::values.game_dirs[other_index]);
-        item_model->setData(selected, QVariant(other_index), GameListDir::GameDirRole);
-        item_model->setData(selected.sibling(row + 1, 0), QVariant(game_dir_index),
-                            GameListDir::GameDirRole);
-        const QList<QStandardItem*> items = item_model->takeRow(row);
-        item_model->invisibleRootItem()->insertRow(row + 1, items);
-        tree_view->setExpanded(selected.sibling(row + 1, 0),
-                               UISettings::values.game_dirs[other_index].expanded);
-    });
-
-    connect(open_directory_location, &QAction::triggered, this, [this, game_dir_index] {
-        emit OpenDirectory(
-            QString::fromStdString(UISettings::values.game_dirs[game_dir_index].path));
-    });
-}
-
-void GameList::AddFavoritesPopup(QMenu& context_menu) {
-    QAction* clear = context_menu.addAction(tr("Clear"));
-
-    connect(clear, &QAction::triggered, this, [this] {
-        UISettings::values.favorited_ids.clear();
-        item_model->invisibleRootItem()->child(0)->removeRows(
-            0, item_model->invisibleRootItem()->child(0)->rowCount());
-        tree_view->setRowHidden(0, item_model->invisibleRootItem()->index(), true);
-    });
-}
-
 void GameList::changeEvent(QEvent* event) {
     if (event->type() == QEvent::LanguageChange) {
         RetranslateUI();
+    } else if (event->type() == QEvent::EnabledChange) {
+        const QWidget* focus = window()->focusWidget();
+        if (isEnabled() && (!focus || !focus->isVisible())) {
+            m_currentView->setFocus();
+        }
+        emit LibraryEnabledChanged(isEnabled());
     }
 
     QWidget::changeEvent(event);
@@ -1092,35 +1429,64 @@ void GameList::RetranslateUI() {
 }
 
 void GameList::SetupScrollAnimation() {
-    auto setup = [this](QVariantAnimation* anim, QScrollBar* bar) {
+    auto setup = [this](QVariantAnimation* anim, Qt::Orientation orientation) {
         anim->setEasingCurve(QEasingCurve::OutCubic);
         anim->setDuration(200);
         connect(anim, &QVariantAnimation::valueChanged, this,
-                [bar](const QVariant& value) { bar->setValue(value.toInt()); });
+                [this, orientation](const QVariant& value) {
+                    auto* bar = orientation == Qt::Vertical ? m_currentView->verticalScrollBar()
+                                                            : m_currentView->horizontalScrollBar();
+                    bar->setValue(value.toInt());
+                });
     };
 
     vertical_scroll = new QVariantAnimation(this);
     horizontal_scroll = new QVariantAnimation(this);
 
-    setup(vertical_scroll, tree_view->verticalScrollBar());
-    setup(horizontal_scroll, tree_view->horizontalScrollBar());
-
-    setup(vertical_scroll, grid_view->verticalScrollBar());
-    setup(horizontal_scroll, grid_view->horizontalScrollBar());
+    setup(vertical_scroll, Qt::Vertical);
+    setup(horizontal_scroll, Qt::Horizontal);
 }
 
 bool GameList::eventFilter(QObject* obj, QEvent* event) {
+    if (!m_currentView) {
+        return QWidget::eventFilter(obj, event);
+    }
+    if ((obj == m_currentView || obj == m_currentView->viewport()) &&
+        event->type() == QEvent::KeyPress) {
+        const auto* key = static_cast<QKeyEvent*>(event);
+        if ((key->key() == Qt::Key_Return || key->key() == Qt::Key_Enter) &&
+            !(key->modifiers() & ~Qt::KeypadModifier)) {
+            if (!key->isAutoRepeat() && !m_populating) {
+                ValidateEntry(m_currentView->currentIndex());
+            }
+            return true;
+        }
+    }
     if (obj == m_currentView->viewport() && event->type() == QEvent::Wheel) {
         QWheelEvent* wheelEvent = static_cast<QWheelEvent*>(event);
 
-        bool horizontal = wheelEvent->modifiers() & Qt::ShiftModifier;
+        const bool wrapping_carousel = carousel_view != nullptr && carousel_view->isWrapping();
+        const bool horizontal =
+            (game_list_mode == Settings::GameListMode::CarouselView && !wrapping_carousel) ||
+            (wheelEvent->modifiers() & Qt::ShiftModifier);
 
-        int deltaX = wheelEvent->angleDelta().x();
-        int deltaY = wheelEvent->angleDelta().y();
+        const QPoint pixels = wheelEvent->pixelDelta();
+        const QPoint delta = pixels.isNull() ? wheelEvent->angleDelta() : pixels;
+        int deltaX = delta.x();
+        int deltaY = delta.y();
 
         if (horizontal && deltaY != 0 && deltaX == 0) {
             deltaX = deltaY;
             deltaY = 0;
+        }
+        if (!pixels.isNull()) {
+            vertical_scroll->stop();
+            horizontal_scroll->stop();
+            auto* y = m_currentView->verticalScrollBar();
+            auto* x = m_currentView->horizontalScrollBar();
+            y->setValue(y->value() - deltaY);
+            x->setValue(x->value() - deltaX);
+            return true;
         }
 
         if (deltaY != 0) {
@@ -1164,36 +1530,92 @@ bool GameList::eventFilter(QObject* obj, QEvent* event) {
         }
     }
 
-    if (obj == grid_view->viewport() && event->type() == QEvent::Resize) {
-        grid_view->UpdateIconSize();
-        return true;
-    }
-
     if (obj == carousel_view->viewport() && event->type() == QEvent::Resize) {
         carousel_view->UpdateIconSize();
-        return true;
     }
 
     return QWidget::eventFilter(obj, event);
 }
 
+namespace {
+
+class EmptyLibraryOutline final : public QWidget {
+public:
+    EmptyLibraryOutline(QLabel* icon_, QLabel* message_, GameListPlaceholder* parent)
+        : QWidget(parent), icon(icon_), message(message_) {
+        setAttribute(Qt::WA_TransparentForMouseEvents);
+        setStyleSheet(QStringLiteral("background: transparent;"));
+        lower();
+        hide();
+        parent->installEventFilter(this);
+    }
+
+protected:
+    bool eventFilter(QObject* watched, QEvent* event) override {
+        if (event->type() == QEvent::Resize || event->type() == QEvent::Show ||
+            event->type() == QEvent::StyleChange) {
+            auto* owner = parentWidget();
+            const auto size = owner->window()->size();
+            const auto factor = Spotlight::FormFactorForSize(size);
+            const bool bp = Spotlight::IsBigPictureActive();
+            if (!bp && isHidden()) {
+                return false;
+            }
+            const bool tv = factor == Spotlight::BigPictureFormFactor::TV;
+            const bool phone = factor == Spotlight::BigPictureFormFactor::Phone;
+            const auto scale = Spotlight::BigPictureTvScale(size);
+            const int side = tv ? qRound(96 * scale) : phone ? 20 : 48;
+            radius = tv ? qRound(30 * scale) : phone ? 18 : 20;
+            setGeometry(owner->rect().adjusted(side, 0, -side, 0));
+            setVisible(bp);
+            owner->setContentsMargins(0, bp ? 0 : GameGrid::HeaderOverlap, 0, 0);
+            owner->layout()->setSpacing(bp ? (tv ? qRound(17 * scale) : phone ? 10 : 11) : -1);
+            const int pixels = bp ? (tv ? qRound(62 * scale) : phone ? 39 : 42) : 40;
+            icon->setPixmap(Spotlight::IconPixmap(
+                u"folder-open", pixels, Spotlight::Color::TextMuted(), devicePixelRatioF()));
+            message->setFont(bp ? Spotlight::Font(tv      ? qRound(24 * scale)
+                                                  : phone ? 15
+                                                          : 16,
+                                                  500)
+                                : Spotlight::Font(13));
+        }
+        return QWidget::eventFilter(watched, event);
+    }
+
+    void paintEvent(QPaintEvent*) override {
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.setPen(QPen(Spotlight::Color::Stroke(), 2, Qt::DashLine));
+        painter.drawRoundedRect(QRectF(rect()).adjusted(1, 1, -1, -1), radius, radius);
+    }
+
+private:
+    QLabel* icon;
+    QLabel* message;
+    int radius = 0;
+};
+
+} // namespace
+
 GameListPlaceholder::GameListPlaceholder(MainWindow* parent) : QWidget{parent} {
+    setObjectName(QStringLiteral("spotlightGameListPlaceholder"));
     layout = new QVBoxLayout;
     image = new QLabel;
     text = new QLabel;
     layout->setAlignment(Qt::AlignCenter);
-    image->setPixmap(QIcon::fromTheme(QStringLiteral("plus_folder")).pixmap(200));
+    image->setPixmap(Spotlight::IconPixmap(u"folder-open", 40, Spotlight::Color::TextMuted(),
+                                           devicePixelRatioF()));
 
     RetranslateUI();
-    QFont font = text->font();
-    font.setPointSize(20);
-    text->setFont(font);
+    text->setFont(Spotlight::Font(13));
+    text->setProperty("spotlightInk", QStringLiteral("secondary"));
     text->setAlignment(Qt::AlignHCenter);
     image->setAlignment(Qt::AlignHCenter);
 
     layout->addWidget(image);
     layout->addWidget(text);
     setLayout(layout);
+    new EmptyLibraryOutline(image, text, this);
 }
 
 GameListPlaceholder::~GameListPlaceholder() = default;
@@ -1205,11 +1627,14 @@ void GameListPlaceholder::mouseDoubleClickEvent(QMouseEvent* event) {
 void GameListPlaceholder::changeEvent(QEvent* event) {
     if (event->type() == QEvent::LanguageChange) {
         RetranslateUI();
+    } else if (event->type() == QEvent::StyleChange && !Spotlight::IsBigPictureActive()) {
+        image->setPixmap(Spotlight::IconPixmap(u"folder-open", 40, Spotlight::Color::TextMuted(),
+                                               devicePixelRatioF()));
     }
 
     QWidget::changeEvent(event);
 }
 
 void GameListPlaceholder::RetranslateUI() {
-    text->setText(tr("Double-click to add a new folder to the game list"));
+    text->setText(tr("No games in your library yet"));
 }

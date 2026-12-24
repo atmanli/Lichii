@@ -4,14 +4,17 @@
 // SPDX-FileCopyrightText: 2015 Citra Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <QApplication>
 #include <QPainter>
 
 #include "applets/qt_profile_select.h"
 #include "core/frontend/applets/profile_select.h"
 #include "core/hle/service/acc/profile_manager.h"
+#include "lichii/spotlight/big_picture.h"
+#include "lichii/spotlight/theme.h"
+#include "lichii/util/util.h"
 #include "qt_common/config/uisettings.h"
 #include "qt_common/qt_common.h"
-#include "lichii/util/util.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -26,9 +29,26 @@ QFont GetMonospaceFont() {
     return font;
 }
 
+bool RunningUnderGamescope() {
+    static const bool gamescope =
+        !qEnvironmentVariableIsEmpty("GAMESCOPE_WAYLAND_DISPLAY") ||
+        qEnvironmentVariable("XDG_CURRENT_DESKTOP")
+            .split(u':')
+            .contains(QStringLiteral("gamescope"), Qt::CaseInsensitive);
+    return gamescope;
+}
+
 QIcon MenuIcon(const char* name) {
     QIcon icon;
-    if (UISettings::values.theme != "lichii") {
+    if (Spotlight::IsLight()) {
+        const auto path = QStringLiteral(":/lichii/icons/menu_%1%2.png");
+        for (const qreal ratio : {1.0, 2.0}) {
+            QPixmap mask(
+                path.arg(QLatin1String(name), ratio == 2.0 ? QStringLiteral("@2x") : QString{}));
+            mask.setDevicePixelRatio(ratio);
+            icon.addPixmap(Spotlight::TintPixmap(mask, Spotlight::Color::TextMuted()));
+            icon.addPixmap(Spotlight::TintPixmap(mask, Spotlight::Color::MenuInk()), QIcon::Active);
+        }
         return icon;
     }
     icon.addFile(QStringLiteral(":/lichii/icons/menu_%1.png").arg(QLatin1String(name)));
@@ -51,7 +71,9 @@ const std::optional<Common::UUID> GetProfileID() {
             .display_options = {},
             .purpose = Service::AM::Frontend::UserSelectionPurpose::General,
         };
-        QtProfileSelectionDialog dialog(*QtCommon::system, QtCommon::rootObject, parameters);
+        auto* parent = Spotlight::IsBigPictureActive() ? QApplication::activeModalWidget() : nullptr;
+        QtProfileSelectionDialog dialog(*QtCommon::system, parent ? parent : QtCommon::rootObject,
+                                        parameters);
         dialog.setWindowFlags(Qt::Dialog | Qt::CustomizeWindowHint | Qt::WindowTitleHint |
                               Qt::WindowSystemMenuHint | Qt::WindowCloseButtonHint);
         dialog.setWindowModality(Qt::WindowModal);

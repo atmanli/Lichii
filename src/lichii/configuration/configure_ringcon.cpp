@@ -19,6 +19,8 @@
 #include "ui_configure_ringcon.h"
 #include "lichii/bootmanager.h"
 #include "lichii/configuration/configure_ringcon.h"
+#include "lichii/spotlight/big_picture.h"
+#include "lichii/spotlight/theme.h"
 
 const std::array<std::string, ConfigureRingController::ANALOG_SUB_BUTTONS_NUM>
     ConfigureRingController::analog_sub_buttons{{
@@ -119,11 +121,28 @@ void SetAnalogParam(const Common::ParamPackage& input_param, Common::ParamPackag
 ConfigureRingController::ConfigureRingController(QWidget* parent,
                                                  InputCommon::InputSubsystem* input_subsystem_,
                                                  Core::HID::HIDCore& hid_core_)
-    : QDialog(parent), timeout_timer(std::make_unique<QTimer>()),
+    : Spotlight::Dialog(parent), timeout_timer(std::make_unique<QTimer>()),
       poll_timer(std::make_unique<QTimer>()), input_subsystem{input_subsystem_},
 
       ui(std::make_unique<Ui::ConfigureRingController>()) {
     ui->setupUi(this);
+    SetIcon(QStringLiteral("circle-notch"), Spotlight::Color::Success());
+    SetSubtitle(tr("Map the flex sensor"));
+    if (Spotlight::IsBigPictureActive()) {
+        ui->label_2->setMinimumWidth(0);
+        ui->buttonRingAnalogPull->setAccessibleName(ui->buttonRingAnalogPullGroupLabel->text());
+        ui->buttonRingAnalogPush->setAccessibleName(ui->buttonRingAnalogPushGroupLabel->text());
+        ui->sliderRingAnalogDeadzone->setAccessibleName(tr("Deadzone"));
+        auto* actions = new QHBoxLayout;
+        ui->rows->insertLayout(1, actions);
+        for (auto* group : {ui->buttonRingAnalogPullGroup, ui->buttonRingAnalogPushGroup}) {
+            group->setMinimumWidth(0);
+            group->setMaximumWidth(QWIDGETSIZE_MAX);
+            actions->addWidget(group);
+        }
+        ui->ring_controller_sensor_value->setWordWrap(true);
+        ui->sliderRingAnalogDeadzone->setMinimumWidth(72);
+    }
 
     analog_map_buttons = {
         ui->buttonRingAnalogPull,
@@ -211,8 +230,6 @@ ConfigureRingController::ConfigureRingController(QWidget* parent,
             return;
         }
     });
-
-    resize(0, 0);
 }
 
 ConfigureRingController::~ConfigureRingController() {
@@ -231,7 +248,7 @@ void ConfigureRingController::changeEvent(QEvent* event) {
         RetranslateUI();
     }
 
-    QDialog::changeEvent(event);
+    Spotlight::Dialog::changeEvent(event);
 }
 
 void ConfigureRingController::RetranslateUI() {
@@ -316,7 +333,7 @@ void ConfigureRingController::EnableRingController() {
         break;
     }
     ui->enable_ring_controller_button->setEnabled(true);
-    ui->enable_ring_controller_button->setText(tr("Enable"));
+    ui->enable_ring_controller_button->setText(tr("Enable Ring-Con with Joy-Con driver"));
 }
 
 void ConfigureRingController::ControllerUpdate(Core::HID::ControllerTriggerType type) {
@@ -381,7 +398,16 @@ void ConfigureRingController::mousePressEvent(QMouseEvent* event) {
 }
 
 void ConfigureRingController::keyPressEvent(QKeyEvent* event) {
+    if (Spotlight::IsBigPictureActive() && !input_setter) {
+        Spotlight::Dialog::keyPressEvent(event);
+        return;
+    }
     if (!input_setter || !event) {
+        return;
+    }
+    if (Spotlight::IsBigPictureActive() && event->key() == Qt::Key_Escape) {
+        SetPollingResult({}, true);
+        event->accept();
         return;
     }
     event->ignore();

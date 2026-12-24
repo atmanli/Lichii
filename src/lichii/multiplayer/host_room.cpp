@@ -6,7 +6,6 @@
 
 #include <future>
 #include <QColor>
-#include <QImage>
 #include <QList>
 #include <QLocale>
 #include <QMessageBox>
@@ -17,15 +16,20 @@
 #include "common/settings.h"
 #include "core/core.h"
 #include "core/internal_network/network_interface.h"
-#include "network/announce_multiplayer_session.h"
-#include "qt_common/config/uisettings.h"
-#include "ui_host_room.h"
-#include "qt_common/game_list/game_list_p.h"
+#include "lichii/game/artwork_image.h"
+#include "lichii/game/common.h"
 #include "lichii/main_window.h"
 #include "lichii/multiplayer/host_room.h"
 #include "lichii/multiplayer/message.h"
+#include "lichii/multiplayer/room_layout.h"
 #include "lichii/multiplayer/state.h"
 #include "lichii/multiplayer/validation.h"
+#include "lichii/spotlight/theme.h"
+#include "lichii/spotlight/widgets.h"
+#include "network/announce_multiplayer_session.h"
+#include "qt_common/config/uisettings.h"
+#include "qt_common/game_list/game_list_p.h"
+#include "ui_host_room.h"
 #ifdef ENABLE_WEB_SERVICE
 #include "web_service/verify_user_jwt.h"
 #endif
@@ -33,9 +37,29 @@
 HostRoomWindow::HostRoomWindow(QWidget* parent, QStandardItemModel* list,
                                std::shared_ptr<Core::AnnounceMultiplayerSession> session,
                                Core::System& system_)
-    : QDialog(parent, Qt::WindowTitleHint | Qt::WindowCloseButtonHint | Qt::WindowSystemMenuHint),
+    : Spotlight::Dialog(parent,
+                        Qt::WindowTitleHint | Qt::WindowCloseButtonHint | Qt::WindowSystemMenuHint),
       ui(std::make_unique<Ui::HostRoom>()), announce_multiplayer_session(session), system{system_} {
     ui->setupUi(this);
+    SetIcon(u"plus", Spotlight::Color::Success());
+    setFixedWidth(712);
+    for (auto* label : {ui->label, ui->label_2, ui->label_3, ui->label_4, ui->label_5, ui->label_6,
+                        ui->label_7}) {
+        label->setFont(Spotlight::Font(13, 600));
+        Spotlight::SetTextColor(label, Spotlight::Color::TextSecondary());
+    }
+    for (auto* hint : {ui->room_name_hint, ui->max_player_hint, ui->username_hint}) {
+        hint->setFont(Spotlight::Font(12, 400));
+        Spotlight::SetTextColor(hint, Spotlight::Color::TextMuted());
+    }
+    ui->game_grid->setColumnStretch(0, 1);
+    ui->user_grid->setColumnStretch(0, 1);
+    host_type = new Spotlight::SegmentedControl({tr("Public"), tr("Unlisted")},
+                                                Spotlight::SegmentedControl::Kind::Accent, 38, this);
+    host_type->SetCurrentIndex(0);
+    ui->options_row->insertWidget(0, host_type);
+    ui->host->setProperty("kind", QStringLiteral("primary"));
+    ui->host->setMinimumHeight(40);
 
     // set up validation for all of the fields
     ui->room_name->setValidator(validation.GetRoomName());
@@ -67,8 +91,8 @@ HostRoomWindow::HostRoomWindow(QWidget* parent, QStandardItemModel* list,
     ui->port->setText(QString::number(UISettings::values.multiplayer_room_port.GetValue()));
     ui->max_player->setValue(UISettings::values.multiplayer_max_player.GetValue());
     int index = UISettings::values.multiplayer_host_type.GetValue();
-    if (index < ui->host_type->count()) {
-        ui->host_type->setCurrentIndex(index);
+    if (index >= 0 && index < 2) {
+        host_type->SetCurrentIndex(index);
     }
     index = ui->game_list->findData(UISettings::values.multiplayer_game_id.GetValue(),
                                     GameListItemPath::ProgramIdRole);
@@ -81,18 +105,58 @@ HostRoomWindow::HostRoomWindow(QWidget* parent, QStandardItemModel* list,
 
 HostRoomWindow::~HostRoomWindow() = default;
 
+void HostRoomWindow::PrepareForShow() {
+    if (room_form) {
+        room_form.reset();
+        ui->port->setFixedWidth(125);
+        ui->game_list->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+        ui->room_description->setMaximumHeight(62);
+        host_type->SetControlHeight(38);
+        SetIcon(u"plus", Spotlight::Color::Success());
+    }
+    if (!Spotlight::IsBigPictureActive()) {
+        return;
+    }
+    const Multiplayer::RoomMetrics metrics(parentWidget()->window()->size());
+    SetIcon(u"plus", Spotlight::Color::Accent());
+    room_form = std::make_unique<Multiplayer::RoomForm>(this, metrics, 1100, 700);
+    ui->port->setMinimumWidth(0);
+    ui->port->setMaximumWidth(QWIDGETSIZE_MAX);
+    ui->game_list->setAccessibleName(ui->label_3->text());
+    ui->game_list->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    ui->room_description->setMaximumHeight(QWIDGETSIZE_MAX);
+    room_form->Field(0, 0, 1, ui->label, ui->room_name, ui->room_name_hint);
+    room_form->Field(0, 1, 1, ui->label_6, ui->username, ui->username_hint);
+    room_form->Field(1, 0, 1, ui->label_3, ui->game_list);
+    room_form->Field(1, 1, 1, ui->label_2, ui->max_player, ui->max_player_hint);
+    const int span = metrics.Phone() ? 2 : 1;
+    room_form->Field(2, 0, span, ui->label_4, ui->port);
+    room_form->Field(1 + span, 2 - span, span, ui->label_5, ui->password);
+    room_form->Field(2 + span, 0, 2, ui->label_7, ui->room_description);
+    host_type->SetControlHeight(metrics.Pixels(54, 36, 34));
+    auto* visibility = new QHBoxLayout;
+    visibility->addWidget(new QLabel(tr("Visibility")));
+    visibility->addStretch();
+    visibility->addWidget(room_form->Take(host_type));
+    room_form->grid->addLayout(visibility, 3 + span, 0, 1, 2);
+    room_form->grid->addWidget(room_form->Take(ui->load_ban_list), 4 + span, 0, 1, 2);
+    room_form->grid->setRowStretch(5 + span, 1);
+    room_form->buttons->addWidget(room_form->Take(ui->host));
+    room_form->Finish(metrics);
+    ui->game_list->setFocus();
+}
+
 void HostRoomWindow::UpdateGameList(QStandardItemModel* list) {
-    game_list->clear();
-    for (int i = 0; i < list->rowCount(); i++) {
-        auto parent = list->item(i, 0);
-        for (int j = 0; j < parent->rowCount(); j++) {
-            game_list->appendRow(parent->child(j)->clone());
-        }
+    Lichii::CopyLibraryGames(*game_list, *list);
+    for (int row = 0; row < game_list->rowCount(); ++row) {
+        auto* game = game_list->item(row);
+        game->setIcon(ArtworkImage::Icon(game->data(Qt::DecorationRole).value<QPixmap>(), 16, 4));
     }
 }
 
 void HostRoomWindow::RetranslateUi() {
     ui->retranslateUi(this);
+    host_type->SetOptions({tr("Public"), tr("Unlisted")});
 }
 
 std::unique_ptr<Network::VerifyUser::Backend> HostRoomWindow::CreateVerifyBackend(
@@ -157,7 +221,7 @@ void HostRoomWindow::Host() {
         const auto port =
             ui->port->isModified() ? ui->port->text().toInt() : Network::DefaultRoomPort;
         const auto password = ui->password->text().toStdString();
-        const bool is_public = ui->host_type->currentIndex() == 0;
+        const bool is_public = host_type->CurrentIndex() == 0;
         Network::Room::BanList ban_list{};
         if (ui->load_ban_list->isChecked()) {
             ban_list = UISettings::values.multiplayer_ban_list;
@@ -186,8 +250,8 @@ void HostRoomWindow::Host() {
                         this, tr("Error"),
                         tr("Failed to announce the room to the public lobby. In order to host a "
                            "room publicly, you must have a valid Eden account configured in "
-                           "Emulation -> Configure -> Web. If you do not want to publish a room in "
-                           "the public lobby, then select Unlisted instead.\nDebug Message: ") +
+                           "Settings › General › Web. If you do not want to publish a room in the "
+                           "public lobby, then select Unlisted instead.\nDebug Message: ") +
                             QString::fromStdString(result.result_string),
                         QMessageBox::Ok);
                     ui->host->setEnabled(true);
@@ -228,7 +292,7 @@ void HostRoomWindow::Host() {
             ui->game_list->currentData(GameListItemPath::ProgramIdRole).toLongLong();
         UISettings::values.multiplayer_max_player = ui->max_player->value();
 
-        UISettings::values.multiplayer_host_type = ui->host_type->currentIndex();
+        UISettings::values.multiplayer_host_type = host_type->CurrentIndex();
         if (ui->port->isModified() && !ui->port->text().isEmpty()) {
             UISettings::values.multiplayer_room_port = ui->port->text().toInt();
         } else {
@@ -244,11 +308,7 @@ void HostRoomWindow::Host() {
 
 QVariant ComboBoxProxyModel::data(const QModelIndex& idx, int role) const {
     if (role != Qt::DisplayRole) {
-        auto val = QSortFilterProxyModel::data(idx, role);
-        // If its the icon, shrink it to 16x16
-        if (role == Qt::DecorationRole)
-            val = val.value<QImage>().scaled(16, 16, Qt::KeepAspectRatio);
-        return val;
+        return QSortFilterProxyModel::data(idx, role);
     }
     std::string filename;
     Common::SplitPath(

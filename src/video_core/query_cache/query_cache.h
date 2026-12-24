@@ -20,6 +20,7 @@
 #include "common/settings.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/gpu.h"
+#include "video_core/gpu_split.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
 #include "video_core/memory_manager.h"
 #include "video_core/nx2.h"
@@ -29,6 +30,7 @@
 #include "video_core/query_cache/query_cache_base.h"
 #include "video_core/query_cache/query_stream.h"
 #include "video_core/query_cache/types.h"
+#include "video_core/rasterizer_interface.h"
 
 namespace VideoCommon {
 
@@ -55,8 +57,18 @@ public:
     size_t WriteCounter(VAddr address, bool has_timestamp, u32 value,
                         std::optional<u32> subreport = std::nullopt) override {
         auto new_id = BuildQuery(has_timestamp, address, static_cast<u64>(value));
-        pending_sync.push_back(new_id);
+        pending_sync.push_back({.id = new_id});
         return new_id;
+    }
+
+    void AddSyncValue(VAddr address, u64 value, u64 size) override {
+        pending_sync.push_back({.id = NoQuery, .value{address, value, size}});
+    }
+
+    void ForgetPendingSync(size_t query_id) override {
+        if (!pending_sync.empty() && pending_sync.back().id == query_id) {
+            pending_sync.pop_back();
+        }
     }
 
     bool HasPendingSync() const override {
@@ -67,29 +79,44 @@ public:
         if (pending_sync.empty()) {
             return;
         }
-        std::vector<SyncValuesStruct> sync_values;
-        sync_values.reserve(pending_sync.size());
-        for (size_t pending_id : pending_sync) {
-            auto& query = slot_queries[pending_id];
+        if (VideoCommon::GpuSplit::PlayingUnlent() && !VideoCommon::GpuSplit::QuerySyncEnabled())
+            [[unlikely]] {
+            VideoCommon::GpuSplit::Get().NoteGuestSyncUnlent();
+        }
+        sync_values_scratch.clear();
+        sync_values_scratch.reserve(pending_sync.size());
+        for (const PendingSync& pending : pending_sync) {
+            if (pending.id == NoQuery) {
+                sync_values_scratch.push_back(pending.value);
+                continue;
+            }
+            auto& query = slot_queries[pending.id];
             if (True(query.flags & QueryFlagBits::IsRewritten) ||
                 True(query.flags & QueryFlagBits::IsInvalidated)) {
                 continue;
             }
             query.flags |= QueryFlagBits::IsHostSynced;
-            sync_values.emplace_back(SyncValuesStruct{
+            sync_values_scratch.emplace_back(SyncValuesStruct{
                 .address = query.guest_address,
                 .value = query.value,
                 .size = static_cast<u64>(True(query.flags & QueryFlagBits::HasTimestamp) ? 8 : 4)});
         }
         pending_sync.clear();
-        if (sync_values.size() > 0) {
-            runtime.template SyncValues<SyncValuesStruct>(sync_values);
+        if (!sync_values_scratch.empty()) {
+            runtime.template SyncValues<SyncValuesStruct>(sync_values_scratch);
         }
     }
 
 private:
+    static constexpr size_t NoQuery = ~size_t{0};
+    struct PendingSync {
+        size_t id;
+        SyncValuesStruct value{};
+    };
+
     RuntimeType& runtime;
-    std::deque<size_t> pending_sync;
+    std::vector<PendingSync> pending_sync;
+    std::vector<SyncValuesStruct> sync_values_scratch;
 };
 
 template <typename Traits>
@@ -129,6 +156,10 @@ struct QueryCacheBase<Traits>::QueryCacheBaseImpl {
                 streamer_mask |= 1ULL << streamers[i]->GetId();
             }
         }
+        if (const char* value = std::getenv("EDEN_NX2_SEM_WATCH")) {
+            sem_watch = GPUVAddr{std::strtoull(value, nullptr, 16)};
+        }
+        query_trace = std::getenv("EDEN_NX2_QUERY_TRACE") != nullptr;
     }
 
     template <typename Func>
@@ -175,6 +206,8 @@ struct QueryCacheBase<Traits>::QueryCacheBaseImpl {
     /// UnregisterPending's ids to free, by streamer, kept with their capacity.
     std::array<std::vector<size_t>, static_cast<size_t>(QueryType::MaxQueryTypes)>
         unregister_scratch;
+    GPUVAddr sem_watch{};
+    bool query_trace{};
 };
 
 template <typename Traits>
@@ -192,10 +225,16 @@ QueryCacheBase<Traits>::~QueryCacheBase() = default;
 
 template <typename Traits>
 void QueryCacheBase<Traits>::CounterEnable(QueryType counter_type, bool is_enabled) {
+    if (VideoCommon::GpuSplit::check_owner) {
+        VideoCommon::GpuSplit::RenderOwned("QueryCache::CounterEnable");
+    }
     size_t index = static_cast<size_t>(counter_type);
     StreamerInterface* streamer = impl->streamers[index];
-    if (!streamer) [[unlikely]] {
+    if (!streamer) {
         UNREACHABLE();
+        return;
+    }
+    if (streamer->CounterMatches(is_enabled)) {
         return;
     }
     if (is_enabled) {
@@ -218,6 +257,7 @@ void QueryCacheBase<Traits>::CounterClose(QueryType counter_type) {
 
 template <typename Traits>
 void QueryCacheBase<Traits>::CounterReset(QueryType counter_type) {
+    VideoCommon::GpuSplit::RenderOwned("QueryCache::CounterReset");
     size_t index = static_cast<size_t>(counter_type);
     StreamerInterface* streamer = impl->streamers[index];
     if (!streamer) [[unlikely]] {
@@ -235,17 +275,14 @@ void QueryCacheBase<Traits>::BindToChannel(s32 id) {
 
 template <typename Traits>
 void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type,
-                                           QueryPropertiesFlags flags, u32 payload, u32 subreport) {
+                                           QueryPropertiesFlags flags, u32 payload, u32 subreport,
+                                           const PostedReport* posted) {
+    VideoCommon::GpuSplit::RenderOwned("QueryCache::CounterReport");
     const bool has_timestamp = True(flags & QueryPropertiesFlags::HasTimeout);
     const bool is_fence = True(flags & QueryPropertiesFlags::IsAFence);
     const bool mirrored = True(flags & QueryPropertiesFlags::Nx2Mirror);
     const auto requested_type = counter_type;
-    static const GPUVAddr watch = [] {
-        const char* value = std::getenv("EDEN_NX2_SEM_WATCH");
-        return value ? GPUVAddr{std::strtoull(value, nullptr, 16)} : GPUVAddr{};
-    }();
-    if (static const bool trace = std::getenv("EDEN_NX2_QUERY_TRACE") != nullptr;
-        trace || (watch != 0 && (addr & ~GPUVAddr{0xf}) == watch)) {
+    if (impl->query_trace || (impl->sem_watch != 0 && (addr & ~GPUVAddr{0xf}) == impl->sem_watch)) {
         LOG_INFO(HW_GPU, "nx2 report addr={:#x} type={} flags={:#x} payload={:#x} as={} device={:#x}", addr,
                  static_cast<u32>(counter_type), static_cast<u32>(flags), payload, gpu_memory->GetID(),
                  gpu_memory->GpuToCpuAddress(addr).value_or(0));
@@ -259,6 +296,12 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
         streamer = impl->streamers[streamer_id];
     }
     auto cpu_addr_opt = gpu_memory->GpuToCpuAddress(addr);
+    if (posted) {
+        if (cpu_addr_opt != posted->device) [[unlikely]] {
+            VideoCommon::GpuSplit::Get().NotePostedReportMoved();
+        }
+        cpu_addr_opt = posted->device;
+    }
     if (const u64 trace = QueryTrace::Sample(QueryTrace::Event::Request)) {
         LOG_INFO(HW_GPU,
                  "DKB_QUERY request n={} as={} gpu={:#x} device={:#x} mapped={} type={} "
@@ -271,8 +314,25 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
         return;
     }
     DAddr cpu_addr = *cpu_addr_opt;
+    if (!is_fence && !Settings::IsGPULevelHigh() && counter_type == QueryType::Payload) {
+        // Synced by value: a query freed here could be built again before the sync reads it.
+        const u64 timestamp = has_timestamp ? impl->gpu.GetTicks() : 0;
+        WriteImmediate(addr, cpu_addr, payload, has_timestamp, mirrored, timestamp);
+        streamer->AddSyncValue(cpu_addr, payload, has_timestamp ? 8 : 4);
+        return;
+    }
     const size_t new_query_id = streamer->WriteCounter(cpu_addr, has_timestamp, payload, subreport);
+    if (posted && posted->by_value) {
+        streamer->ForgetPendingSync(new_query_id);
+    }
     auto* query = streamer->GetQuery(new_query_id);
+    // Keep both halves of a wide report coherent. Otherwise a later buffer
+    // download can replace the timestamp the guest polls with a stale zero.
+    const bool sync_timestamp = has_timestamp && !mirrored && !is_fence &&
+                               (counter_type == QueryType::ZPassPixelCount64 ||
+                                counter_type == QueryType::Payload) &&
+                               Settings::CurrentProgramIsSwitch2();
+    const u64 report_timestamp = sync_timestamp ? impl->gpu.GetTicks() : 0;
     if (is_fence) {
         query->flags |= QueryFlagBits::IsFence;
     }
@@ -283,20 +343,19 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
         return std::make_pair<u64, u32>(cur_addr >> Core::DEVICE_PAGEBITS,
                                         static_cast<u32>(cur_addr & Core::DEVICE_PAGEMASK));
     };
-    u8* pointer = impl->device_memory.template GetPointer<u8>(cpu_addr);
-    u8* pointer_timestamp = impl->device_memory.template GetPointer<u8>(cpu_addr + 8);
     const u64 report_size = has_timestamp ? 16 : 4;
-    const bool immediate =
-        !is_fence && !Settings::IsGPULevelHigh() && counter_type == QueryType::Payload;
     // Written later: the buffer cache keeps GPU writes over it until then (NoteReportPending).
+    if (!posted && VideoCommon::GpuSplit::TracksPendingReports()) {
+        NotePendingReport(cpu_addr);
+    }
     const bool report_noted =
-        !immediate && impl->rasterizer.NoteReportPending(cpu_addr, report_size);
+        posted ? posted->noted : impl->rasterizer.NoteReportPending(cpu_addr, report_size);
     // What the operation needs, small enough for MSVC's std::function to hold without allocating:
     // a report per draw (Ocarina of Time's occlusion counts) allocated one each. Host pointers are
     // looked up when it runs.
     struct ReportOp {
         QueryBase* query;
-        DAddr cpu_addr;
+        u64 timestamp;
         GPUVAddr addr;
         QueryLocation location;
         u32 asid;
@@ -304,10 +363,11 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
         bool mirrored;
         bool wide;
         bool noted;
+        bool timestamp_captured;
     };
     const ReportOp report_op{
         .query = query,
-        .cpu_addr = cpu_addr,
+        .timestamp = report_timestamp,
         .addr = addr,
         .location = query_location,
         .asid = static_cast<u32>(gpu_memory->GetID()),
@@ -315,20 +375,25 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
         .mirrored = mirrored,
         .wide = has_timestamp,
         .noted = report_noted,
+        .timestamp_captured = sync_timestamp,
     };
     const auto operation_body = [this, op = report_op] {
-        const DAddr cpu_addr = op.cpu_addr;
-        const GPUVAddr addr = op.addr;
+        const DAddr op_cpu_addr = op.query->guest_address;
+        const GPUVAddr op_addr = op.addr;
         const size_t asid = op.asid;
-        const QueryType counter_type = static_cast<QueryType>(op.counter_type);
-        const bool mirrored = op.mirrored;
-        const u64 report_size = op.wide ? 16 : 4;
-        const QueryLocation query_location = op.location;
+        const QueryType op_counter_type = static_cast<QueryType>(op.counter_type);
+        const bool op_mirrored = op.mirrored;
+        const u64 op_report_size = op.wide ? 16 : 4;
+        const QueryLocation op_location = op.location;
         QueryBase* const query_base = op.query;
-        auto* const streamer = impl->streamers[query_location.stream_id.Value()];
+        auto* const op_streamer = impl->streamers[op_location.stream_id.Value()];
         SCOPE_EXIT {
             if (op.noted) {
-                impl->rasterizer.FinishReport(cpu_addr, report_size);
+                impl->rasterizer.FinishReport(op_cpu_addr, op_report_size);
+            }
+            if (VideoCommon::GpuSplit::TracksPendingReports() && !NoteReportLanded(op_cpu_addr))
+                [[unlikely]] {
+                VideoCommon::GpuSplit::Get().NoteReportLandedUntracked();
             }
         };
         if (True(query_base->flags & QueryFlagBits::IsInvalidated)) {
@@ -336,10 +401,10 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
                 LOG_INFO(HW_GPU,
                          "DKB_QUERY discard n={} as={} gpu={:#x} device={:#x} type={} "
                          "reason=invalidated flags={:#x}",
-                         trace, asid, addr, cpu_addr, static_cast<u32>(counter_type),
+                         trace, asid, op_addr, op_cpu_addr, static_cast<u32>(op_counter_type),
                          static_cast<u32>(query_base->flags));
             }
-            impl->pending_unregister.push_back(query_location);
+            impl->pending_unregister.push_back(op_location);
             return;
         }
         if (False(query_base->flags & QueryFlagBits::IsFinalValueSynced)) [[unlikely]] {
@@ -347,50 +412,52 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
                 LOG_INFO(HW_GPU,
                          "DKB_QUERY discard n={} as={} gpu={:#x} device={:#x} type={} "
                          "reason=unsynchronized flags={:#x}",
-                         trace, asid, addr, cpu_addr, static_cast<u32>(counter_type),
+                         trace, asid, op_addr, op_cpu_addr, static_cast<u32>(op_counter_type),
                          static_cast<u32>(query_base->flags));
             }
             LOG_ERROR(HW_GPU,
                       "Query report value not synchronized. Consider increasing GPU accuracy.");
-            impl->pending_unregister.push_back(query_location);
+            impl->pending_unregister.push_back(op_location);
             return;
         }
-        query_base->value += streamer->GetAmendValue();
-        streamer->SetAccumulationValue(query_base->value);
-        FinishReads(cpu_addr, True(query_base->flags & QueryFlagBits::HasTimestamp) ? 16 : 4);
-        u8* const pointer = impl->device_memory.template GetPointer<u8>(cpu_addr);
-        u8* const pointer_timestamp = impl->device_memory.template GetPointer<u8>(cpu_addr + 8);
-        auto& shadow = Tegra::Nx2MirrorShadow::Get();
-        if (pointer == nullptr) {
+        query_base->value += op_streamer->GetAmendValue();
+        op_streamer->SetAccumulationValue(query_base->value);
+        FinishReads(op_cpu_addr, True(query_base->flags & QueryFlagBits::HasTimestamp) ? 16 : 4);
+        u8* const op_pointer = impl->device_memory.template GetPointer<u8>(op_cpu_addr);
+        u8* const op_pointer_timestamp =
+            impl->device_memory.template GetPointer<u8>(op_cpu_addr + 8);
+        auto& direct_words = Tegra::Nx2DirectReleaseWords::Get();
+        if (op_mirrored && direct_words.Contains(op_addr)) {
+            // The word got a direct release since the puller sent this one.
+            impl->pending_unregister.push_back(op_location);
+            return;
+        }
+        if (op_pointer == nullptr) {
             // Unmapped since the report: nothing to write.
-        } else if (mirrored && shadow.Diverts(cpu_addr)) {
-            u32 guest;
-            std::memcpy(&guest, pointer, sizeof(guest));
-            shadow.Set(cpu_addr, static_cast<u32>(query_base->value), guest);
         } else if (True(query_base->flags & QueryFlagBits::HasTimestamp)) {
-            u64 timestamp = impl->gpu.GetTicks();
-            if (pointer_timestamp != nullptr) {
-                std::memcpy(pointer_timestamp, &timestamp, sizeof(timestamp));
+            const u64 timestamp = op.timestamp_captured ? op.timestamp : impl->gpu.GetTicks();
+            if (op_pointer_timestamp != nullptr) {
+                std::memcpy(op_pointer_timestamp, &timestamp, sizeof(timestamp));
             }
-            std::memcpy(pointer, &query_base->value, sizeof(query_base->value));
+            std::memcpy(op_pointer, &query_base->value, sizeof(query_base->value));
         } else {
             u32 value = static_cast<u32>(query_base->value);
-            std::memcpy(pointer, &value, sizeof(value));
+            std::memcpy(op_pointer, &value, sizeof(value));
         }
-        if (!mirrored && counter_type == QueryType::Payload) {
-            shadow.NoteDirectRelease(cpu_addr, addr);
+        if (!op_mirrored && op_counter_type == QueryType::Payload) {
+            direct_words.Note(op_addr);
         }
-        Tegra::Nx2SemaphoreWaiters::Get().OnWrite(cpu_addr, static_cast<u32>(query_base->value));
+        Tegra::Nx2SemaphoreWaiters::Get().OnWrite(op_cpu_addr, static_cast<u32>(query_base->value));
         if (const u64 trace = QueryTrace::Sample(QueryTrace::Event::Write)) {
             const bool wide = True(query_base->flags & QueryFlagBits::HasTimestamp);
             LOG_INFO(HW_GPU,
                      "DKB_QUERY write n={} path=completion as={} gpu={:#x} device={:#x} type={} "
                      "bytes={} value={:#x} flags={:#x}",
-                     trace, asid, addr, cpu_addr, static_cast<u32>(counter_type), wide ? 8 : 4,
-                     wide ? query_base->value : static_cast<u32>(query_base->value),
+                     trace, asid, op_addr, op_cpu_addr, static_cast<u32>(op_counter_type),
+                     wide ? 8 : 4, wide ? query_base->value : static_cast<u32>(query_base->value),
                      static_cast<u32>(query_base->flags));
         }
-        impl->pending_unregister.push_back(query_location);
+        impl->pending_unregister.push_back(op_location);
     };
     static_assert(sizeof(operation_body) <= 48,
                   "the report operation must fit MSVC's std::function storage");
@@ -400,36 +467,6 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
         impl->rasterizer.SignalFence(std::move(operation));
         VideoCore::g_signaling_query_report_fence = false;
     } else {
-        if (immediate) {
-            FinishReads(cpu_addr, has_timestamp ? 16 : 4);
-            auto& shadow = Tegra::Nx2MirrorShadow::Get();
-            if (mirrored && shadow.Diverts(cpu_addr)) {
-                u32 guest;
-                std::memcpy(&guest, pointer, sizeof(guest));
-                shadow.Set(cpu_addr, payload, guest);
-            } else if (has_timestamp) {
-                u64 timestamp = impl->gpu.GetTicks();
-                u64 value = static_cast<u64>(payload);
-                std::memcpy(pointer_timestamp, &timestamp, sizeof(timestamp));
-                std::memcpy(pointer, &value, sizeof(value));
-            } else {
-                std::memcpy(pointer, &payload, sizeof(payload));
-            }
-            if (!mirrored) {
-                shadow.NoteDirectRelease(cpu_addr, addr);
-            }
-            Tegra::Nx2SemaphoreWaiters::Get().OnWrite(cpu_addr, payload);
-            if (const u64 trace = QueryTrace::Sample(QueryTrace::Event::Write)) {
-                LOG_INFO(HW_GPU,
-                         "DKB_QUERY write n={} path=immediate as={} gpu={:#x} device={:#x} type={} "
-                         "bytes={} value={:#x} flags={:#x}",
-                         trace, gpu_memory->GetID(), addr, cpu_addr,
-                         static_cast<u32>(counter_type), has_timestamp ? 8 : 4, payload,
-                         static_cast<u32>(query->flags));
-            }
-            streamer->Free(new_query_id);
-            return;
-        }
         impl->rasterizer.SyncOperation(std::move(operation));
     }
     auto [cont_addr, base] = gen_caching_indexing(cpu_addr);
@@ -437,16 +474,82 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
         std::scoped_lock lock(cache_mutex);
         auto it1 = cached_queries.try_emplace(cont_addr);
         page_filter.Mark(cpu_addr, 16);
-        auto& sub_container = it1.first->second;
-        auto it_current = sub_container.find(base);
-        if (it_current == sub_container.end()) {
-            sub_container.insert_or_assign(base, query_location);
-            return;
+        if (!pending_timestamps.empty()) {
+            CancelPendingTimestamps(cpu_addr, has_timestamp ? 16 : 4);
         }
-        auto* old_query = impl->ObtainQuery(it_current->second);
-        old_query->flags |= QueryFlagBits::IsRewritten;
-        sub_container.insert_or_assign(base, query_location);
+        if (sync_timestamp) {
+            pending_timestamps.emplace(cpu_addr, report_timestamp);
+            has_pending_timestamps.store(true, std::memory_order_release);
+        }
+        auto& sub_container = it1.first->second;
+        auto [it_current, inserted] = sub_container.try_emplace(base, query_location);
+        if (!inserted) {
+            auto* old_query = impl->ObtainQuery(it_current->second);
+            old_query->flags |= QueryFlagBits::IsRewritten;
+            it_current->second = query_location;
+        }
     }
+}
+
+template <typename Traits>
+bool QueryCacheBase<Traits>::DefersTimestamp(bool has_timestamp, bool mirrored) {
+    return has_timestamp && !mirrored && Settings::CurrentProgramIsSwitch2();
+}
+
+template <typename Traits>
+void QueryCacheBase<Traits>::WriteImmediate(GPUVAddr addr, DAddr cpu_addr, u32 payload,
+                                            bool has_timestamp, bool mirrored, u64 timestamp) {
+    if (auto& split = VideoCommon::GpuSplit::Get(); split.Guarding()) {
+        split.NotePayloadAhead();
+    }
+    FinishReads(cpu_addr, has_timestamp ? 16 : 4);
+    const u64 size = has_timestamp ? 16 : 4;
+    const bool defer_timestamp = DefersTimestamp(has_timestamp, mirrored);
+    if (defer_timestamp || (has_pending_timestamps.load(std::memory_order_acquire) &&
+                            page_filter.Any(cpu_addr, size))) {
+        std::scoped_lock lock(cache_mutex);
+        CancelPendingTimestamps(cpu_addr, size, sizeof(u64));
+        if (defer_timestamp) {
+            page_filter.Mark(cpu_addr, 16);
+            pending_timestamps.emplace(cpu_addr, timestamp);
+            has_pending_timestamps.store(true, std::memory_order_release);
+        }
+    }
+    u8* const pointer = impl->device_memory.template GetPointer<u8>(cpu_addr);
+    auto& direct_words = Tegra::Nx2DirectReleaseWords::Get();
+    if (mirrored && direct_words.Contains(addr)) {
+        // The word got a direct release since the puller sent this one.
+        return;
+    }
+    if (pointer == nullptr) {
+        // Unmapped: nothing to write.
+    } else if (has_timestamp) {
+        const u64 value = static_cast<u64>(payload);
+        if (u8* const pointer_timestamp =
+                impl->device_memory.template GetPointer<u8>(cpu_addr + 8)) {
+            std::memcpy(pointer_timestamp, &timestamp, sizeof(timestamp));
+        }
+        std::memcpy(pointer, &value, sizeof(value));
+    } else {
+        std::memcpy(pointer, &payload, sizeof(payload));
+    }
+    if (!mirrored) {
+        direct_words.Note(addr);
+    }
+    Tegra::Nx2SemaphoreWaiters::Get().OnWrite(cpu_addr, payload);
+    if (const u64 trace = QueryTrace::Sample(QueryTrace::Event::Write)) {
+        LOG_INFO(HW_GPU,
+                 "DKB_QUERY write n={} path=immediate gpu={:#x} device={:#x} type={} bytes={} "
+                 "value={:#x}",
+                 trace, addr, cpu_addr, static_cast<u32>(QueryType::Payload), has_timestamp ? 8 : 4,
+                 payload);
+    }
+}
+
+template <typename Traits>
+void QueryCacheBase<Traits>::AddPayloadSync(DAddr address, u64 value, u64 size) {
+    VideoCommon::GpuSplit::RenderOwned("QueryCache::AddPayloadSync");
+    impl->streamers[static_cast<size_t>(QueryType::Payload)]->AddSyncValue(address, value, size);
 }
 
 template <typename Traits>
@@ -493,22 +596,35 @@ void QueryCacheBase<Traits>::UnregisterPending() {
 }
 
 template <typename Traits>
-void QueryCacheBase<Traits>::NotifyWFI() {
+bool QueryCacheBase<Traits>::NotifyWFI(bool skip_post_barrier) {
+    VideoCommon::GpuSplit::RenderOwned("QueryCache::NotifyWFI");
+    if (has_pending_timestamps.load(std::memory_order_acquire)) {
+        std::scoped_lock lock(cache_mutex);
+        for (const auto& [base, timestamp] : pending_timestamps) {
+            AddPayloadSync(base + 8, timestamp, sizeof(timestamp));
+        }
+        pending_timestamps.clear();
+        has_pending_timestamps.store(false, std::memory_order_release);
+    }
     bool should_sync = false;
     impl->ForEachStreamer(
         [&should_sync](StreamerInterface* streamer) { should_sync |= streamer->HasPendingSync(); });
     if (!should_sync) {
-        return;
+        return false;
     }
 
     impl->ForEachStreamer([](StreamerInterface* streamer) { streamer->PresyncWrites(); });
     impl->runtime.Barriers(true);
     impl->ForEachStreamer([](StreamerInterface* streamer) { streamer->SyncWrites(); });
-    impl->runtime.Barriers(false);
+    if (!skip_post_barrier) {
+        impl->runtime.Barriers(false);
+    }
+    return true;
 }
 
 template <typename Traits>
 void QueryCacheBase<Traits>::NotifySegment(bool resume) {
+    VideoCommon::GpuSplit::RenderOwned("QueryCache::NotifySegment");
     if (resume) {
         impl->runtime.ResumeHostConditionalRendering();
     } else {
@@ -517,7 +633,14 @@ void QueryCacheBase<Traits>::NotifySegment(bool resume) {
 }
 
 template <typename Traits>
+void QueryCacheBase<Traits>::EndHostConditionalRendering() {
+    VideoCommon::GpuSplit::RenderOwned("QueryCache::EndHostConditionalRendering");
+    impl->runtime.EndHostConditionalRendering();
+}
+
+template <typename Traits>
 bool QueryCacheBase<Traits>::AccelerateHostConditionalRendering() {
+    VideoCommon::GpuSplit::RenderOwned("QueryCache::AccelerateHostConditionalRendering");
     bool qc_dirty = false;
     const auto gen_lookup = [this, &qc_dirty](GPUVAddr address) -> VideoCommon::LookupData {
         auto cpu_addr_opt = gpu_memory->GpuToCpuAddress(address);
@@ -596,6 +719,7 @@ bool QueryCacheBase<Traits>::AccelerateHostConditionalRendering() {
 // Async downloads
 template <typename Traits>
 void QueryCacheBase<Traits>::CommitAsyncFlushes() {
+    VideoCommon::GpuSplit::RenderOwned("QueryCache::CommitAsyncFlushes");
     // Make sure to have the results synced in Host.
     NotifyWFI();
 
@@ -641,8 +765,18 @@ bool QueryCacheBase<Traits>::HasUncommittedFlushes() const {
 }
 
 template <typename Traits>
+bool QueryCacheBase<Traits>::HasPendingSync() const {
+    bool result = has_pending_timestamps.load(std::memory_order_acquire);
+    impl->ForEachStreamer([&result](StreamerInterface* streamer) {
+        result |= streamer->HasPendingSync();
+        return result;
+    });
+    return result;
+}
+
+template <typename Traits>
 bool QueryCacheBase<Traits>::HasPendingFenceWork() const {
-    bool result = false;
+    bool result = has_pending_timestamps.load(std::memory_order_acquire);
     impl->ForEachStreamer([&result](StreamerInterface* streamer) {
         result |= streamer->HasUnsyncedQueries() || streamer->HasPendingSync();
         return result;
@@ -683,6 +817,12 @@ void QueryCacheBase<Traits>::PopAsyncFlushes() {
 }
 
 // Invalidation
+
+template <typename Traits>
+bool QueryCacheBase<Traits>::IsWideQuery(QueryLocation location) {
+    const auto* query = impl->ObtainQuery(location);
+    return query && True(query->flags & QueryFlagBits::HasTimestamp);
+}
 
 template <typename Traits>
 void QueryCacheBase<Traits>::InvalidateQuery(QueryCacheBase<Traits>::QueryLocation location) {

@@ -28,7 +28,9 @@
 #include "common/polyfill_thread.h"
 #include "common/settings.h"
 #include "video_core/gpu_split.h"
+#include "video_core/renderer_vulkan/vk_buffer_arena.h"
 #include "video_core/renderer_vulkan/fragment_barrier_state.h"
+#include "video_core/renderer_vulkan/frame_pacer.h"
 #include "video_core/renderer_vulkan/vk_master_semaphore.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
@@ -55,6 +57,24 @@ public:
     explicit Scheduler(const Device& device, StateTracker& state_tracker);
     ~Scheduler();
 
+    /// Every entry point: waits for the draw packet GPURender records, then plays the buffer
+    /// commands this thread queued (BufferArena), so both keep their place before what follows.
+    void JoinRecorders(std::source_location site = std::source_location::current()) const {
+        if (render_recorders) {
+            JoinActiveRecorders(site);
+        }
+    }
+
+    [[nodiscard]] static bool DeviceSupportsRenderFollower(const Device& device);
+
+    [[nodiscard]] bool RenderRecordersEnabled() const {
+        return render_recorders;
+    }
+
+    [[nodiscard]] bool BufferArenaEnabled() const {
+        return buffer_arena;
+    }
+
     /// Sends the current execution context to the GPU.
     u64 Flush(VkSemaphore signal_semaphore = {}, VkSemaphore wait_semaphore = {},
               std::source_location location = std::source_location::current());
@@ -70,6 +90,9 @@ public:
     bool DeferFlush();
     /// Submits deferred work (the split's back, from its idle hook).
     void FlushDeferred();
+    /// Whether the last submit is old enough, the GPU has completed it, and work is waiting
+    /// outside a render pass. Called by the recording thread before starting a draw or dispatch.
+    bool IdleGpuAwaitsWork();
     /// Threads other than the split's back: waits until tick is submitted, asking the back to
     /// submit deferred work (logged every 2 s while it waits). False only when the back thread
     /// is not running, so nothing will submit it: the caller then submits it itself.
@@ -85,18 +108,16 @@ public:
 
     /// Keeps the worker from executing chunks while the lock is held. Take it before submit_mutex.
     [[nodiscard]] std::unique_lock<std::mutex> PauseWorker() {
+        JoinRecorders();
         return std::unique_lock{execution_mutex};
     }
 
     enum class FrameMark : u8 { None, Start, End, Both };
     /// GPU thread, once per present: the frame-end mark this present gets. EDEN_DKB_FRAME_TRACE
-    /// marks every present; otherwise only the two presents after RequestGpuBusySample.
+    /// marks every present; otherwise two presents in a row once a second, which times the frame
+    /// between them on the host GPU.
     [[nodiscard]] FrameMark NextFrameMark();
     void MarkFrameEnd(u64 frame, FrameMark mark);
-    /// Any thread: asks for one host GPU timestamp sample of the frame after the next present.
-    void RequestGpuBusySample() {
-        gpu_busy_marks.store(2, std::memory_order_relaxed);
-    }
     /// Host GPU busy time of the last sampled frame, nullopt when none was taken in 3 s.
     [[nodiscard]] std::optional<double> GpuBusyMs() const;
     void TraceGraphicsPipeline(const std::array<u64, 6>& hashes);
@@ -120,6 +141,11 @@ public:
     /// Sends currently recorded work to the worker thread.
     void DispatchWork();
 
+    /// Identifies commands the recording thread still owns, not the Vulkan submission tick.
+    [[nodiscard]] u64 RecordingChunk() const noexcept {
+        return recording_chunk;
+    }
+
     /// Requests to begin a renderpass.
     void RequestRenderpass(const Framebuffer* framebuffer,
                            std::source_location location = std::source_location::current());
@@ -139,38 +165,94 @@ public:
         std::source_location location = std::source_location::current());
 
     void DeferFragmentBarrier() {
+        JoinRecorders();
         fragment_barrier.Defer(state.renderpass != VK_NULL_HANDLE);
     }
 
     bool HasFragmentBarrier() const {
+        JoinRecorders();
         return fragment_barrier.Pending();
     }
 
     void NoteRenderPassStores() {
+        JoinRecorders();
         render_pass_has_stores = true;
+        // A draw that writes buffers or images: a command hoisted over it could read them too
+        // early.
+        hoist_slot.reset();
+    }
+
+    /// A command Hoist places at an earlier point of the command buffer.
+    using HoistedCommand = std::function<void(vk::CommandBuffer)>;
+
+    /// Call outside a render pass, right before requesting one: leaves a slot at this point of the
+    /// command buffer. While the pass that begins next stays the active one, Hoist runs commands
+    /// at the slot, before that pass, so they need not end it.
+    void OpenHoistSlot();
+
+    /// Drops the slot: what is recorded next may write what a hoisted command would read.
+    void CloseHoistSlot() {
+        JoinRecorders();
+        hoist_slot.reset();
+    }
+
+    /// Whether a command can run at the slot instead of here: the pass that began after the slot
+    /// is still the active one, a draw to `framebuffer` continues it, and nothing that drops the
+    /// slot happened (the pass ended, a draw in it writes buffers or images or captures transform
+    /// feedback, or the slot's commands went to the worker thread). The caller answers for the
+    /// command not reading what that pass renders.
+    [[nodiscard]] bool CanHoist(const Framebuffer* framebuffer) const;
+
+    /// Runs `command` at the slot. Only right after CanHoist returned true.
+    void Hoist(HoistedCommand&& command);
+
+    /// Whether a slot is open at all (cheap; CanHoist decides for a given draw).
+    [[nodiscard]] bool HasHoistSlot() const {
+        JoinRecorders();
+        return hoist_slot != nullptr;
     }
 
     bool RenderPassHasStores() const {
+        JoinRecorders();
         return render_pass_has_stores;
+    }
+
+    bool RenderPassUsedXfb() const {
+        JoinRecorders();
+        return render_pass_used_xfb;
     }
 
     /// A dispatch was recorded: the next render pass must see what it wrote.
     void NoteComputeWrites() {
+        JoinRecorders();
         compute_writes_pending = true;
     }
 
     /// Returns true when a render pass is currently active in the scheduler state.
     bool IsRenderPassActive() const {
+        JoinRecorders();
         return state.renderpass != VK_NULL_HANDLE;
+    }
+
+    /// Lock-free/no-join hint for callers inside BufferArena::SideScope.
+    [[nodiscard]] bool HasActiveRenderPassNoJoin() const noexcept {
+        return state.renderpass != VK_NULL_HANDLE;
+    }
+
+    bool IsBetweenRenderPasses() const {
+        JoinRecorders();
+        return state.renderpass == VK_NULL_HANDLE && deferred_clear.framebuffer == nullptr;
     }
 
     /// Changes whenever a render pass begins or ends.
     u64 RenderPassSerial() const {
+        JoinRecorders();
         return render_pass_serial;
     }
 
     /// The graphics pipeline bound in the current command buffer, if the scheduler knows it.
     const GraphicsPipeline* BoundGraphicsPipeline() const {
+        JoinRecorders();
         return state.graphics_pipeline;
     }
 
@@ -189,8 +271,17 @@ public:
     /// Update the rescaling state. Returns true if the state has to be updated.
     bool UpdateRescaling(bool is_rescaling, bool mesh_layout);
 
+    /// Update the rescaling push-constant words. Returns true if PushConstants must be emitted.
+    bool UpdateRescalingWords(VkShaderStageFlags stages, std::span<const u32, 6> words,
+                              bool overwrites_offset_zero);
+
     /// Returns true when the descriptor buffer chunk has to be bound into the command buffer.
     bool UpdateDescriptorBufferChunk(u32 descriptor_chunk);
+
+    /// Marks that the active render pass has enabled transform feedback.
+    void NoteTransformFeedback() noexcept {
+        render_pass_used_xfb = true;
+    }
 
     /// Invalidates current command buffer state except for render passes
     void InvalidateState();
@@ -209,48 +300,150 @@ public:
     /// a source depends on a pending copy, or the batch is full. Call outside a render pass.
     void RecordUpload(VkBuffer src, VkBuffer dst, std::span<const VkBufferCopy> copies);
 
-    /// Send work to a separate thread.
+    /// Send work that writes into the upload command buffer to the worker thread.
+    template <typename T>
+        requires std::is_invocable_v<T, vk::CommandBuffer>
+    void RecordUploadBuffer(T&& c,
+                            std::source_location location = std::source_location::current()) {
+        Record(
+            [this, command = std::move(c)](vk::CommandBuffer) {
+                command(EnsureUploadCommandBuffer(true));
+            },
+            location);
+    }
+
+    /// Send work to a separate thread with both the main and upload command buffers.
     template <typename T>
         requires std::is_invocable_v<T, vk::CommandBuffer, vk::CommandBuffer>
     void RecordWithUploadBuffer(T&& command,
                                 std::source_location location = std::source_location::current()) {
-        if (VideoCommon::GpuSplit::check_owner) [[unlikely]] {
-            VideoCommon::GpuSplit::CheckOwner("Scheduler::Record");
-        }
-        if (uploads_pending) {
-            // Pending uploads precede every other recorded command, including upload-buffer work.
-            FlushUploads();
-        }
-        ++record_serial;
-        if (Common::DkbFrameTrace::Enabled()) {
-            RecordSiteMarker(location);
-        }
-        if (chunk->Record(command)) {
-            return;
-        }
-        DispatchWork();
-        (void)chunk->Record(command);
+        Record(
+            [this, c = std::move(command)](vk::CommandBuffer cmdbuf) {
+                c(cmdbuf, EnsureUploadCommandBuffer(true));
+            },
+            location);
     }
 
-    /// Send work to a separate thread; `location` labels it in EDEN_DKB_FRAME_TRACE's gpu_site log.
+    /// Record a command alongside a trivially-copyable array allocated inline inside the chunk.
+    template <typename T, typename BuildCmd>
+    void RecordWithArray(std::span<const T> items, BuildCmd&& build_cmd,
+                         std::source_location location = std::source_location::current()) {
+        static_assert(std::is_trivially_copyable_v<T>);
+        JoinRecorders();
+        if (VideoCommon::GpuSplit::check_owner) {
+            VideoCommon::GpuSplit::CheckOwner("Scheduler::RecordWithArray");
+            BufferArena::CheckRecord("Scheduler::RecordWithArray", location);
+        }
+        if (uploads_pending) {
+            FlushUploads(location);
+        }
+        ++record_serial;
+        if (Common::DkbFrameTrace::GpuSitesEnabled()) {
+            RecordSiteMarker(location);
+        }
+        const auto wrap = [&](std::span<const T> span) {
+            return [fn = build_cmd(span)](vk::CommandBuffer cmdbuf) { fn(cmdbuf); };
+        };
+        if (items.size_bytes() <= 0x4000) {
+            if (chunk->RecordWithSpan(items, wrap)) {
+                return;
+            }
+            DispatchWork();
+            if (chunk->RecordWithSpan(items, wrap)) {
+                return;
+            }
+        }
+        std::vector<T> fallback(items.begin(), items.end());
+        auto cmd = [data = std::move(fallback),
+                    build = std::forward<BuildCmd>(build_cmd)](vk::CommandBuffer cmdbuf) {
+            build(std::span<const T>{data})(cmdbuf);
+        };
+        if (!chunk->Record(cmd)) {
+            DispatchWork();
+            (void)chunk->Record(cmd);
+        }
+    }
+
+    /// Record a command alongside two trivially-copyable arrays allocated inline inside the chunk.
+    template <typename T1, typename T2, typename BuildCmd>
+    void RecordWithTwoArrays(std::span<const T1> items1, std::span<const T2> items2,
+                             BuildCmd&& build_cmd,
+                             std::source_location location = std::source_location::current()) {
+        static_assert(std::is_trivially_copyable_v<T1> && std::is_trivially_copyable_v<T2>);
+        JoinRecorders();
+        if (VideoCommon::GpuSplit::check_owner) {
+            VideoCommon::GpuSplit::CheckOwner("Scheduler::RecordWithTwoArrays");
+            BufferArena::CheckRecord("Scheduler::RecordWithTwoArrays", location);
+        }
+        if (uploads_pending) {
+            FlushUploads(location);
+        }
+        ++record_serial;
+        if (Common::DkbFrameTrace::GpuSitesEnabled()) {
+            RecordSiteMarker(location);
+        }
+        const auto wrap = [&](std::span<const T1> s1, std::span<const T2> s2) {
+            return [fn = build_cmd(s1, s2)](vk::CommandBuffer cmdbuf) { fn(cmdbuf); };
+        };
+        if (items1.size_bytes() + items2.size_bytes() <= 0x4000) {
+            if (chunk->RecordWithTwoSpans(items1, items2, wrap)) {
+                return;
+            }
+            DispatchWork();
+            if (chunk->RecordWithTwoSpans(items1, items2, wrap)) {
+                return;
+            }
+        }
+        std::vector<T1> fb1(items1.begin(), items1.end());
+        std::vector<T2> fb2(items2.begin(), items2.end());
+        auto cmd = [d1 = std::move(fb1), d2 = std::move(fb2),
+                    build = std::forward<BuildCmd>(build_cmd)](vk::CommandBuffer cmdbuf) {
+            build(std::span<const T1>{d1}, std::span<const T2>{d2})(cmdbuf);
+        };
+        if (!chunk->Record(cmd)) {
+            DispatchWork();
+            (void)chunk->Record(cmd);
+        }
+    }
+
+    /// Send work to a separate thread; `location` labels it in EDEN_DKB_GPU_SITES's gpu_site log.
     template <typename T>
         requires std::is_invocable_v<T, vk::CommandBuffer>
     void Record(T&& c, std::source_location location = std::source_location::current()) {
-        this->RecordWithUploadBuffer(
-            [command = std::move(c)](vk::CommandBuffer cmdbuf, vk::CommandBuffer) {
-                command(cmdbuf);
-            },
-            location);
+        JoinRecorders();
+        if (VideoCommon::GpuSplit::check_owner) {
+            VideoCommon::GpuSplit::CheckOwner("Scheduler::Record");
+            BufferArena::CheckRecord("Scheduler::Record", location);
+        }
+        if (uploads_pending) {
+            // Pending uploads precede every other recorded command, including upload-buffer work.
+            FlushUploads(location);
+        }
+        ++record_serial;
+        if (Common::DkbFrameTrace::GpuSitesEnabled()) {
+            RecordSiteMarker(location);
+        }
+        if (chunk->Record(c)) {
+            return;
+        }
+        DispatchWork();
+        (void)chunk->Record(c);
     }
 
     /// Whether anything was recorded since the last Flush or Finish, or waits to be: batched
     /// uploads and a deferred clear reach the command buffer only at the next record or submit.
     [[nodiscard]] bool RecordedSinceSubmit() const noexcept {
+        JoinRecorders();
         return record_serial != submitted_serial || uploads_pending ||
                deferred_clear.framebuffer != nullptr;
     }
     /// Counts a flush skipped because nothing was recorded (GPU profile).
     static void CountSkippedFlush();
+    /// Counts buffer copies recorded into the frame's command buffer, by site (GPU profile).
+    static void CountCopy(u64 copies = 1,
+                          std::source_location location = std::source_location::current());
+    /// Counts an upload that waits in the batch until the next recorded command (GPU profile).
+    static void CountBatchedUpload(std::source_location location);
 
     /// Whether the recording thread submitted `tick` within 20 ms.
     [[nodiscard]] bool WaitForSubmission(u64 tick) const {
@@ -269,9 +462,15 @@ public:
         return master_semaphore->CurrentTick();
     }
 
+    /// Returns the last tick the GPU is known to have reached.
+    [[nodiscard]] u64 KnownGpuTick() const noexcept {
+        return master_semaphore->KnownGpuTick();
+    }
+
     /// Changes whenever recorded command buffer state may have been reset (InvalidateState, the
     /// end of a render pass), so a binding recorded at the same epoch is still bound.
     [[nodiscard]] u64 RecordingEpoch() const noexcept {
+        JoinRecorders();
         return recording_epoch;
     }
 
@@ -280,38 +479,45 @@ public:
         return master_semaphore->IsFree(tick);
     }
 
-    /// Waits for the given GPU tick, optionally pacing frames. Threads other than the one that
-    /// records (the async present thread) pass may_flush = false: flushing from there records
+    void Wait(u64 tick) {
+        if (tick == 0) {
+            return;
+        }
+        if (tick >= master_semaphore->CurrentTick()) {
+            Flush();
+        }
+        master_semaphore->Wait(tick);
+    }
+
+    /// Waits for the swapchain image's previous GPU use, optionally pacing frames. The async
+    /// present thread passes may_flush = false: flushing from there records
     /// into the current chunk while that thread does (corrupt command buffers, crashes). They
     /// wait for the recording thread to submit the tick instead, and give up after 20 ms (it may
     /// be waiting for them).
-    void Wait(u64 tick, double target_fps = 0.0, bool may_flush = true) {
+    /// target_fps paces presents in game frames; game_frame_presents is how many presents show the
+    /// current one (see FramePacer).
+    void Wait(u64 tick, double target_fps, bool may_flush, u32 game_frame_presents = 1) {
         const bool trace = Common::DkbFrameTrace::Enabled() && target_fps > 0.0;
         const auto trace_start = trace ? std::chrono::steady_clock::now()
                                        : std::chrono::steady_clock::time_point{};
-        if (tick > 0 && (may_flush || WaitForSubmission(tick))) {
-            if (tick >= master_semaphore->CurrentTick()) {
-                Flush();
+        if (tick > 0) {
+            const auto sample = master_semaphore->BeginWaitSample(tick);
+            const bool can_wait = may_flush || WaitForSubmission(tick);
+            if (can_wait) {
+                Wait(tick);
             }
-            master_semaphore->Wait(tick);
+            master_semaphore->EndWaitSample(sample, tick, MasterSemaphore::WaitSource::Swapchain,
+                                            !can_wait);
         }
         const auto trace_waited = trace ? std::chrono::steady_clock::now()
                                         : std::chrono::steady_clock::time_point{};
         double trace_requested_ms{};
         double trace_sleep_ms{};
         double trace_slept_ms{};
-        if (Settings::values.use_speed_limit.GetValue() && target_fps > 0.0) {
+        if (Settings::SpeedLimitEnabled() && target_fps > 0.0) {
             auto now = std::chrono::steady_clock::now();
-            if (last_target_fps != target_fps) {
-                frame_interval = std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(1.0 / target_fps));
-                max_frame_count = static_cast<int>(0.1 * target_fps);
-                last_target_fps = target_fps;
-                frame_counter = 0;
-                start_time = now;
-            }
-            frame_counter++;
-            auto target_time = start_time + frame_interval * frame_counter;
-            if (target_time >= now) {
+            if (const auto paced = frame_pacer.Next(now, target_fps, game_frame_presents)) {
+                const auto target_time = *paced;
                 constexpr auto spin_tail = std::chrono::milliseconds(1);
                 auto sleep_time = target_time - now;
                 if (trace) {
@@ -334,9 +540,6 @@ public:
                 while (std::chrono::steady_clock::now() < target_time) {
                     std::this_thread::yield();
                 }
-            } else if (frame_counter > max_frame_count) {
-                frame_counter = 0;
-                start_time = now;
             }
         }
         if (trace) {
@@ -348,7 +551,7 @@ public:
                          "cpu_wait_wall_ms={:.3f} pace_requested_ms={:.3f} "
                          "sleep_requested_ms={:.3f} sleep_actual_wall_ms={:.3f} "
                          "pace_actual_wall_ms={:.3f}",
-                         target_fps, Settings::values.use_speed_limit.GetValue(), may_flush,
+                         target_fps, Settings::SpeedLimitEnabled(), may_flush,
                          std::chrono::duration<double, std::milli>(trace_waited - trace_start).count(),
                          trace_requested_ms, trace_sleep_ms, trace_slept_ms,
                          std::chrono::duration<double, std::milli>(end - trace_waited).count());
@@ -365,15 +568,23 @@ public:
 
 private:
     std::chrono::steady_clock::time_point last_flush{};
+    std::chrono::steady_clock::time_point next_idle_gpu_check{};
     bool flush_pending{};
+    /// OpenHoistSlot's slot, while Hoist may still add to it (only the recording thread
+    /// touches it: it is dropped before its chunk goes to the worker).
+    std::shared_ptr<std::vector<HoistedCommand>> hoist_slot;
+    u64 hoist_pass_serial{};   ///< render_pass_serial of the pass the slot precedes
+    u64 hoist_record_serial{}; ///< record_serial right after the slot was recorded
+    bool hoist_awaits_pass{};  ///< The pass after the slot has not begun yet
     u64 record_serial{};    ///< Commands recorded
     u64 submitted_serial{}; ///< record_serial at the last Flush or Finish
+    u64 recording_chunk{};
 
     class Command {
     public:
         virtual ~Command() = default;
 
-        virtual void Execute(vk::CommandBuffer cmdbuf, vk::CommandBuffer upload_cmdbuf) const = 0;
+        virtual void Execute(vk::CommandBuffer cmdbuf) const = 0;
 
         Command* GetNext() const {
             return next;
@@ -396,9 +607,8 @@ private:
         TypedCommand(TypedCommand&&) = delete;
         TypedCommand& operator=(TypedCommand&&) = delete;
 
-        void Execute(vk::CommandBuffer cmdbuf, vk::CommandBuffer upload_cmdbuf) const override {
-
-            command(cmdbuf, upload_cmdbuf);
+        void Execute(vk::CommandBuffer cmdbuf) const override {
+            command(cmdbuf);
         }
 
     private:
@@ -407,7 +617,7 @@ private:
 
     class CommandChunk final {
     public:
-        void ExecuteAll(vk::CommandBuffer cmdbuf, vk::CommandBuffer upload_cmdbuf);
+        void ExecuteAll(vk::CommandBuffer cmdbuf);
 
         template <typename T>
         bool Record(T& command) {
@@ -427,6 +637,69 @@ private:
                 first = last;
             }
             command_offset += sizeof(FuncType);
+            return true;
+        }
+
+        template <typename T, typename BuildCmd>
+        bool RecordWithSpan(std::span<const T> items, BuildCmd&& build_cmd) {
+            using CmdT = decltype(build_cmd(std::span<const T>{}));
+            using FuncType = TypedCommand<CmdT>;
+            const size_t cmd_off = Common::AlignUp(command_offset, alignof(FuncType));
+            const size_t arr_off = Common::AlignUp(cmd_off + sizeof(FuncType), alignof(T));
+            const size_t arr_bytes = items.size_bytes();
+            if (arr_off > sizeof(data) || arr_bytes > sizeof(data) - arr_off) {
+                return false;
+            }
+            T* const dst = reinterpret_cast<T*>(data.data() + arr_off);
+            if (arr_bytes != 0) {
+                std::memcpy(dst, items.data(), arr_bytes);
+            }
+            auto cmd = build_cmd(std::span<const T>{dst, items.size()});
+            Command* const current_last = last;
+            last = new (data.data() + cmd_off) FuncType(std::move(cmd));
+            if (current_last) {
+                current_last->SetNext(last);
+            } else {
+                first = last;
+            }
+            command_offset = arr_off + arr_bytes;
+            return true;
+        }
+
+        template <typename T1, typename T2, typename BuildCmd>
+        bool RecordWithTwoSpans(std::span<const T1> items1, std::span<const T2> items2,
+                                BuildCmd&& build_cmd) {
+            using CmdT = decltype(build_cmd(std::span<const T1>{}, std::span<const T2>{}));
+            using FuncType = TypedCommand<CmdT>;
+            const size_t cmd_off = Common::AlignUp(command_offset, alignof(FuncType));
+            const size_t arr1_off = Common::AlignUp(cmd_off + sizeof(FuncType), alignof(T1));
+            const size_t arr1_bytes = items1.size_bytes();
+            if (arr1_off > sizeof(data) || arr1_bytes > sizeof(data) - arr1_off) {
+                return false;
+            }
+            const size_t arr2_off = Common::AlignUp(arr1_off + arr1_bytes, alignof(T2));
+            const size_t arr2_bytes = items2.size_bytes();
+            if (arr2_off > sizeof(data) || arr2_bytes > sizeof(data) - arr2_off) {
+                return false;
+            }
+            T1* const dst1 = reinterpret_cast<T1*>(data.data() + arr1_off);
+            if (arr1_bytes != 0) {
+                std::memcpy(dst1, items1.data(), arr1_bytes);
+            }
+            T2* const dst2 = reinterpret_cast<T2*>(data.data() + arr2_off);
+            if (arr2_bytes != 0) {
+                std::memcpy(dst2, items2.data(), arr2_bytes);
+            }
+            auto cmd =
+                build_cmd(std::span<const T1>{dst1, items1.size()}, std::span<const T2>{dst2, items2.size()});
+            Command* const current_last = last;
+            last = new (data.data() + cmd_off) FuncType(std::move(cmd));
+            if (current_last) {
+                current_last->SetNext(last);
+            } else {
+                first = last;
+            }
+            command_offset = arr2_off + arr2_bytes;
             return true;
         }
 
@@ -462,6 +735,9 @@ private:
         bool needs_state_enable_refresh = false;
         u32 descriptor_buffer_chunk = 0;
         bool descriptor_buffer_bound = false;
+        bool rescaling_words_valid = false;
+        VkShaderStageFlags rescaling_words_stages = 0;
+        std::array<u32, 6> rescaling_words{};
     };
 
     struct DeferredClear {
@@ -473,6 +749,9 @@ private:
     };
 
     /// Begins a render pass for the given framebuffer, optionally with clear values.
+    /// Whether a draw to `framebuffer` continues the active render pass instead of beginning one.
+    [[nodiscard]] bool ContinuesActivePass(const Framebuffer* framebuffer) const;
+
     void BeginRenderPassImpl(const Framebuffer* framebuffer, VkRenderPass renderpass,
                              const VkClearValue* clear_values, u32 clear_value_count);
 
@@ -482,10 +761,11 @@ private:
     void WorkerThread(std::stop_token stop_token);
 
     void AllocateWorkerCommandBuffer();
+    vk::CommandBuffer EnsureUploadCommandBuffer(bool has_writes);
 
     void TraceGpuSubmission();
     void ReportWorkTimes();
-    /// EDEN_DKB_FRAME_TRACE: before each recorded command, a marker that timestamps it in
+    /// EDEN_DKB_GPU_SITES: before each recorded command, a marker that timestamps it in
     /// sampled submissions, so the frame's GPU time can be split by the code that recorded it.
     void RecordSiteMarker(std::source_location location);
     /// Worker thread, run by a marker: writes its timestamp while a sampled submission records.
@@ -495,6 +775,16 @@ private:
     void ReportSiteTimes(const std::vector<u64>& submission_begin,
                          const std::vector<u64>& submission_end);
     void TraceShader(u64 hash, u32 stage);
+    void TracePassShaders(u64 hash, u32 stage, u64 fragment_hash);
+    /// Worker thread, just before a render pass of a sampled submission ends: timestamps it and
+    /// keeps what was recorded since the previous pass ended.
+    void TracePassEnd(vk::CommandBuffer cmdbuf, VkExtent2D extent);
+    /// Logs the sampled frame's GPU time by render pass (the 16 most expensive). Each pass is
+    /// timed from the end of the one before it, so compute and copies between them count with it.
+    /// MoltenVK samples timestamps only at Metal encoder boundaries, so this is the finest split
+    /// it gives.
+    void ReportPassTimes(const std::vector<u64>& submission_begin,
+                         const std::vector<u64>& submission_end);
 
     u64 SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_semaphore);
 
@@ -506,12 +796,17 @@ private:
 
     void AcquireNewChunk();
 
+    static void JoinActiveRecorders(std::source_location site);
+
     const Device& device;
     StateTracker& state_tracker;
+    const bool render_recorders;
+    const bool buffer_arena;
 
     std::unique_ptr<MasterSemaphore> master_semaphore;
     FragmentBarrierState fragment_barrier;
     bool render_pass_has_stores{};
+    bool render_pass_used_xfb{};
     bool compute_writes_pending{};
     bool graphics_pipeline_missing{};
     u64 render_pass_serial{};
@@ -520,7 +815,8 @@ private:
     std::unique_ptr<UploadBatch> upload_batch;
     bool uploads_pending{};
     /// Records pending uploads before another command, worker handoff, or submission tick.
-    void FlushUploads();
+    /// Records the batched uploads. `location` is the command that needs them first.
+    void FlushUploads(std::source_location location = std::source_location::current());
 
     vk::QueryPool trace_query_pool;
     static constexpr u32 TraceMaxSubmissions = 512;
@@ -557,6 +853,29 @@ private:
     vk::QueryPool trace_site_pool;
     std::vector<SiteTrace> trace_site_items;
     u32 trace_site_count{};
+    /// A Metal counter sample buffer holds at most 4096 timestamps; MoltenVK emulates larger
+    /// pools with timestamps that do not measure the GPU.
+    static constexpr u32 TraceMaxPasses = 4096;
+    struct PassTrace {
+        struct Shaders {
+            u64 hash{};
+            u64 fragment_hash{};
+            u32 stage{};
+        };
+        u32 submission{};
+        u32 draws{};
+        u32 dispatches{};
+        VkExtent2D extent{};
+        u32 num_shaders{};
+        u32 untracked_uses{};
+        std::array<Shaders, 4> shaders{};
+    };
+    vk::QueryPool trace_pass_pool;
+    std::vector<PassTrace> trace_pass_items;
+    /// What each sampled submission recorded after its last render pass ended.
+    std::vector<PassTrace> trace_pass_tails;
+    PassTrace trace_pass;
+    u32 trace_pass_count{};
     Common::DkbFrameTrace::RateLimit trace_gpu_rate;
     u64 trace_gpu_tick{};
     u64 trace_frame_end{};
@@ -573,7 +892,12 @@ private:
     /// The pending sample covers exactly one frame, so its busy time can be shown.
     bool trace_gpu_publish{};
 
-    std::atomic<u32> gpu_busy_marks{};
+    s64 trace_frame_end_ns{};
+    s64 trace_sample_begin_ns{};
+    s64 trace_sample_end_ns{};
+
+    Common::DkbFrameTrace::RateLimit gpu_busy_rate;
+    bool gpu_busy_started{};
     struct GpuBusySample {
         double ms;
         std::chrono::steady_clock::time_point taken;
@@ -585,6 +909,8 @@ private:
 
     vk::CommandBuffer current_cmdbuf;
     vk::CommandBuffer current_upload_cmdbuf;
+    bool upload_cmdbuf_active{};
+    bool upload_cmdbuf_has_writes{};
 
     DeferredClear deferred_clear;
 
@@ -603,15 +929,13 @@ private:
     std::mutex execution_mutex;
     std::mutex reserve_mutex;
     std::mutex queue_mutex;
-    std::condition_variable_any event_cv;
+    std::condition_variable_any work_cv;
+    std::condition_variable empty_cv;
     bool worker_waiting{}; ///< The worker is waiting for work (guarded by queue_mutex)
+    u32 empty_waiters{};   ///< Threads waiting for work_queue.empty() (guarded by queue_mutex)
     std::jthread worker_thread;
 
-    std::chrono::steady_clock::duration frame_interval{};
-    std::chrono::steady_clock::time_point start_time{};
-    double last_target_fps{};
-    u64 max_frame_count{};
-    u64 frame_counter{};
+    FramePacer frame_pacer;
 };
 
 } // namespace Vulkan

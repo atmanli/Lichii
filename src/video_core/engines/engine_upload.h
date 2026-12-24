@@ -56,12 +56,26 @@ struct Registers {
     } dest;
 };
 
+/// Guest memory [address, address + size) an upload writes (size 0: none).
+struct WrittenRange {
+    GPUVAddr address{};
+    u64 size{};
+};
+
+/// Where State::ProcessData writes an upload with registers `regs` (linear: lines of
+/// line_length_in bytes, pitch apart; else swizzled into the destination surface): what the split
+/// GPU thread's front notes for the back to write running the upload's data methods.
+[[nodiscard]] WrittenRange UploadedRange(const Registers& regs, bool is_linear);
+
 class State {
 public:
     explicit State(MemoryManager& memory_manager_, Registers& regs_);
     ~State();
 
     void SetNativePartialTransfers(bool enabled) { native_partial = enabled; }
+    [[nodiscard]] bool CanFastLinearBatch() const noexcept {
+        return native_partial && is_linear && regs.line_count == 1;
+    }
     void ProcessExec(bool is_linear_);
     void ProcessData(u32 data, bool is_last_call);
     void ProcessData(const u32* data, size_t num_data);

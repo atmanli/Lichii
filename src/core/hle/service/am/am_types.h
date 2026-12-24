@@ -93,7 +93,8 @@ enum class AppletId : u32 {
     LoginShare = 0x18,
     WebAuth = 0x19,
     MyPage = 0x1A,
-    Lhub = 0x35
+    Lhub = 0x35,
+    Nx2Web = 0x1000032, // Switch 2 web pages, such as a game's own offline HTML documents
 };
 
 enum class AppletProgramId : u64 {
@@ -119,6 +120,12 @@ enum class AppletProgramId : u64 {
     MyPage = 0x0100000000001013ull,
     MaxProgramId = 0x0100000000001FFFull,
 };
+
+/// The Switch 1 system and library applets: the HOME Menu, overlayDisp and the LLE applets.
+constexpr bool IsAppletProgramId(u64 program_id) {
+    return program_id >= static_cast<u64>(AppletProgramId::QLaunch) &&
+           program_id <= static_cast<u64>(AppletProgramId::MaxProgramId);
+}
 
 // This is nn::am::AppletMessage
 enum class AppletMessage : u32 {

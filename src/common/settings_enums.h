@@ -133,12 +133,40 @@ ENUM(AstcRecompression, Uncompressed, Bc1, Bc3);
 ENUM(FramePacingMode, Target_Auto, Target_30, Target_60, Target_90, Target_120);
 ENUM(VSyncMode, Immediate, Mailbox, Fifo, FifoRelaxed);
 ENUM(VramUsageMode, Conservative, Aggressive);
-ENUM(RendererBackend, OpenGL_GLSL, Vulkan, Null, OpenGL_GLASM, OpenGL_SPIRV);
+// Explicit values preserve legacy INI encodings (0/3/4 were removed OpenGL backends).
+enum class RendererBackend : u32 {
+    Vulkan = 1,
+    Null = 2,
+};
+template <>
+inline std::vector<std::pair<std::string_view, RendererBackend>>
+EnumMetadata<RendererBackend>::Canonicalizations() {
+    return {
+        {"Vulkan", RendererBackend::Vulkan},
+        {"Null", RendererBackend::Null},
+    };
+}
+template <>
+inline u32 EnumMetadata<RendererBackend>::Index() {
+    return __COUNTER__;
+}
+template <>
+inline RendererBackend EnumMetadata<RendererBackend>::GetFirst() {
+    return RendererBackend::Vulkan;
+}
+template <>
+inline RendererBackend EnumMetadata<RendererBackend>::GetLast() {
+    return RendererBackend::Null;
+}
 ENUM(GpuAccuracy, Low, High);
 ENUM(DmaAccuracy, Default, Unsafe, Safe);
 ENUM(GpuFenceBehavior, Default, Immediate, Balanced, Accurate);
 ENUM(NativeComputeWriteMark, Auto, Full);
+#ifdef HAS_HYPERVISOR
+ENUM(CpuBackend, Dynarmic, Nce, Hypervisor);
+#else
 ENUM(CpuBackend, Dynarmic, Nce);
+#endif
 ENUM(CpuAccuracy, Auto, Accurate, Unsafe, Paranoid, Debugging);
 ENUM(CpuClock, Normal, Boost, Overclock)
 ENUM(NativeAsyncDraws, Wait, Bounded, Skip);
@@ -155,7 +183,7 @@ ENUM(NvidiaDlssQuality, Automatic, Native, Quality, Balanced, Performance, Ultra
 ENUM(NvidiaDlssPreset, M, NvidiaDefault, E, F, J, K, L);
 ENUM(HdrMode, Off, On, Auto);
 ENUM(HdrSwapchain, Hdr10, Scrgb);
-ENUM(AspectRatio, R16_9, R4_3, R21_9, R16_10, Stretch);
+ENUM(AspectRatio, R16_9, R4_3, R21_9, R16_10, Stretch, R32_9);
 ENUM(ConsoleMode, Handheld, Docked);
 ENUM(AppletMode, HLE, LLE, Disabled);
 ENUM(SpirvOptimizeMode, Never, OnLoad, Always);
@@ -165,10 +193,12 @@ ENUM(GpuUnswizzle, VeryLow, Low, Normal, Medium, High)
 ENUM(GpuUnswizzleChunk, VeryLow, Low, Normal, Medium, High)
 ENUM(TemperatureUnits, Celsius, Fahrenheit)
 ENUM(ExtendedDynamicState, Disabled, EDS1, EDS2, EDS3);
+ENUM(MeshShaderMode, Automatic, Native, Compute);
 ENUM(GpuLogLevel, Off, Errors, Standard, Verbose, All)
 ENUM(GameListMode, TreeView, GridView, CarouselView);
 ENUM(SpeedMode, Standard, Turbo, Slow);
-ENUM(FrameGenType, Lsfg, Fsr3, NvidiaDlssG);
+ENUM(FrameGenType, Lsfg, OpticalFlow, NvidiaDlssG, FlyHigh);
+ENUM(UpdateChannel, Unset, Stable, Nightly);
 
 template <typename Type>
 inline std::string_view CanonicalizeEnum(Type id) {
@@ -185,7 +215,7 @@ inline Type ToEnum(const std::string& canonicalization) {
     for (auto& [name, value] : group)
         if (name == canonicalization)
             return value;
-    return {};
+    return EnumMetadata<Type>::GetFirst();
 }
 } // namespace Settings
 

@@ -7,6 +7,7 @@
 
 #include <array>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -43,6 +44,7 @@ enum class InstallResult {
     ErrorCopyFailed,
     ErrorMetaFailed,
     ErrorBaseInstall,
+    ErrorPartial, ///< Some titles of a container installed before a later one failed.
 };
 
 struct ContentProviderEntry {
@@ -51,6 +53,8 @@ struct ContentProviderEntry {
 
     std::string DebugInfo() const;
 };
+
+using GameListApplicationPaths = std::map<u64, std::string>;
 
 struct ExternalUpdateEntry {
     u64 title_id;
@@ -72,9 +76,15 @@ bool operator<(const ContentProviderEntry& lhs, const ContentProviderEntry& rhs)
 bool operator==(const ContentProviderEntry& lhs, const ContentProviderEntry& rhs);
 bool operator!=(const ContentProviderEntry& lhs, const ContentProviderEntry& rhs);
 
+class ContentProviderUnion;
+
 class ContentProvider {
 public:
     virtual ~ContentProvider();
+
+    virtual const ContentProviderUnion* AsUnion() const {
+        return nullptr;
+    }
 
     virtual void Refresh() = 0;
 
@@ -192,6 +202,10 @@ public:
     bool Delete(const NcaID& id) const;
 
 private:
+    // Installs the title of one metadata NCA in the container and the content it lists.
+    InstallResult InstallMeta(const NSP& nsp, const NCA& meta, bool overwrite_if_exists,
+                              const VfsCopyFunction& copy);
+
     template <typename T>
     void IterateAllMetadata(std::vector<T>& out,
                             std::function<T(const CNMT&, const ContentRecord&)> proc,
@@ -231,6 +245,10 @@ class ContentProviderUnion : public ContentProvider {
 public:
     ~ContentProviderUnion() override;
 
+    const ContentProviderUnion* AsUnion() const override {
+        return this;
+    }
+
     void SetSlot(ContentProviderUnionSlot slot, ContentProvider* provider);
     void Refresh() override;
     bool HasEntry(u64 title_id, ContentRecordType type) const override;
@@ -259,6 +277,15 @@ private:
 
 class ManualContentProvider : public ContentProvider {
 public:
+    struct ScanObserver {
+        std::function<void(const VirtualFile&)> ticket;
+        std::function<void(TitleType, ContentRecordType, u64, u32, const std::string&,
+                           const VirtualFile&)>
+            entry;
+    };
+
+    explicit ManualContentProvider(
+        std::function<std::vector<u8>(u64)> read_application_icon = {});
     ~ManualContentProvider() override;
 
     void AddEntry(TitleType title_type, ContentRecordType content_type, u64 title_id,
@@ -266,8 +293,17 @@ public:
     void AddEntryWithVersion(TitleType title_type, ContentRecordType content_type, u64 title_id,
                              u32 version, const std::string& version_string, VirtualFile file);
     bool AddEntriesFromContainer(VirtualFile file, bool only_content = false,
-                                 std::optional<u64> base_program_id = std::nullopt);
+                                 std::optional<u64> base_program_id = std::nullopt,
+                                 const ScanObserver* observer = nullptr);
     void ClearAllEntries();
+
+    /// Publish the paths from the last completed game-list scan, independently of NCA entries.
+    void ReplaceApplicationPaths(GameListApplicationPaths paths);
+    /// Adds the paths of programs that have none yet.
+    void AddApplicationPaths(const GameListApplicationPaths& paths);
+    std::optional<std::string> GetApplicationPath(u64 program_id) const;
+    std::vector<u8> ReadApplicationIcon(u64 program_id) const;
+    std::vector<u64> ListApplicationFiles() const;
 
     void Refresh() override;
     bool HasEntry(u64 title_id, ContentRecordType type) const override;
@@ -285,6 +321,8 @@ public:
 private:
     std::map<std::tuple<TitleType, ContentRecordType, u64>, VirtualFile> entries;
     std::vector<ExternalUpdateEntry> multi_version_entries;
+    GameListApplicationPaths application_paths;
+    const std::function<std::vector<u8>(u64)> read_application_icon;
 };
 
 class ExternalContentProvider : public ContentProvider {

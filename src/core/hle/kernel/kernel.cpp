@@ -16,6 +16,9 @@
 #include "common/assert.h"
 #include "common/logging.h"
 #include "common/scope_exit.h"
+#ifdef HAS_NCE
+#include "common/settings.h"
+#endif
 #include "common/thread.h"
 #include "common/thread_worker.h"
 #include "core/arm/arm_interface.h"
@@ -44,6 +47,7 @@
 #include "core/hle/kernel/k_worker_task_manager.h"
 #include "core/hle/kernel/kernel.h"
 #include "core/hle/kernel/physical_core.h"
+#include "core/hle/kernel/svc_results.h"
 #include "core/hle/result.h"
 #include "core/hle/service/server_manager.h"
 #include "core/hle/service/sm/sm.h"
@@ -88,7 +92,7 @@ struct KernelCore::Impl {
         is_multicore = is_multi;
     }
 
-    void Initialize(KernelCore& kernel) {
+    Result Initialize(KernelCore& kernel) {
         hardware_timer.emplace(kernel);
         hardware_timer->Initialize();
 
@@ -108,15 +112,37 @@ struct KernelCore::Impl {
         InitializePreemption(kernel);
         InitializeGlobalData(kernel);
 
+        ON_RESULT_FAILURE {
+            AbortInitialization(kernel);
+        };
+
         // Initialize the Dynamic Slab Heaps.
         {
             const auto& pt_heap_region = memory_layout->GetPageTableHeapRegion();
             ASSERT(pt_heap_region.GetEndAddress() != 0);
-            InitializeResourceManagers(kernel, pt_heap_region.GetAddress(), pt_heap_region.GetSize());
+            R_TRY(InitializeResourceManagers(kernel, pt_heap_region.GetAddress(),
+                                             pt_heap_region.GetSize()));
         }
 
-        InitializeHackSharedMemory(kernel);
+        R_TRY(InitializeHackSharedMemory(kernel));
         RegisterHostThread(nullptr);
+        R_SUCCEED();
+    }
+
+    void AbortInitialization(KernelCore& kernel) {
+        system.CoreTiming().UnscheduleEvent(preemption_event);
+        // Shutdown closes each core's main and idle thread (main_threads, idle_threads).
+        Shutdown(kernel);
+        global_scheduler_context.reset();
+        for (auto& core : cores) {
+            core.reset();
+        }
+        app_system_resource.reset();
+        sys_system_resource.reset();
+        page_table_heap.reset();
+        resource_manager_page_manager.reset();
+        memory_manager.reset();
+        memory_layout.reset();
     }
 
     void TerminateAllProcesses() {
@@ -145,15 +171,25 @@ struct KernelCore::Impl {
             // finalize can't unmap the next game's memory, and clear the arena.
             const u32 references = application_process->GetReferenceCount();
             application_process->GetPageTable().GetImpl().fastmem_arena = nullptr;
+#ifdef HAS_HYPERVISOR
+            application_process->ReleaseHypervisor();
+#endif
             application_process->Close(system.Kernel());
             application_process = nullptr;
             if (references > 1) {
                 LOG_WARNING(Kernel, "Application process still had {} references at shutdown",
                             references);
             }
-            auto& arena = system.DeviceMemory().buffer;
-            arena.Unmap(0, arena.VirtualSize(), false);
+            system.DeviceMemory().buffer.ResetVirtualMappings();
+#ifdef HAS_NCE
+        } else if (system.DeviceMemory().buffer.IsDirectMapped()) {
+            system.DeviceMemory().buffer.ResetVirtualMappings();
+#endif
         }
+
+#ifdef HAS_NCE
+        Settings::SetNceEnabled(false);
+#endif
 
         next_object_id = 0;
         next_kernel_process_id = KProcess::InitialProcessIdMin;
@@ -163,7 +199,7 @@ struct KernelCore::Impl {
         preemption_event = nullptr;
 
         // Cleanup persistent kernel objects
-        auto CleanupObject = [&kernel](KAutoObject* obj) {
+        auto CleanupObject = [&kernel](auto*& obj) {
             if (obj) {
                 obj->Close(kernel);
                 obj = nullptr;
@@ -175,13 +211,20 @@ struct KernelCore::Impl {
         CleanupObject(hidbus_shared_mem);
         CleanupObject(system_resource_limit);
 
-        for (u32 core_id = 0; core_id < Core::Hardware::NUM_CPU_CORES; core_id++) {
-            if (shutdown_threads[core_id]) {
-                shutdown_threads[core_id]->Close(kernel);
-                shutdown_threads[core_id] = nullptr;
+        // The scheduler only points at its main and idle threads. Left open, they were freed with
+        // the slab heaps without being finalized, and each one's fiber (a 2 MiB stack) leaked: 8
+        // per kernel started. Every core's threads are closed before any scheduler goes: closing
+        // one takes the scheduler lock, whose release can update the schedulers of all cores.
+        for (auto* threads : {&shutdown_threads, &main_threads, &idle_threads}) {
+            for (auto*& thread : *threads) {
+                if (thread) {
+                    thread->Close(kernel);
+                    thread = nullptr;
+                }
             }
-
-            schedulers[core_id].reset();
+        }
+        for (auto& scheduler : schedulers) {
+            scheduler.reset();
         }
 
         // Next host thead ID to use, IDs below NUM_CPU_CORES represent core threads, the rest others
@@ -254,11 +297,13 @@ struct KernelCore::Impl {
             main_thread->SetCurrentCore(core);
             ASSERT(Kernel::KThread::InitializeMainThread(system, main_thread, core).IsSuccess());
             KThread::Register(system.Kernel(), main_thread);
+            main_threads[i] = main_thread;
 
             auto* idle_thread{Kernel::KThread::Create(system.Kernel())};
             idle_thread->SetCurrentCore(core);
             ASSERT(Kernel::KThread::InitializeIdleThread(system, idle_thread, core).IsSuccess());
             KThread::Register(system.Kernel(), idle_thread);
+            idle_threads[i] = idle_thread;
 
             schedulers[i]->Initialize(system.Kernel(), main_thread, idle_thread, core);
         }
@@ -301,7 +346,7 @@ struct KernelCore::Impl {
         system.CoreTiming().ScheduleLoopingEvent(time_interval, time_interval, preemption_event);
     }
 
-    void InitializeResourceManagers(KernelCore& kernel, KVirtualAddress address, size_t size) {
+    Result InitializeResourceManagers(KernelCore& kernel, KVirtualAddress address, size_t size) {
         // Ensure that the buffer is suitable for our use.
         ASSERT(Common::IsAligned(GetInteger(address), PageSize));
         ASSERT(Common::IsAligned(size, PageSize));
@@ -316,7 +361,7 @@ struct KernelCore::Impl {
         resource_manager_page_manager->Initialize(address, size, std::max<size_t>(PageSize, KPageBufferSlabHeap::BufferSize));
 
         // Initialize the KPageBuffer slab heap.
-        page_buffer_slab_heap.Initialize(system);
+        R_TRY(page_buffer_slab_heap.Initialize(system));
 
         // Initialize the fixed-size slabheaps.
         app_memory_block_heap.emplace();
@@ -368,6 +413,7 @@ struct KernelCore::Impl {
         // Set the managers for the system resources.
         app_system_resource->SetManagers(*app_memory_block_manager, *app_block_info_manager, *app_page_table_manager);
         sys_system_resource->SetManagers(*sys_memory_block_manager, *sys_block_info_manager, *sys_page_table_manager);
+        R_SUCCEED();
     }
 
     void InitializeShutdownThreads() {
@@ -770,7 +816,7 @@ struct KernelCore::Impl {
         memory_manager->Initialize(management_region.GetAddress(), management_region.GetSize());
     }
 
-    void InitializeHackSharedMemory(KernelCore& kernel) {
+    Result InitializeHackSharedMemory(KernelCore& kernel) {
         // Setup memory regions for emulated processes
         // TODO(bunnei): These should not be hardcoded regions initialized within the kernel
         constexpr std::size_t font_size{0x1100000};
@@ -783,21 +829,17 @@ struct KernelCore::Impl {
         time_shared_mem = KSharedMemory::Create(system.Kernel());
         hidbus_shared_mem = KSharedMemory::Create(system.Kernel());
 
-        font_shared_mem->Initialize(system.Kernel(), system.DeviceMemory(), nullptr, Svc::MemoryPermission::None,
-                                    Svc::MemoryPermission::Read, font_size);
-        KSharedMemory::Register(kernel, font_shared_mem);
-
-        irs_shared_mem->Initialize(system.Kernel(), system.DeviceMemory(), nullptr, Svc::MemoryPermission::None,
-                                   Svc::MemoryPermission::Read, irs_size);
-        KSharedMemory::Register(kernel, irs_shared_mem);
-
-        time_shared_mem->Initialize(system.Kernel(), system.DeviceMemory(), nullptr, Svc::MemoryPermission::None,
-                                    Svc::MemoryPermission::Read, time_size);
-        KSharedMemory::Register(kernel, time_shared_mem);
-
-        hidbus_shared_mem->Initialize(system.Kernel(), system.DeviceMemory(), nullptr, Svc::MemoryPermission::None,
-                                      Svc::MemoryPermission::Read, hidbus_size);
-        KSharedMemory::Register(kernel, hidbus_shared_mem);
+        for (const auto& [memory, size] :
+             std::array{std::pair{font_shared_mem, font_size}, std::pair{irs_shared_mem, irs_size},
+                        std::pair{time_shared_mem, time_size},
+                        std::pair{hidbus_shared_mem, hidbus_size}}) {
+            R_UNLESS(memory != nullptr, ResultOutOfResource);
+            R_TRY(memory->Initialize(kernel, system.DeviceMemory(), nullptr,
+                                     Svc::MemoryPermission::None, Svc::MemoryPermission::Read,
+                                     size));
+            KSharedMemory::Register(kernel, memory);
+        }
+        R_SUCCEED();
     }
 
     std::mutex registered_objects_lock;
@@ -871,6 +913,8 @@ struct KernelCore::Impl {
     std::optional<KMemoryLayout> memory_layout;
 
     std::array<KThread*, Core::Hardware::NUM_CPU_CORES> shutdown_threads{};
+    std::array<KThread*, Core::Hardware::NUM_CPU_CORES> main_threads{};
+    std::array<KThread*, Core::Hardware::NUM_CPU_CORES> idle_threads{};
     std::array<std::optional<Kernel::KScheduler>, Core::Hardware::NUM_CPU_CORES> schedulers{};
 
     bool is_multicore{};
@@ -894,9 +938,13 @@ void KernelCore::SetMulticore(bool is_multicore) {
     impl->SetMulticore(is_multicore);
 }
 
-void KernelCore::Initialize() {
+Result KernelCore::Initialize() {
     slab_heap_container = std::make_unique<SlabHeapContainer>();
-    impl->Initialize(*this);
+    const auto result = impl->Initialize(*this);
+    if (result.IsFailure()) {
+        slab_heap_container.reset();
+    }
+    return result;
 }
 
 void KernelCore::Shutdown() {

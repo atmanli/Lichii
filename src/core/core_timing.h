@@ -101,6 +101,10 @@ public:
     void ScheduleEvent(std::chrono::nanoseconds ns_into_future,
                        const std::shared_ptr<EventType>& event_type, bool absolute_time = false);
 
+    /// Atomically replaces any pending occurrence of `event_type` with a new one-shot deadline.
+    void RescheduleEvent(std::chrono::nanoseconds ns_into_future,
+                         const std::shared_ptr<EventType>& event_type, bool absolute_time = false);
+
     /// Schedules an event which will automatically re-schedule itself with the given time, until
     /// unscheduled
     void ScheduleLoopingEvent(std::chrono::nanoseconds start_time,
@@ -123,6 +127,15 @@ public:
 
     /// Returns the current CNTPCT tick value.
     u64 GetClockTicks() const;
+
+    /// Returns the CNTPCT tick value `ahead` from now, scaled as GetClockTicks scales it.
+    u64 GetClockTicksIn(std::chrono::nanoseconds ahead) const;
+
+#if defined(ARCHITECTURE_x86_64)
+    void ConfigureInlineCntpct(bool supported);
+    void RefreshInlineCntpct();
+    const std::atomic<u32>* InlineCntpctMode() const;
+#endif
 
     /// Returns the current GPU tick value.
     u64 GetGPUTicks() const;
@@ -180,6 +193,12 @@ public:
     std::atomic<bool> wait_set{};
     std::atomic<bool> has_started{};
     bool is_multicore{};
+#if defined(ARCHITECTURE_x86_64)
+    // One applied setting for both GetClockTicks and already compiled JIT blocks.
+    // Zero is Normal without speed sync; all other values require the callback.
+    static constexpr u32 InlineCntpctDisabled = ~u32{0};
+    std::atomic<u32> inline_cntpct_mode{InlineCntpctDisabled};
+#endif
     /// Logs the timer thread's waits once a second (EDEN_NX2_HOSTTIMING_STATS=1, or the debug
     /// server's host_timing).
     std::atomic<bool> host_wait_stats{};
@@ -193,5 +212,12 @@ public:
 /// @returns An EventType instance representing the created event.
 ///
 std::shared_ptr<EventType> CreateEvent(std::string name, TimedCallback&& callback);
+
+/// Converts a span of guest nanoseconds to the host nanoseconds the kernel waits compare
+/// against. The guest counter runs at the configured clock (System.fast_cpu_time) and, with core
+/// speed sync, at the speed limit, so a guest timeout added to the host-based tick base drifted
+/// from the counter: with Boost the guest slept 1734/1020 too long and titles that pace
+/// themselves on their own counter ran at half rate. The base clock is the identity.
+[[nodiscard]] s64 GuestNsToHostNs(s64 guest_ns);
 
 } // namespace Core::Timing

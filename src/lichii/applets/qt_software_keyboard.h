@@ -7,9 +7,9 @@
 #include <array>
 #include <atomic>
 #include <memory>
-#include <thread>
 
 #include <QDialog>
+#include <QTimer>
 #include <QValidator>
 
 #include "core/frontend/applets/software_keyboard.h"
@@ -29,6 +29,7 @@ class QtSoftwareKeyboardDialog;
 }
 
 class MainWindow;
+enum class ControllerNavAction;
 
 class QtSoftwareKeyboardDialog final : public QDialog {
     Q_OBJECT
@@ -51,6 +52,7 @@ public:
     void InlineTextChanged(Core::Frontend::InlineTextParameters text_parameters);
 
     void ExitKeyboard();
+    void HandleControllerAction(ControllerNavAction action);
 
 signals:
     void SubmitNormalText(Service::AM::Frontend::SwkbdResult result, std::u16string submitted_text,
@@ -90,13 +92,12 @@ private:
     void MoveAndResizeWindow(QPoint pos, QSize size);
 
     /**
-     * Rescales all keyboard elements to account for High DPI displays.
+     * Sizes the keyboard card to fit the window.
      *
      * @param width Window width
      * @param height Window height
-     * @param dpi_scale Display scaling factor
      */
-    void RescaleKeyboardElements(float width, float height, float dpi_scale);
+    void RescaleKeyboardElements(float width, float height);
 
     /// Sets the keyboard type based on initialize_parameters.
     void SetKeyboardType();
@@ -127,6 +128,9 @@ private:
 
     /// Switches between LowerCase and UpperCase (Shift and Caps Lock)
     void ChangeBottomOSKIndex();
+
+    /// Marks the Shift key on the uppercase page as Caps Lock on or off
+    void SetCapsLockShown(bool locked);
 
     /// Processes a keyboard button click from the UI as normal keyboard input.
     void NormalKeyboardButtonClicked(QPushButton* button);
@@ -172,6 +176,7 @@ private:
      * @param direction The direction to move.
      */
     void MoveButtonDirection(Direction direction);
+    void HighlightCurrentButton();
 
     /**
      * Moves the text cursor in a certain direction.
@@ -180,8 +185,9 @@ private:
      */
     void MoveTextCursorDirection(Direction direction);
 
-    void StartInputThread();
-    void StopInputThread();
+    void PollInput();
+    void StartInputPolling();
+    void StopInputPolling();
 
     std::unique_ptr<Ui::QtSoftwareKeyboardDialog> ui;
 
@@ -210,6 +216,7 @@ private:
 
     // Contains a set of all buttons used in keyboard_buttons and numberpad_buttons.
     std::array<QPushButton*, 112> all_buttons;
+    QPushButton* highlighted_button{};
 
     std::size_t row{0};
     std::size_t column{0};
@@ -218,7 +225,7 @@ private:
     std::atomic<bool> caps_lock_enabled{false};
 
     std::unique_ptr<InputInterpreter> input_interpreter;
-    std::jthread input_thread;
+    QTimer input_timer;
 };
 
 class QtSoftwareKeyboard final : public QObject, public Core::Frontend::SoftwareKeyboardApplet {

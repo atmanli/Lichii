@@ -50,10 +50,20 @@ add_library(core STATIC
     debugger/gdbstub_arch.h
     debugger/nx2_bug_bundle.cpp
     debugger/nx2_bug_bundle.h
+    debugger/nx2_bug_bundle_order.h
     debugger/nx2_debug_server.cpp
     debugger/nx2_debug_server.h
     debugger/nx2_debug_tools.cpp
     debugger/nx2_debug_tools.h
+    debugger/nx2_freeze_watch.cpp
+    debugger/nx2_freeze_watch.h
+    debugger/nx2_report_parts.cpp
+    debugger/nx2_report_parts.h
+    debugger/nx2_report_text.cpp
+    debugger/nx2_report_text.h
+    debugger/nx2_session_use.cpp
+    debugger/nx2_session_use.h
+    debugger/nx2_timed_part.h
     debugger/nx2_zip.cpp
     debugger/nx2_zip.h
     device_memory.cpp
@@ -146,6 +156,8 @@ add_library(core STATIC
     file_sys/registered_cache.h
     file_sys/nup_container.cpp
     file_sys/nup_container.h
+    file_sys/nup_convert.cpp
+    file_sys/nup_convert.h
     file_sys/nup_writer.cpp
     file_sys/nup_writer.h
     file_sys/romfs.cpp
@@ -158,10 +170,6 @@ add_library(core STATIC
     file_sys/sdmc_factory.h
     file_sys/submission_package.cpp
     file_sys/submission_package.h
-    file_sys/system_archive/data/font_chinese_simplified.cpp
-    file_sys/system_archive/data/font_chinese_simplified.h
-    file_sys/system_archive/data/font_chinese_traditional.cpp
-    file_sys/system_archive/data/font_chinese_traditional.h
     file_sys/system_archive/data/font_extended_chinese_simplified.cpp
     file_sys/system_archive/data/font_extended_chinese_simplified.h
     file_sys/system_archive/data/font_korean.cpp
@@ -170,6 +178,7 @@ add_library(core STATIC
     file_sys/system_archive/data/font_nintendo_extended.h
     file_sys/system_archive/data/font_standard.cpp
     file_sys/system_archive/data/font_standard.h
+    file_sys/system_archive/data/noto_sans_cjk.h
     file_sys/system_archive/mii_model.cpp
     file_sys/system_archive/mii_model.h
     file_sys/system_archive/ng_word.cpp
@@ -427,6 +436,8 @@ add_library(core STATIC
     hle/service/am/applet_data_broker.cpp
     hle/service/am/applet_data_broker.h
     hle/service/am/applet_manager.h
+    hle/service/am/applet_system_data.cpp
+    hle/service/am/applet_system_data.h
     hle/service/am/button_poller.cpp
     hle/service/am/button_poller.h
     hle/service/am/display_layer_manager.cpp
@@ -569,6 +580,8 @@ add_library(core STATIC
     hle/service/audio/hardware_opus_decoder.h
     hle/service/bcat/backend/backend.cpp
     hle/service/bcat/backend/backend.h
+    hle/service/bcat/backend/nextendo.cpp
+    hle/service/bcat/backend/nextendo.h
     hle/service/bcat/bcat.cpp
     hle/service/bcat/bcat.h
     hle/service/bcat/bcat_result.h
@@ -668,6 +681,7 @@ add_library(core STATIC
     hle/service/filesystem/fsp/fs_i_save_data_info_reader.h
     hle/service/filesystem/fsp/fs_i_storage.cpp
     hle/service/filesystem/fsp/fs_i_storage.h
+    hle/service/filesystem/fsp/fs_read_throttle.h
     hle/service/filesystem/fsp/fs_read_trace.cpp
     hle/service/filesystem/fsp/fs_read_trace.h
     hle/service/filesystem/fsp/fsp_ldr.cpp
@@ -675,6 +689,8 @@ add_library(core STATIC
     hle/service/filesystem/fsp/fsp_pr.cpp
     hle/service/filesystem/fsp/fsp_pr.h
     hle/service/filesystem/fsp/fsp_srv.cpp
+    hle/service/filesystem/fsp/fsp_system_archive.cpp
+    hle/service/filesystem/fsp/fsp_system_archive.h
     hle/service/filesystem/fsp/fsp_srv.h
     hle/service/filesystem/fsp/fsp_types.h
     hle/service/filesystem/fsp/save_data_transfer_prohibiter.cpp
@@ -851,6 +867,8 @@ add_library(core STATIC
     hle/service/ns/ecommerce_interface.h
     hle/service/ns/factory_reset_interface.cpp
     hle/service/ns/factory_reset_interface.h
+    hle/service/ns/game_list_applications.cpp
+    hle/service/ns/game_list_applications.h
     hle/service/ns/language.cpp
     hle/service/ns/language.h
     hle/service/ns/ns.cpp
@@ -1074,15 +1092,19 @@ add_library(core STATIC
     hle/service/nx2_streamplay.h
     hle/service/nx2_stub_interface.h
     hle/service/nx2_gsv.h
+    hle/service/nx2_hdr_notifications.h
     hle/service/nx2_fence_action.h
     hle/service/nx2_frame_interval.h
+    hle/service/nx2_frames_ahead.h
     hle/service/nx2_movie_clock.h
     hle/service/nx2_video_input_queue.h
     hle/service/nx2_image_layout.h
     hle/service/nx2_present_pacer.h
+    hle/service/nx2_present_queue.h
     hle/service/nx2_video_ready.h
     hle/service/services.cpp
     hle/service/services.h
+    hle/service/system_data_view.h
     hle/service/set/factory_settings_server.cpp
     hle/service/set/factory_settings_server.h
     hle/service/set/firmware_debug_settings_server.cpp
@@ -1189,6 +1211,7 @@ add_library(core STATIC
     launch_timestamp_cache.h
     loader/deconstructed_rom_directory.cpp
     loader/deconstructed_rom_directory.h
+    loader/loose_metadata.h
     loader/kip.cpp
     loader/kip.h
     loader/loader.cpp
@@ -1236,11 +1259,6 @@ endif()
 
 if (WIN32)
     target_compile_definitions(core PRIVATE _WIN32_WINNT=0x0A00 WINVER=0x0A00)
-
-    if(TARGET iw)
-        target_link_libraries(core PRIVATE iw)
-        message(STATUS "Linking 'core' with iw on Linux.")
-    endif()
 endif()
 
 if (APPLE)
@@ -1312,6 +1330,16 @@ if (HAS_NCE)
     target_link_libraries(core PRIVATE merry::oaknut)
 endif()
 
+if (HAS_HYPERVISOR)
+    find_library(HYPERVISOR_FRAMEWORK Hypervisor REQUIRED)
+    target_sources(core PRIVATE
+        arm/hypervisor/arm_hypervisor.cpp
+        arm/hypervisor/arm_hypervisor.h
+        arm/hypervisor/hv_vm.cpp
+        arm/hypervisor/hv_vm.h)
+    target_link_libraries(core PRIVATE "${HYPERVISOR_FRAMEWORK}")
+endif()
+
 if (ARCHITECTURE_x86_64 OR ARCHITECTURE_arm64 OR ARCHITECTURE_riscv64 OR ARCHITECTURE_loongarch64)
     target_sources(core PRIVATE
         arm/dynarmic/arm_dynarmic.h
@@ -1337,6 +1365,40 @@ if (TARGET OpenSSL::SSL)
     target_link_libraries(core PRIVATE OpenSSL::SSL OpenSSL::Crypto)
 else()
     target_sources(core PRIVATE hle/service/ssl/ssl_backend_none.cpp)
+endif()
+
+set(NOTO_SANS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/file_sys/system_archive/data")
+if (ANDROID)
+    foreach (script JP SC TC KR)
+        string(TOLOWER "noto_sans_${script}" font)
+        set(font_source "${CMAKE_CURRENT_BINARY_DIR}/${font}.cpp")
+        add_custom_command(OUTPUT "${font_source}"
+            COMMAND ${CMAKE_COMMAND} -DSCRIPT=${script} "-DFONT=${NOTO_SANS_DIR}/${font}.ttf"
+                "-DOUT=${font_source}" -P "${NOTO_SANS_DIR}/EmbedNotoSans.cmake"
+            DEPENDS "${NOTO_SANS_DIR}/${font}.ttf" "${NOTO_SANS_DIR}/EmbedNotoSans.cmake"
+            VERBATIM)
+        target_sources(core PRIVATE "${font_source}")
+    endforeach()
+else()
+    # The programs in a package share one copy of these files, with the text of their license.
+    target_sources(core PRIVATE file_sys/system_archive/data/noto_sans_cjk.cpp)
+    set(NOTO_SANS_FILES
+        "${NOTO_SANS_DIR}/noto_sans_jp.ttf"
+        "${NOTO_SANS_DIR}/noto_sans_kr.ttf"
+        "${NOTO_SANS_DIR}/noto_sans_sc.ttf"
+        "${NOTO_SANS_DIR}/noto_sans_tc.ttf"
+        "${PROJECT_SOURCE_DIR}/dist/licenses/noto-sans-cjk/OFL.txt")
+    set_property(GLOBAL PROPERTY LICHII_NOTO_SANS_FILES ${NOTO_SANS_FILES})
+    get_property(multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+    set(font_dir "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}$<$<BOOL:${multi_config}>:/$<CONFIG>>/fonts")
+    add_custom_target(noto-sans-files
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${font_dir}"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${NOTO_SANS_FILES} "${font_dir}"
+        VERBATIM)
+    add_dependencies(core noto-sans-files)
+    if (UNIX AND NOT APPLE)
+        install(FILES ${NOTO_SANS_FILES} DESTINATION share/lichii/fonts)
+    endif()
 endif()
 
 if (ENABLE_LTO AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang" AND NOT MSVC)

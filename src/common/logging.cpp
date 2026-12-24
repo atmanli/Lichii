@@ -4,6 +4,7 @@
 // SPDX-FileCopyrightText: 2014 Citra Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <new>
 #include <atomic>
 #include <chrono>
 #include <climits>
@@ -27,6 +28,7 @@
 #include <fmt/ranges.h>
 
 #include "common/fs/file.h"
+#include "common/fs/file_lock.h"
 #include "common/fs/fs.h"
 #include "common/fs/fs_paths.h"
 #include "common/fs/path_util.h"
@@ -88,11 +90,16 @@ const char* GetLevelName(Level log_level) {
 // Some IDEs prefer <file>:<line> instead, so let's just do that :)
 std::string FormatLogMessage(const Entry& entry) noexcept {
     if (!entry.filename) return "";
-    auto const time_seconds = uint32_t(entry.timestamp.count() / 1000000);
-    auto const time_fractional = uint32_t(entry.timestamp.count() % 1000000);
-    auto const class_name = GetLogClassName(entry.log_class);
-    auto const level_name = GetLevelName(entry.log_level);
-    return fmt::format("[{:4d}.{:06d}] {} <{}> {}:{}:{}: {}\n", time_seconds, time_fractional, class_name, level_name, entry.filename, entry.line_num, entry.function, entry.message);
+    try {
+        auto const time_seconds = uint32_t(entry.timestamp.count() / 1000000);
+        auto const time_fractional = uint32_t(entry.timestamp.count() % 1000000);
+        auto const class_name = GetLogClassName(entry.log_class);
+        auto const level_name = GetLevelName(entry.log_level);
+        return fmt::format("[{:4d}.{:06d}] {} <{}> {}:{}:{}: {}\n", time_seconds, time_fractional, class_name, level_name, entry.filename, entry.line_num, entry.function, entry.message);
+    } catch (const std::bad_alloc&) {
+        // This function is noexcept; an allocation failure must not end the emulator.
+        return {};
+    }
 }
 
 template <typename It>
@@ -230,7 +237,7 @@ struct ColorConsoleBackend final : public Backend {
             // more restrictive, because take for example this simple prelude:
             // [  50.872256] Config <Info> common/settings.cpp:142:LogSettings:
             char buffer[256];
-            auto result = fmt::format_to_n(buffer, sizeof(buffer) - 1, "\x1b{}[{:4d}.{:06d}] {} <{}> {}:{}:{}: ", color_str, df.time_seconds, df.time_fractional, df.class_name, df.level_name, entry.filename, entry.line_num, entry.function, entry.message);
+            auto result = fmt::format_to_n(buffer, sizeof(buffer) - 1, "\x1b{}[{:4d}.{:06d}] {} <{}> {}:{}:{}: ", color_str, df.time_seconds, df.time_fractional, df.class_name, df.level_name, entry.filename, entry.line_num, entry.function);
             std::fwrite(buffer, 1, (std::min)(sizeof(buffer) - 1, result.size), stdout);
             std::fwrite(entry.message, 1, entry.message_len, stdout);
             std::fwrite("\x1b[0m\n", 1, sizeof("\x1b[0m\n"), stdout);
@@ -247,9 +254,10 @@ struct ColorConsoleBackend final : public Backend {
 /// @brief Backend that writes to a file passed into the constructor
 struct FileBackend final : public Backend {
     explicit FileBackend(const std::filesystem::path filename) noexcept {
-        // Move a log over its ".old.txt" copy. The rename replaces the copy atomically, and fails
-        // if the log is still open elsewhere (e.g. in a Lichii process that hasn't exited yet).
-        // A log that can't even be checked counts as a failure, so it is never truncated.
+        // Move a log over its ".old.txt" copy. The rename replaces the copy atomically, and on
+        // Windows fails if the log is still open elsewhere (e.g. in a Lichii process that hasn't
+        // exited yet). A log that can't even be checked counts as a failure, so it is never
+        // truncated.
         const auto rotate = [](const std::filesystem::path& path) {
             std::error_code ec;
             if (!std::filesystem::exists(path, ec))
@@ -259,18 +267,66 @@ struct FileBackend final : public Backend {
             std::filesystem::rename(path, old_path, ec);
             return !ec;
         };
+#ifdef _WIN32
+        const auto claim = [&rotate](const std::filesystem::path& path) { return rotate(path); };
+#else
+        // Outside Windows the rename succeeds on a log another Lichii still writes: that process
+        // would go on writing to the ".old.txt" copy, which the next start overwrites. Each log is
+        // held instead with a lock file beside it for as long as this backend lives, and only a
+        // log nobody holds is moved. A lock file that can't be made leaves it to the rename.
+        // One try, no wait: a log a running Lichii holds stays held.
+        bool held_elsewhere = false;
+        const auto claim = [this, &rotate, &held_elsewhere](const std::filesystem::path& path) {
+            auto lock_path = path;
+            lock_path += ".lock";
+            lock.emplace(lock_path);
+            held_elsewhere = !lock->Held() && lock->Busy();
+            if (!lock->Held()) {
+                lock.reset();
+                if (held_elsewhere)
+                    return false;
+            }
+            return rotate(path);
+        };
+#endif
         // If the log can't be moved, write this session to a second log (eden_log_2.txt) so that
-        // the previous session is kept and this one still gets the full size limit. If that one
-        // can't be moved either, append to it.
+        // the previous session is kept and this one still gets the full size limit. Outside
+        // Windows each further Lichii in the folder takes the next free log (eden_log_3.txt and
+        // on), so every writer holds the lock of the file it writes and none is moved under it.
+        // If none can be moved, append to the last one, unless another Lichii holds it: with
+        // every log held, this session writes no log file at all.
+#ifdef _WIN32
+        constexpr int log_slots = 2;
+#else
+        constexpr int log_slots = 8;
+#endif
+        const auto slot_path = [&filename](int slot) {
+            if (slot == 1)
+                return filename;
+            auto numbered = filename.parent_path() / filename.stem();
+            numbered += fmt::format("_{}", slot);
+            numbered += filename.extension();
+            return numbered;
+        };
         auto path = filename;
-        auto mode = FS::FileAccessMode::Write;
-        if (!rotate(path)) {
-            path = filename.parent_path() / filename.stem();
-            path += "_2";
-            path += filename.extension();
-            if (!rotate(path))
-                mode = FS::FileAccessMode::Append;
+        auto mode = FS::FileAccessMode::Append;
+        for (int slot = 1; slot <= log_slots; ++slot) {
+            path = slot_path(slot);
+            if (claim(path)) {
+                mode = FS::FileAccessMode::Write;
+                break;
+            }
         }
+#ifndef _WIN32
+        if (mode == FS::FileAccessMode::Append && held_elsewhere) {
+            // Too early for the log itself.
+            fmt::print(stderr, "Every log file in {} is held by another Lichii: this one keeps no "
+                               "log file\n",
+                       FS::PathToUTF8String(filename.parent_path()));
+            enabled = false;
+            return;
+        }
+#endif
         file.emplace(path, mode, FS::FileType::TextFile);
         file_path = path;
         // Count what is already there so the size limit still applies when appending.
@@ -301,35 +357,50 @@ struct FileBackend final : public Backend {
                 boost::replace_all(message, username, "user");
         }
 #endif
-        bytes_written += file->WriteSpan(std::span<const char>{message.begin(), message.end()});
+        // Every thread that logs writes here, with no lock (the file's own writes are locked).
+        const std::size_t line_bytes =
+            file->WriteSpan(std::span<const char>{message.begin(), message.end()});
+        const std::size_t written =
+            bytes_written.fetch_add(line_bytes, std::memory_order_relaxed) + line_bytes;
 
         // Option to log each line rather than 4k buffers
         if (Settings::values.log_flush_line.GetValue())
-            file->Flush();
+            Flush();
 
         using namespace Common::Literals;
         // Prevent logs from exceeding a set maximum size in the event that log entries are spammed.
         const auto write_limit = Settings::values.extended_logging.GetValue() ? 1_GiB : 100_MiB;
-        const bool write_limit_exceeded = bytes_written > write_limit;
+        const bool write_limit_exceeded = written > write_limit;
         if (entry.log_level >= Level::Error || write_limit_exceeded) {
             // Stop writing after the write limit is exceeded.
             // Don't close the file so we can print a stacktrace if necessary
             if (write_limit_exceeded)
                 enabled = false;
-            file->Flush();
+            Flush();
         }
     }
 
     void Flush() noexcept override {
-        file->Flush();
+        // A failed flush logs an Error, whose own flush would fail and log again without end.
+        static thread_local bool flushing = false;
+        if (flushing)
+            return;
+        flushing = true;
+        if (file)
+            file->Flush();
+        flushing = false;
     }
 
     std::filesystem::path file_path;
 
 private:
+#ifndef _WIN32
+    // Before the file, so the file is closed first.
+    std::optional<FS::FileLock> lock;
+#endif
     std::optional<FS::IOFile> file;
-    std::size_t bytes_written = 0;
-    bool enabled = true;
+    std::atomic<std::size_t> bytes_written = 0;
+    std::atomic_bool enabled = true;
 };
 #endif
 /// @brief Backend that keeps the last lines in memory, off unless the debug server turns it on
@@ -340,7 +411,11 @@ struct RingBackend final : public Backend {
         }
         try {
             std::string text = FormatLogMessage(entry);
-            if (!text.empty() && text.back() == '\n') {
+            // Formatting can return an empty string on OOM. Preserve buffered diagnostics.
+            if (text.empty()) {
+                return;
+            }
+            if (text.back() == '\n') {
                 text.pop_back();
             }
             std::scoped_lock lock{mutex};
@@ -428,6 +503,10 @@ struct Impl {
     LogcatBackend lc_backend{};
 #endif
     std::chrono::steady_clock::time_point time_origin{std::chrono::steady_clock::now()};
+#ifndef __OPENORBIS__
+    // Last, so it stops before the file backend it flushes is destroyed.
+    std::jthread file_flush_thread;
+#endif
 };
 } // Anonymous namespace
 
@@ -460,13 +539,24 @@ void Initialize() {
 #ifndef __OPENORBIS__
         using namespace Common::FS;
         const auto& log_dir = GetEdenPath(EdenPath::LogDir);
-        void(CreateDir(log_dir));
+        void(CreateDirs(log_dir));
         logging_instance->file_backend.emplace(log_dir / LOG_FILE);
 #endif
     }
 }
 
 void Start() {
+#ifndef __OPENORBIS__
+    // Lines below Error wait in the file's buffer until it fills. Flushing it every second keeps a
+    // hang or a kill from losing more than the last second of the log.
+    if (!logging_instance || !logging_instance->file_backend || logging_instance->file_flush_thread.joinable())
+        return;
+    logging_instance->file_flush_thread = std::jthread([&backend = *logging_instance->file_backend](std::stop_token token) {
+        Common::SetCurrentThreadName("LogFlush");
+        while (Common::StoppableTimedWait(token, std::chrono::seconds{1}))
+            backend.Flush();
+    });
+#endif
 }
 
 void Stop() {

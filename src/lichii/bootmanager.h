@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <utility>
 
 #include <QByteArray>
@@ -140,6 +141,7 @@ signals:
     void TasPlaybackStateChanged();
 
 private:
+    void UpdateMousePosition();
     void TouchBeginEvent(const QTouchEvent* event);
     void TouchUpdateEvent(const QTouchEvent* event);
     void TouchEndEvent();
@@ -151,11 +153,8 @@ private:
 
     void OnMinimalClientAreaChangeRequest(std::pair<u32, u32> minimal_size) override;
 
-    bool InitializeOpenGL();
     bool InitializeVulkan();
     void InitializeNull();
-    bool LoadOpenGL();
-    QStringList GetUnsupportedGLExtensions() const;
 
     std::shared_ptr<InputCommon::InputSubsystem> input_subsystem;
 
@@ -185,6 +184,7 @@ private:
 #endif
 
     QTimer mouse_constrain_timer;
+    std::optional<QPoint> joycon2_last_cursor;
     QTimer mouse_update_timer;
 
 protected:

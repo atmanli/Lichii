@@ -41,10 +41,7 @@ static RomMetadata CacheRomMetadata(const std::string& path) {
             entry.developer = control.first->GetDeveloperName();
             entry.version = control.first->GetVersionString();
         } else {
-            FileSys::NACP nacp{};
-            entry.developer = loader->ReadControlData(nacp) == Loader::ResultStatus::Success
-                ? nacp.GetDeveloperName()
-                : "";
+            loader->ReadDeveloper(entry.developer);
             entry.version = "1.0.0";
         }
         if (loader->GetFileType() == Loader::FileType::NRO) {
@@ -76,7 +73,8 @@ jboolean Java_io_github_zortos293_lichii_utils_GameMetadata_getIsValid(JNIEnv* e
             if (file_type == Loader::FileType::Unknown || file_type == Loader::FileType::Error)
                 return false;
             if ((file_type == Loader::FileType::NSP || file_type == Loader::FileType::XCI ||
-                 file_type == Loader::FileType::NSZ || file_type == Loader::FileType::XCZ) &&
+                 file_type == Loader::FileType::NSZ || file_type == Loader::FileType::XCZ ||
+                 file_type == Loader::FileType::NCA || file_type == Loader::FileType::NAX) &&
                 !Loader::IsBootableGameContainer(file, file_type))
                 return false;
             u64 program_id = 0;

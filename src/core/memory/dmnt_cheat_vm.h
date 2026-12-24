@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include <string>
+#include <utility>
 #include <variant>
 #include <vector>
 #include <memory>
@@ -280,6 +282,10 @@ public:
 
         virtual void DebugLog(u8 id, u64 value) = 0;
         virtual void CommandLog(std::string_view data) = 0;
+        virtual bool IsCommandLogEnabled() const {
+            return false;
+        }
+        virtual void FlushInvalidations() {}
     };
 
     static constexpr std::size_t MaximumProgramOpcodeCount = 0x400;
@@ -299,6 +305,18 @@ public:
     bool LoadProgram(const std::vector<CheatEntry>& cheats);
     void Execute(const CheatProcessMetadata& metadata);
 
+    struct MainStore {
+        std::size_t cheat;
+        u64 begin;
+        u64 end;
+    };
+    // The main module ranges, [begin, end) offsets, the enabled cheats' static stores write
+    // whatever their conditions, with the index of the cheat each comes from. The cheats run as
+    // one program, so a register one cheat loads offsets the stores of the next. A store's offset
+    // register is followed through unconditional static loads; stores whose offset register
+    // anything else may have changed, and stores inside loops, are left out.
+    static std::vector<MainStore> MainStaticStores(const std::vector<CheatEntry>& cheats);
+
 private:
     std::unique_ptr<Callbacks> callbacks;
 
@@ -306,6 +324,10 @@ private:
     std::size_t instruction_ptr = 0;
     std::size_t condition_depth = 0;
     bool decode_success = false;
+    /// Per loaded cheat, in cheat_ends' order: whether its stray else was logged.
+    std::vector<bool> warned_stray_skip;
+    /// Where each loaded cheat's words end in the program, with its name, in program order.
+    std::vector<std::pair<std::size_t, std::string>> cheat_ends;
     std::array<u32, MaximumProgramOpcodeCount> program{};
     std::array<u64, NumRegisters> registers{};
     std::array<u64, NumRegisters> saved_values{};
@@ -322,6 +344,10 @@ private:
     void LogOpcode(const CheatVmOpcode& opcode);
 
     static u64 GetVmInt(VmInt value, u32 bit_width);
+    static u64 ShiftCount(u64 count);
+    /// The loaded cheat holding a program word.
+    std::vector<std::pair<std::size_t, std::string>>::const_iterator CheatAt(
+        std::size_t word) const;
     static u64 GetCheatProcessAddress(const CheatProcessMetadata& metadata,
                                       MemoryAccessType mem_type, u64 rel_address);
 };

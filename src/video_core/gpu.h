@@ -174,15 +174,21 @@ public:
     /// Runs an action on the GPU thread between command lists (returns its sync fence).
     u64 RunOnGpuThread(std::function<void()>&& action);
 
+    [[nodiscard]] bool RunOnGpuThreadSync(std::function<void()>&& action);
+
     /// Obtains current flush request fence id.
     [[nodiscard]] u64 CurrentSyncRequestFence() const;
 
-    void WaitForSyncOperation(u64 fence);
+    /// Returns false if the request failed, was rejected, or was cancelled before completion.
+    [[nodiscard]] bool WaitForSyncOperation(u64 fence);
 
-    void WaitForIdle();
+    [[nodiscard]] bool WaitForIdle();
 
     /// Tick pending requests within the GPU.
     void TickWork();
+    /// Whether TickWork has requests to run.
+    [[nodiscard]] bool HasSyncRequests();
+    [[nodiscard]] bool HasSyncRequestFailed() const;
 
     /// Gets a mutable reference to the Host1x interface
     [[nodiscard]] Host1x::Host1x& Host1x();
@@ -222,6 +228,9 @@ public:
 
     [[nodiscard]] u64 GetTicks() const;
 
+    /// The running application changed: re-decides the report timestamp units for it.
+    void NotifyApplicationChanged(u64 program_id);
+
     [[nodiscard]] bool IsAsync() const;
 
     /// Whether a channel is suspended on a semaphore acquire (callable from any thread).
@@ -231,10 +240,16 @@ public:
 
     void RendererFrameEndNotify();
 
-    void RequestComposite(std::vector<Tegra::FramebufferConfig>&& layers,
-                          std::vector<Service::Nvidia::NvFence>&& fences);
+    /// Queues an action to run on the GPU back thread (and wakes it if needed).
+    /// When `needs_render_sync` is true, the back parks GPURender via LendRender before running.
+    void RunOnBackThread(std::function<void()>&& action, bool needs_render_sync = false);
 
-    void WaitForComposite();
+    /// `on_composited` runs on the GPU thread once the renderer has composited these layers.
+    void RequestComposite(std::vector<Tegra::FramebufferConfig>&& layers,
+                          std::vector<Service::Nvidia::NvFence>&& fences,
+                          std::function<void()> on_composited = {});
+
+    [[nodiscard]] bool WaitForComposite();
 
     std::vector<u8> GetAppletCaptureBuffer();
 

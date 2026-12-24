@@ -1,6 +1,6 @@
 # Dependencies
 
-To build Eden, you MUST have a C++ compiler.
+To build Lichii, you MUST have a C++ compiler.
 
 * On Linux, this is usually [GCC](https://gcc.gnu.org/) 11+ or [Clang](https://clang.llvm.org/) v14+
   * GCC 12 also requires Clang 14+
@@ -33,8 +33,6 @@ If you are on desktop and plan to use the Qt frontend, you *must* install Qt 6, 
 * Linux and macOS users may choose to use the installer as well.
 * MSYS2 can also install Qt 6 via the package manager
 
-* For help setting up Qt Creator, run `./install.sh -h qtcreator`
-
 * If you're using clang-cl and want to still use MSVC
   * Check the option to add "C++ clang compiler for Windows" on Visual Studio installer and uncheck "x64/x86 build tool for MSVC" while selecting "C++ desktop developement tools" and change Visual Studio to 2026, from 2022.
   * At qt creator section generator tab change Visual Studio 17 2022 to 2026.
@@ -48,6 +46,7 @@ The following are handled by Eden's externals:
 
 * [FFmpeg](https://ffmpeg.org/) (should use `-DLICHII_USE_EXTERNAL_FFMPEG=ON`)
 * [SDL3](https://www.libsdl.org/download-2.0.php) 3.2.10+ (Use `-DLICHII_USE_BUNDLED_SDL2=ON` to reduce compile time)
+* [RenHDrum 0.8.0](https://github.com/trzz1214/RenHDrum/tree/493dfddc7967bd184423d16b84287882e0e363ec) by Three-Dola (optional, MIT). Native x86-64 Windows MSVC and Linux glibc builds with Rust 1.87+ and Cargo compile the pinned source with `--locked`. Keep `renhdrum.dll` or `librenhdrum.so` beside the executable. Use `-DENABLE_RENHDRUM=OFF` to omit it. For Switch 2 Pro USB output use `-DLICHII_USE_BUNDLED_SDL3=ON -DENABLE_LIBUSB=ON` so SDL includes the raw report patch. Linux source builds of SDL need the [SDL development packages](https://github.com/libsdl-org/SDL/blob/release-3.4.20/docs/README-linux.md) for the display backends you use.
 
 All other dependencies will be downloaded and built by [CPM](https://github.com/cpm-cmake/CPM.cmake/) if `LICHII_USE_CPM` is on, but will always use system dependencies if available (UNIX-like only):
 
@@ -183,7 +182,7 @@ Fedora:
 sudo dnf install autoconf cmake fmt-devel gcc{,-c++} glslang hidapi-devel json-devel libtool libusb1-devel libzstd-devel lz4-devel nasm ninja-build openssl-devel pulseaudio-libs-devel qt6-linguist qt6-qtbase{-private,}-devel qt6-qtwebengine-devel qt6-qtmultimedia-devel qt6-charts-devel speexdsp-devel wayland-devel zlib-devel ffmpeg-devel libXext-devel boost jq
 ```
 
-AlmaLinux (use `LICHII_USE_CPM=ON`):
+AlmaLinux:
 
 ```sh
 # vvv - Only if RPMfusion is not installed or EPEL isn't either

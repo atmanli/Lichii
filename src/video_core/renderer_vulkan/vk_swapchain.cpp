@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <limits>
 #include <mutex>
 #include <string_view>
@@ -18,8 +19,11 @@
 
 #include "common/display_hdr.h"
 #include "common/logging.h"
+#include "common/nx2_activity.h"
 #include "common/settings.h"
 #include "common/settings_enums.h"
+#include "common/thread.h"
+#include "video_core/nx2.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_swapchain.h"
 #include "video_core/vulkan_common/vk_enum_string_helper.h"
@@ -122,8 +126,9 @@ static VkPresentModeKHR ChooseSwapPresentMode(bool has_imm, bool has_mailbox,
         if (Settings::values.frame_gen.GetValue()) {
             return mode == Settings::VSyncMode::FifoRelaxed ? mode : Settings::VSyncMode::Fifo;
         }
-        if (Settings::values.use_speed_limit.GetValue() &&
-            Settings::values.current_speed_mode.GetValue() != Settings::SpeedMode::Turbo) {
+        if (Settings::OnlineSpeedLocked() ||
+            (Settings::SpeedLimitEnabled() &&
+             Settings::values.current_speed_mode.GetValue() != Settings::SpeedMode::Turbo)) {
             return mode;
         }
         switch (mode) {
@@ -225,6 +230,7 @@ Swapchain::Swapchain(
         LOG_ERROR(Render_Vulkan, "Initial swapchain creation failed: surface has zero extent");
         throw vk::Exception(VK_ERROR_INITIALIZATION_FAILED);
     }
+    watchdog = std::jthread([this](std::stop_token token) { WatchWaits(token); });
 }
 
 Swapchain::~Swapchain() {
@@ -256,6 +262,8 @@ bool Swapchain::Create(
     // Submitted work may still wait on the old acquire/present semaphores; destroying them under
     // it loses the device on MoltenVK (window moved to a display with a different scale).
     if (swapchain) {
+        const WaitScope waiting{*this, "device idle before recreating the swapchain", 0,
+                                scheduler.CurrentTick()};
         std::scoped_lock lock{scheduler.submit_mutex};
         const VkResult result = device.GetLogical().WaitIdle();
         if (result == VK_ERROR_DEVICE_LOST) {
@@ -263,9 +271,12 @@ bool Swapchain::Create(
         }
         vk::Check(result);
     }
-    Destroy();
-
-    CreateSwapchain(capabilities);
+    {
+        // The present wait thread may be waiting on the old swapchain (WaitForPresent).
+        const auto use_lock = LockForUse();
+        Destroy();
+        CreateSwapchain(capabilities);
+    }
     CreateSemaphores();
     is_suboptimal = false;
 
@@ -274,49 +285,50 @@ bool Swapchain::Create(
     return true;
 }
 
-bool Swapchain::AcquireNextImage(bool may_flush) {
-    const VkResult result = device.GetLogical().AcquireNextImageKHR(
-        *swapchain, (std::numeric_limits<u64>::max)(), *present_semaphores[frame_index],
-        VK_NULL_HANDLE, &image_index);
-    switch (result) {
-    case VK_SUCCESS:
+std::unique_lock<std::mutex> Swapchain::LockForUse() {
+    // WaitForPresent takes the lock again right after each of its waits: it lets this thread in
+    // first, so a present or an acquire waits for one of those waits to end at most.
+    use_requests.fetch_add(1, std::memory_order_acq_rel);
+    std::unique_lock lock{use_mutex};
+    use_requests.fetch_sub(1, std::memory_order_acq_rel);
+    use_cv.notify_one();
+    return lock;
+}
+
+bool Swapchain::AcquireNextImage(bool may_flush, u32 game_frame_presents) {
+    const auto began = std::chrono::steady_clock::now();
+    const VkResult result = [this] {
+        const auto use_lock = LockForUse();
+        return device.GetLogical().AcquireNextImageKHR(*swapchain, ACQUIRE_TIMEOUT_NS,
+                                                       *present_semaphores[frame_index],
+                                                       VK_NULL_HANDLE, &image_index);
+    }();
+    Common::Nx2Activity::NoteDisplayWait(Common::Nx2Activity::DisplayWait::Acquire, began);
+    switch (ClassifyAcquire(result)) {
+    case AcquireAction::Present:
+        is_suboptimal |= result == VK_SUBOPTIMAL_KHR;
         break;
-    case VK_SUBOPTIMAL_KHR:
-        is_suboptimal = true;
-        break;
-    case VK_ERROR_OUT_OF_DATE_KHR:
-        is_outdated = true;
-        break;
-    case VK_ERROR_SURFACE_LOST_KHR:
-        vk::Check(result);
-        break;
-    default:
-        LOG_ERROR(Render_Vulkan, "vkAcquireNextImageKHR returned {}", string_VkResult(result));
-        break;
-    }
-    if (result == VK_ERROR_OUT_OF_DATE_KHR) {
+    case AcquireAction::Recreate:
         // No image was acquired, so image_index is stale: the caller recreates and tries again.
+        // A timeout lands here too: a display that went away can leave the acquire waiting.
+        is_outdated = true;
+        ReportRecovery(result, "vkAcquireNextImageKHR", std::chrono::steady_clock::now() - began);
         return true;
+    case AcquireAction::Throw:
+        ReportRecovery(result, "vkAcquireNextImageKHR", std::chrono::steady_clock::now() - began);
+        if (result == VK_ERROR_DEVICE_LOST) {
+            device.ReportLoss();
+        }
+        throw vk::Exception(result);
     }
 
-    const auto wait_with_frame_pacing = [this, may_flush] {
-    switch (Settings::values.frame_pacing_mode.GetValue()) {
-    case Settings::FramePacingMode::Target_Auto:
-        scheduler.Wait(resource_ticks[image_index], 0.0, may_flush);
-        break;
-    case Settings::FramePacingMode::Target_30:
-        scheduler.Wait(resource_ticks[image_index], 30.0, may_flush);
-        break;
-    case Settings::FramePacingMode::Target_60:
-        scheduler.Wait(resource_ticks[image_index], 60.0, may_flush);
-        break;
-    case Settings::FramePacingMode::Target_90:
-        scheduler.Wait(resource_ticks[image_index], 90.0, may_flush);
-        break;
-    case Settings::FramePacingMode::Target_120:
-        scheduler.Wait(resource_ticks[image_index], 120.0, may_flush);
-        break;
-    }
+    const WaitScope waiting{*this, "scheduler wait for the image's last use", image_index,
+                            resource_ticks[image_index]};
+    const auto wait_with_frame_pacing = [this, may_flush, game_frame_presents] {
+        const u32 cap =
+            Settings::HostFrameRateCap(Tegra::g_nx2_ampere.load(std::memory_order_relaxed));
+        scheduler.Wait(resource_ticks[image_index], static_cast<double>(cap), may_flush,
+                       cap != 0 ? game_frame_presents : 1);
     };
 
 #ifdef __ANDROID__
@@ -336,11 +348,28 @@ bool Swapchain::AcquireNextImage(bool may_flush) {
     return false;
 }
 
-void Swapchain::Present(VkSemaphore render_semaphore) {
+bool Swapchain::Present(VkSemaphore render_semaphore, u64 present_id) {
     const auto present_queue{device.GetPresentQueue()};
+    const VkPresentIdKHR present_id_info{
+        .sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR,
+        .pNext = nullptr,
+        .swapchainCount = 1,
+        .pPresentIds = &present_id,
+    };
+    const VkPresentId2KHR present_id2_info{
+        .sType = VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR,
+        .pNext = nullptr,
+        .swapchainCount = 1,
+        .pPresentIds = &present_id,
+    };
+    const void* id_info = nullptr;
+    if (present_ids && present_id != 0) {
+        id_info = present_ids2 ? static_cast<const void*>(&present_id2_info)
+                               : static_cast<const void*>(&present_id_info);
+    }
     const VkPresentInfoKHR present_info{
         .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
-        .pNext = nullptr,
+        .pNext = id_info,
         .waitSemaphoreCount = render_semaphore ? 1U : 0U,
         .pWaitSemaphores = &render_semaphore,
         .swapchainCount = 1,
@@ -348,27 +377,129 @@ void Swapchain::Present(VkSemaphore render_semaphore) {
         .pImageIndices = &image_index,
         .pResults = nullptr,
     };
+    const WaitScope waiting{*this, "vkQueuePresentKHR", image_index, scheduler.CurrentTick()};
+    const Common::Nx2Activity::WorkScope presenting{Common::Nx2Activity::Work::Present};
+    const auto use_lock = LockForUse();
     std::scoped_lock lock{scheduler.submit_mutex};
-    switch (const VkResult result = present_queue.Present(present_info)) {
-    case VK_SUCCESS:
+    bool accepted = false;
+    const auto began = std::chrono::steady_clock::now();
+    const VkResult result = present_queue.Present(present_info);
+    Common::Nx2Activity::NoteDisplayWait(Common::Nx2Activity::DisplayWait::Present, began);
+    const PresentResult outcome = ClassifyPresent(result);
+    is_outdated |= RecreateAfterPresent(outcome);
+    switch (outcome) {
+    case PresentResult::Shown:
+        if (result == VK_SUBOPTIMAL_KHR) {
+            LOG_DEBUG(Render_Vulkan, "Suboptimal swapchain");
+        }
+        accepted = true;
+        Common::Nx2Activity::NoteHostPresent();
         break;
-    case VK_SUBOPTIMAL_KHR:
-        LOG_DEBUG(Render_Vulkan, "Suboptimal swapchain");
+    case PresentResult::OutOfDate:
+    case PresentResult::NotQueued:
+        ReportRecovery(result, "vkQueuePresentKHR", std::chrono::steady_clock::now() - began);
         break;
-    case VK_ERROR_OUT_OF_DATE_KHR:
-        is_outdated = true;
+    case PresentResult::SurfaceLost:
+        // The frame's copy is already submitted, so it is not presented again: the next frame
+        // recreates the surface and the swapchain.
+        surface_lost = true;
+        ReportRecovery(result, "vkQueuePresentKHR", std::chrono::steady_clock::now() - began);
         break;
-    case VK_ERROR_SURFACE_LOST_KHR:
-        vk::Check(result);
-        break;
-    default:
+    case PresentResult::Failed:
+        if (result == VK_ERROR_DEVICE_LOST) {
+            device.ReportLoss();
+        }
         LOG_CRITICAL(Render_Vulkan, "Failed to present with error {}", string_VkResult(result));
         break;
+    }
+    if (accepted) {
+        if (const auto recovered = recovery.Succeed(std::chrono::steady_clock::now())) {
+            LOG_WARNING(Render_Vulkan,
+                        "Present recovered after {} ms and {} failed attempt(s), first failure {}",
+                        recovered->duration.count(), recovered->failures,
+                        string_VkResult(recovered->first_result));
+        }
     }
     ++frame_index;
     if (frame_index >= image_count) {
         frame_index = 0;
     }
+    return accepted;
+}
+
+void Swapchain::BeginWait(const char* what, u64 index, u64 tick) {
+    wait_watch.Begin(what, index, tick, std::chrono::steady_clock::now());
+}
+
+void Swapchain::EndWait() {
+    if (const auto ended = wait_watch.End(std::chrono::steady_clock::now())) {
+        LOG_WARNING(Render_Vulkan, "Present path wait ended: {} took {} ms (image index {}, tick {})",
+                    ended->what, ended->elapsed.count(), ended->index, ended->tick);
+    }
+}
+
+void Swapchain::WatchWaits(std::stop_token token) {
+    Common::SetCurrentThreadName("VulkanPresentWatch");
+    std::unique_lock lock{watchdog_mutex};
+    while (!token.stop_requested()) {
+        watchdog_cv.wait_for(lock, token, std::chrono::milliseconds{250}, [] { return false; });
+        const auto stalled = wait_watch.Poll(std::chrono::steady_clock::now(), WAIT_STALL_THRESHOLD);
+        if (!stalled) {
+            continue;
+        }
+        LOG_WARNING(Render_Vulkan,
+                    "Present path wait stalled: {} for over {} ms (image index {}, waiting for "
+                    "tick {}, current tick {}, GPU tick {})",
+                    stalled->what, stalled->elapsed.count(), stalled->index, stalled->tick,
+                    scheduler.CurrentTick(), scheduler.KnownGpuTick());
+    }
+}
+
+bool Swapchain::SurfaceExtentChanged() const {
+    if (!swapchain) {
+        return false;
+    }
+    const auto capabilities = device.GetPhysical().GetSurfaceCapabilitiesKHR(VkSurfaceKHR(surface));
+    return Vulkan::SurfaceExtentChanged(capabilities.currentExtent, extent);
+}
+
+void Swapchain::ReportRecovery(VkResult result, std::string_view what,
+                               std::chrono::steady_clock::duration took) {
+    if (!recovery.Fail(result, std::chrono::steady_clock::now())) {
+        return;
+    }
+    LOG_WARNING(Render_Vulkan,
+                "Present path stalled: {} returned {} after {} ms (swapchain {}x{} {}), "
+                "recreating the swapchain",
+                what, string_VkResult(result),
+                std::chrono::duration_cast<std::chrono::milliseconds>(took).count(), extent.width,
+                extent.height, string_VkFormat(surface_format.format));
+}
+
+VkResult Swapchain::WaitForPresent(u64 wanted_generation, u64 present_id, u64 timeout_ns) {
+    std::unique_lock lock{use_mutex};
+    use_cv.wait(lock, [this] { return use_requests.load(std::memory_order_acquire) == 0; });
+    if (!swapchain || generation.load(std::memory_order_relaxed) != wanted_generation) {
+        return VK_ERROR_OUT_OF_DATE_KHR;
+    }
+    if (!present_ids || present_wait_stalled) {
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    }
+    const auto start = std::chrono::steady_clock::now();
+    const VkResult result =
+        present_ids2 ? device.GetLogical().WaitForPresent2KHR(*swapchain, present_id, timeout_ns)
+                     : device.GetLogical().WaitForPresentKHR(*swapchain, present_id, timeout_ns);
+    // Presents and acquires wait for this lock, so a driver that ignores the timeout would stall
+    // them at every present: one such wait ends the present waits.
+    constexpr std::chrono::milliseconds Overrun{250};
+    if (std::chrono::steady_clock::now() - start > std::chrono::nanoseconds{timeout_ns} + Overrun) {
+        LOG_ERROR(Render_Vulkan,
+                  "A present wait of {} ns took over {} ms: the driver ignores the timeout, "
+                  "present waits are off",
+                  timeout_ns, Overrun.count());
+        present_wait_stalled = true;
+    }
+    return result;
 }
 
 void Swapchain::CreateSwapchain(const VkSurfaceCapabilitiesKHR& capabilities) {
@@ -401,6 +532,13 @@ void Swapchain::CreateSwapchain(const VkSurfaceCapabilitiesKHR& capabilities) {
 #endif
     present_mode =
         ChooseSwapPresentMode(has_imm, has_mailbox, has_fifo_relaxed, surface_format.format);
+    // Present ids only when asked for (RequestPresentIds), and not with DLSS-G loaded: Streamline
+    // makes the swapchain and paces its presents itself.
+    const bool with_ids = present_ids_requested && !FrameGenLoaded() &&
+                          !FrameGenPresents(surface_format.format);
+    present_ids2 = with_ids && !present_ids2_failed && SurfaceSupportsPresentWait2();
+    present_ids = present_ids2 || (with_ids && device.IsKhrPresentWaitEnabled());
+    present_ids_refused = present_ids_requested && !present_ids;
 
     u32 requested_image_count{capabilities.minImageCount + 1};
     // Ensure Triple buffering if possible.
@@ -447,34 +585,53 @@ void Swapchain::CreateSwapchain(const VkSurfaceCapabilitiesKHR& capabilities) {
         swapchain_ci.queueFamilyIndexCount = static_cast<u32>(queue_indices.size());
         swapchain_ci.pQueueFamilyIndices = queue_indices.data();
     }
-    // According to Vulkan spec, when using VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR,
-    // the base format (imageFormat) MUST be included in pViewFormats
-    const std::array view_formats{
-        swapchain_ci.imageFormat,  // Base format MUST be first
-        VK_FORMAT_B8G8R8A8_UNORM,
-        VK_FORMAT_B8G8R8A8_SRGB,
-#ifdef __ANDROID__
-        VK_FORMAT_R8G8B8A8_UNORM,  // Android may use RGBA
-        VK_FORMAT_R8G8B8A8_SRGB,
-#endif
-    };
+    const auto view_formats = SwapchainViewFormats(swapchain_ci.imageFormat);
     VkImageFormatListCreateInfo format_list{
         .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO_KHR,
         .pNext = nullptr,
         .viewFormatCount = static_cast<u32>(view_formats.size()),
         .pViewFormats = view_formats.data(),
     };
-    if (device.IsKhrSwapchainMutableFormatEnabled() &&
+    if (view_formats[1] != VK_FORMAT_UNDEFINED && device.IsKhrSwapchainMutableFormatEnabled() &&
         surface_format.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
         format_list.pNext = std::exchange(swapchain_ci.pNext, &format_list);
         swapchain_ci.flags |= VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR;
     }
+    if (present_ids2) {
+        swapchain_ci.flags |=
+            VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR | VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR;
+    }
+    const auto create = [this, &swapchain_ci] {
+        try {
+            swapchain = device.GetLogical().CreateSwapchainKHR(swapchain_ci);
+        } catch (const vk::Exception& exception) {
+            const VkResult result = exception.GetResult();
+            if (!present_ids2 || result == VK_ERROR_SURFACE_LOST_KHR ||
+                result == VK_ERROR_NATIVE_WINDOW_IN_USE_KHR) {
+                throw;
+            }
+            // Keep presenting on a driver that refuses the second versions' swapchain: this
+            // surface gets the first versions, or no ids.
+            LOG_WARNING(Render_Vulkan,
+                        "No swapchain with VK_KHR_present_id2/VK_KHR_present_wait2 ({}), creating "
+                        "it without them",
+                        exception.what());
+            present_ids2_failed = true;
+            present_ids2 = false;
+            present_ids = device.IsKhrPresentWaitEnabled();
+            present_ids_refused = !present_ids;
+            swapchain_ci.flags &= ~static_cast<VkSwapchainCreateFlagsKHR>(
+                VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR |
+                VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR);
+            swapchain = device.GetLogical().CreateSwapchainKHR(swapchain_ci);
+        }
+    };
     // Request the size again to reduce the possibility of a TOCTOU race condition.
     const auto updated_capabilities = physical_device.GetSurfaceCapabilitiesKHR(VkSurfaceKHR(surface));
     swapchain_ci.imageExtent = ChooseSwapExtent(updated_capabilities, width, height);
     // Don't add code within this and the swapchain creation.
     try {
-        swapchain = device.GetLogical().CreateSwapchainKHR(swapchain_ci);
+        create();
     } catch ([[maybe_unused]] const vk::Exception& exception) {
         // A lost surface or a window still in use is transient: the present loop retries those.
         const VkResult result = exception.GetResult();
@@ -491,7 +648,7 @@ void Swapchain::CreateSwapchain(const VkSurfaceCapabilitiesKHR& capabilities) {
         present_mode =
             ChooseSwapPresentMode(has_imm, has_mailbox, has_fifo_relaxed, surface_format.format);
         swapchain_ci.presentMode = present_mode;
-        swapchain = device.GetLogical().CreateSwapchainKHR(swapchain_ci);
+        create();
     }
 
     extent = swapchain_ci.imageExtent;
@@ -519,6 +676,7 @@ void Swapchain::CreateSemaphores() {
 }
 
 void Swapchain::Destroy() {
+    generation.fetch_add(1, std::memory_order_acq_rel);
     frame_index = 0;
     present_semaphores.clear();
     render_semaphores.clear();
@@ -548,6 +706,29 @@ void Swapchain::SetHdrMetadata(u16 peak_luminance, u16 reference_white) const {
     device.GetLogical().SetHdrMetadataEXT(*swapchain, metadata);
     LOG_INFO(Render_Vulkan, "HDR10 metadata: peak {} nits (reference white {} nits)",
              peak_luminance, reference_white);
+}
+
+bool Swapchain::SurfaceSupportsPresentWait2() const {
+    if (!device.IsKhrPresentWait2Enabled()) {
+        return false;
+    }
+    VkSurfaceCapabilitiesPresentWait2KHR wait_capabilities{
+        .sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_WAIT_2_KHR,
+        .pNext = nullptr,
+        .presentWait2Supported = VK_FALSE,
+    };
+    VkSurfaceCapabilitiesPresentId2KHR id_capabilities{
+        .sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_ID_2_KHR,
+        .pNext = &wait_capabilities,
+        .presentId2Supported = VK_FALSE,
+    };
+    VkSurfaceCapabilities2KHR capabilities{
+        .sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR,
+        .pNext = &id_capabilities,
+        .surfaceCapabilities = {},
+    };
+    return device.GetPhysical().GetSurfaceCapabilities2KHR(VkSurfaceKHR(surface), capabilities) &&
+           id_capabilities.presentId2Supported && wait_capabilities.presentWait2Supported;
 }
 
 bool Swapchain::NeedsPresentModeUpdate() const {

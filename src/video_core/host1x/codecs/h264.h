@@ -75,6 +75,9 @@ public:
     /// Compose the H264 frame for FFmpeg decoding
     [[nodiscard]] std::span<const u8> ComposeFrame() override;
 
+    /// Whether the picture info's current picture index names one of the surfaces.
+    [[nodiscard]] bool ValidPictureIndex() const;
+
     std::tuple<u64, u64> GetProgressiveOffsets() override;
     std::tuple<u64, u64, u64, u64> GetInterlacedOffsets() override;
     bool IsInterlaced() override;
@@ -85,7 +88,6 @@ public:
 
 private:
     H264DecoderContext current_context{};
-    std::array<u8, 64> scan_scratch;
     Common::ScratchBuffer<u8> frame_scratch;
     bool is_first_frame{true};
 };

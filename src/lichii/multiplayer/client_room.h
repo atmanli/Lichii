@@ -6,12 +6,17 @@
 #pragma once
 
 #include "lichii/multiplayer/chat_room.h"
+#include "lichii/spotlight/dialog.h"
 
 namespace Ui {
 class ClientRoom;
 }
 
-class ClientRoomWindow : public QDialog {
+namespace Multiplayer {
+class RoomForm;
+}
+
+class ClientRoomWindow : public Spotlight::Dialog {
     Q_OBJECT
 
 public:
@@ -20,6 +25,7 @@ public:
 
     void RetranslateUi();
     void UpdateIconDisplay();
+    void PrepareForShow();
 
 public slots:
     void OnRoomUpdate(const Network::RoomInformation&);
@@ -37,4 +43,5 @@ private:
 
     QStandardItemModel* player_list;
     std::unique_ptr<Ui::ClientRoom> ui;
+    std::unique_ptr<Multiplayer::RoomForm> room_form;
 };

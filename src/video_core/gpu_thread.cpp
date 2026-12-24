@@ -12,6 +12,7 @@
 
 #include "common/assert.h"
 #include "common/dkb_cpu_trace.h"
+#include "common/nx2_activity.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "common/thread.h"
@@ -19,6 +20,7 @@
 #include "core/frontend/graphics_context.h"
 #include "video_core/control/scheduler.h"
 #include "video_core/dma_pusher.h"
+#include "video_core/front_qmd.h"
 #include "video_core/gpu.h"
 #include "video_core/gpu_trace/recorder.h"
 #include "video_core/gpu_thread.h"
@@ -37,6 +39,9 @@ namespace {
 // Tells a CPU thread waiting in PushCommand that its command ran.
 void SignalCommand(SynchState& state, u64 fence, bool block) {
     state.signaled_fence.store(fence);
+    auto& activity = Common::Nx2Activity::g_gpu;
+    activity.commands_done.store(fence, std::memory_order_relaxed);
+    activity.command_done_ns.store(Common::Nx2Activity::NowNs(), std::memory_order_relaxed);
     if (block) {
         // We have to lock the write_lock to ensure that the condition_variable wait not get a
         // race between the check and the lock itself.
@@ -108,6 +113,9 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
                     Profile::Scope scope{Profile::Zone::ResumePending};
                     resumed = scheduler.ResumePending(system.GPU());
                 }
+                if (split.Active()) {
+                    VideoCommon::FrontQmdView::Get().MaybeTakeOver(split);
+                }
                 const bool popped = state.queue.TryPop(next);
                 if (popped) {
                     BackIdleTrace::SetFrontState(FrontState::Parse);
@@ -164,7 +172,7 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
                     } else {
                         VideoCommon::Count(acquire_stats.front_sleeps);
                         last_wait = WaitEnd::SleepTimedOut;
-                        woken = wake.Sleep(std::chrono::microseconds{500});
+                        woken = wake.Sleep(std::chrono::microseconds{150});
                     }
                     if (woken) {
                         VideoCommon::Count(acquire_stats.front_woken);
@@ -189,6 +197,7 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
                     submit ? submit->channel : -1, std::holds_alternative<GPUTickCommand>(next.data));
             }
             if (split.Active()) {
+                VideoCommon::FrontQmdView::Get().MaybeTakeOver(split);
                 // Only command lists are parsed here; everything else runs on the back thread
                 // in order, and so does the signal that the command ran.
                 auto* const rasterizer_ptr = renderer.ReadRasterizer();
@@ -198,15 +207,18 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
                 }
                 if (auto* submit_list = std::get_if<SubmitListCommand>(&next.data)) {
                     // The guest may have written pages the caches don't watch since the lists
-                    // before it: uniform keeps end here, in order on the back.
+                    // before it: uniform keeps end here, in order on the back. It writes no guest
+                    // memory.
                     split.Defer([] { VideoCommon::Nx2FastDraw::NoteSync(); },
-                                VideoCommon::GpuSplit::FastDrawNeutral);
+                                VideoCommon::GpuSplit::FastDrawNeutral,
+                                VideoCommon::GpuSplit::Writes::Noted);
                     Profile::Scope scope{Profile::Zone::Push};
                     scheduler.Push(system.GPU(), submit_list->channel, std::move(submit_list->entries));
                 } else if (std::holds_alternative<GPUTickCommand>(next.data)) {
                     // TickWork ends fast draw reuse itself when it runs a request.
                     split.Defer([gpu = &system.GPU()] { gpu->TickWork(); },
-                                VideoCommon::GpuSplit::FastDrawNeutral);
+                                VideoCommon::GpuSplit::FastDrawNeutral,
+                                VideoCommon::GpuSplit::Writes::Caches);
                 } else if (auto* run = std::get_if<RunCommand>(&next.data)) {
                     if (run->before_later_reads) {
                         // GPU memory maps unmap caches (UnmapMemory downloads): the back's state.
@@ -216,19 +228,22 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
                         split.DeferFunction(std::move(run->func));
                     }
                 } else if (const auto* flush = std::get_if<FlushRegionCommand>(&next.data)) {
-                    split.Defer([rasterizer_ptr, addr = flush->addr, size = flush->size] {
-                        rasterizer_ptr->FlushRegion(addr, size);
-                    });
+                    split.Defer([rasterizer_ptr, addr = flush->addr,
+                                 size = flush->size] { rasterizer_ptr->FlushRegion(addr, size); },
+                                0, VideoCommon::GpuSplit::Writes::Caches);
                 } else if (const auto* invalidate = std::get_if<InvalidateRegionCommand>(&next.data)) {
-                    split.Defer([rasterizer_ptr, addr = invalidate->addr, size = invalidate->size] {
-                        rasterizer_ptr->OnCacheInvalidation(addr, size);
-                    });
+                    split.Defer(
+                        [rasterizer_ptr, addr = invalidate->addr, size = invalidate->size] {
+                            rasterizer_ptr->OnCacheInvalidation(addr, size);
+                        },
+                        0, VideoCommon::GpuSplit::Writes::Noted);
                 } else {
                     ASSERT(false);
                 }
-                split.Defer([state_ptr = &state, fence = next.fence, block = next.block] {
-                    SignalCommand(*state_ptr, fence, block);
-                }, VideoCommon::GpuSplit::FastDrawNeutral);
+                split.Defer([state_ptr = &state, fence = next.fence,
+                             block = next.block] { SignalCommand(*state_ptr, fence, block); },
+                            VideoCommon::GpuSplit::FastDrawNeutral,
+                            VideoCommon::GpuSplit::Writes::Noted);
                 split.Publish();
                 last_progress = std::chrono::steady_clock::now();
                 continue;
@@ -294,8 +309,13 @@ void ThreadManager::FlushAndInvalidateRegion(DAddr addr, u64 size, bool is_async
         } else {
             auto& gpu = system.GPU();
             const u64 fence = gpu.RequestFlush(addr, size);
+            if (fence == 0) {
+                return;
+            }
             TickGPU(is_async);
-            gpu.WaitForSyncOperation(fence);
+            if (!gpu.WaitForSyncOperation(fence)) {
+                return;
+            }
         }
     }
     rasterizer->OnCacheInvalidation(addr, size);
@@ -309,6 +329,9 @@ u64 ThreadManager::PushCommand(CommandData&& command_data, bool block, bool is_a
 
     std::unique_lock lk(state.write_lock);
     const u64 fence{++state.last_fence};
+    auto& activity = Common::Nx2Activity::g_gpu;
+    activity.commands_queued.store(fence, std::memory_order_relaxed);
+    activity.command_queued_ns.store(Common::Nx2Activity::NowNs(), std::memory_order_relaxed);
     state.queue.EmplaceWait(std::move(command_data), fence, block);
     Tegra::Nx2PendingWake::Get().Notify();
 

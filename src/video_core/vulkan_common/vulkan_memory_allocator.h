@@ -6,9 +6,11 @@
 #pragma once
 
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <span>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -20,6 +22,13 @@
 namespace Vulkan {
 
     class Device;
+
+/// The image memory admitted over the dense limit that is alive right now, and the hooks that keep
+/// that count true: an admitted allocation is marked when it is made, and gives its bytes back when
+/// the image that owns it is destroyed.
+[[nodiscard]] void* AdmittedImageMarker() noexcept;
+void NoteAdmittedImage(VmaAllocator allocator, VmaAllocation allocation) noexcept;
+void NoteImageFreed(VmaAllocator allocator, VmaAllocation allocation) noexcept;
 
 /// Hints and requirements for the backing memory type of a commit
     enum class MemoryUsage {
@@ -109,7 +118,7 @@ namespace Vulkan {
         /// images would otherwise leave holes in the shared blocks).
         vk::Image CreateImage(const VkImageCreateInfo &ci, bool dedicated = false) const;
 
-        /// CreateImage, but a null image instead of an exception when there is no memory for it.
+        /// Returns a backed image, or a null image when memory is unavailable.
         vk::Image TryCreateImage(const VkImageCreateInfo &ci, bool dedicated = false) const;
 
         /// A sparse resident image with nothing bound (reads return zero, writes are dropped), or
@@ -118,12 +127,6 @@ namespace Vulkan {
         vk::Image CreateUnbackedImage(const VkImageCreateInfo &ci, bool aliased = false) const;
 
         /// Device memory to bind to part of a sparse resource. Null when there is none left.
-        /// Device-local buffers in their own VMA pool; false when it doesn't apply or failed.
-        bool CreateBufferInSeparatePool(const VkBufferCreateInfo& ci, MemoryUsage usage,
-                                        const VmaAllocationCreateInfo& alloc_ci, VkBuffer& handle,
-                                        VmaAllocation& allocation,
-                                        VmaAllocationInfo& alloc_info) const;
-
         VmaAllocation AllocateSparseMemory(const VkMemoryRequirements &requirements,
                                            VkDeviceMemory &memory, VkDeviceSize &offset) const;
 
@@ -141,6 +144,13 @@ namespace Vulkan {
             return failed_images.load(std::memory_order_relaxed);
         }
 
+        /// Registers a callback that reclaims cached transient images before VMA relaxes
+        /// budget enforcement or spills to host memory on VK_ERROR_OUT_OF_DEVICE_MEMORY.
+        void SetImageReclaimCallback(std::function<bool()> callback) noexcept {
+            std::scoped_lock lk{image_reclaim_mutex};
+            image_reclaim_callback = std::move(callback);
+        }
+
         /// Device-local bytes VMA placed in host memory (device heap over its budget) since the
         /// last call, on a discrete GPU. Not a pressure event: the texture cache sizes its own
         /// answer to how much spilled (TextureCache::TickFrame).
@@ -149,6 +159,9 @@ namespace Vulkan {
         }
 
         vk::Buffer CreateBuffer(const VkBufferCreateInfo &ci, MemoryUsage usage) const;
+
+        /// CreateBuffer, but a null buffer instead of an exception when there is no memory for it.
+        vk::Buffer TryCreateBuffer(const VkBufferCreateInfo &ci, MemoryUsage usage) const;
 
         vk::Buffer CreateBuffer(const VkBufferCreateInfo &ci, MemoryUsage usage,
                                 VkDeviceSize min_alignment) const;
@@ -179,9 +192,20 @@ namespace Vulkan {
         }
 
         /// CreateImage's fallbacks; the image is left null when the result is an error.
-        /// may_fail: the caller handles VK_ERROR_OUT_OF_DEVICE_MEMORY (see UsesUnbackedFallback).
+        /// may_fail: the caller handles out-of-memory errors and only accepts backed images.
         VkResult AllocateImage(const VkImageCreateInfo &ci, bool dedicated, bool may_fail,
                                vk::Image &image) const;
+
+        /// CreateBuffer's fallbacks; the buffer is left null when the result is an error.
+        /// min_alignment over 1 aligns the allocation and skips the separate buffer pool.
+        VkResult AllocateBuffer(const VkBufferCreateInfo &ci, MemoryUsage usage,
+                                VkDeviceSize min_alignment, vk::Buffer &buffer) const;
+
+        /// Device-local buffers in their own VMA pool; false when it doesn't apply or failed.
+        bool CreateBufferInSeparatePool(const VkBufferCreateInfo& ci,
+                                        const VmaAllocationCreateInfo& alloc_ci, VkBuffer& handle,
+                                        VmaAllocation& allocation,
+                                        VmaAllocationInfo& alloc_info) const;
 
         /// A device-local image or buffer that VMA quietly placed in host memory because the
         /// device heap was over its budget (VMA picks another memory type instead of failing).
@@ -199,11 +223,28 @@ namespace Vulkan {
         mutable std::atomic<s64> last_spill_log{0};
         mutable std::atomic<u64> spilled_bytes{0};   ///< Since the start of the session
         mutable std::atomic<u64> spill_pending{0};   ///< Since the last TakeSpilledBytes
+        mutable std::mutex image_reclaim_mutex;
+        mutable std::function<bool()> image_reclaim_callback;
         mutable std::atomic<u32> spill_logged{0};
         mutable std::mutex buffer_type_mutex;
         /// Memory type of device-local buffers by usage and flags (CreateBufferInSeparatePool).
         mutable std::unordered_map<u64, u32> buffer_memory_types;
     };
+
+    /// create(), and once more after recover() when it threw for lack of memory.
+    template <typename Create, typename Recover>
+    auto CreateAfterRecovery(Create&& create, Recover&& recover) {
+        try {
+            return create();
+        } catch (const vk::Exception& exception) {
+            if (exception.GetResult() != VK_ERROR_OUT_OF_DEVICE_MEMORY &&
+                exception.GetResult() != VK_ERROR_OUT_OF_HOST_MEMORY) {
+                throw;
+            }
+            recover();
+        }
+        return create();
+    }
 
     /// Logs VMA's blocks and allocations per memory type, and each heap's budget.
     void LogMemoryStatistics(const Device& device);
@@ -211,5 +252,6 @@ namespace Vulkan {
     /// One line each for the process's memory, what DXGI counts for the GPU (Windows), and VMA's
     /// heaps and memory types against what the driver reports (EDEN_NX2_MEM_TRACE).
     void LogMemoryTrace(const Device& device);
+    [[nodiscard]] std::vector<std::string> DescribeMemory(const Device& device);
 
 } // namespace Vulkan

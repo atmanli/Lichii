@@ -1,0 +1,432 @@
+[
+  {
+    "build": 731,
+    "date": "2026-12-20",
+    "summary": "Faster shader compilation and CPU startup, Mario Kart 8 Deluxe 8-player 60 FPS, Metroid Prime 4 120 FPS Performance mode, Pokémon Legends: Z-A & Scarlet, Super Mario Odyssey, Splatoon Raiders, Mario Kart World, and JoyCon2Link Direct support.",
+    "changes": [
+      {
+        "icon": "clock",
+        "title": "Faster shader compilation, caching, and CPU startup",
+        "body": "Reworks shader compilation with asynchronous stage translation, stage reuse across pipelines, cached Graphics Pipeline Libraries, boot compute filtering, and a 10x speedup in GlobalMemoryToStorageBufferPass. Adds an opt-in Compile CPU code at startup setting for multicore x64 Dynarmic (very experimental — only enable if you know what you're doing) and reduces A64 JIT cache clears."
+      },
+      {
+        "icon": "gamepad",
+        "title": "Mario Kart 8 Deluxe and Super Mario Odyssey (Switch 2)",
+        "body": "Mario Kart 8 Deluxe runs at 60 FPS (including 8-player races), fixes corrupted Switch 1-style GOB textures alongside Super Mario Odyssey, adds Switch 2 MiiModel archive support (adapting installed Switch 1 firmware or showing a stand-in head), and fixes the Create a Mii applet."
+      },
+      {
+        "icon": "gamepad",
+        "title": "Metroid Prime 4: Beyond (Switch 2 Edition)",
+        "body": "120 FPS Performance mode works, and audio burst refills are spaced for smoother playback pacing."
+      },
+      {
+        "icon": "gamepad",
+        "title": "Pokémon Legends: Z-A and Pokémon Scarlet (Switch 2)",
+        "body": "Fixes black scenes, flickering patches, and shimmer in Pokémon Legends: Z-A on Switch 2. Fixes world vibration on Linux/Vulkan in Pokémon Scarlet Switch 2 by routing temporal upscaling through host FSR 3.1 when Streamline DLSS is unavailable."
+      },
+      {
+        "icon": "gamepad",
+        "title": "Splatoon Raiders, Mario Kart World, and Xenoblade",
+        "body": "Fixes flickering water in Splatoon Raiders by preserving opaque depth for refraction, fixes Mario Kart World map terrain with GPU-accelerated MaxwellDMA depth-stencil downloads, and preserves native GOB provenance in Xenoblade Switch 2 textures."
+      },
+      {
+        "icon": "cpu",
+        "title": "Vulkan, memory, and session stability",
+        "body": "Clears Switch 2 QMD scheduler state cleanly between sessions, avoids push descriptors on Qualcomm 512.676.53, invalidates GPU memory on Mapped-to-Mapped remaps, preserves newer buffer writes across posted downloads, and rerecords dynamic vertex input on stride changes."
+      },
+      {
+        "icon": "apps",
+        "title": "JoyCon2Link Direct, daily nightlies, and UI polish",
+        "body": "Adds optional JoyCon2Link Direct support for Switch 2 Joy-Con controllers (with Join/Split controls and GL/GR bindings), daily UTC nightly builds, zero-based NUP display versions, and fixes for Windows 10 titlebars, Add-ons layout, and Public Room Browser borders."
+      }
+    ]
+  },
+  {
+    "build": 715,
+    "date": "2026-12-16",
+    "summary": "Metroid Prime 4 Scan Visor and HDR10 improvements, Tears of the Kingdom FPS Unlock, Pokémon Scarlet Switch 2 fixes, Quick settings, Get Started onboarding, and rumble/audio fixes.",
+    "changes": [
+      {
+        "icon": "gamepad",
+        "title": "Metroid Prime 4, Tears of the Kingdom, and Pokémon Scarlet",
+        "body": "Fixes the Metroid Prime 4: Beyond Switch 2 Scan Visor crosshair, adds a built-in FPS Unlock for Tears of the Kingdom Switch 2 Edition, and resolves missing dialogue backgrounds, scrambled textures, and shimmering in Pokémon Scarlet on Switch 2."
+      },
+      {
+        "icon": "gamepad",
+        "title": "Ocarina of Time, Breath of the Wild, and Mario Kart World",
+        "body": "Fixes battle music transitions above 60 FPS in Ocarina of Time, colored blocks in Breath of the Wild on macOS MoltenVK, and a render-thread deadlock reported in Mario Kart World."
+      },
+      {
+        "icon": "cpu",
+        "title": "Graphics, shaders, and Intel Arc support",
+        "body": "Adds Force 32:9 ultrawide aspect ratio, merges compatible older shader caches, enables hardware matrix operations on Intel Arc B-series GPUs, and fixes several shader translation and memory crashes."
+      },
+      {
+        "icon": "apps",
+        "title": "Get Started, Quick settings, and monthly versioning",
+        "body": "Introduces first-run Get Started onboarding, puts Quick settings and Apply recommended settings up front, lets you hide game banners or shader popups, and adopts monthly stable release labels (Lichii YYYY.MM.N)."
+      },
+      {
+        "icon": "gamepad",
+        "title": "Controls, rumble, and audio",
+        "body": "Adds secondary button bindings, improves hot-plugged controller detection (including Sunshine and Moonlight), upgrades HD rumble handling, and fixes audio buffering."
+      }
+    ]
+  },
+  {
+    "build": 650,
+    "date": "2026-12-10",
+    "summary": "Metroid Prime 4, Zelda, and Xenoblade Switch 2 Edition fixes, faster Vulkan rendering, settings export/import, and Nextendo removal.",
+    "changes": [
+      {
+        "icon": "gamepad",
+        "title": "Metroid Prime 4: Beyond – Switch 2 Edition",
+        "body": "Boots past startup and plays videos cleanly. Fixes corrupted textures, missing lighting, Morph Ball visual artifacts, and shader translation issues."
+      },
+      {
+        "icon": "gamepad",
+        "title": "Zelda Switch 2 Editions and Ocarina of Time",
+        "body": "Fixes corrupted textures and rendering issues in Breath of the Wild and Tears of the Kingdom Switch 2 Editions, with smoother 60 FPS pacing in Tears of the Kingdom. Ocarina of Time fixes volumetric fog corruption and Water Temple stalls while improving Hyrule Field performance."
+      },
+      {
+        "icon": "gamepad",
+        "title": "Xenoblade Chronicles 3 and Switch 2 upgrades",
+        "body": "Xenoblade Chronicles 3 Switch 2 Edition now boots from upgrade packages with corrected textures. Switch 2 Edition upgrade packages mount more reliably across supported titles."
+      },
+      {
+        "icon": "cpu",
+        "title": "Faster Vulkan rendering and upscaling",
+        "body": "The dedicated Vulkan render thread is enabled by default and per-draw overhead is lower across the GPU pipeline. Fixes Vulkan resolution scaling and dynamic resolution issues, and updates FlyHigh upscaling to v0.15.3."
+      },
+      {
+        "icon": "apps",
+        "title": "Settings backup, update channels, and UI fixes",
+        "body": "Export and import all settings through a single file, and choose between Stable and Nightly update channels with in-place Linux tar.gz updates. Fixes Linux fullscreen behavior, hides non-bootable update and DLC files from the library, and resolves several stability bugs."
+      },
+      {
+        "icon": "globe",
+        "title": "Nextendo Network disabled",
+        "body": "Nextendo Network integration and UI have been disabled now that the service has shut down. Custom Host Redirect and LAN or room multiplayer remain available."
+      }
+    ]
+  },
+  {
+    "build": 596,
+    "date": "2026-12-08",
+    "summary": "Faster Switch 2 emulation, in-app mod installs, and game fixes.",
+    "changes": [
+      {
+        "icon": "cpu",
+        "title": "Faster Switch 2 emulation",
+        "body": "The GPU and CPU do less work per frame. On one setup, mean FPS in the Mario Kart World 24-kart race-start test rose by 17.4%, then by another 12%. A third round of changes reached 60 FPS during active racing on that setup. Performance varies with hardware, settings, and the scene."
+      },
+      {
+        "icon": "download",
+        "title": "Install mods from the Mod Store",
+        "body": "Install listed mods without opening a browser, including ZIP, 7z, and RAR downloads. Choose which parts of a bundle to install and use Change mods to change your selection later."
+      },
+      {
+        "icon": "layers",
+        "title": "Updates, DLC, and game versions",
+        "body": "Install updates and DLC bundled in .xci and .xcz files. The game menu has an Install update or DLC… action that warns if a file belongs to another game. The launcher now shows the version Lichii will actually boot."
+      },
+      {
+        "icon": "gamepad",
+        "title": "Metroid Prime 4 and Minecraft",
+        "body": "The Metroid Prime 4 scan reticle works on Vulkan in both editions. Local players in Minecraft split-screen now use their own account IDs."
+      },
+      {
+        "icon": "bug",
+        "title": "Game and stability fixes",
+        "body": "Fix a Kirby Air Riders menu freeze and a long boot stall in games and mod loaders such as Super Smash Bros. Ultimate. Fix GPU synchronization races and recognize Switch 2 Edition updates for Switch 1 games."
+      },
+      {
+        "icon": "clock",
+        "title": "A quicker library",
+        "body": "Open the library from cache and check for changes in the background. See games appear as a scan finds them and stop scans sooner. Resizing and scrolling are smoother in the new design."
+      },
+      {
+        "icon": "globe",
+        "title": "Nextendo and multiplayer",
+        "body": "Nextendo keeps games at normal speed during a live connection and unlocks speed when you disconnect. Multiplayer picks the default network adapter automatically and keeps each game's version visible in room listings."
+      }
+    ]
+  },
+  {
+    "build": 457,
+    "date": "2026-12-01",
+    "summary": "All the changes since build 410: a new design, Switch 2 online play through Nextendo, more mods, and game fixes.",
+    "changes": [
+      {
+        "icon": "apps",
+        "title": "The new design",
+        "body": "Browse a searchable grid, list, or carousel with larger artwork that scales to the window and display. The library toolbar remembers your artwork size. Windows Snap and snap layouts work again. Search global and per-game settings, press Ctrl+G for the in-game menu, or press Alt for the classic menu bar."
+      },
+      {
+        "icon": "globe",
+        "title": "Switch 2 online play through Nextendo",
+        "body": "Mario Kart World 1.8.0 now connects instead of hanging. The Legend of Zelda: Ocarina of Time 1.1.1 requires NextRupees permission. Reconnect your Nextendo account if Lichii asks. Nextendo is a community service, separate from Nintendo's online services."
+      },
+      {
+        "icon": "download",
+        "title": "More Switch 2 mods in the Mod Store",
+        "body": "The GameBanana importer can recover missing Ocarina of Time and Pokémon Pokopia listings and recognizes mods marked for Kirby and the Forgotten Land's Switch 2 Edition. The live catalogue updates separately."
+      },
+      {
+        "icon": "gamepad",
+        "title": "Splatoon 2, Splatoon 3, and Splatoon Raiders",
+        "body": "Splatoon 2 and 3 run at 1x so scaling no longer inflates turf points or charges specials too fast. Saved resolution settings stay unchanged. Splatoon Raiders avoids a hang in automatic mode and reuses depth images on RADV."
+      },
+      {
+        "icon": "bug",
+        "title": "Mario Kart World on macOS",
+        "body": "Fix a Metal crash when blending into integer targets. Large textures share one memory allowance and keep lower-detail levels when they cannot fit, addressing the nearly black terrain seen on Apple Silicon."
+      },
+      {
+        "icon": "layers",
+        "title": "Ocarina of Time and Fast Fusion upscaling",
+        "body": "Ocarina of Time keeps its upscaling history during normal camera movement, handles smaller tonemaps in No Sharpening, and fixes DLSS banding in skies and haze. Fast Fusion uses the corrected race upscaler."
+      },
+      {
+        "icon": "gamepad",
+        "title": "Star Fox and Pokémon Pokopia",
+        "body": "Star Fox boots in HDR and the opening cutscenes no longer show a corrupted band. Pokémon Pokopia fixes flickering outdoor shadows with Extended Dynamic State disabled, and fixes a memory-write issue on macOS."
+      },
+      {
+        "icon": "gamepad",
+        "title": "Xenoblade Chronicles Switch 2 Editions",
+        "body": "Correct the texture layout for affected title-screen art in Xenoblade Chronicles 2 and the colour-grading texture linked to cyan and magenta tiles in Definitive Edition."
+      },
+      {
+        "icon": "gamepad",
+        "title": "Fire Emblem and Kirby Air Riders",
+        "body": "Keep scene textures intact when opening menus in Fire Emblem: Fortune's Weave and improve shader translation. Fix an NVIDIA GPU hang in Kirby Air Riders City Trial and two problems translating its compute shaders."
+      },
+      {
+        "icon": "gamepad",
+        "title": "More game fixes",
+        "body": "Mario Tennis Fever can fall back to the built-in font instead of stalling at launch. Fix misplaced auroras in Orbitals, missing prompts in Shine Post: Be Your Idol!, and shader capture and temporary buffer cleanup in Yoshi and the Mysterious Book."
+      },
+      {
+        "icon": "apps",
+        "title": "Desktop and controller fixes",
+        "body": "Search filters the carousel as you type. Press Enter to launch the sole result, bind Tab on a controller, and turn off rumble without losing its saved strength. DSU touch reaches the emulated screen, and disconnected pads no longer leave inputs held."
+      },
+      {
+        "icon": "cpu",
+        "title": "Vulkan graphics and performance",
+        "body": "Recover from more presentation failures and keep GPU buffers from wrapping onto data still in use. Fix 24-bit depth backing on AMD's proprietary driver. Apple Silicon avoids a slow MoltenVK driver cache, and supported four-core Linux systems give the GPU back thread a core of its own."
+      },
+      {
+        "icon": "clock",
+        "title": "Shader and boot fixes",
+        "body": "Shader warm-up no longer opens every loose RomFS file. Incomplete shader records can rebuild, some shader builds recover from low memory, and a failed guest memory allocation stops boot cleanly."
+      },
+      {
+        "icon": "bug",
+        "title": "Save errors and emulation stability",
+        "body": "Games see errors when buffered save writes fail at commit or a requested flush fails. This release also fixes GPU synchronization and shutdown races, audio resampling, ARM emulation, and launches handed off from the emulated HOME Menu."
+      }
+    ]
+  },
+  {
+    "build": 410,
+    "date": "2026-11-25",
+    "summary": "Kirby boots on AMD, older GeForce cards render correctly again, and some games run faster.",
+    "changes": [
+      {
+        "icon": "gamepad",
+        "title": "Kirby and the Forgotten Land",
+        "body": "The Nintendo Switch 2 Edition no longer crashes at launch on affected AMD GPUs. Garbled loading text is also fixed."
+      },
+      {
+        "icon": "bug",
+        "title": "Graphics on older GeForce cards",
+        "body": "Fixes corruption on NVIDIA GeForce GTX 10-series and older cards. Your shader cache rebuilds once after updating."
+      },
+      {
+        "icon": "cpu",
+        "title": "Faster gameplay",
+        "body": "Ocarina of Time and Donkey Kong Bananza run faster in some scenes, and crowded scenes in Fire Emblem: Fortune's Weave can run more smoothly. Gains vary with your hardware and settings."
+      },
+      {
+        "icon": "clock",
+        "title": "Faster first-time shader compiles",
+        "body": "Some large shaders compile faster when you first encounter them, reducing stalls in games such as Ocarina of Time."
+      },
+      {
+        "icon": "apps",
+        "title": "Keep your window size",
+        "body": "Turn on View → Preserve Window Size Across Sessions to stop Lichii from resizing your window when a game starts."
+      },
+      {
+        "icon": "layers",
+        "title": "Safer NUP metadata edits",
+        "body": "Changing an NUP's name, version, or icon no longer strips the Build IDs used to match patches and cheats."
+      },
+      {
+        "icon": "gamepad",
+        "title": "More game graphics fixes",
+        "body": "Restores correct colors in Xenoblade Chronicles 2's Switch 2 Edition. Mario Kart World avoids a crash from an oversized lightmap on some low-VRAM GPUs."
+      },
+      {
+        "icon": "bug",
+        "title": "Album, HDR, and multiplayer fixes",
+        "body": "Album screenshots show thumbnails again. Games get notified when HDR turns on, and multiplayer rooms can connect over Tailscale and WireGuard."
+      }
+    ]
+  },
+  {
+    "build": 386,
+    "date": "2026-11-22",
+    "summary": "Browse mods in Lichii, get back the FPS lost in build 366, and try new frame generation options.",
+    "changes": [
+      {
+        "icon": "apps",
+        "title": "Mod Store",
+        "body": "Open Tools → Mod Store or Add-Ons → Browse Mods. Find GameBanana mods and over 11,000 Switch 1 listings for 60 FPS and ultrawide patches and cheats. Lichii checks patch build IDs against your game."
+      },
+      {
+        "icon": "cpu",
+        "title": "FPS recovery after build 366",
+        "body": "Build 366's third GPU thread cut FPS by about 70% in one Ocarina of Time test. It's back off by default. To try the reworked version, go to Graphics → Advanced → Render thread (experimental)."
+      },
+      {
+        "icon": "sparkles",
+        "title": "FlyHigh on Windows",
+        "body": "FlyHigh is an optional neural frame generator for Vulkan games in SDR on x86-64 Windows. Choose it in the frame generation menu and accept the model license to download it."
+      },
+      {
+        "icon": "clock",
+        "title": "Better Lichii Optical Flow",
+        "body": "Optical Flow tracks faster camera pans and small sprite movements more accurately. Generated frames show less ghosting around moving outlines."
+      },
+      {
+        "icon": "gamepad",
+        "title": "Wonder, Pokopia, and Ori",
+        "body": "Mario Wonder's Switch 2 Edition gets a built-in 60 FPS patch. Pokopia 2.0.1 boots again, and Ori and the Will of the Wisps can replace Spirit Trial ghosts without freezing on Windows."
+      },
+      {
+        "icon": "bug",
+        "title": "Game graphics fixes",
+        "body": "Fixes broken battle sprites in Final Fantasy Resonance on AMD, missing gloom in Hyrule Warriors: Age of Imprisonment, and black or flickering trims in Ocarina of Time."
+      },
+      {
+        "icon": "layers",
+        "title": "Less texture spill on low-VRAM GPUs",
+        "body": "Lichii decodes large ASTC texture arrays in smaller batches so their temporary images don't spill into system RAM."
+      },
+      {
+        "icon": "download",
+        "title": "Better shader precompilation",
+        "body": "Precompile All Shaders remembers your choice for that game. Lichii reuses pipelines built earlier in the same session and shows how many shader builds remain."
+      }
+    ]
+  },
+  {
+    "build": 366,
+    "date": "2026-11-20",
+    "summary": "A third GPU thread, better Switch 2 Edition support, and game fixes.",
+    "changes": [
+      {
+        "icon": "cpu",
+        "title": "A third GPU thread",
+        "body": "Eligible Switch 2 Vulkan draws use a third recording thread."
+      },
+      {
+        "icon": "clock",
+        "title": "Ocarina of Time above 60 FPS",
+        "body": "FPS Unlock fixes Epona's fence jump, the day/night clock and the Deku Tree webs. The game no longer freezes after closing the R1 menu."
+      },
+      {
+        "icon": "apps",
+        "title": "Switch 2 games in HOME and better Edition support",
+        "body": "Launch games from HOME without installing them. Lichii better detects and launches Switch 2 Editions, applies matching upgrade packs, and keeps update information in NUPs."
+      },
+      {
+        "icon": "download",
+        "title": "Precompile All Shaders",
+        "body": "Turn it on for individual games in their right-click menu. Precompilation can now find compute shaders in asset packs such as Kirby Air Riders' packs."
+      },
+      {
+        "icon": "bug",
+        "title": "Xenoblade DE and Yoshi fixes",
+        "body": "Fixes Xenoblade DE's title-screen textures and docked/handheld crash. Yoshi no longer crashes when Vulkan rejects a texture-buffer view."
+      },
+      {
+        "icon": "globe",
+        "title": "Multiplayer room connections",
+        "body": "The room proxy keeps the right player address and port and drops packets left over from earlier connections."
+      },
+      {
+        "icon": "sparkles",
+        "title": "What's New in Lichii",
+        "body": "See the highlights after an update or reopen them anytime from Help, even offline."
+      }
+    ]
+  },
+  {
+    "build": 341,
+    "date": "2026-11-17",
+    "summary": "Fewer shader stalls, fixes for Cyberpunk 2077 and Ocarina of Time, and Switch 2 Pro Controller support.",
+    "changes": [
+      {
+        "icon": "cpu",
+        "title": "Fewer shader stalls",
+        "body": "Async shaders now use the Bounded setting by default, with an 8 ms wait. If you chose a setting yourself, Lichii keeps it."
+      },
+      {
+        "icon": "layers",
+        "title": "Cyberpunk 2077",
+        "body": "Lichii can now translate the 64 shaders that previously failed in this game."
+      },
+      {
+        "icon": "clock",
+        "title": "Ocarina of Time",
+        "body": "Choose 2×, 4×, or instant text with the new add-ons. Unlocked frame rates are also presented more smoothly."
+      },
+      {
+        "icon": "gamepad",
+        "title": "Switch 2 Pro Controller",
+        "body": "Connect over USB on Windows or Linux, or over Bluetooth in the Windows desktop app."
+      },
+      {
+        "icon": "bug",
+        "title": "Star Fox",
+        "body": "The floor in the Venom mission renders again."
+      }
+    ]
+  },
+  {
+    "build": 316,
+    "date": "2026-11-16",
+    "summary": "Nextendo online play, fixes for Ocarina of Time and Donkey Kong Bananza, and better frame pacing with frame generation.",
+    "changes": [
+      {
+        "icon": "globe",
+        "title": "Online play through Nextendo",
+        "body": "Turn on Nextendo in Configure → Network. Sign in separately for each user profile."
+      },
+      {
+        "icon": "clock",
+        "title": "Frame generation and online races",
+        "body": "Frame pacing now counts game frames rather than generated frames, fixing a cause of online race disconnects."
+      },
+      {
+        "icon": "globe",
+        "title": "IPv6 support",
+        "body": "Games can open IPv6 connections and look up IPv6 addresses. IPv4 behavior is unchanged."
+      },
+      {
+        "icon": "gamepad",
+        "title": "Ocarina of Time",
+        "body": "FPS Unlock works alongside code cheats and warns about conflicts. Castle Town no longer loses the Vulkan device on AMD at 1.5× or 2×."
+      },
+      {
+        "icon": "bug",
+        "title": "Donkey Kong Bananza",
+        "body": "The tutorial panel no longer appears black or flashes, and looping videos no longer stall."
+      }
+    ]
+  }
+]

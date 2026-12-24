@@ -12,7 +12,6 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include "common/container/unordered_set.h"
 #include <vector>
 
 #include "common/address_space.h"
@@ -22,6 +21,7 @@
 #include "common/swap.h"
 #include "core/hle/service/nvdrv/core/nvmap.h"
 #include "core/hle/service/nvdrv/devices/nvdevice.h"
+#include "video_core/cache_types.h"
 
 namespace Tegra {
 class MemoryManager;
@@ -45,6 +45,17 @@ enum class MappingFlags : u32 {
     Remap = 1 << 8,
 };
 DECLARE_ENUM_FLAG_OPERATORS(MappingFlags);
+
+inline void RemapSparseTile(auto& smmu, auto* writer, DAddr device, u64 cpu_address, u64 size,
+                            const auto& asid) {
+    if (writer) {
+        writer->FlushRegion(device, size, VideoCommon::CacheType::TextureCache);
+    }
+    smmu.Unmap(device, size);
+    if (cpu_address != 0) {
+        smmu.Map(device, cpu_address, size, asid, true);
+    }
+}
 
 class nvhost_as_gpu final : public nvdevice {
 public:
@@ -111,8 +122,6 @@ private:
         u32 big_pages;
     };
     static_assert(sizeof(IoctlRemapEntry) == 20, "IoctlRemapEntry is incorrect size");
-
-    ::Common::unordered_set<s64_le> map_buffer_offsets{};
 
     struct IoctlMapBufferEx {
         MappingFlags flags{}; // bit0: fixed_offset, bit2: cacheable
@@ -193,7 +202,7 @@ private:
     //!< Holds allocations created by AllocSpace from
     //!< which fixed buffers can be mapped into
     std::map<u64, Allocation> allocation_map;
-    std::mutex mutex; //!< Locks all AS operations
+    std::mutex mutex; //!< Address space ioctls and process device ranges
 
     struct VM {
         static constexpr u32 LICHII_PAGESIZE{0x1000};
@@ -219,7 +228,7 @@ private:
         bool initialised{};
         bool absolute_big_page_limit{}; //!< Switch 2 layout: big-page limit is va_range_end
     } vm;
-    std::unique_ptr<Tegra::MemoryManager> gmmu;
+    std::shared_ptr<Tegra::MemoryManager> gmmu;
 
     struct IoctlNx2SyncpointShimInfo {
         u64_le address;
@@ -231,7 +240,7 @@ private:
     bool nx2_syncpoint_shim{};
 
     // Switch 2: maps GPU-accessible process memory (CPU range) at a GPU address.
-    void Nx2Map(u64 gpu_address, u64 cpu_address, u64 size);
+    void Nx2Map(u64 gpu_address, u64 cpu_address, u64 size, bool image_alias = false);
     void Nx2Unmap(u64 gpu_address, u64 size);
     NvCore::SessionId nx2_session{};
     struct Nx2DeviceRange {
@@ -248,7 +257,8 @@ private:
     void Nx2Sparse(u64 gpu_address, u64 size, bool create);
     void Nx2BackSparse(u64 gpu_address, u64 cpu_address, u64 size);
     // A tile of a sparse region (nx2:gpu 216): its device pages show process memory, or nothing.
-    void Nx2SparseTile(u64 gpu_address, u64 cpu_address, u64 size);
+    void Nx2SparseTile(u64 gpu_address, u64 cpu_address, u64 size, bool publish);
+    std::mutex sparse_mutex;
     std::map<u64, std::pair<u64, DAddr>> nx2_sparse_ranges; ///< GPU address -> (size, device)
 };
 

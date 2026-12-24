@@ -368,6 +368,40 @@ TEST_CASE("Texture arrays a cap cut to one element still count as arrays",
     CHECK_NOTHROW(Shader::Optimization::LimitSampledTextureArrays(shader.program, host));
 }
 
+TEST_CASE("A texture array indexed by a found bit has 32 elements",
+          "[video_core][texture_handles]") {
+    for (const bool shift : {false, true}) {
+        CAPTURE(shift);
+        HandleProgram shader;
+        shader.env.cbuf_values = {{{14, 0x300}, 0xabc}};
+        const Value msb{shader.Emit(Opcode::FindUMsb32, {shader.Storage(0)})};
+        const Value index{
+            shift ? shader.Emit(Opcode::SelectU32,
+                                {shader.Emit(Opcode::IEqual, {msb, Value{~0U}}), msb,
+                                 shader.Emit(Opcode::BitwiseXor32, {msb, Value{31U}})})
+                  : msb};
+        const Value offset{shader.Emit(Opcode::ShiftLeftLogical32, {index, Value{3U}})};
+        auto& sample{shader.Sample(
+            shader.Emit(Opcode::GetCbufU32, {Value{14U}, shader.Add(offset, Value{0x300U})}))};
+        shader.Run();
+        const auto& descriptor = shader.Descriptor(sample);
+        CHECK(descriptor.handle_program == ~0U);
+        CHECK(descriptor.count == 32);
+        CHECK(descriptor.size_shift == 3);
+        CHECK(descriptor.cbuf_index == 14);
+        CHECK(descriptor.cbuf_offset == 0x300);
+        REQUIRE(sample.Arg(0).InstRecursive()->GetOpcode() == Opcode::UMin32);
+        CHECK(sample.Arg(0).InstRecursive()->Arg(1).U32() == 31);
+    }
+    HandleProgram shader;
+    shader.env.cbuf_values = {{{14, 0x300}, 0xabc}};
+    const Value offset{shader.Emit(Opcode::ShiftLeftLogical32, {shader.Storage(0), Value{3U}})};
+    auto& sample{shader.Sample(
+        shader.Emit(Opcode::GetCbufU32, {Value{14U}, shader.Add(offset, Value{0x300U})}))};
+    shader.Run();
+    CHECK(shader.Descriptor(sample).count > 32);
+}
+
 TEST_CASE("Texture descriptors a cap makes equal share one binding",
           "[video_core][texture_handles]") {
     // An array of the textures at c0[0] and the texture at c0[0] read on its own: cut to one
@@ -992,4 +1026,391 @@ TEST_CASE("A handle word the translation saw dereferenced is not a handle withou
     CHECK(VideoCommon::HandleIsStoragePointer(info, desc, 0));
     desc.handle_program = 0;
     CHECK_FALSE(VideoCommon::HandleIsStoragePointer(info, desc, 0));
+}
+
+TEST_CASE("A constant buffer table with a negative displacement and split-multiply index becomes a "
+          "handle table",
+          "[video_core][texture_handles]") {
+    HandleProgram shader;
+    const Value mask{shader.Emit(Opcode::GetRegister, {Value{IR::Reg::R0}})};
+    const Value rev{shader.Emit(Opcode::BitReverse32, {mask})};
+    const Value msb{shader.Emit(Opcode::FindUMsb32, {rev})};
+    const Value cbuf_base{shader.Emit(Opcode::GetCbufU32, {Value{3U}, Value{0x7cU}})};
+    const Value neg_base{shader.Emit(Opcode::INeg32, {cbuf_base})};
+    const Value idx{shader.Add(msb, neg_base)};
+    const Value lo{shader.Emit(Opcode::BitFieldUExtract, {idx, Value{0U}, Value{16U}})};
+    const Value lo_mul{shader.Emit(Opcode::IMul32, {lo, Value{144U}})};
+    const Value lo_add{shader.Add(lo_mul, Value{240U})};
+    const Value hi{shader.Emit(Opcode::BitFieldUExtract, {idx, Value{16U}, Value{16U}})};
+    const Value hi_mul{shader.Emit(Opcode::IMul32, {hi, Value{144U}})};
+    const Value hi_shl{shader.Emit(Opcode::ShiftLeftLogical32, {hi_mul, Value{16U}})};
+    const Value sum{shader.Add(hi_shl, lo_add)};
+    const Value displaced{shader.Add(sum, Value{0xfffffff0U})};
+    const Value handle{shader.Emit(Opcode::GetCbufU32, {Value{3U}, displaced})};
+    auto& sample{shader.Sample(handle)};
+    shader.Run();
+
+    REQUIRE(shader.program.info.texture_descriptors.size() == 1);
+    const auto& descriptor{shader.Descriptor(sample)};
+    REQUIRE(descriptor.handle_program < shader.program.info.handle_programs.size());
+    CHECK(descriptor.count == 64);
+    for (const u32 element : {0U, 1U, 2U, 63U}) {
+        const auto result{Shader::EvaluateHandleProgram(
+            shader.program.info.handle_programs[descriptor.handle_program],
+            [](u32 bank, u32 offset) -> u32 {
+                REQUIRE(bank == 3U);
+                return 0x2000U + offset;
+            },
+            [](u32, u32) -> u32 { throw std::logic_error("Unexpected evaluator storage read"); },
+            element)};
+        REQUIRE(result.has_value());
+        CHECK(*result == 0x2000U + element * 144U + 224U);
+    }
+    REQUIRE_FALSE(sample.Arg(0).IsEmpty());
+    const IR::Inst* const selection{sample.Arg(0).InstRecursive()};
+    REQUIRE(selection->GetOpcode() == Opcode::UMin32);
+    CHECK(selection->Arg(0).Resolve() == idx.Resolve());
+    CHECK(selection->Arg(1).U32() == 63U);
+}
+
+namespace {
+// A handle built under one predicate in a chain of if/merge blocks, as the native lighting
+// shader does: the offset is shifted only inside the conditional block, and the texture load,
+// combine and sample merge the computed value with distinct old register values.
+struct PredicatedHandleProgram {
+    HandleProgram shader;
+    Shader::ObjectPool<IR::Block> block_pool{16};
+    IR::Block* entry;
+    IR::Block* offset_body;
+    IR::Block* offset_merge;
+    IR::Block* tex_body;
+    IR::Block* tex_merge;
+    IR::Block* sampler_body;
+    IR::Block* sampler_merge;
+    IR::Block* handle_body;
+    IR::Block* handle_merge;
+    IR::Block* sample_body;
+    IR::Block* sample_merge;
+    Value offset;
+    Value texture;
+    Value sampler;
+    Value handle;
+    IR::Inst* sample{};
+
+    PredicatedHandleProgram(u32 displacement, bool guarded_sampler, bool unrelated_predicate,
+                             u32 shift = 3) {
+        const auto make = [this] { return block_pool.Create(shader.pool); };
+        entry = make();
+        offset_body = make();
+        offset_merge = make();
+        tex_body = make();
+        tex_merge = make();
+        sampler_body = make();
+        sampler_merge = make();
+        handle_body = make();
+        handle_merge = make();
+        sample_body = make();
+        sample_merge = make();
+
+        shader.insertion_block = entry;
+        const Value old_offset{shader.Emit(Opcode::GetRegister, {Value{IR::Reg::R1}})};
+        const Value old_texture{shader.Emit(Opcode::GetRegister, {Value{IR::Reg::R2}})};
+        const Value old_sampler{shader.Emit(Opcode::GetRegister, {Value{IR::Reg::R4}})};
+        const Value old_handle{shader.Emit(Opcode::GetRegister, {Value{IR::Reg::R3}})};
+        const Value index{shader.Emit(Opcode::GetRegister, {Value{IR::Reg::R0}})};
+        const Value predicate{shader.Emit(Opcode::INotEqual, {index, Value{0U}})};
+        const Value other{shader.Emit(Opcode::INotEqual, {index, Value{1U}})};
+        shader.Emit(Opcode::ConditionRef, {predicate});
+        entry->AddBranch(offset_body);
+        entry->AddBranch(offset_merge);
+
+        shader.insertion_block = offset_body;
+        const Value element = shift == 4 ? shader.Emit(Opcode::FindUMsb32, {index}) : index;
+        const Value shifted{shader.Emit(Opcode::ShiftLeftLogical32, {element, Value{shift}})};
+        offset_body->AddBranch(offset_merge);
+
+        shader.insertion_block = offset_merge;
+        offset = shader.Emit(Opcode::Phi);
+        offset.Inst()->SetFlags(IR::Type::U32);
+        offset.Inst()->AddPhiOperand(entry, old_offset);
+        offset.Inst()->AddPhiOperand(offset_body, shifted);
+        shader.Emit(Opcode::ConditionRef, {predicate});
+        offset_merge->AddBranch(tex_body);
+        offset_merge->AddBranch(tex_merge);
+
+        shader.insertion_block = tex_body;
+        const Value address{displacement == 0 ? offset
+                                              : shader.Add(offset, Value{displacement})};
+        const Value loaded{shader.Emit(Opcode::GetCbufU32, {Value{4U}, address})};
+        tex_body->AddBranch(tex_merge);
+
+        shader.insertion_block = tex_merge;
+        texture = shader.Emit(Opcode::Phi);
+        texture.Inst()->SetFlags(IR::Type::U32);
+        texture.Inst()->AddPhiOperand(offset_merge, old_texture);
+        texture.Inst()->AddPhiOperand(tex_body, loaded);
+        shader.Emit(Opcode::ConditionRef, {predicate});
+
+        if (guarded_sampler) {
+            tex_merge->AddBranch(sampler_body);
+            tex_merge->AddBranch(sampler_merge);
+            shader.insertion_block = sampler_body;
+            const Value sampler_load{shader.Emit(Opcode::GetCbufU32, {Value{0U}, Value{0xc8U}})};
+            sampler_body->AddBranch(sampler_merge);
+            shader.insertion_block = sampler_merge;
+            sampler = shader.Emit(Opcode::Phi);
+            sampler.Inst()->SetFlags(IR::Type::U32);
+            sampler.Inst()->AddPhiOperand(tex_merge, old_sampler);
+            sampler.Inst()->AddPhiOperand(sampler_body, sampler_load);
+            shader.Emit(Opcode::ConditionRef, {predicate});
+            sampler_merge->AddBranch(handle_body);
+            sampler_merge->AddBranch(handle_merge);
+        } else {
+            tex_merge->AddBranch(handle_body);
+            tex_merge->AddBranch(handle_merge);
+        }
+
+        shader.insertion_block = handle_body;
+        if (!guarded_sampler) {
+            sampler = shader.Emit(Opcode::GetCbufU32, {Value{0U}, Value{0xc8U}});
+        }
+        const Value combined{shader.Emit(Opcode::BitwiseOr32, {texture, sampler})};
+        handle_body->AddBranch(handle_merge);
+
+        shader.insertion_block = handle_merge;
+        handle = shader.Emit(Opcode::Phi);
+        handle.Inst()->SetFlags(IR::Type::U32);
+        handle.Inst()->AddPhiOperand(guarded_sampler ? sampler_merge : tex_merge, old_handle);
+        handle.Inst()->AddPhiOperand(handle_body, combined);
+        shader.Emit(Opcode::ConditionRef, {unrelated_predicate ? other : predicate});
+        handle_merge->AddBranch(sample_body);
+        handle_merge->AddBranch(sample_merge);
+
+        shader.insertion_block = sample_body;
+        sample = &shader.Sample(handle, Shader::TextureType::Color3D);
+        sample_body->AddBranch(sample_merge);
+
+        // Post order from the entry block, with the entry last, for dominance.
+        std::vector<IR::Block*> post_order;
+        std::map<IR::Block*, bool> visited;
+        const auto visit = [&](const auto& self, IR::Block* block) -> void {
+            if (!visited.emplace(block, true).second) {
+                return;
+            }
+            for (IR::Block* const successor : block->ImmSuccessors()) {
+                self(self, successor);
+            }
+            post_order.push_back(block);
+        };
+        visit(visit, entry);
+        std::vector<IR::Block*> blocks;
+        const std::array all{entry, offset_body, offset_merge, tex_body, tex_merge, sampler_body,
+                             sampler_merge, handle_body, handle_merge, sample_body, sample_merge};
+        for (IR::Block* const block : all) {
+            if (visited.contains(block)) {
+                blocks.push_back(block);
+            }
+        }
+        shader.program.blocks = std::move(blocks);
+        shader.program.post_order_blocks = std::move(post_order);
+    }
+};
+} // namespace
+
+TEST_CASE("A predicated shift and cbuf handle keeps its indexed descriptor array",
+          "[video_core][texture_handles]") {
+    SECTION("Guarded bit index uses a 16-byte stride") {
+        PredicatedHandleProgram fixture{8, false, false, 4};
+        fixture.shader.env.cbuf_values = {{{4, 8}, 0x123}, {{0, 0xc8}, 0x24000000}};
+        fixture.shader.env.expected_handle = 0x24000123;
+        fixture.shader.Run();
+        const auto& descriptor{fixture.shader.Descriptor(*fixture.sample)};
+        CHECK(descriptor.size_shift == 4U);
+        CHECK(descriptor.count == 32U);
+        const auto* selection = fixture.sample->Arg(0).InstRecursive();
+        REQUIRE(selection->GetOpcode() == Opcode::UMin32);
+        const auto* element = selection->Arg(0).InstRecursive();
+        REQUIRE(element->GetOpcode() == Opcode::ShiftRightLogical32);
+        CHECK(element->Arg(1).U32() == 4U);
+        CHECK(element->Arg(0).Resolve() == fixture.offset.Resolve());
+    }
+    // Offsets are bytes: displacement 0 has a bare Phi offset, 8 and 16 an added constant.
+    for (const u32 displacement : {0U, 8U, 16U}) {
+        CAPTURE(displacement);
+        PredicatedHandleProgram fixture{displacement, false, false};
+        fixture.shader.env.cbuf_values = {{{4, displacement}, 0x123}, {{0, 0xc8}, 0x24000000}};
+        fixture.shader.env.expected_handle = 0x24000123;
+        fixture.shader.Run();
+        auto& sample{*fixture.sample};
+        const auto& descriptor{fixture.shader.Descriptor(sample)};
+        CHECK(descriptor.handle_program == ~0U);
+        CHECK(descriptor.cbuf_index == 4U);
+        CHECK(descriptor.cbuf_offset == displacement);
+        CHECK(descriptor.count > 1);
+        CHECK(descriptor.size_shift == 3U);
+        CHECK(descriptor.has_secondary);
+        CHECK(descriptor.secondary_cbuf_index == 0U);
+        CHECK(descriptor.secondary_cbuf_offset == 0xc8U);
+        CHECK(descriptor.secondary_shift_left == 0U);
+        REQUIRE_FALSE(sample.Arg(0).IsEmpty());
+        const IR::Inst* const selection{sample.Arg(0).InstRecursive()};
+        REQUIRE(selection->GetOpcode() == Opcode::UMin32);
+        const IR::Inst* const element{selection->Arg(0).InstRecursive()};
+        REQUIRE(element->GetOpcode() == Opcode::ShiftRightLogical32);
+        CHECK(element->Arg(1).U32() == 3U);
+        CHECK(element->Arg(0).Resolve() == fixture.offset.Resolve());
+        CHECK(selection->Arg(1).U32() == descriptor.count - 1);
+    }
+}
+
+TEST_CASE("A guarded sampler load keeps the indexed handle array",
+          "[video_core][texture_handles]") {
+    for (const bool guarded : {false, true}) {
+        CAPTURE(guarded);
+        PredicatedHandleProgram fixture{0, guarded, false};
+        fixture.shader.env.cbuf_values = {{{4, 0}, 0x123}, {{0, 0xc8}, 0x24000000}};
+        fixture.shader.env.expected_handle = 0x24000123;
+        fixture.shader.Run();
+        const auto& descriptor{fixture.shader.Descriptor(*fixture.sample)};
+        CHECK(descriptor.handle_program == ~0U);
+        CHECK(descriptor.cbuf_index == 4U);
+        CHECK(descriptor.cbuf_offset == 0U);
+        CHECK(descriptor.count > 1);
+        CHECK(descriptor.size_shift == 3U);
+        CHECK(descriptor.has_secondary);
+        CHECK(descriptor.secondary_cbuf_index == 0U);
+        CHECK(descriptor.secondary_cbuf_offset == 0xc8U);
+    }
+}
+
+TEST_CASE("An unguarded shifted cbuf handle keeps its descriptor array",
+          "[video_core][texture_handles]") {
+    HandleProgram shader;
+    shader.env.cbuf_values = {{{4, 0}, 0x123}, {{0, 0xc8}, 0x24000000}};
+    shader.env.expected_handle = 0x24000123;
+    const Value offset{shader.Emit(Opcode::ShiftLeftLogical32, {shader.Storage(0), Value{3U}})};
+    const Value texture{shader.Emit(Opcode::GetCbufU32, {Value{4U}, offset})};
+    const Value sampler{shader.Emit(Opcode::GetCbufU32, {Value{0U}, Value{0xc8U}})};
+    auto& sample{shader.Sample(shader.Emit(Opcode::BitwiseOr32, {texture, sampler}),
+                               Shader::TextureType::Color3D)};
+    shader.Run();
+    const auto& descriptor{shader.Descriptor(sample)};
+    CHECK(descriptor.handle_program == ~0U);
+    CHECK(descriptor.cbuf_index == 4U);
+    CHECK(descriptor.cbuf_offset == 0U);
+    CHECK(descriptor.count > 1);
+    CHECK(descriptor.size_shift == 3U);
+    CHECK(descriptor.has_secondary);
+    CHECK(descriptor.secondary_cbuf_index == 0U);
+    CHECK(descriptor.secondary_cbuf_offset == 0xc8U);
+}
+
+TEST_CASE("A predicate that does not guard the sample does not unwrap its Phi offset",
+          "[video_core][texture_handles]") {
+    PredicatedHandleProgram fixture{0, false, true};
+    fixture.shader.env.cbuf_values = {{{4, 0}, 0x123}, {{0, 0xc8}, 0x24000000}};
+    fixture.shader.env.expected_handle = 0x24000000;
+    fixture.shader.Run();
+    const auto& descriptor{fixture.shader.Descriptor(*fixture.sample)};
+    // The bank 4 array is not proven under this predicate: keep the safe static word.
+    CHECK(descriptor.cbuf_index == 0U);
+    CHECK(descriptor.cbuf_offset == 0xc8U);
+    CHECK(descriptor.count == 1U);
+    CHECK_FALSE(descriptor.has_secondary);
+    CHECK(fixture.sample->Arg(0).IsEmpty());
+}
+
+TEST_CASE("CbufBinding bounds-checks constant buffer handle reads",
+          "[video_core][texture_handles]") {
+    constexpr GPUVAddr cbuf = 0x4000;
+    constexpr u32 cbuf_size = 512;
+    HandleTestMemory memory;
+    memory.words[cbuf + 224] = 0x111U;
+    memory.words[cbuf + 368] = 0x222U;
+    Shader::Info info;
+    using Op = Shader::HandleOp;
+    // cbuf3[Index * 144 + 224]: elements 0 and 1 are in bounds, 2 (offset 512) and 3 are not.
+    info.handle_programs.push_back({static_cast<u32>(Op::Index), static_cast<u32>(Op::Immediate),
+                                    144U, static_cast<u32>(Op::Mul),
+                                    static_cast<u32>(Op::Immediate), 224U,
+                                    static_cast<u32>(Op::Add), static_cast<u32>(Op::CbufDynamic),
+                                    3U});
+    const auto cbuf_binding = [](u32 index) -> VideoCommon::CbufBinding {
+        return index == 3U ? VideoCommon::CbufBinding{cbuf, cbuf_size} : VideoCommon::CbufBinding{};
+    };
+    const auto read_u32 = [&memory](GPUVAddr addr) -> u32 {
+        REQUIRE(addr >= cbuf);
+        REQUIRE(addr <= cbuf + cbuf_size - sizeof(u32));
+        return memory.Read<u32>(addr);
+    };
+    const auto storage_base = [](u32) -> GPUVAddr { return 0; };
+    std::vector<u32> handles;
+    VideoCommon::EvaluateTextureHandles(info, 0, memory, cbuf_binding, 0, 4,
+                                        [&handles](u32, u32 h) { handles.push_back(h); });
+    CHECK(handles == std::vector<u32>{0x111U, 0x222U, 0U, 0U});
+    handles.clear();
+    VideoCommon::EvaluateTextureHandlesCached(info, 0, cbuf_binding, read_u32, storage_base, 4,
+                                              [&handles](u32, u32 h) { handles.push_back(h); });
+    CHECK(handles == std::vector<u32>{0x111U, 0x222U, 0U, 0U});
+    CHECK(VideoCommon::EvaluateTextureHandle(info, 0, memory, cbuf_binding, 0, 1) == 0x222U);
+    CHECK(VideoCommon::EvaluateTextureHandle(info, 0, memory, cbuf_binding, 0, 2) == 0U);
+    CHECK(VideoCommon::EvaluateTextureHandleCached(info, 0, cbuf_binding, read_u32, storage_base,
+                                                   2) == 0U);
+}
+
+TEST_CASE("TexturePass tracks CompositeExtractU32x2 elements from GetCbufU32x2",
+          "[video_core][texture_handles]") {
+    HandleProgram fixture;
+    // Minecraft Switch 2: ULDC.64 UR4, c[29][0x0] loads sampler at 0x500 and TIC at 0x504,
+    // then ULOP3 ORs word 1 with word 0.
+    fixture.env.cbuf_values = {
+        {{17, 0x500}, 0x00500000U},
+        {{17, 0x504}, 0x0000004fU},
+    };
+    fixture.env.expected_handle = 0x0050004fU;
+    const Value pair{fixture.Emit(Opcode::GetCbufU32x2, {Value{17U}, Value{0x500U}})};
+    const Value word0{fixture.Emit(Opcode::CompositeExtractU32x2, {pair, Value{0U}})};
+    const Value word1{fixture.Emit(Opcode::CompositeExtractU32x2, {pair, Value{1U}})};
+    const Value combined{fixture.Emit(Opcode::BitwiseOr32, {word1, word0})};
+    const IR::Inst& sample{fixture.Sample(combined)};
+    fixture.Run();
+    const auto& desc{fixture.Descriptor(sample)};
+    CHECK(desc.has_secondary);
+    CHECK(desc.cbuf_index == 17U);
+    CHECK(desc.cbuf_offset == 0x500U);
+    CHECK(desc.secondary_cbuf_index == 17U);
+    CHECK(desc.secondary_cbuf_offset == 0x504U);
+    CHECK(fixture.env.format_reads == 1U);
+}
+
+TEST_CASE("CbufBinding inline data and bindless cbuf storage base decode correctly",
+          "[video_core][texture_handles]") {
+    std::array<u32, 4> root_words{0x055a7010U, 0x00020000U, 0x00000077U, 0U};
+    HandleTestMemory memory;
+    // Decoded GPU VA is (0x00020000_055a7010 & 0x1fffffffffff) << 4 = 0x55a70100.
+    memory.words[0x55a70110ULL] = 0x0030002aU;
+
+    Shader::Info info;
+    info.storage_buffers_descriptors.push_back({
+        .cbuf_index = 17,
+        .cbuf_offset = 0,
+        .count = 1,
+        .is_written = false,
+        .indirect_offset = ~0U,
+        .write_extent = {},
+        .is_bindless_cbuf = true,
+    });
+    const auto cbuf_binding = [&root_words](u32 index) -> VideoCommon::CbufBinding {
+        if (index == 17U) {
+            return VideoCommon::CbufBinding{0, static_cast<u32>(sizeof(root_words)),
+                                            reinterpret_cast<const u8*>(root_words.data())};
+        }
+        return VideoCommon::CbufBinding{};
+    };
+    const GPUVAddr base =
+        VideoCommon::StorageBufferBase(info, 0, memory, cbuf_binding, 16);
+    CHECK(base == 0x55a70100ULL);
+    CHECK(VideoCommon::ReadCbufValue<u32>(cbuf_binding, 17, 8, [](GPUVAddr) -> u32 {
+              throw std::logic_error("Unexpected guest memory read");
+          }) == 0x00000077U);
 }

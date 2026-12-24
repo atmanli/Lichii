@@ -8,10 +8,16 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
+#include <exception>
 #include <list>
 #include <memory>
 #include <optional>
+#include <span>
+#include <string_view>
 #include <utility>
+
+#include <boost/container/small_vector.hpp>
 
 #include "common/assert.h"
 #include "common/scope_exit.h"
@@ -28,14 +34,17 @@
 #include "video_core/control/channel_state.h"
 #include "video_core/control/scheduler.h"
 #include "video_core/dma_pusher.h"
+#include "video_core/due_composites.h"
 #include "video_core/engines/fermi_2d.h"
 #include "video_core/engines/kepler_compute.h"
 #include "video_core/engines/kepler_memory.h"
 #include "video_core/engines/maxwell_3d.h"
+#include "video_core/nx2_debug_control.h"
 #include "video_core/nx2_fast_draw.h"
 #include "video_core/engines/maxwell_dma.h"
 #include "video_core/gpu_trace/recorder.h"
 #include "video_core/gpu.h"
+#include "video_core/gpu_split.h"
 #include "video_core/pending_maps.h"
 #include "video_core/gpu_thread.h"
 #include "video_core/gpu_timestamp.h"
@@ -143,37 +152,61 @@ struct GPU::Impl {
     /// Gathers the CPU writes collected into GPU-written pages and applies them to the caches.
     /// Returns the first of them, if there were some.
     std::optional<std::pair<DAddr, u64>> ApplyCollectedWrites() {
-        std::vector<std::pair<DAddr, u64>> writes;
+        boost::container::small_vector<std::pair<DAddr, u64>, 128> writes;
+        std::span<const std::pair<DAddr, u64>> writes_span;
         {
             // Gathered writes stay pending (ForEachPendingCpuWrite) until they are applied: a
             // download written to guest memory meanwhile on another thread (FinishRead) would
-            // otherwise write the GPU's older bytes over them.
+            // otherwise write the GPU's older bytes over them. Publish applying_writes_count
+            // before Gather empties the managers so ForEachPendingCpuWrite cannot miss the handoff.
             std::scoped_lock lock{applying_writes_mutex};
-            std::function<void(PAddr, size_t)> callback_writes(
-                [&writes](PAddr address, size_t size) { writes.emplace_back(address, size); });
-            system.GatherGPUDirtyMemory(callback_writes);
+            applying_writes_count.fetch_add(1, std::memory_order_acq_rel);
+            for (auto& manager : system.GetGPUDirtyMemoryManager()) {
+                manager.Gather([&writes](PAddr address, size_t size) {
+                    writes.emplace_back(address, size);
+                });
+            }
             if (writes.empty()) {
+                applying_writes_count.fetch_sub(1, std::memory_order_release);
                 return std::nullopt;
             }
-            applying_writes.push_back(&writes);
+            writes_span = writes;
+            applying_writes.push_back(writes_span);
         }
         // Also if OnCacheInvalidations throws: ForEachPendingCpuWrite must not reach `writes`
         // once it is gone.
         SCOPE_EXIT {
             std::scoped_lock lock{applying_writes_mutex};
-            std::erase(applying_writes, &writes);
+            std::erase_if(applying_writes, [data = writes_span.data()](const auto& entry) {
+                return entry.data() == data;
+            });
+            applying_writes_count.fetch_sub(1, std::memory_order_release);
         };
-        renderer->ReadRasterizer()->OnCacheInvalidations(writes);
+        renderer->ReadRasterizer()->OnCacheInvalidations(writes_span);
         return writes.front();
     }
 
     void ForEachPendingCpuWrite(const std::function<void(DAddr, size_t)>& callback) {
+        auto managers = system.GetGPUDirtyMemoryManager();
+        bool any_pending = false;
+        for (const auto& manager : managers) {
+            if (manager.MayHavePending() || manager.InGather()) {
+                any_pending = true;
+                break;
+            }
+        }
+        if (!any_pending) {
+            any_pending = applying_writes_count.load(std::memory_order_acquire) != 0;
+        }
+        if (!any_pending) {
+            return;
+        }
         std::scoped_lock lock{applying_writes_mutex};
-        for (auto& manager : system.GetGPUDirtyMemoryManager()) {
+        for (auto& manager : managers) {
             manager.ForEachPending(callback);
         }
-        for (const auto* writes : applying_writes) {
-            for (const auto& [address, size] : *writes) {
+        for (const auto& writes : applying_writes) {
+            for (const auto& [address, size] : writes) {
                 callback(address, size);
             }
         }
@@ -187,10 +220,14 @@ struct GPU::Impl {
 
     /// Request a host GPU memory flush from the CPU.
     template <typename Func>
-    [[nodiscard]] u64 RequestSyncOperation(Func&& action) {
+    [[nodiscard]] u64 RequestSyncOperation(Func&& action, bool needs_render_sync = true) {
         std::unique_lock lck{sync_request_mutex};
+        if (sync_requests_dropped) {
+            return 0;
+        }
+        sync_requests.push_back(SyncRequest{std::forward<Func>(action), needs_render_sync});
         const u64 fence = ++last_sync_fence;
-        sync_requests.emplace_back(std::forward<Func>(action));
+        requested_sync_fence.store(fence, std::memory_order_release);
         return fence;
     }
 
@@ -199,40 +236,142 @@ struct GPU::Impl {
         return current_sync_fence.load(std::memory_order_relaxed);
     }
 
-    /// Returns once the request of `fence` ran, or once the GPU threads stopped for good
-    /// (NotifyShutdown): then it never runs.
-    void WaitForSyncOperation(const u64 fence) {
+    bool WaitForSyncOperation(const u64 fence) {
+        if (fence == 0) {
+            return false;
+        }
         std::unique_lock lck{sync_request_mutex};
-        sync_request_cv.wait(lck, [this, fence] {
-            return CurrentSyncRequestFence() >= fence || sync_requests_dropped;
-        });
+        if (CurrentSyncRequestFence() < fence && !sync_requests_dropped) {
+            ++sync_request_waiters;
+            SCOPE_EXIT {
+                --sync_request_waiters;
+            };
+            sync_request_cv.wait(lck, [this, fence] {
+                return CurrentSyncRequestFence() >= fence || sync_requests_dropped;
+            });
+        }
+        return CurrentSyncRequestFence() >= fence;
     }
 
-    void WaitForIdle() {
-        const u64 fence = RequestSyncOperation([] {});
+    template <typename Func>
+    bool RunSyncOperation(Func&& action, bool needs_render_sync = true) {
+        const u64 fence = RequestSyncOperation(std::forward<Func>(action), needs_render_sync);
+        if (fence == 0) {
+            return false;
+        }
         gpu_thread.TickGPU(is_async);
-        WaitForSyncOperation(fence);
+        return WaitForSyncOperation(fence);
+    }
+
+    bool WaitForIdle() {
+        return RunSyncOperation([] {});
     }
 
     /// Tick pending requests within the GPU.
+    bool HasSyncRequests() {
+        if (requested_sync_fence.load(std::memory_order_acquire) ==
+            current_sync_fence.load(std::memory_order_acquire)) {
+            return false;
+        }
+        std::scoped_lock lck{sync_request_mutex};
+        return !sync_requests_dropped && !sync_requests.empty();
+    }
+
+    void FailSyncRequests(std::string_view reason) {
+        {
+            std::scoped_lock lock{sync_request_mutex};
+            sync_requests_dropped = true;
+            if (sync_request_failed.exchange(true, std::memory_order_acq_rel)) {
+                return;
+            }
+        }
+        sync_request_cv.notify_all();
+        try {
+            LOG_CRITICAL(HW_GPU, "Stopping emulation: GPU sync request failed: {}",
+                         reason.substr(0, 512));
+        } catch (...) {
+            std::fputs("Stopping emulation: GPU sync request failed\n", stderr);
+        }
+        try {
+            system.Exit();
+        } catch (...) {
+            std::fputs("Failed to notify the frontend of the GPU sync request error\n", stderr);
+        }
+    }
+
     void TickWork() {
+        // Every draw ticks: take the mutex only with a request queued. Each request run advances
+        // current_sync_fence, so they match once all ran.
+        if (requested_sync_fence.load(std::memory_order_acquire) ==
+            current_sync_fence.load(std::memory_order_acquire)) {
+            return;
+        }
         std::unique_lock lck{sync_request_mutex};
-        while (!sync_requests.empty()) {
+        while (!sync_requests_dropped && !sync_requests.empty()) {
             auto request = std::move(sync_requests.front());
             sync_requests.pop_front();
-            sync_request_mutex.unlock();
-            VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::TickWork);
-            request();
+            lck.unlock();
+            try {
+                if (request.needs_render_sync) {
+                    if (VideoCommon::GpuSplit::LendsToRender()) {
+                        VideoCommon::GpuSplit::Get().LendRender([&] {
+                            VideoCommon::Nx2FastDraw::Break(
+                                VideoCommon::Nx2FastDraw::Reason::TickWork);
+                            request.action();
+                        });
+                    } else {
+                        if (VideoCommon::GpuSplit::OnBackThread()) {
+                            VideoCommon::GpuSplit::Get().WaitRender();
+                        }
+                        VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::TickWork);
+                        request.action();
+                    }
+                } else {
+                    request.action();
+                }
+            } catch (const std::exception& e) {
+                FailSyncRequests(e.what());
+                return;
+            } catch (...) {
+                FailSyncRequests("unknown exception");
+                return;
+            }
             current_sync_fence.fetch_add(1, std::memory_order_release);
-            sync_request_mutex.lock();
-            sync_request_cv.notify_all();
+            lck.lock();
+            if (sync_request_waiters != 0) {
+                sync_request_cv.notify_all();
+            }
         }
     }
 
     [[nodiscard]] u64 GetTicks() const {
-        return ReadGpuTimestamp(system.CoreTiming(), g_nx2_ampere.load(std::memory_order_relaxed),
-                                Settings::values.gpu_clock.GetValue(),
+        const bool ampere = g_nx2_ampere.load(std::memory_order_relaxed) && !LegacyTimestamps();
+        return ReadGpuTimestamp(system.CoreTiming(), ampere, Settings::values.gpu_clock.GetValue(),
                                 ampere_anchor.load(std::memory_order_relaxed));
+    }
+
+    /// Whether the running title keeps GPU tick timestamps (UsesLegacyAmpereTimestamps). Known
+    /// once the application process exists; until then (program id 0) nanoseconds are used. An
+    /// application change (NotifyApplicationChanged) replaces the cached answer.
+    [[nodiscard]] bool LegacyTimestamps() const {
+        s8 known = legacy_timestamps.load(std::memory_order_relaxed);
+        if (known < 0) {
+            const u64 program_id = system.GetApplicationProcessProgramID();
+            if (program_id == 0) {
+                return false;
+            }
+            const s8 found = UsesLegacyAmpereTimestamps(program_id) ? 1 : 0;
+            if (legacy_timestamps.compare_exchange_strong(known, found,
+                                                          std::memory_order_relaxed)) {
+                known = found;
+            }
+        }
+        return known != 0;
+    }
+
+    void NotifyApplicationChanged(u64 program_id) {
+        legacy_timestamps.store(UsesLegacyAmpereTimestamps(program_id) ? 1 : 0,
+                                std::memory_order_relaxed);
     }
 
     void RendererFrameEndNotify() {
@@ -316,6 +455,9 @@ struct GPU::Impl {
     }
 
     VideoCore::RasterizerDownloadArea OnCPURead(DAddr addr, u64 size) {
+        if (sync_request_failed.load(std::memory_order_acquire)) {
+            return {};
+        }
         auto raster_area = renderer->ReadRasterizer()->GetFlushArea(addr, size);
         if (raster_area.preemtive) {
             return raster_area;
@@ -333,17 +475,23 @@ struct GPU::Impl {
         const u64 area_size = raster_area.end_address - raster_area.start_address;
         // In flight: an earlier read's downloads cover the area, only FinishRead is left.
         if (!raster_area.in_flight) {
-            const u64 fence = RequestSyncOperation([this, raster_area, area_size]() {
-                const u64 start = AsyncReadback::Now();
-                // Apply collected guest writes before downloading GPU data over guest memory.
-                InvalidateGPUCache();
-                renderer->ReadRasterizer()->FlushRegionForRead(raster_area.start_address,
-                                                               area_size);
-                AsyncReadback::Add(AsyncReadback::g_counters.flush_ns,
-                                   AsyncReadback::Now() - start);
-            });
-            gpu_thread.TickGPU(is_async);
-            WaitForSyncOperation(fence);
+            // Do not unconditionally park GPURender in TickWork: FlushRegionForRead posts
+            // buffer-only readbacks to GPURender and lends itself when textures, queries or
+            // owed list words are involved.
+            const bool flushed = RunSyncOperation(
+                [this, raster_area, area_size] {
+                    const u64 start = AsyncReadback::Now();
+                    // Apply collected guest writes before downloading GPU data over guest memory.
+                    InvalidateGPUCache();
+                    renderer->ReadRasterizer()->FlushRegionForRead(raster_area.start_address,
+                                                                   area_size);
+                    AsyncReadback::Add(AsyncReadback::g_counters.flush_ns,
+                                       AsyncReadback::Now() - start);
+                },
+                false);
+            if (!flushed) {
+                return {};
+            }
         }
         // The GPU thread submitted the downloads without waiting for the host GPU: this thread
         // waits for them and writes them to guest memory, while the GPU thread goes on.
@@ -365,12 +513,10 @@ struct GPU::Impl {
         if (preserve_gpu_writes) {
             VideoCore::RasterizerInterface* rasterizer = renderer->ReadRasterizer();
             if (!rasterizer->TryCacheInvalidation(addr, size)) {
-                const u64 fence = RequestSyncOperation([rasterizer, addr, size] {
+                (void)RunSyncOperation([rasterizer, addr, size] {
                     rasterizer->FlushRegion(addr, size, VideoCommon::CacheType::BufferCache);
                     rasterizer->OnCacheInvalidation(addr, size);
                 });
-                gpu_thread.TickGPU(is_async);
-                WaitForSyncOperation(fence);
             }
             return;
         }
@@ -386,7 +532,11 @@ struct GPU::Impl {
         gpu_thread.FlushAndInvalidateRegion(addr, size, is_async);
     }
 
-    void RequestComposite(std::vector<Tegra::FramebufferConfig>&& layers, std::vector<Service::Nvidia::NvFence>&& fences) {
+    void RequestComposite(std::vector<Tegra::FramebufferConfig>&& layers, std::vector<Service::Nvidia::NvFence>&& fences,
+                          std::function<void()> on_composited) {
+        if (sync_request_failed.load(std::memory_order_acquire)) {
+            return;
+        }
         VideoCommon::GpuTrace::NotePresent(layers, fences);
         const size_t num_fences{fences.size()};
         size_t current_request_counter{};
@@ -401,15 +551,21 @@ struct GPU::Impl {
                 free_swap_counters.pop_front();
             }
         }
+        // Registering syncpoint waits touches only Host1x::SyncpointManager and does not need
+        // GPURender to drain; if a fence is already reached, CompositeOnOwner queues the present
+        // back with needs_render_sync = true.
         pending_composite_fence = RequestSyncOperation(
             [this, current_request_counter, num_fences, composite_layers = std::move(layers),
-             composite_fences = std::move(fences)] {
+             composite_fences = std::move(fences), done = std::move(on_composited)] {
+                if (auto* const rasterizer = renderer->ReadRasterizer()) {
+                    rasterizer->OnBackFrameBoundary();
+                }
                 if (num_fences == 0) {
-                    renderer->Composite(composite_layers);
+                    CompositeOnOwner(composite_layers, done);
                     return;
                 }
                 auto& syncpoint_manager = system.Host1x().GetSyncpointManager();
-                const auto executer = [this, current_request_counter, composite_layers]() {
+                const auto executer = [this, current_request_counter, composite_layers, done]() {
                     {
                         std::unique_lock<std::mutex> lk(request_swap_mutex);
                         if (--request_swap_counters[current_request_counter] != 0) {
@@ -417,35 +573,87 @@ struct GPU::Impl {
                         }
                         free_swap_counters.push_back(current_request_counter);
                     }
-                    renderer->Composite(composite_layers);
+                    CompositeOnOwner(composite_layers, done);
                 };
                 for (size_t i = 0; i < num_fences; i++) {
                     syncpoint_manager.RegisterGuestAction(composite_fences[i].id,
                                                           composite_fences[i].value, executer);
                 }
-            });
-        gpu_thread.TickGPU(is_async);
+            },
+            num_fences == 0);
+        if (pending_composite_fence != 0) {
+            gpu_thread.TickGPU(is_async);
+        }
     }
 
-    void WaitForComposite() {
+    /// A present whose fences were all reached, on the thread that reached the last one. Every
+    /// present goes through due_composites, so none overtakes one queued for the owner.
+    void CompositeOnOwner(const VideoCommon::DueComposites::Layers& layers,
+                          std::function<void()> done) {
+        if (sync_request_failed.load(std::memory_order_acquire)) {
+            return;
+        }
+        const auto composite = [this](const VideoCommon::DueComposites::Layers& due) {
+            renderer->Composite(due);
+        };
+        // A fence another thread reached waits for the owner's next tick. That thread may be one
+        // the GPU threads wait for, so it doesn't wait.
+        // GPURender playing an unlent op owns the scheduler, texture cache and swapchain, so it
+        // can composite immediately without parking GPUBack (RasterizerVulkan::TickFrame splits
+        // the back-side frame tick onto GPUBack asynchronously). When another thread (e.g.
+        // GPUFencingThread) reaches the fence, hand it to GPUBack with needs_render_sync=false so
+        // GPUBack posts it into GPURender's follower ring instead of parking via LendRender.
+        due_composites.Reached(
+            layers,
+            VideoCommon::GpuSplit::OwnsScheduler() &&
+                (!VideoCommon::GpuSplit::PlayingUnlent() || !VideoCore::Nx2Debug::HasRequests()),
+            composite, [this, composite] {
+                const bool can_post =
+                    VideoCommon::GpuSplit::Get().Active() && VideoCommon::GpuSplit::UnlendEnabled();
+                if (RequestSyncOperation(
+                        [this, composite] {
+                            if (VideoCommon::GpuSplit::LendsToRender()) {
+                                auto& split = VideoCommon::GpuSplit::Get();
+                                if (!VideoCore::Nx2Debug::HasRequests() &&
+                                    split.CanPostRenderCallback()) {
+                                    split.PostRenderCallback(
+                                        [this, composite] { due_composites.Run(composite); });
+                                    return;
+                                }
+                                split.LendRender([this, composite] {
+                                    VideoCommon::Nx2FastDraw::Break(
+                                        VideoCommon::Nx2FastDraw::Reason::TickWork);
+                                    due_composites.Run(composite);
+                                });
+                                return;
+                            }
+                            due_composites.Run(composite);
+                        },
+                        !can_post) != 0) {
+                    gpu_thread.TickGPU(true);
+                }
+            },
+            std::move(done));
+    }
+
+    bool WaitForComposite() {
         const u64 fence = pending_composite_fence;
         if (fence == 0) {
-            return;
+            return !sync_request_failed.load(std::memory_order_acquire);
         }
         pending_composite_fence = 0;
         if (shutting_down.load(std::memory_order_relaxed)) {
-            return;
+            return !sync_request_failed.load(std::memory_order_acquire);
         }
-        WaitForSyncOperation(fence);
+        return WaitForSyncOperation(fence);
     }
 
     std::vector<u8> GetAppletCaptureBuffer() {
         std::vector<u8> out;
 
-        const auto wait_fence =
-            RequestSyncOperation([&] { out = renderer->GetAppletCaptureBuffer(); });
-        gpu_thread.TickGPU(is_async);
-        WaitForSyncOperation(wait_fence);
+        if (!RunSyncOperation([&] { out = renderer->GetAppletCaptureBuffer(); })) {
+            return {};
+        }
 
         return out;
     }
@@ -474,20 +682,29 @@ struct GPU::Impl {
 
     std::condition_variable sync_cv;
 
-    std::list<std::function<void()>> sync_requests;
+    struct SyncRequest {
+        std::function<void()> action;
+        bool needs_render_sync{true};
+    };
+    std::list<SyncRequest> sync_requests;
     std::atomic<u64> current_sync_fence{};
+    std::atomic<u64> requested_sync_fence{}; ///< last_sync_fence, for TickWork without the mutex
     std::atomic<AmpereAnchor> ampere_anchor{};
+    mutable std::atomic<s8> legacy_timestamps{-1};
     u64 last_sync_fence{};
 
     VideoCommon::PendingMaps pending_maps;
     std::mutex sync_request_mutex;
     std::condition_variable sync_request_cv;
+    u32 sync_request_waiters{};
     /// The GPU threads stopped and the requests were dropped (NotifyShutdown, under the mutex).
     bool sync_requests_dropped{};
+    std::atomic_bool sync_request_failed{};
 
     /// InvalidateGPUCache: the writes it gathered and is applying, on each thread doing so.
-    std::vector<const std::vector<std::pair<DAddr, u64>>*> applying_writes;
+    std::vector<std::span<const std::pair<DAddr, u64>>> applying_writes;
     std::mutex applying_writes_mutex;
+    std::atomic<u32> applying_writes_count{};
 
     const bool is_async;
 
@@ -501,6 +718,7 @@ struct GPU::Impl {
     std::deque<size_t> free_swap_counters;
     std::deque<size_t> request_swap_counters;
     std::mutex request_swap_mutex;
+    VideoCommon::DueComposites due_composites;
     u64 pending_composite_fence{};
 };
 
@@ -578,16 +796,28 @@ u64 GPU::RunOnGpuThread(std::function<void()>&& action) {
     return impl->RequestSyncOperation(std::move(action));
 }
 
+bool GPU::RunOnGpuThreadSync(std::function<void()>&& action) {
+    return impl->RunSyncOperation(std::move(action));
+}
+
 u64 GPU::CurrentSyncRequestFence() const {
     return impl->CurrentSyncRequestFence();
 }
 
-void GPU::WaitForSyncOperation(u64 fence) {
+bool GPU::WaitForSyncOperation(u64 fence) {
     return impl->WaitForSyncOperation(fence);
 }
 
 void GPU::TickWork() {
     impl->TickWork();
+}
+
+bool GPU::HasSyncRequests() {
+    return impl->HasSyncRequests();
+}
+
+bool GPU::HasSyncRequestFailed() const {
+    return impl->sync_request_failed.load(std::memory_order_acquire);
 }
 
 /// Gets a mutable reference to the Host1x interface
@@ -641,12 +871,13 @@ const VideoCore::ShaderNotify& GPU::ShaderNotify() const {
 }
 
 void GPU::RequestComposite(std::vector<Tegra::FramebufferConfig>&& layers,
-                           std::vector<Service::Nvidia::NvFence>&& fences) {
-    impl->RequestComposite(std::move(layers), std::move(fences));
+                           std::vector<Service::Nvidia::NvFence>&& fences,
+                           std::function<void()> on_composited) {
+    impl->RequestComposite(std::move(layers), std::move(fences), std::move(on_composited));
 }
 
-void GPU::WaitForComposite() {
-    impl->WaitForComposite();
+bool GPU::WaitForComposite() {
+    return impl->WaitForComposite();
 }
 
 std::vector<u8> GPU::GetAppletCaptureBuffer() {
@@ -655,6 +886,10 @@ std::vector<u8> GPU::GetAppletCaptureBuffer() {
 
 u64 GPU::GetTicks() const {
     return impl->GetTicks();
+}
+
+void GPU::NotifyApplicationChanged(u64 program_id) {
+    impl->NotifyApplicationChanged(program_id);
 }
 
 bool GPU::IsAsync() const {
@@ -673,6 +908,12 @@ void GPU::RendererFrameEndNotify() {
     impl->RendererFrameEndNotify();
 }
 
+void GPU::RunOnBackThread(std::function<void()>&& action, bool needs_render_sync) {
+    if (impl->RequestSyncOperation(std::move(action), needs_render_sync) != 0) {
+        impl->gpu_thread.TickGPU(true);
+    }
+}
+
 void GPU::Start() {
     impl->Start();
 }
@@ -681,8 +922,8 @@ void GPU::NotifyShutdown() {
     impl->NotifyShutdown();
 }
 
-void GPU::WaitForIdle() {
-    impl->WaitForIdle();
+bool GPU::WaitForIdle() {
+    return impl->WaitForIdle();
 }
 
 void GPU::ObtainContext() {

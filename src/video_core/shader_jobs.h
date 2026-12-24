@@ -11,6 +11,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -164,12 +165,19 @@ public:
     /// stage follows it; a running driver stage completes.
     void Cancel(const ShaderJobHandle& handle);
 
+    /// Cancels the job only while it is queued, before or after its CPU stage, and returns the
+    /// status it was queued in; nothing when a stage of it is running or it has ended.
+    std::optional<ShaderJobStatus> CancelQueued(const ShaderJobHandle& handle);
+
     /// Cancel for every job of the batch, now and later submitted.
     void Cancel(const ShaderJobBatch& batch);
 
     /// Promotes the job to NeedNow and runs its queued stages on the calling thread, or waits for
     /// the worker running them.
     void RunOrWait(const ShaderJobHandle& handle);
+
+    /// Promotes work for workers, then waits within timeout without running stages on the caller.
+    bool WaitFor(const ShaderJobHandle& handle, std::chrono::nanoseconds timeout);
 
     /// Cancels the queued jobs and joins the workers once their running stages end. A CPU stage
     /// that ends during shutdown gets no driver stage.

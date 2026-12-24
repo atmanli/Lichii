@@ -118,8 +118,8 @@ class Exception final : public std::exception {
 public:
     /// Construct the exception with a result.
     /// @pre result != VK_SUCCESS
-    explicit Exception(VkResult result_) : result{result_} {}
-    virtual ~Exception() = default;
+    explicit Exception(VkResult result_);
+    ~Exception() override;
 
     const char* what() const noexcept override;
     VkResult GetResult() const noexcept {
@@ -188,7 +188,10 @@ struct InstanceDispatch {
     PFN_vkGetPhysicalDeviceProperties2 vkGetPhysicalDeviceProperties2{};
     PFN_vkGetPhysicalDeviceToolProperties vkGetPhysicalDeviceToolProperties{};
     PFN_vkGetPhysicalDeviceQueueFamilyProperties vkGetPhysicalDeviceQueueFamilyProperties{};
+    PFN_vkGetPhysicalDeviceSparseImageFormatProperties
+        vkGetPhysicalDeviceSparseImageFormatProperties{};
     PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR vkGetPhysicalDeviceSurfaceCapabilitiesKHR{};
+    PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR vkGetPhysicalDeviceSurfaceCapabilities2KHR{};
     PFN_vkGetPhysicalDeviceSurfaceFormatsKHR vkGetPhysicalDeviceSurfaceFormatsKHR{};
     PFN_vkGetPhysicalDeviceSurfacePresentModesKHR vkGetPhysicalDeviceSurfacePresentModesKHR{};
     PFN_vkGetPhysicalDeviceSurfaceSupportKHR vkGetPhysicalDeviceSurfaceSupportKHR{};
@@ -219,6 +222,7 @@ struct DeviceDispatch : InstanceDispatch {
     PFN_vkCmdBlitImage vkCmdBlitImage{};
     PFN_vkCmdClearAttachments vkCmdClearAttachments{};
     PFN_vkCmdClearColorImage vkCmdClearColorImage{};
+    PFN_vkCmdClearDepthStencilImage vkCmdClearDepthStencilImage{};
     PFN_vkCmdCopyBuffer vkCmdCopyBuffer{};
     PFN_vkCmdCopyBufferToImage vkCmdCopyBufferToImage{};
     PFN_vkCmdCopyImage vkCmdCopyImage{};
@@ -240,6 +244,7 @@ struct DeviceDispatch : InstanceDispatch {
     PFN_vkCmdEndRenderPass vkCmdEndRenderPass{};
     PFN_vkCmdEndTransformFeedbackEXT vkCmdEndTransformFeedbackEXT{};
     PFN_vkCmdFillBuffer vkCmdFillBuffer{};
+    PFN_vkCmdUpdateBuffer vkCmdUpdateBuffer{};
     PFN_vkCmdPipelineBarrier vkCmdPipelineBarrier{};
     PFN_vkCmdPipelineBarrier2 vkCmdPipelineBarrier2{};
     PFN_vkCmdPushConstants vkCmdPushConstants{};
@@ -373,6 +378,8 @@ struct DeviceDispatch : InstanceDispatch {
     PFN_vkCmdSetDescriptorBufferOffsetsEXT vkCmdSetDescriptorBufferOffsetsEXT{};
     PFN_vkUpdateDescriptorSets vkUpdateDescriptorSets{};
     PFN_vkWaitForFences vkWaitForFences{};
+    PFN_vkWaitForPresentKHR vkWaitForPresentKHR{};
+    PFN_vkWaitForPresent2KHR vkWaitForPresent2KHR{};
     PFN_vkWaitSemaphores vkWaitSemaphores{};
 };
 
@@ -710,9 +717,14 @@ public:
 
     Image(Image&& rhs) noexcept
         : handle{std::exchange(rhs.handle, VkImage{})}, usage{rhs.usage}, owner{rhs.owner},
-          allocator{rhs.allocator}, allocation{rhs.allocation}, dld{rhs.dld} {}
+          allocator{rhs.allocator}, allocation{rhs.allocation}, dld{rhs.dld},
+          cached_memory_block{rhs.cached_memory_block},
+          cached_memory_block_valid{std::exchange(rhs.cached_memory_block_valid, false)} {}
 
     Image& operator=(Image&& rhs) noexcept {
+        if (this == &rhs) {
+            return *this;
+        }
         Release();
         handle = std::exchange(rhs.handle, VkImage{});
         usage = rhs.usage;
@@ -720,6 +732,8 @@ public:
         allocator = rhs.allocator;
         allocation = rhs.allocation;
         dld = rhs.dld;
+        cached_memory_block = rhs.cached_memory_block;
+        cached_memory_block_valid = std::exchange(rhs.cached_memory_block_valid, false);
         return *this;
     }
 
@@ -734,6 +748,7 @@ public:
     void reset() noexcept {
         Release();
         handle = VkImage{};
+        cached_memory_block_valid = false;
     }
 
     explicit operator bool() const noexcept {
@@ -764,6 +779,8 @@ private:
     VmaAllocator allocator = nullptr;
     VmaAllocation allocation = nullptr;
     const DeviceDispatch* dld = nullptr;
+    mutable MemoryBlock cached_memory_block{};
+    mutable bool cached_memory_block_valid{false};
 };
 
 struct MemoryLocation {
@@ -970,6 +987,10 @@ class DescriptorPool : public Handle<VkDescriptorPool, VkDevice, DeviceDispatch>
 public:
     DescriptorSets Allocate(const VkDescriptorSetAllocateInfo& ai) const;
 
+    void Free(VkDescriptorSet set) const {
+        Check(vk::Free(owner, handle, set, *dld));
+    }
+
     /// Set object name.
     void SetObjectNameEXT(const char* name) const;
 };
@@ -980,6 +1001,11 @@ class CommandPool : public Handle<VkCommandPool, VkDevice, DeviceDispatch> {
 public:
     CommandBuffers Allocate(std::size_t num_buffers,
                             VkCommandBufferLevel level = VK_COMMAND_BUFFER_LEVEL_PRIMARY) const;
+
+    /// Frees a command buffer allocated from this pool.
+    void Free(VkCommandBuffer cmdbuf) const {
+        Check(vk::Free(owner, handle, cmdbuf, *dld));
+    }
 
     /// Set object name.
     void SetObjectNameEXT(const char* name) const;
@@ -1190,6 +1216,30 @@ public:
         return dld->vkDeviceWaitIdle(handle);
     }
 
+    /// VK_KHR_present_wait; VK_ERROR_EXTENSION_NOT_PRESENT when it isn't loaded.
+    VkResult WaitForPresentKHR(VkSwapchainKHR swapchain, u64 present_id,
+                               u64 timeout) const noexcept {
+        if (!dld->vkWaitForPresentKHR) {
+            return VK_ERROR_EXTENSION_NOT_PRESENT;
+        }
+        return dld->vkWaitForPresentKHR(handle, swapchain, present_id, timeout);
+    }
+
+    /// VK_KHR_present_wait2; VK_ERROR_EXTENSION_NOT_PRESENT when it isn't loaded.
+    VkResult WaitForPresent2KHR(VkSwapchainKHR swapchain, u64 present_id,
+                                u64 timeout) const noexcept {
+        if (!dld->vkWaitForPresent2KHR) {
+            return VK_ERROR_EXTENSION_NOT_PRESENT;
+        }
+        const VkPresentWait2InfoKHR info{
+            .sType = VK_STRUCTURE_TYPE_PRESENT_WAIT_2_INFO_KHR,
+            .pNext = nullptr,
+            .presentId = present_id,
+            .timeout = timeout,
+        };
+        return dld->vkWaitForPresent2KHR(handle, swapchain, &info);
+    }
+
     void ResetQueryPool(VkQueryPool query_pool, u32 first, u32 count) const noexcept {
         dld->vkResetQueryPool(handle, query_pool, first, count);
     }
@@ -1238,6 +1288,11 @@ public:
     bool GetSurfaceSupportKHR(u32 queue_family_index, VkSurfaceKHR) const;
 
     VkSurfaceCapabilitiesKHR GetSurfaceCapabilitiesKHR(VkSurfaceKHR) const;
+
+    /// Fills capabilities (and its pNext chain) through VK_KHR_get_surface_capabilities2. Returns
+    /// false when the instance does not have it.
+    bool GetSurfaceCapabilities2KHR(VkSurfaceKHR surface,
+                                    VkSurfaceCapabilities2KHR& capabilities) const;
 
     std::vector<VkSurfaceFormatKHR> GetSurfaceFormatsKHR(VkSurfaceKHR) const;
 
@@ -1383,6 +1438,12 @@ public:
     void ClearColorImage(VkImage image, VkImageLayout layout, VkClearColorValue color,
                          Span<VkImageSubresourceRange> ranges) {
         dld->vkCmdClearColorImage(handle, image, layout, &color, ranges.size(), ranges.data());
+    }
+
+    void ClearDepthStencilImage(VkImage image, VkImageLayout layout, VkClearDepthStencilValue value,
+                                Span<VkImageSubresourceRange> ranges) {
+        dld->vkCmdClearDepthStencilImage(handle, image, layout, &value, ranges.size(),
+                                         ranges.data());
     }
 
     void BlitImage(VkImage src_image, VkImageLayout src_layout, VkImage dst_image,
@@ -1550,6 +1611,11 @@ public:
     void FillBuffer(VkBuffer dst_buffer, VkDeviceSize dst_offset, VkDeviceSize size,
                     u32 data) const noexcept {
         dld->vkCmdFillBuffer(handle, dst_buffer, dst_offset, size, data);
+    }
+
+    void UpdateBuffer(VkBuffer dst_buffer, VkDeviceSize dst_offset, VkDeviceSize data_size,
+                      const void* data) const noexcept {
+        dld->vkCmdUpdateBuffer(handle, dst_buffer, dst_offset, data_size, data);
     }
 
     void PushConstants(VkPipelineLayout layout, VkShaderStageFlags flags, u32 offset, u32 size,

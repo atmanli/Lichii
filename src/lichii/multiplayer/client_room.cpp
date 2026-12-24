@@ -12,18 +12,30 @@
 #include <QTime>
 #include <QtConcurrentRun>
 #include "common/logging.h"
-#include "network/announce_multiplayer_session.h"
-#include "ui_client_room.h"
-#include "qt_common/game_list/game_list_p.h"
 #include "lichii/multiplayer/client_room.h"
 #include "lichii/multiplayer/message.h"
 #include "lichii/multiplayer/moderation_dialog.h"
+#include "lichii/multiplayer/room_layout.h"
 #include "lichii/multiplayer/state.h"
+#include "lichii/spotlight/theme.h"
+#include "lichii/spotlight/widgets.h"
+#include "network/announce_multiplayer_session.h"
+#include "qt_common/game_list/game_list_p.h"
+#include "ui_client_room.h"
 
 ClientRoomWindow::ClientRoomWindow(QWidget* parent)
-    : QDialog(parent, Qt::WindowTitleHint | Qt::WindowCloseButtonHint | Qt::WindowSystemMenuHint),
-      ui(std::make_unique<Ui::ClientRoom>()) {
+    : Spotlight::Dialog(parent), ui(std::make_unique<Ui::ClientRoom>()) {
     ui->setupUi(this);
+    SetIcon(u"chat-circle", Spotlight::Color::Success());
+    resize(868, 490);
+    ui->description->setFont(Spotlight::Font(14, 400));
+    Spotlight::SetTextColor(ui->description, QColor(0xff, 0xff, 0xff, 0xb8));
+    ui->moderation->setIcon(Spotlight::Icon(u"shield", Spotlight::Color::Text(), 16));
+    ui->disconnect->setProperty("kind", QStringLiteral("destructive"));
+    ui->disconnect->setIcon(Spotlight::Icon(u"sign-out", Spotlight::Color::AccentLight(), 16));
+    for (auto* button : {ui->moderation, ui->disconnect}) {
+        button->setMinimumHeight(40);
+    }
     ui->chat->Initialize();
 
     // setup the callbacks for network updates
@@ -57,6 +69,31 @@ ClientRoomWindow::ClientRoomWindow(QWidget* parent)
 
 ClientRoomWindow::~ClientRoomWindow() = default;
 
+void ClientRoomWindow::PrepareForShow() {
+    const bool moderator = !ui->moderation->isHidden();
+    if (room_form) {
+        room_form.reset();
+        ui->moderation->setVisible(moderator);
+        ui->chat->setMinimumHeight(0);
+        SetIcon(u"chat-circle", Spotlight::Color::Success());
+    }
+    ui->chat->PrepareForShow(parentWidget()->window()->size());
+    if (!Spotlight::IsBigPictureActive()) {
+        return;
+    }
+    const Multiplayer::RoomMetrics metrics(parentWidget()->window()->size());
+    SetIcon(u"users", Spotlight::Color::Accent());
+    room_form = std::make_unique<Multiplayer::RoomForm>(this, metrics, 1500, 1000);
+    ui->chat->setMinimumHeight(metrics.Pixels(365, 245, 450));
+    room_form->grid->addWidget(room_form->Take(ui->description), 0, 0, 1, 2);
+    room_form->grid->addWidget(room_form->Take(ui->chat), 1, 0, 1, 2);
+    room_form->grid->setRowStretch(1, 1);
+    room_form->buttons->addWidget(room_form->Take(ui->moderation));
+    room_form->buttons->addWidget(room_form->Take(ui->disconnect));
+    ui->moderation->setVisible(moderator);
+    room_form->Finish(metrics);
+}
+
 void ClientRoomWindow::SetModPerms(bool is_mod) {
     ui->chat->SetModPerms(is_mod);
     ui->moderation->setVisible(is_mod);
@@ -77,7 +114,7 @@ void ClientRoomWindow::OnStateChange(const Network::RoomMember::State& state) {
     if (state == Network::RoomMember::State::Joined ||
         state == Network::RoomMember::State::Moderator) {
         ui->chat->Clear();
-        ui->chat->AppendStatusMessage(tr("Connected"));
+        ui->chat->AppendStatusMessage(tr("Connected"), true);
         SetModPerms(state == Network::RoomMember::State::Moderator);
     }
     UpdateView();
@@ -99,11 +136,12 @@ void ClientRoomWindow::UpdateView() {
             auto memberlist = member->GetMemberInformation();
             ui->chat->SetPlayerList(memberlist);
             const auto information = member->GetRoomInformation();
-            setWindowTitle(QString(tr("%1 - %2 (%3/%4 members) - connected"))
-                               .arg(QString::fromStdString(information.name))
-                               .arg(QString::fromStdString(information.preferred_game.name))
-                               .arg(memberlist.size())
-                               .arg(information.member_slots));
+            setWindowTitle(
+                tr("%1 · %2").arg(QString::fromStdString(information.name),
+                                  QString::fromStdString(information.preferred_game.name)));
+            SetSubtitle(tr("%1/%2 members · connected")
+                            .arg(memberlist.size())
+                            .arg(information.member_slots));
             ui->description->setText(QString::fromStdString(information.description));
             return;
         }

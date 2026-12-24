@@ -5,11 +5,13 @@
 
 #pragma once
 
+#include <array>
 #include <functional>
 #include <iosfwd>
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -24,6 +26,7 @@ class System;
 
 namespace FileSys {
 class NACP;
+class NSP;
 } // namespace FileSys
 
 namespace Kernel {
@@ -74,6 +77,14 @@ bool IsContainerType(FileType type);
  */
 bool IsBootableGameContainer(FileSys::VirtualFile file, FileType type = FileType::Unknown,
                              u64 program_id = 0, std::size_t program_index = 0);
+
+/**
+ * Opens an NSP, NSZ, XCI or XCZ as the NSP that holds its titles: the secure partition of a card
+ * image, else the PFS0 itself (a PFS0-shaped XCZ included).
+ * @return The NSP, or nullptr if the file is another type or doesn't open.
+ */
+std::shared_ptr<FileSys::NSP> OpenContainerAsNsp(FileSys::VirtualFile file, FileType type,
+                                                 u64 program_id = 0, std::size_t program_index = 0);
 
 /**
  * Guess the type of a bootable file from its name
@@ -160,6 +171,7 @@ enum class ResultStatus : u16 {
     ErrorIntegrityVerificationFailed,
     ErrorNUPBadFormat,
     ErrorNUPNoBasePackage,
+    ErrorNativeHomeProgramMismatch,
 };
 
 std::string GetResultStatusString(ResultStatus status);
@@ -284,6 +296,8 @@ public:
         return ResultStatus::ErrorNotImplemented;
     }
 
+    virtual std::optional<u64> ReadSwitch2ProgramId(u64 program_id) const;
+
     /**
      * Get the RomFS of the application
      * Since the RomFS can be huge, we return a file reference instead of copying to a buffer
@@ -293,6 +307,12 @@ public:
      * @return ResultStatus result of function
      */
     virtual ResultStatus ReadRomFS(FileSys::VirtualFile& out_file) {
+        return ResultStatus::ErrorNotImplemented;
+    }
+
+    /// Reads additional per-program RomFS images bundled in the container, keyed by program ID.
+    virtual ResultStatus ReadProgramRomFS(
+        [[maybe_unused]] std::unordered_map<u64, FileSys::VirtualFile>& out_files) {
         return ResultStatus::ErrorNotImplemented;
     }
 
@@ -318,6 +338,11 @@ public:
         return true;
     }
 
+    /// Whether the program boots its title's enabled installed update's ExeFS.
+    virtual bool BootsInstalledUpdate() const {
+        return false;
+    }
+
     /**
      * Get the title of the application
      *
@@ -330,7 +355,7 @@ public:
     }
 
     /**
-     * Get the control data (CNMT) of the application
+     * Get the control data (NACP) of the application
      *
      * @param[out] control Reference to store the application control data into
      *
@@ -340,6 +365,8 @@ public:
         return ResultStatus::ErrorNotImplemented;
     }
 
+    virtual ResultStatus ReadDeveloper(std::string& developer);
+
     /**
      * Get the application's display version ("1.8.0"), from its control data by default
      *
@@ -348,6 +375,16 @@ public:
      * @return ResultStatus result of function
      */
     virtual ResultStatus ReadDisplayVersion(std::string& version);
+
+    enum class BootVersionFormat { DisplayOrRevision, DisplayOnly };
+    [[nodiscard]] std::string ReadBootVersion(
+        Core::System& system, BootVersionFormat format = BootVersionFormat::DisplayOrRevision);
+    virtual ResultStatus ReadBootSourceProgramId(u64& program_id) {
+        return ReadProgramId(program_id);
+    }
+    [[nodiscard]] virtual std::optional<std::string> ReadContainerUpdateVersion() const {
+        return std::nullopt;
+    }
 
     /**
      * Get the RomFS of the manual of the application
@@ -360,6 +397,14 @@ public:
         return ResultStatus::ErrorNotImplemented;
     }
 
+    // The main NSO's build ID before the game loads, with the update that loading applies.
+    virtual ResultStatus ReadMainBuildId(Core::System& system, std::array<u8, 0x20>& build_id) {
+        return ResultStatus::ErrorNotImplemented;
+    }
+
+    // ReadMainBuildId as the uppercase hex string the NPLN patch catalogue keys on.
+    std::optional<std::string> ReadMainBuildIdHex(Core::System& system);
+
     using Modules = std::map<VAddr, std::string>;
 
     virtual ResultStatus ReadNSOModules(Modules& modules) {
@@ -367,6 +412,12 @@ public:
     }
 
 protected:
+    virtual ResultStatus ReadBootFileVersion(std::string& version, BootVersionFormat) {
+        return ReadDisplayVersion(version);
+    }
+    virtual ResultStatus ReadBaseDisplayVersion(std::string& version) {
+        return ReadDisplayVersion(version);
+    }
     FileSys::VirtualFile file;
     bool is_loaded = false;
 };

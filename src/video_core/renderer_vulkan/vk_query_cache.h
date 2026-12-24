@@ -25,6 +25,17 @@ class StagingBufferPool;
 
 struct QueryCacheRuntimeImpl;
 
+/// EDEN_NX2_RENDER_QUERY_SYNC_E: a buffer the back obtained at a posted fence or wait for idle
+/// for the value syncs GPURender runs there: guest bytes [begin, begin + bytes) at offset.
+struct QuerySyncTarget {
+    DAddr begin;
+    u64 bytes;
+    VkBuffer buffer;
+    u64 offset;
+};
+/// GPURender, while it plays such an op: its targets (empty otherwise).
+inline thread_local std::span<const QuerySyncTarget> t_query_sync_targets{};
+
 class QueryCacheRuntime {
 public:
     explicit QueryCacheRuntime(VideoCore::RasterizerInterface* rasterizer,
@@ -46,6 +57,8 @@ public:
     void PauseHostConditionalRendering();
 
     void ResumeHostConditionalRendering();
+
+    [[nodiscard]] bool IsHostConditionalRenderingSet() const;
 
     bool HostConditionalRenderingCompareValue(VideoCommon::LookupData object_1, bool qc_dirty);
 

@@ -7,10 +7,6 @@
 #include <cstring>
 #include <string>
 
-#ifdef HAS_OPENGL
-#include <glad/glad.h>
-#endif
-
 #include <QtCore/qglobal.h>
 #include "common/settings_enums.h"
 
@@ -42,11 +38,6 @@
 #include <QWindow>
 #include <QtCore/qobjectdefs.h>
 
-#ifdef HAS_OPENGL
-#include <QOffscreenSurface>
-#include <QOpenGLContext>
-#endif
-
 #include "common/scm_rev.h"
 #include "common/settings.h"
 #include "common/settings_input.h"
@@ -54,6 +45,7 @@
 #include "core/cpu_manager.h"
 #include "core/frontend/framebuffer_layout.h"
 #include "core/frontend/graphics_context.h"
+#include "hid_core/hid_core.h"
 #include "input_common/drivers/keyboard.h"
 #include "input_common/drivers/mouse.h"
 #include "input_common/drivers/tas_input.h"
@@ -78,6 +70,7 @@ constexpr int default_mouse_update_timeout = 5;
 class RenderWidget : public QWidget {
 public:
     explicit RenderWidget(GRenderWindow* parent) : QWidget(parent) {
+        setMouseTracking(true);
         setAttribute(Qt::WA_NativeWindow);
         setAttribute(Qt::WA_PaintOnScreen);
         // Only this widget needs a native window: it holds the graphics surface. On Windows, native
@@ -100,19 +93,6 @@ public:
     }
 };
 
-struct OpenGLRenderWidget : public RenderWidget {
-    explicit OpenGLRenderWidget(GRenderWindow* parent) : RenderWidget(parent) {
-        windowHandle()->setSurfaceType(QWindow::OpenGLSurface);
-    }
-
-    void SetContext(std::unique_ptr<Core::Frontend::GraphicsContext>&& context_) {
-        context = std::move(context_);
-    }
-
-private:
-    std::unique_ptr<Core::Frontend::GraphicsContext> context;
-};
-
 struct VulkanRenderWidget : public RenderWidget {
     explicit VulkanRenderWidget(GRenderWindow* parent) : RenderWidget(parent) {
         windowHandle()->setSurfaceType(QWindow::VulkanSurface);
@@ -126,18 +106,16 @@ struct NullRenderWidget : public RenderWidget {
 GRenderWindow::GRenderWindow(MainWindow* parent,
                              std::shared_ptr<InputCommon::InputSubsystem> input_subsystem_)
     : QWidget(parent), input_subsystem{std::move(input_subsystem_)} {
-    setWindowTitle(QStringLiteral("Lichii %1 | %2-%3")
-                       .arg(QString::fromUtf8(Common::g_build_name),
-                            QString::fromUtf8(Common::g_scm_branch),
-                            QString::fromUtf8(Common::g_scm_desc)));
+    setWindowTitle(Common::g_build_label[0] ? QString::fromUtf8(Common::g_build_label)
+                                            : QStringLiteral("Lichii %1 | %2-%3")
+                                                  .arg(QString::fromUtf8(Common::g_build_name),
+                                                       QString::fromUtf8(Common::g_scm_branch),
+                                                       QString::fromUtf8(Common::g_scm_desc)));
     setAttribute(Qt::WA_AcceptTouchEvents);
     auto* layout = new QHBoxLayout(this);
     layout->setContentsMargins(0, 0, 0, 0);
     input_subsystem->Initialize();
     this->setMouseTracking(true);
-
-    strict_context_required = QGuiApplication::platformName() == QStringLiteral("wayland") ||
-                              QGuiApplication::platformName() == QStringLiteral("wayland-egl");
 
     connect(this, &GRenderWindow::FirstFrameDisplayed, parent, &MainWindow::OnLoadComplete);
     connect(this, &GRenderWindow::ExecuteProgramSignal, parent, &MainWindow::OnExecuteProgram,
@@ -150,7 +128,6 @@ GRenderWindow::GRenderWindow(MainWindow* parent,
 
     mouse_update_timer.setInterval(default_mouse_update_timeout);
     connect(&mouse_update_timer, &QTimer::timeout, this, &GRenderWindow::UpdateMouse);
-    mouse_update_timer.start();
 }
 
 void GRenderWindow::ExecuteProgram(std::size_t program_index) {
@@ -186,18 +163,9 @@ bool GRenderWindow::IsShown() const {
     return !isMinimized();
 }
 
-// On Qt 5.0+, this correctly gets the size of the framebuffer (pixels).
-//
-// Older versions get the window size (density independent pixels),
-// and hence, do not support DPI scaling ("retina" displays).
-// The result will be a viewport that is smaller than the extent of the window.
 void GRenderWindow::OnFramebufferSizeChanged() {
-    // Screen changes potentially incur a change in screen DPI, hence we should update the
-    // framebuffer size
-    const qreal pixel_ratio = windowPixelRatio();
-    const u32 width = this->width() * pixel_ratio;
-    const u32 height = this->height() * pixel_ratio;
-    UpdateCurrentFramebufferLayout(width, height);
+    const auto framebuffer_size = size() * windowPixelRatio();
+    UpdateCurrentFramebufferLayout(framebuffer_size.width(), framebuffer_size.height());
 }
 
 void GRenderWindow::BackupGeometry() {
@@ -497,9 +465,18 @@ void GRenderWindow::mousePressEvent(QMouseEvent* event) {
     const auto [touch_x, touch_y] = MapToTouchScreen(x, y);
     const auto button = QtButtonToMouseButton(event->button());
 
+    bool joycon2_mouse = false;
+    if (QtCommon::emu_thread && isActiveWindow()) {
+        input_subsystem->GetMouse()->MouseMove(touch_x, touch_y);
+        auto& hid_core = QtCommon::system->HIDCore();
+        hid_core.SetNmouseHostActive(true);
+        joycon2_mouse = hid_core.IsJoycon2GuestMouseActive();
+    }
     input_subsystem->GetMouse()->PressMouseButton(button);
     input_subsystem->GetMouse()->PressButton(pos.x(), pos.y(), button);
-    input_subsystem->GetMouse()->PressTouchButton(touch_x, touch_y, button);
+    if (!joycon2_mouse) {
+        input_subsystem->GetMouse()->PressTouchButton(touch_x, touch_y, button);
+    }
 
     emit MouseActivity();
 }
@@ -509,6 +486,10 @@ void GRenderWindow::mouseMoveEvent(QMouseEvent* event) {
     if (event->source() == Qt::MouseEventSynthesizedBySystem) {
         return;
     }
+    UpdateMousePosition();
+}
+
+void GRenderWindow::UpdateMousePosition() {
     // Qt sometimes returns the parent coordinates. To avoid this we read the global mouse
     // coordinates and map them to the current render area
     const auto pos = mapFromGlobal(QCursor::pos());
@@ -518,16 +499,41 @@ void GRenderWindow::mouseMoveEvent(QMouseEvent* event) {
     const int center_y = height() / 2;
 
     input_subsystem->GetMouse()->MouseMove(touch_x, touch_y);
+    bool joycon2_mouse = false;
+    if (QtCommon::emu_thread && isActiveWindow()) {
+        auto& hid_core = QtCommon::system->HIDCore();
+        hid_core.SetNmouseHostActive(true);
+        joycon2_mouse = hid_core.IsJoycon2GuestMouseActive();
+        if (!joycon2_mouse || !hid_core.IsJoycon2RelativeMouse()) {
+            joycon2_last_cursor.reset();
+        } else {
+            if (joycon2_last_cursor && pos != *joycon2_last_cursor) {
+                const auto [last_fb_x, last_fb_y] = ScaleTouch(*joycon2_last_cursor);
+                const auto [last_touch_x, last_touch_y] = MapToTouchScreen(last_fb_x, last_fb_y);
+                hid_core.AddJoycon2Motion(touch_x - last_touch_x, touch_y - last_touch_y);
+            }
+            if (pos == QPoint{center_x, center_y}) {
+                joycon2_last_cursor = pos;
+            } else {
+                QCursor::setPos(mapToGlobal(QPoint{center_x, center_y}));
+                // Where the cursor ended up: platforms that cannot warp it (Wayland) leave it.
+                joycon2_last_cursor = mapFromGlobal(QCursor::pos());
+            }
+        }
+    }
     input_subsystem->GetMouse()->TouchMove(touch_x, touch_y);
-    input_subsystem->GetMouse()->Move(pos.x(), pos.y(), center_x, center_y);
+    const bool mouse_panning = Settings::values.mouse_panning.GetValue();
+    if (!joycon2_mouse || !mouse_panning) {
+        input_subsystem->GetMouse()->Move(pos.x(), pos.y(), center_x, center_y);
+    }
 
     // Center mouse for mouse panning
-    if (Settings::values.mouse_panning && !Settings::values.mouse_enabled) {
+    if (!joycon2_mouse && mouse_panning && !Settings::values.mouse_enabled) {
         QCursor::setPos(mapToGlobal(QPoint{center_x, center_y}));
     }
 
     // Constrain mouse for mouse emulation with mouse panning
-    if (Settings::values.mouse_panning && Settings::values.mouse_enabled) {
+    if (!joycon2_mouse && mouse_panning && Settings::values.mouse_enabled) {
         const auto [clamped_mouse_x, clamped_mouse_y] = ClipToTouchScreen(x, y);
         QCursor::setPos(mapToGlobal(QPoint{int(clamped_mouse_x), int(clamped_mouse_y)}));
     }
@@ -547,7 +553,8 @@ void GRenderWindow::mouseReleaseEvent(QMouseEvent* event) {
 }
 
 void GRenderWindow::ConstrainMouse() {
-    if (QtCommon::emu_thread == nullptr || Settings::values.mouse_panning || !this->isActiveWindow()) {
+    if (QtCommon::emu_thread == nullptr || Settings::values.mouse_panning || !isActiveWindow() ||
+        QtCommon::system->HIDCore().IsJoycon2GuestMouseActive()) {
         mouse_constrain_timer.stop();
         return;
     }
@@ -701,6 +708,11 @@ void GRenderWindow::OnCameraCapture(int requestId, const QImage& img) {
 }
 
 bool GRenderWindow::event(QEvent* event) {
+    if ((event->type() == QEvent::Leave || event->type() == QEvent::WindowDeactivate) &&
+        QtCommon::system) {
+        QtCommon::system->HIDCore().SetNmouseHostActive(false);
+        joycon2_last_cursor.reset();
+    }
     if (event->type() == QEvent::TouchBegin) {
         TouchBeginEvent(static_cast<QTouchEvent*>(event));
         return true;
@@ -717,6 +729,10 @@ bool GRenderWindow::event(QEvent* event) {
 
 void GRenderWindow::focusOutEvent(QFocusEvent* event) {
     QWidget::focusOutEvent(event);
+    if (QtCommon::system) {
+        QtCommon::system->HIDCore().SetNmouseHostActive(false);
+    }
+    joycon2_last_cursor.reset();
     input_subsystem->GetKeyboard()->ReleaseAllKeys();
     input_subsystem->GetTouchScreen()->ReleaseAllTouch();
     input_subsystem->GetMouse()->ReleaseAllButtons();
@@ -728,17 +744,6 @@ void GRenderWindow::resizeEvent(QResizeEvent* event) {
 }
 
 std::unique_ptr<Core::Frontend::GraphicsContext> GRenderWindow::CreateSharedContext() const {
-#ifdef HAS_OPENGL
-    if (Settings::values.renderer_backend.GetValue() == Settings::RendererBackend::OpenGL_GLSL ||
-        Settings::values.renderer_backend.GetValue() == Settings::RendererBackend::OpenGL_GLASM ||
-        Settings::values.renderer_backend.GetValue() == Settings::RendererBackend::OpenGL_SPIRV) {
-        auto c = static_cast<OpenGLSharedContext*>(main_context.get());
-        // Bind the shared contexts to the main surface in case the backend wants to take over
-        // presentation
-        return std::make_unique<OpenGLSharedContext>(c->GetShareContext(),
-                                                     child_widget->windowHandle());
-    }
-#endif
     return std::make_unique<DummyContext>();
 }
 
@@ -754,12 +759,6 @@ bool GRenderWindow::InitRenderTarget() {
     first_frame = false;
 
     switch (Settings::values.renderer_backend.GetValue()) {
-    case Settings::RendererBackend::OpenGL_GLSL:
-    case Settings::RendererBackend::OpenGL_GLASM:
-    case Settings::RendererBackend::OpenGL_SPIRV:
-        if (!InitializeOpenGL())
-            return false;
-        break;
     case Settings::RendererBackend::Vulkan:
         if (!InitializeVulkan())
             return false;
@@ -780,20 +779,21 @@ bool GRenderWindow::InitRenderTarget() {
     // Reset minimum required size to avoid resizing issues on the main window after restarting.
     setMinimumSize(1, 1);
 
-    resize(target_width, target_height);
+    // A separate render window keeps the size it was restored to when the user asked for that.
+    if (!isWindow() || !UISettings::values.preserve_window_size.GetValue()) {
+        resize(target_width, target_height);
+    }
 
     OnMinimalClientAreaChangeRequest(GetActiveConfig().min_client_area_size);
     OnFramebufferSizeChanged();
     BackupGeometry();
 
-    if (Settings::values.renderer_backend.GetValue() == Settings::RendererBackend::OpenGL_GLSL ||
-        Settings::values.renderer_backend.GetValue() == Settings::RendererBackend::OpenGL_GLASM ||
-        Settings::values.renderer_backend.GetValue() == Settings::RendererBackend::OpenGL_SPIRV)
-        return LoadOpenGL();
+    mouse_update_timer.start();
     return true;
 }
 
 void GRenderWindow::ReleaseRenderTarget() {
+    mouse_update_timer.stop();
     if (child_widget) {
         layout()->removeWidget(child_widget);
         child_widget->deleteLater();
@@ -824,6 +824,11 @@ void GRenderWindow::CaptureScreenshot(const QString& screenshot_path) {
     }()};
 
     screenshot_image = QImage(QSize(layout.width, layout.height), QImage::Format_RGB32);
+    if (screenshot_image.isNull()) {
+        LOG_ERROR(Frontend, "Failed to allocate screenshot buffer for {}x{}", layout.width,
+                  layout.height);
+        return;
+    }
     renderer.RequestScreenshot(
         screenshot_image.bits(),
         [=, this](bool invert_y) {
@@ -850,32 +855,6 @@ void GRenderWindow::OnMinimalClientAreaChangeRequest(std::pair<u32, u32> minimal
     setMinimumSize(minimal_size.first, minimal_size.second);
 }
 
-bool GRenderWindow::InitializeOpenGL() {
-#ifdef HAS_OPENGL
-    if (!QOpenGLContext::supportsThreadedOpenGL()) {
-        QMessageBox::warning(this, tr("OpenGL not available!"),
-                             tr("OpenGL shared contexts are not supported."));
-        return false;
-    }
-
-    // TODO: One of these flags might be interesting: WA_OpaquePaintEvent, WA_NoBackground,
-    // WA_DontShowOnScreen, WA_DeleteOnClose
-    auto child = new OpenGLRenderWidget(this);
-    child_widget = child;
-    child_widget->windowHandle()->create();
-    auto context = std::make_shared<OpenGLSharedContext>(child->windowHandle());
-    main_context = context;
-    child->SetContext(
-        std::make_unique<OpenGLSharedContext>(context->GetShareContext(), child->windowHandle()));
-
-    return true;
-#else
-    QMessageBox::warning(this, tr("OpenGL not available!"),
-                         tr("Lichii has not been compiled with OpenGL support."));
-    return false;
-#endif
-}
-
 bool GRenderWindow::InitializeVulkan() {
     auto child = new VulkanRenderWidget(this);
     child_widget = child;
@@ -889,75 +868,20 @@ void GRenderWindow::InitializeNull() {
     main_context = std::make_unique<DummyContext>();
 }
 
-bool GRenderWindow::LoadOpenGL() {
-#ifdef HAS_OPENGL
-    auto context = CreateSharedContext();
-    auto scope = context->Acquire();
-    if (!gladLoadGL()) {
-        QtCommon::Frontend::Warning(
-            tr("Error while initializing OpenGL!"),
-            tr("Your GPU may not support OpenGL, or you do not have the latest graphics driver."));
-        return false;
-    }
-    // Display various warnings (but not fatal errors) for missing OpenGL extensions or lack of
-    // OpenGL 4.6 support
-    const QString renderer =
-        QString::fromUtf8(reinterpret_cast<const char*>(glGetString(GL_RENDERER)));
-    if (!GLAD_GL_VERSION_4_6) {
-        QtCommon::Frontend::Warning(
-            tr("Error while initializing OpenGL 4.6!"),
-            tr("Your GPU may not support OpenGL 4.6, or you do not have the "
-            "latest graphics driver.<br><br>GL Renderer:<br>%1")
-                .arg(renderer));
-        return false;
-    }
-    if (QStringList missing_ext = GetUnsupportedGLExtensions(); !missing_ext.empty()) {
-        QtCommon::Frontend::Warning(
-            tr("Error while initializing OpenGL!"),
-            tr("Your GPU may not support one or more required OpenGL extensions. Please ensure you "
-               "have the latest graphics driver.<br><br>GL Renderer:<br>%1<br><br>Unsupported "
-               "extensions:<br>%2")
-                .arg(renderer, missing_ext.join(QStringLiteral("<br>"))));
-        // Non fatal
-    }
-    return true;
-#else
-    QtCommon::Frontend::Warning(
-        tr("Error while initializing OpenGL!"),
-        tr("This build doesn't have OpenGL support."));
-    return false;
-#endif
-}
-
-QStringList GRenderWindow::GetUnsupportedGLExtensions() const {
-    QStringList missing_ext{};
-#ifdef HAS_OPENGL
-    // Extensions required to support some texture formats.
-    if (!GLAD_GL_EXT_texture_compression_s3tc)
-        missing_ext.append(QStringLiteral("EXT_texture_compression_s3tc"));
-    if (!GLAD_GL_ARB_texture_compression_rgtc)
-        missing_ext.append(QStringLiteral("ARB_texture_compression_rgtc"));
-    if (!missing_ext.empty())
-        LOG_ERROR(Frontend, "GPU does not support all required extensions");
-    for (const QString& ext : missing_ext)
-        LOG_ERROR(Frontend, "Unsupported GL extension: {}", ext.toStdString());
-#endif
-    return missing_ext;
-}
-
 void GRenderWindow::showEvent(QShowEvent* event) {
     QWidget::showEvent(event);
 
     // The top-level window's handle is not initialized until it is shown, so we connect it here.
-    connect(window()->windowHandle(), &QWindow::screenChanged, this,
-            &GRenderWindow::OnFramebufferSizeChanged, Qt::UniqueConnection);
+    if (auto* top_window = window(); top_window != nullptr && top_window->windowHandle() != nullptr) {
+        connect(top_window->windowHandle(), &QWindow::screenChanged, this,
+                &GRenderWindow::OnFramebufferSizeChanged, Qt::UniqueConnection);
+    }
 }
 
 bool GRenderWindow::eventFilter(QObject* object, QEvent* event) {
     if (event->type() == QEvent::HoverMove) {
         if (Settings::values.mouse_panning || Settings::values.mouse_enabled) {
-            auto* hover_event = static_cast<QMouseEvent*>(event);
-            mouseMoveEvent(hover_event);
+            UpdateMousePosition();
             return false;
         }
         emit MouseActivity();

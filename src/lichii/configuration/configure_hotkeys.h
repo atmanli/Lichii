@@ -21,6 +21,10 @@ namespace Ui {
 class ConfigureHotkeys;
 }
 
+namespace InputCommon {
+class InputSubsystem;
+}
+
 class HotkeyRegistry;
 class QStandardItemModel;
 
@@ -28,7 +32,8 @@ class ConfigureHotkeys : public QWidget {
     Q_OBJECT
 
 public:
-    explicit ConfigureHotkeys(Core::HID::HIDCore& hid_core_, QWidget* parent = nullptr);
+    ConfigureHotkeys(Core::HID::HIDCore& hid_core, InputCommon::InputSubsystem* input,
+                     QWidget* parent);
     ~ConfigureHotkeys() override;
 
     void ApplyConfiguration(HotkeyRegistry& registry);
@@ -40,17 +45,25 @@ public:
      */
     void Populate(const HotkeyRegistry& registry);
 
+    QStandardItemModel* Model() const {
+        return model;
+    }
+    /// Asks for a new binding for the keyboard or controller column of an action.
+    void Configure(QModelIndex index);
+    /// Restores both bindings of an action to their defaults.
+    void RestoreAction(QModelIndex index);
+    bool IsDefault(QModelIndex index) const;
+    void RestoreDefaults();
+    void ClearAll();
+
 private:
     void changeEvent(QEvent* event) override;
     void RetranslateUI();
 
-    void Configure(QModelIndex index);
     void ConfigureController(QModelIndex index);
     std::pair<bool, QString> IsUsedKey(QKeySequence key_sequence) const;
     std::pair<bool, QString> IsUsedControllerKey(const QString& key_sequence) const;
 
-    void RestoreDefaults();
-    void ClearAll();
     void PopupContextMenu(const QPoint& menu_location);
     void RestoreControllerHotkey(QModelIndex index);
     void RestoreHotkey(QModelIndex index);
@@ -68,6 +81,8 @@ private:
     Core::HID::NpadButton pressed_buttons;
 
     Core::HID::EmulatedController* controller;
+    InputCommon::InputSubsystem* input;
+    bool waiting_for_release{};
     std::unique_ptr<QTimer> timeout_timer;
     std::unique_ptr<QTimer> poll_timer;
     std::optional<std::function<void(bool)>> input_setter;

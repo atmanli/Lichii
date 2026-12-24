@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <string>
+#include <utility>
 
 #include <jni.h>
 
@@ -12,6 +13,7 @@
 #include "common/fs/path_util.h"
 #include "common/logging.h"
 #include "common/settings.h"
+#include "core/file_sys/patch_manager.h"
 #include "frontend_common/config.h"
 #include "frontend_common/settings_generator.h"
 #include "native.h"
@@ -31,19 +33,23 @@ static void ResetFxChainToGlobal() {
 static void ResetFxChainToGlobal() {}
 #endif
 
-template <typename T>
-Settings::Setting<T>* getSetting(JNIEnv* env, jstring jkey) {
+static Settings::BasicSetting* getBasicSetting(JNIEnv* env, jstring jkey) {
     auto key = Common::Android::GetJString(env, jkey);
     auto basic_setting = Settings::values.linkage.by_key[key];
     if (basic_setting != 0) {
-        return static_cast<Settings::Setting<T>*>(basic_setting);
+        return basic_setting;
     }
     auto basic_android_setting = AndroidSettings::values.linkage.by_key[key];
     if (basic_android_setting != 0) {
-        return static_cast<Settings::Setting<T>*>(basic_android_setting);
+        return basic_android_setting;
     }
     LOG_ERROR(Frontend, "[Android Native] Could not find setting - {}", key);
     return nullptr;
+}
+
+template <typename T>
+Settings::Setting<T>* getSetting(JNIEnv* env, jstring jkey) {
+    return static_cast<Settings::Setting<T>*>(getBasicSetting(env, jkey));
 }
 
 extern "C" {
@@ -82,6 +88,11 @@ jboolean Java_io_github_zortos293_lichii_utils_NativeConfig_isPerGameConfigLoade
     return per_game_config != nullptr;
 }
 
+jboolean Java_io_github_zortos293_lichii_utils_NativeConfig_isResolutionScaleLocked(
+    JNIEnv* env, jobject, jstring program_id) {
+    return Settings::ResolutionScaleLockedTo1X(EmulationSession::GetProgramId(env, program_id));
+}
+
 void Java_io_github_zortos293_lichii_utils_NativeConfig_savePerGameConfig(JNIEnv* env, jobject obj) {
     per_game_config->AndroidConfig::SaveAllValues();
 }
@@ -92,38 +103,53 @@ void Java_io_github_zortos293_lichii_utils_NativeConfig_unloadPerGameConfig(JNIE
 
 jboolean Java_io_github_zortos293_lichii_utils_NativeConfig_getBoolean(JNIEnv* env, jobject obj,
                                                                jstring jkey, jboolean needGlobal) {
-    auto setting = getSetting<bool>(env, jkey);
+    auto* setting = getBasicSetting(env, jkey);
+    if (setting == &Settings::values.use_docked_mode) {
+        return Settings::values.use_docked_mode.GetValue(needGlobal) == Settings::ConsoleMode::Docked;
+    }
     if (setting == nullptr) {
         return false;
     }
-    return setting->GetValue(static_cast<bool>(needGlobal));
+    return static_cast<Settings::Setting<bool>*>(setting)->GetValue(needGlobal);
 }
 
 void Java_io_github_zortos293_lichii_utils_NativeConfig_setBoolean(JNIEnv* env, jobject obj, jstring jkey,
                                                            jboolean value) {
-    auto setting = getSetting<bool>(env, jkey);
+    auto* setting = getBasicSetting(env, jkey);
+    if (setting == &Settings::values.use_docked_mode) {
+        Settings::values.use_docked_mode.SetValue(value ? Settings::ConsoleMode::Docked
+                                                        : Settings::ConsoleMode::Handheld);
+        return;
+    }
     if (setting == nullptr) {
         return;
     }
-    setting->SetValue(static_cast<bool>(value));
+    static_cast<Settings::Setting<bool>*>(setting)->SetValue(value);
 }
 
 jbyte Java_io_github_zortos293_lichii_utils_NativeConfig_getByte(JNIEnv* env, jobject obj, jstring jkey,
                                                          jboolean needGlobal) {
-    auto setting = getSetting<u8>(env, jkey);
+    auto* setting = getBasicSetting(env, jkey);
+    if (setting == &Settings::values.gpu_log_level) {
+        return static_cast<jbyte>(Settings::values.gpu_log_level.GetValue(needGlobal));
+    }
     if (setting == nullptr) {
         return -1;
     }
-    return setting->GetValue(static_cast<bool>(needGlobal));
+    return static_cast<Settings::Setting<u8>*>(setting)->GetValue(needGlobal);
 }
 
 void Java_io_github_zortos293_lichii_utils_NativeConfig_setByte(JNIEnv* env, jobject obj, jstring jkey,
                                                         jbyte value) {
-    auto setting = getSetting<u8>(env, jkey);
+    auto* setting = getBasicSetting(env, jkey);
+    if (setting == &Settings::values.gpu_log_level) {
+        Settings::values.gpu_log_level.SetValue(static_cast<Settings::GpuLogLevel>(value));
+        return;
+    }
     if (setting == nullptr) {
         return;
     }
-    setting->SetValue(value);
+    static_cast<Settings::Setting<u8>*>(setting)->SetValue(value);
 }
 
 jshort Java_io_github_zortos293_lichii_utils_NativeConfig_getShort(JNIEnv* env, jobject obj, jstring jkey,
@@ -238,7 +264,7 @@ void Java_io_github_zortos293_lichii_utils_NativeConfig_setString(JNIEnv* env, j
 
 jboolean Java_io_github_zortos293_lichii_utils_NativeConfig_getIsRuntimeModifiable(JNIEnv* env, jobject obj,
                                                                            jstring jkey) {
-    auto setting = getSetting<std::string>(env, jkey);
+    auto* setting = getBasicSetting(env, jkey);
     if (setting != nullptr) {
         return setting->RuntimeModifiable();
     }
@@ -247,7 +273,7 @@ jboolean Java_io_github_zortos293_lichii_utils_NativeConfig_getIsRuntimeModifiab
 
 jstring Java_io_github_zortos293_lichii_utils_NativeConfig_getPairedSettingKey(JNIEnv* env, jobject obj,
                                                                        jstring jkey) {
-    auto setting = getSetting<std::string>(env, jkey);
+    auto* setting = getBasicSetting(env, jkey);
     if (setting == nullptr) {
         return Common::Android::ToJString(env, "");
     }
@@ -260,7 +286,7 @@ jstring Java_io_github_zortos293_lichii_utils_NativeConfig_getPairedSettingKey(J
 
 jboolean Java_io_github_zortos293_lichii_utils_NativeConfig_getIsSwitchable(JNIEnv* env, jobject obj,
                                                                     jstring jkey) {
-    auto setting = getSetting<std::string>(env, jkey);
+    auto* setting = getBasicSetting(env, jkey);
     if (setting != nullptr) {
         return setting->Switchable();
     }
@@ -269,7 +295,7 @@ jboolean Java_io_github_zortos293_lichii_utils_NativeConfig_getIsSwitchable(JNIE
 
 jboolean Java_io_github_zortos293_lichii_utils_NativeConfig_usingGlobal(JNIEnv* env, jobject obj,
                                                                 jstring jkey) {
-    auto setting = getSetting<std::string>(env, jkey);
+    auto* setting = getBasicSetting(env, jkey);
     if (setting != nullptr) {
         return setting->UsingGlobal();
     }
@@ -278,7 +304,7 @@ jboolean Java_io_github_zortos293_lichii_utils_NativeConfig_usingGlobal(JNIEnv* 
 
 void Java_io_github_zortos293_lichii_utils_NativeConfig_setGlobal(JNIEnv* env, jobject obj, jstring jkey,
                                                           jboolean global) {
-    auto setting = getSetting<std::string>(env, jkey);
+    auto* setting = getBasicSetting(env, jkey);
     if (setting != nullptr) {
         setting->SetGlobal(static_cast<bool>(global));
     }
@@ -286,7 +312,7 @@ void Java_io_github_zortos293_lichii_utils_NativeConfig_setGlobal(JNIEnv* env, j
 
 jboolean Java_io_github_zortos293_lichii_utils_NativeConfig_getIsSaveable(JNIEnv* env, jobject obj,
                                                                   jstring jkey) {
-    auto setting = getSetting<std::string>(env, jkey);
+    auto* setting = getBasicSetting(env, jkey);
     if (setting != nullptr) {
         return setting->Save();
     }
@@ -295,7 +321,7 @@ jboolean Java_io_github_zortos293_lichii_utils_NativeConfig_getIsSaveable(JNIEnv
 
 jstring Java_io_github_zortos293_lichii_utils_NativeConfig_getDefaultToString(JNIEnv* env, jobject obj,
                                                                       jstring jkey) {
-    auto setting = getSetting<std::string>(env, jkey);
+    auto* setting = getBasicSetting(env, jkey);
     if (setting != nullptr) {
         return Common::Android::ToJString(env, setting->DefaultToString());
     }
@@ -378,7 +404,10 @@ void Java_io_github_zortos293_lichii_utils_NativeConfig_setDisabledAddons(JNIEnv
         auto jaddon = static_cast<jstring>(env->GetObjectArrayElement(jdisabledAddons, i));
         disabled_addons.push_back(Common::Android::GetJString(env, jaddon));
     }
-    Settings::values.disabled_addons[program_id] = disabled_addons;
+    // The add-ons screen sends the unchecked names; built-ins that are off by default are
+    // stored when checked (FileSys::StoredDisabledAddons).
+    Settings::values.disabled_addons[program_id] =
+        FileSys::StoredDisabledAddons(program_id, std::move(disabled_addons));
 }
 
 jobjectArray Java_io_github_zortos293_lichii_utils_NativeConfig_getOverlayControlData(JNIEnv* env,

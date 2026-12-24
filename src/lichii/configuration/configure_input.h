@@ -8,6 +8,7 @@
 
 #include <array>
 #include <memory>
+#include <optional>
 
 #include <QKeyEvent>
 #include <QList>
@@ -19,7 +20,12 @@ class System;
 
 class QCheckBox;
 class QString;
+class QTabWidget;
 class QTimer;
+
+namespace Spotlight {
+class SegmentedControl;
+}
 
 class ConfigureInputAdvanced;
 class ConfigureInputPlayer;
@@ -50,7 +56,25 @@ public:
     /// Save all button configurations to settings file.
     void ApplyConfiguration();
 
+    /// Revert every player's controllers to their saved configuration.
+    void RestoreConfiguration();
+
     QList<QWidget*> GetSubTabs() const;
+    QTabWidget* PlayerTabs() const;
+    QCheckBox* PlayerConnected(std::size_t player) const;
+    ConfigureInputPlayer* Player(std::size_t player) const;
+    QWidget* DirectJoyConActions() const;
+
+    /// The Map buttons page (Paper: controls-map-buttons): the player picker over the player pages,
+    /// each with the console row under it. Built on the first call.
+    QWidget* MappingPage();
+    QWidget* BindConsoleMode();
+
+signals:
+    /// The picker's Advanced option was chosen.
+    void AdvancedRequested();
+    /// Console mode was enabled or disabled for the controller type.
+    void DockedStateChanged();
 
 private:
     void changeEvent(QEvent* event) override;
@@ -67,6 +91,7 @@ private:
     /// Load configuration settings.
     void LoadConfiguration();
     void LoadPlayerControllerIndices();
+    std::optional<bool> AppliedDirectSplit() const;
 
     /// Restore all buttons to their default values.
     void RestoreDefaults();
@@ -81,6 +106,11 @@ private:
     std::array<QCheckBox*, 8> connected_controller_checkboxes{};
     ConfigureInputAdvanced* advanced = nullptr;
     ConfigureMicrophone* microphone = nullptr;
+    Spotlight::SegmentedControl* console_mode = nullptr;
+    QWidget* mapping_page = nullptr;
+    QWidget* direct_joycon_actions = nullptr;
+    std::optional<bool> last_applied_direct_split;
+    std::size_t player_count = 8;
 
     Core::System& system;
 };

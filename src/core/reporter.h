@@ -26,9 +26,15 @@ namespace Core {
 
 class System;
 
+namespace Frontend {
+struct ErrorCode;
+}
+
 class Reporter {
 public:
-    explicit Reporter(System& system_);
+    enum class FSAccessLogPolicy { Disk, Disabled };
+
+    Reporter(System& system_, FSAccessLogPolicy fs_access_log_policy_);
     ~Reporter();
 
     // Used by fatal services
@@ -65,7 +71,7 @@ public:
                         std::optional<u64> process_id = {}, std::optional<u128> user_id = {}) const;
 
     // Used by error applet
-    void SaveErrorReport(u64 title_id, Result result,
+    void SaveErrorReport(u64 title_id, const Frontend::ErrorCode& error,
                          const std::optional<std::string>& custom_text_main = {},
                          const std::optional<std::string>& custom_text_detail = {}) const;
 
@@ -81,6 +87,7 @@ private:
     bool IsReportingEnabled() const;
 
     System& system;
+    const FSAccessLogPolicy fs_access_log_policy;
 };
 
 } // namespace Core

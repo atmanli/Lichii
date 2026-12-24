@@ -73,16 +73,36 @@ void Move(const fs::path& from, const fs::path& to, std::error_code& ec) {
     }
 }
 
+std::string GenericUtf8(const fs::path& path) {
+    const auto u8 = path.generic_u8string();
+    return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+}
+
 std::set<fs::path> ReadManifest(const fs::path& install_dir) {
     std::set<fs::path> files;
-    std::ifstream stream{install_dir / ManifestName};
+    std::ifstream stream{install_dir / ManifestName, std::ios::binary};
+    bool first_line = true;
     for (std::string line; std::getline(stream, line);) {
+        if (first_line) {
+            first_line = false;
+            constexpr std::string_view Utf8Bom = "\xEF\xBB\xBF";
+            if (line.starts_with(Utf8Bom)) {
+                line.erase(0, Utf8Bom.size());
+            }
+        }
         if (!line.empty() && line.back() == '\r') {
             line.pop_back();
         }
-        const fs::path relative{line};
-        if (!line.empty() && relative.is_relative() &&
-            std::ranges::none_of(relative, [](const fs::path& part) { return part == ".."; })) {
+        if (line.empty() || line.find_first_of("*?\"<>|:") != std::string::npos ||
+            std::ranges::any_of(line, [](unsigned char ch) { return ch < 0x20U; })) {
+            continue;
+        }
+        const std::u8string u8_line(reinterpret_cast<const char8_t*>(line.data()), line.size());
+        const fs::path relative{u8_line};
+        if (relative.is_relative() && !relative.has_root_name() && !relative.has_root_directory() &&
+            std::ranges::none_of(relative, [](const fs::path& part) {
+                return part.empty() || part == "." || part == "..";
+            })) {
             files.insert(relative);
         }
     }
@@ -275,7 +295,7 @@ bool Install(const fs::path& staging, const fs::path& install_dir, std::error_co
         target_manifest = new_files;
         std::ofstream stream{staging / manifest_name, std::ios::binary};
         for (const auto& relative : new_files) {
-            stream << relative.generic_string() << '\n';
+            stream << GenericUtf8(relative) << '\n';
         }
         if (!stream.good()) {
             ec = std::make_error_code(std::errc::io_error);
@@ -306,11 +326,11 @@ bool Install(const fs::path& staging, const fs::path& install_dir, std::error_co
         std::ofstream stream{pending_backup / manifest_name, std::ios::binary};
         for (const auto& entry : fs::directory_iterator{install_dir, ec}) {
             const auto name = entry.path().filename();
-            if (name.generic_string().starts_with('.') || IsProtected(name)) {
+            if (GenericUtf8(name).starts_with('.') || IsProtected(name)) {
                 continue;
             }
             if (IsInstallable(entry, ec)) {
-                stream << name.generic_string() << '\n';
+                stream << GenericUtf8(name) << '\n';
                 continue;
             }
             for (fs::recursive_directory_iterator it{entry.path(), ec}, end; !ec && it != end;
@@ -319,7 +339,7 @@ bool Install(const fs::path& staging, const fs::path& install_dir, std::error_co
                 if (IsProtected(relative)) {
                     it.disable_recursion_pending();
                 } else if (IsInstallable(*it, ec)) {
-                    stream << relative.generic_string() << '\n';
+                    stream << GenericUtf8(relative) << '\n';
                 }
             }
         }

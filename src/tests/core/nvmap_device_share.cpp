@@ -77,7 +77,7 @@ TEST_CASE("NVMap shares guest pages until the last handle owner releases them",
     const auto allocate = [&]() -> u32 {
         nvmap::IocCreateParams create{};
         create.size = size;
-        REQUIRE(device.IocCreate(create) == NvResult::Success);
+        REQUIRE(device.IocCreate(create, fd) == NvResult::Success);
         nvmap::IocAllocParams alloc{};
         alloc.handle = create.handle;
         alloc.address = GetInteger(heap);
@@ -152,6 +152,14 @@ TEST_CASE("NVMap shares guest pages until the last handle owner releases them",
         CHECK(released.size() == 1);
         check_shares(1);
     }
+    SECTION("the session closes with a handle it never allocated") {
+        nvmap::IocCreateParams create{};
+        create.size = size;
+        REQUIRE(device.IocCreate(create, fd) == NvResult::Success);
+        graphic.reset();
+        (void)file.UnmapAllHandles(session);
+        CHECK_FALSE(file.GetHandle(create.handle));
+    }
     SECTION("another session holds imported references") {
         auto* importer = Kernel::KProcess::Create(kernel);
         REQUIRE(importer);
@@ -186,6 +194,14 @@ TEST_CASE("NVMap shares guest pages until the last handle owner releases them",
             CHECK(file.GetHandle(id));
             check_shares(1);
             (void)file.UnmapAllHandles(importer_session);
+        }
+        SECTION("a handle not mapped before the owner closes") {
+            import.id = allocate();
+            REQUIRE(device.IocFromId(import, importer_fd) == NvResult::Success);
+            (void)file.UnmapAllHandles(session);
+            CHECK(file.PinHandle(import.id, false) == 0);
+            (void)file.UnmapAllHandles(importer_session);
+            CHECK_FALSE(file.GetHandle(import.id));
         }
         SECTION("the importer closes first") {
             (void)file.UnmapAllHandles(importer_session);

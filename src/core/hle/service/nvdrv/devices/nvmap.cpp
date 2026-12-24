@@ -34,7 +34,7 @@ NvResult nvmap::Ioctl1(DeviceFD fd, Ioctl command, std::span<const u8> input,
     case 0x1:
         switch (command.cmd) {
         case 0x1:
-            return WrapFixed(this, &nvmap::IocCreate, input, output);
+            return WrapFixed(this, &nvmap::IocCreate, input, output, fd);
         case 0x3:
             return WrapFixed(this, &nvmap::IocFromId, input, output, fd);
         case 0x4:
@@ -79,7 +79,7 @@ void nvmap::OnClose(DeviceFD fd) {
     }
 }
 
-NvResult nvmap::IocCreate(IocCreateParams& params) {
+NvResult nvmap::IocCreate(IocCreateParams& params, DeviceFD fd) {
     LOG_DEBUG(Service_NVDRV, "called, size={:#08x}", params.size);
 
     std::shared_ptr<NvCore::NvMap::Handle> handle_description{};
@@ -90,6 +90,7 @@ NvResult nvmap::IocCreate(IocCreateParams& params) {
         return result;
     }
     handle_description->orig_size = params.size; // Orig size is the unaligned size
+    handle_description->session_dupes[sessions[fd].id] = handle_description->dupes;
     params.handle = handle_description->id;
     LOG_DEBUG(Service_NVDRV, "handle: {}, size: {:#x}", handle_description->id, params.size);
 

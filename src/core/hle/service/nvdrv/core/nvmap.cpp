@@ -47,7 +47,9 @@ NvResult NvMap::Handle::Alloc(Flags pFlags, u32 pAlign, u8 pKind, u64 pAddress,
     kind = pKind;
     align = pAlign < LICHII_PAGESIZE ? LICHII_PAGESIZE : pAlign;
     session_id = pSessionId;
-    // The creator's reference: only an allocated handle can be duplicated.
+    // The creator's reference passes to the session that allocates; only an allocated handle can
+    // be duplicated, so there is no other yet.
+    session_dupes.clear();
     session_dupes[pSessionId.id] = dupes;
 
     // This flag is only applicable for handles with an address passed
@@ -212,6 +214,8 @@ DAddr NvMap::PinHandle(NvMap::Handle::Id handle, bool low_area_pin) {
         }
 
         using namespace std::placeholders;
+        // The mappings above stay usable, as the handle keeps its process's memory alive. A new one
+        // needs the session's address space.
         if (handle_description->session_closed) {
             LOG_WARNING(Service_NVDRV, "Handle {} can't be mapped: its session is closed", handle);
             return 0;

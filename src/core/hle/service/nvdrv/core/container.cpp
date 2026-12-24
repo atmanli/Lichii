@@ -68,6 +68,11 @@ SessionId Container::OpenSession(Kernel::KProcess* process) {
         impl->sessions.emplace_back(SessionId{new_id}, process, asid);
     }
     auto& session = impl->sessions[new_id];
+    session.registration = std::shared_ptr<const Core::Asid>(new Core::Asid{asid},
+                                                             [&smmu](const Core::Asid* registered) {
+                                                                 smmu.UnregisterProcess(*registered);
+                                                                 delete registered;
+                                                             });
     session.is_active = true;
     session.ref_count = 1;
     // Optimization
@@ -132,14 +137,14 @@ void Container::CloseSession(SessionId session_id) {
     // First: a mapping the listeners still handle needs the mapper and the process.
     Devices::Nx2GpuMemoryRegistry::Get().CloseProcess(session.asid.id);
     released = impl->file.UnmapAllHandles(session_id);
-    auto& smmu = impl->host1x.MemoryManager();
     if (session.has_preallocated_area) {
-        // Frees the region now, or once GPU-thread work still holding the mapper is done with it.
+        // Frees the region now, or once GPU-thread work and pinned handles still holding the mapper
+        // are done with it.
         session.mapper.reset();
         session.has_preallocated_area = false;
     }
     session.is_active = false;
-    smmu.UnregisterProcess(impl->sessions[session_id.id].asid);
+    session.registration.reset();
     impl->id_pool.emplace_front(session_id.id);
 }
 

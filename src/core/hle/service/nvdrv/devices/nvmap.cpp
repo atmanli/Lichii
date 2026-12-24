@@ -126,21 +126,19 @@ NvResult nvmap::IocAlloc(IocAllocParams& params, DeviceFD fd) {
         return NvResult::InsufficientMemory;
     }
 
+    const auto& session = *container.GetSession(sessions[fd]);
     const auto result = handle_description->Alloc(params.flags, params.align, params.kind,
-                                                  params.address, sessions[fd]);
+                                                  params.address, session);
     if (result != NvResult::Success) {
         LOG_CRITICAL(Service_NVDRV, "Object failed to allocate, handle={:08X}", params.handle);
         return result;
     }
     bool is_out_io{};
-    auto process = container.GetSession(sessions[fd])->process;
-    const auto lock_result = process->GetPageTable().LockForMapDeviceAddressSpace(
+    const auto lock_result = session.process->GetPageTable().LockForMapDeviceAddressSpace(
         &is_out_io, handle_description->address, handle_description->size,
         Kernel::KMemoryPermission::None, true, false);
     ASSERT(lock_result.IsSuccess());
-    if (lock_result.IsSuccess()) {
-        handle_description->device_share_owner.SetObject(process);
-    }
+    handle_description->device_shared = lock_result.IsSuccess();
     return result;
 }
 

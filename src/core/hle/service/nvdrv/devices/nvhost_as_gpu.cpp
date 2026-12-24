@@ -174,7 +174,7 @@ NvResult nvhost_as_gpu::Ioctl1(DeviceFD fd, Ioctl command, std::span<const u8> i
                     [this](u64 gpu_address, u64 cpu_address, u64 size) {
                         Nx2Map(gpu_address, cpu_address, size, true);
                     },
-                    container.GetSession(nx2_session)->asid.id);
+                    session->asid.id);
             }
             return result;
         }
@@ -234,9 +234,6 @@ void nvhost_as_gpu::Nx2Map(u64 gpu_address, u64 cpu_address, u64 size, bool imag
     {
         std::scoped_lock lock(mutex);
         auto* session = container.GetSession(nx2_session);
-        if (session != nullptr && !session->is_active) {
-            return; // the process exited; its address space hears of mappings until it's closed
-        }
         if (!gmmu || session == nullptr) {
             LOG_ERROR(Service_NVDRV, "Switch 2 GPU mapping {:#x}+{:#x}: no address space or session",
                       gpu_address, size);
@@ -443,9 +440,7 @@ void nvhost_as_gpu::Nx2BackSparse(u64 gpu_address, u64 cpu_address, u64 size) {
     std::scoped_lock lock(sparse_mutex);
     auto it = nx2_sparse_ranges.upper_bound(gpu_address);
     auto* session = container.GetSession(nx2_session);
-    // Every address space hears of each block, also a library applet's whose process has just
-    // exited: that one has no memory left to map.
-    if (it == nx2_sparse_ranges.begin() || session == nullptr || !session->is_active) {
+    if (it == nx2_sparse_ranges.begin() || session == nullptr) {
         return;
     }
     --it;
@@ -470,7 +465,7 @@ void nvhost_as_gpu::Nx2SparseTile(u64 gpu_address, u64 cpu_address, u64 size, bo
         std::scoped_lock lock(sparse_mutex);
         auto it = nx2_sparse_ranges.upper_bound(gpu_address);
         auto* session = container.GetSession(nx2_session);
-        if (it == nx2_sparse_ranges.begin() || session == nullptr || !session->is_active) {
+        if (it == nx2_sparse_ranges.begin() || session == nullptr) {
             return;
         }
         --it;

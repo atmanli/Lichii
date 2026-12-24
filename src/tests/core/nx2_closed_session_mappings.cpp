@@ -2,20 +2,26 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <array>
+#include <cstring>
 #include <memory>
+#include <utility>
+#include <vector>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "core/core.h"
 #include "core/file_sys/program_metadata.h"
+#include "core/file_sys/vfs/vfs_vector.h"
 #include "core/frontend/emu_window.h"
 #include "core/frontend/graphics_context.h"
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/kernel/k_thread.h"
 #include "core/hle/service/nvdrv/devices/nx2_stub_device.h"
 #include "core/hle/service/nvdrv/nvdrv.h"
+#include "core/loader/loader.h"
 #include "tests/core/system_test_context.h"
 #include "video_core/host1x/host1x.h"
 
@@ -30,6 +36,38 @@ public:
         return false;
     }
 };
+
+// ProgramMetadata::GetDefault's values in an NPDM of the Switch 2 layout: its ACID at 0x100, 0x100
+// bytes longer than Switch 1's, and its ACI0 at 0x500.
+FileSys::ProgramMetadata Switch2Metadata() {
+    std::vector<u8> bytes(0x580);
+    const auto put = [&](size_t offset, u32 value) {
+        std::memcpy(bytes.data() + offset, &value, sizeof(value));
+    };
+    std::memcpy(bytes.data(), "META", 4);
+    bytes[0xC] = 0x7; // 64-bit, 39-bit address space
+    bytes[0xE] = 0x2c;
+    put(0x1C, 0x100000);
+    put(0x70, 0x500);
+    put(0x74, 0x64);
+    put(0x78, 0x100);
+    put(0x7C, 0x400);
+    std::memcpy(bytes.data() + 0x400, "ACID", 4);
+    put(0x420, 0x340);
+    put(0x424, 0x2C);
+    std::memcpy(bytes.data() + 0x500, "ACI0", 4);
+    put(0x520, 0x40);
+    put(0x524, 0x1C);
+    put(0x530, 0x60);
+    put(0x534, 4);
+    put(0x560, 0x30043F7);
+    FileSys::ProgramMetadata metadata;
+    REQUIRE(metadata.Load(std::make_shared<FileSys::VectorVfsFile>(std::move(bytes),
+                                                                   "main.npdm")) ==
+            Loader::ResultStatus::Success);
+    REQUIRE(metadata.IsSwitch2());
+    return metadata;
+}
 
 } // namespace
 
@@ -61,11 +99,11 @@ TEST_CASE("A closed session's address space hears of no more Switch 2 mappings",
         Kernel::KProcess* process{};
         u64 heap{};
     };
-    const auto start = [&] {
+    const auto start = [&](const FileSys::ProgramMetadata& metadata) {
         Program program{.process = Kernel::KProcess::Create(kernel)};
         REQUIRE(program.process);
         REQUIRE(program.process
-                    ->LoadFromMetadata(kernel, FileSys::ProgramMetadata::GetDefault(), 0x1000, {}, 0)
+                    ->LoadFromMetadata(kernel, metadata, 0x1000, {}, 0)
                     .IsSuccess());
         Kernel::KProcess::Register(kernel, program.process);
         auto& table = program.process->GetPageTable();
@@ -75,8 +113,9 @@ TEST_CASE("A closed session's address space hears of no more Switch 2 mappings",
         program.heap = GetInteger(heap);
         return program;
     };
-    const Program applet = start();
-    const Program next = start();
+    const bool switch2 = GENERATE(true, false);
+    const Program applet = start(switch2 ? Switch2Metadata() : FileSys::ProgramMetadata::GetDefault());
+    const Program next = start(Switch2Metadata());
     SCOPE_EXIT {
         applet.process->Close(kernel);
         next.process->Close(kernel);
@@ -103,6 +142,12 @@ TEST_CASE("A closed session's address space hears of no more Switch 2 mappings",
 
     registry.Register(applet.heap, size / 2);
     const auto mapped = registry.DeviceAddressOf(applet.heap);
+    if (!switch2) {
+        // A Switch 1 library applet over the game: the game's mappings are none of its own.
+        CHECK_FALSE(mapped);
+        container.CloseSession(session);
+        return;
+    }
     REQUIRE(mapped);
     CHECK(smmu.GetPointer<u8>(*mapped) != nullptr);
 

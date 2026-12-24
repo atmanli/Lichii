@@ -43,7 +43,7 @@ struct Result {
     constexpr bool IsError() const { return raw != 0; }
 };
 constexpr Result ResultSuccess{}, ResultInvalidNpadId{1}, NpadDeviceIndexOutOfRange{2},
-                 InvalidSixAxisFusionRange{3};
+                 InvalidSixAxisFusionRange{3}, NpadInvalidHandle{4};
 
 namespace Settings {
 struct {
@@ -150,13 +150,19 @@ int main(int argc, char**) {
     enable(right, false);
     assert(requests == (tracing ? 1u : 0u));
     const Handle raw_pokeball{Pokeball, 0, Index::None};
-    enable(raw_pokeball, false);
+    bool raw_rest{};
+    assert(service.SetSixAxisEnabled(raw_pokeball, false).raw == NpadInvalidHandle.raw);
+    assert(service.IsSixAxisSensorAtRest(raw_pokeball, raw_rest).raw == NpadInvalidHandle.raw);
     tick();
-    assert(gyro(rings.sixaxis_fullkey_lifo)[0] == 0.25f && !rest(full) && rest(raw_pokeball));
+    assert(gyro(rings.sixaxis_fullkey_lifo)[0] == 0.25f && !rest(full));
     device.style = Pokeball;
     tick();
     assert(gyro(rings.sixaxis_fullkey_lifo)[0] == 0.25f);
     assert(rings.sixaxis_fullkey_lifo.lifo.ReadCurrentEntry().state.delta_time == 15000000);
+    assert(service.SetSixAxisEnabled(raw_pokeball, false).raw == NpadInvalidHandle.raw);
+    assert(service.IsSixAxisSensorAtRest(raw_pokeball, raw_rest).raw == NpadInvalidHandle.raw);
+    tick();
+    assert(gyro(rings.sixaxis_fullkey_lifo)[0] == 0.25f && !rest(full));
     enable(full, false);
     tick();
     assert(gyro(rings.sixaxis_fullkey_lifo)[0] == 0 && rest(full));

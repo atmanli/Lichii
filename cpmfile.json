@@ -318,7 +318,9 @@
             "0004-no-static-export-without-install.patch",
             "0005-switch2-raw-hd-rumble.patch",
             "0006-hidapi-libusb-ignore-devices-early.patch",
-            "0007-hidapi-libusb-open-path-ignore-devices-early.patch"
+            "0007-hidapi-libusb-open-path-ignore-devices-early.patch",
+            "0008-switch2-macos-os-hid-interface.patch",
+            "0009-switch2-pro-report-format-retry.patch"
         ],
         "repo": "libsdl-org/SDL",
         "version": "release-3.4.20"

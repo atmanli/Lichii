@@ -34,6 +34,7 @@
 #include "video_core/buffer_cache/indirect_buffer.h"
 #include "video_core/buffer_cache/memory_tracker_base.h"
 #include "video_core/control/channel_state.h"
+#include "video_core/dirty_flags.h"
 #include "video_core/gpu.h"
 #include "video_core/nx2_owed_words.h"
 #include "video_core/query_cache/query_cache.h"
@@ -3461,6 +3462,133 @@ TEST_CASE("The inline index buffer is unregistered when it is deleted or outgrow
     Access::Delete(*f.cache, large);
     REQUIRE(Access::InlineIndexBuffer(*f.cache) == VideoCommon::NULL_BUFFER_ID);
     REQUIRE(Access::BufferBytes(*f.cache) == bytes);
+}
+
+namespace {
+
+struct IndexFixture : Fixture {
+    explicit IndexFixture(bool native) {
+        state.memory_manager = &*memory;
+        state.payload.emplace(system, *memory, state);
+        cache->CreateChannel(state);
+        cache->BindToChannel(0);
+        Engine().GetNativeMacroEngine().native_turing = native;
+        auto& indices = Engine().regs.index_buffer;
+        indices.start_addr_high = 0;
+        indices.start_addr_low = Start;
+        indices.format = Tegra::Engines::Maxwell3D::Regs::IndexFormat::UnsignedShort;
+        indices.first = 4;
+        indices.count = 60;
+    }
+    ~IndexFixture() {
+        cache.reset();
+    }
+
+    Tegra::Engines::Maxwell3D& Engine() {
+        return Access::Channel(*cache, 0).maxwell3d;
+    }
+    void SetLimit(u64 limit) {
+        Engine().regs.index_buffer.limit_addr_high = static_cast<u32>(limit >> 32);
+        Engine().regs.index_buffer.limit_addr_low = static_cast<u32>(limit);
+    }
+    void SetNativeSize(u64 size) {
+        Engine().regs.reg_array[0x238 / 4] = static_cast<u32>(size >> 32);
+        Engine().regs.reg_array[0x23c / 4] = static_cast<u32>(size);
+    }
+    /// The size a draw of the registers' index buffer binds.
+    u32 BoundSize() {
+        Engine().draw_manager.draw_state.index_buffer = Engine().regs.index_buffer;
+        Engine().dirty.flags[VideoCommon::Dirty::IndexBuffer] = true;
+        Access::UpdateIndex(*cache);
+        return Access::Channel(*cache, 0).index_buffer.size;
+    }
+
+    static constexpr u32 Start = 0x100000; ///< mapped by the fixture
+    static constexpr u32 DrawSize = (4 + 60) * 2;
+    Tegra::Control::ChannelState state{0};
+};
+
+} // Anonymous namespace
+
+TEST_CASE("Native channels take the index buffer size from its registers", "[buffer_ports]") {
+    IndexFixture f{true};
+    // The limit address isn't a register of theirs: whatever it holds is left out
+    for (const u64 limit : {u64{0}, u64{IndexFixture::Start} + 2, u64{IndexFixture::Start} - 2}) {
+        CAPTURE(limit);
+        f.SetLimit(limit);
+        f.SetNativeSize(0x40);
+        CHECK(f.BoundSize() == 0x40);
+        f.SetNativeSize(0x4000);
+        CHECK(f.BoundSize() == IndexFixture::DrawSize);
+        f.SetNativeSize(0x1'0000'0010);
+        CHECK(f.BoundSize() == IndexFixture::DrawSize);
+        // Never written: the draw's own size, not an empty buffer
+        f.SetNativeSize(0);
+        CHECK(f.BoundSize() == IndexFixture::DrawSize);
+    }
+}
+
+TEST_CASE("Older channels take the index buffer size from its limit address", "[buffer_ports]") {
+    IndexFixture f{false};
+    f.SetNativeSize(0x20);
+    // The limit is the address of the buffer's last byte
+    f.SetLimit(u64{IndexFixture::Start} + 0x3f);
+    CHECK(f.BoundSize() == 0x40);
+    f.SetLimit(u64{IndexFixture::Start} + 0x3fff);
+    CHECK(f.BoundSize() == IndexFixture::DrawSize);
+    // A buffer without a byte ends before its start
+    f.SetLimit(u64{IndexFixture::Start} - 1);
+    CHECK(f.BoundSize() == 0);
+}
+
+TEST_CASE("Index buffer limits far from the start leave the draw's own size", "[buffer_ports]") {
+    IndexFixture f{false};
+    // Never written, so below the start
+    f.SetLimit(0);
+    CHECK(f.BoundSize() == IndexFixture::DrawSize);
+    // The lowest 32 bits of these sizes are zero
+    for (const u64 size : {u64{0x1'0000'0000}, u64{0xff'0000'0000}}) {
+        CAPTURE(size);
+        f.SetLimit(IndexFixture::Start + size - 1);
+        CHECK(f.BoundSize() == IndexFixture::DrawSize);
+    }
+    // No limit: all ones, in the address's 40 bits or in both registers
+    for (const u64 limit : {u64{0xff'ffff'ffff}, ~u64{0}}) {
+        CAPTURE(limit);
+        f.SetLimit(limit);
+        CHECK(f.BoundSize() == IndexFixture::DrawSize);
+        auto index_buffer = f.Engine().regs.index_buffer;
+        index_buffer.start_addr_high = 1;
+        index_buffer.start_addr_low = 0;
+        CHECK(f.Engine().IndexBufferSize(index_buffer) == 0xffff'ffff);
+    }
+}
+
+TEST_CASE("Index buffer size estimates follow the native size registers", "[buffer_ports]") {
+    IndexFixture f{true};
+    auto& engine = f.Engine();
+    // Stream 0 holds 0x100 vertices, which caps the estimate at four 16-bit indices each
+    auto& stream = engine.regs.vertex_streams[0];
+    stream.enable.Assign(1);
+    stream.stride.Assign(16);
+    // Attributes are constant until a game sets them, and those need one vertex only
+    engine.regs.vertex_attrib_format[0].constant.Assign(0);
+    engine.regs.vertex_attrib_format[0].size.Assign(
+        Tegra::Engines::Maxwell3D::Regs::VertexAttribute::Size::Size_R32_G32);
+    engine.regs.reg_array[0x604 / 4] = 0x1000;
+    REQUIRE(engine.GetMaxCurrentVertices() == 0x100);
+    f.SetLimit(u64{IndexFixture::Start} + 2);
+    f.SetNativeSize(0x40);
+    CHECK(engine.EstimateIndexBufferSize() == 0x40);
+    f.SetNativeSize(0);
+    CHECK(engine.EstimateIndexBufferSize() == 0x800);
+}
+
+TEST_CASE("The native index buffer size registers flag the index buffer", "[buffer_ports]") {
+    Tegra::Engines::Maxwell3D::DirtyState::Tables tables{};
+    VideoCommon::Dirty::SetupDirtyFlags(tables);
+    CHECK(tables[0][0x238 / 4] == VideoCommon::Dirty::IndexBuffer);
+    CHECK(tables[0][0x23c / 4] == VideoCommon::Dirty::IndexBuffer);
 }
 
 TEST_CASE("Claimed CPU writes keep their bytes when an earlier one downloads their page",

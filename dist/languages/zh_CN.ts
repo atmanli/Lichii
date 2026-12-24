@@ -3352,6 +3352,1758 @@ Off (accurate): the game waits for every shader, so nothing is ever missing, but
         <source>Lichii Configuration</source>
         <translation>Lichii 设置</translation>
     </message>
+    <message>
+        <source>Defaults for every game</source>
+        <translation>所有游戏的默认设置</translation>
+    </message>
+    <message>
+        <source>Global settings</source>
+        <translation>全局设置</translation>
+    </message>
+    <message>
+        <source>Select a game in the library to edit its settings.</source>
+        <translation>在游戏库中选择一款游戏来编辑其设置。</translation>
+    </message>
+    <message>
+        <source>Diagnostics</source>
+        <translation>诊断</translation>
+    </message>
+    <message>
+        <source>Save &amp; review</source>
+        <translation>保存并检查</translation>
+    </message>
+    <message>
+        <source>Apply recommended settings</source>
+        <translation>应用推荐设置</translation>
+    </message>
+    <message>
+        <source>Saves your edits first. If you apply, all games use these settings instead of their own.</source>
+        <translation>会先保存你的修改。应用后，所有游戏都将使用这些设置，而不是各自单独的设置。</translation>
+    </message>
+    <message>
+        <source>Stop the game to apply recommended settings.</source>
+        <translation>请停止游戏以应用推荐设置。</translation>
+    </message>
+    <message>
+        <source>best settings</source>
+        <translation>最佳设置</translation>
+    </message>
+    <message>
+        <source>Frame rate</source>
+        <translation>帧率</translation>
+    </message>
+    <message>
+        <source>Advanced graphics</source>
+        <translation>高级图形</translation>
+    </message>
+    <message>
+        <source>UI</source>
+        <translation>界面</translation>
+    </message>
+    <message>
+        <source>Accuracy</source>
+        <translation>精度</translation>
+    </message>
+    <message>
+        <source>Auto, Accurate, Unsafe or Paranoid. Unsafe trades accuracy for speed.</source>
+        <translation>自动、精确、不安全或偏执。不安全模式以精度换取速度。</translation>
+    </message>
+    <message>
+        <source>Custom CPU ticks</source>
+        <translation>自定义 CPU 周期</translation>
+    </message>
+    <message>
+        <source>Off uses the game’s timing</source>
+        <translation>关闭时使用游戏自身的计时</translation>
+    </message>
+    <message>
+        <source>Backend</source>
+        <translation>后端</translation>
+    </message>
+    <message>
+        <source>Compile CPU code at startup</source>
+        <translation>启动时编译 CPU 代码</translation>
+    </message>
+    <message>
+        <source>For 64-bit games with shared multicore Dynarmic. Uses more time and memory at startup.</source>
+        <translation>适用于共享多核 Dynarmic 的 64 位游戏。启动时会占用更多时间和内存。</translation>
+    </message>
+    <message>
+        <source>Back off spinning threads</source>
+        <translation>退避自旋线程</translation>
+    </message>
+    <message>
+        <source>Gives the host CPU core away when a guest thread spins on empty yields</source>
+        <translation>当客户机线程空转仍持续自旋时，让出宿主 CPU 核心</translation>
+    </message>
+    <message>
+        <source>Output engine</source>
+        <translation>输出引擎</translation>
+    </message>
+    <message>
+        <source>Auto picks an available audio backend</source>
+        <translation>自动会选择一个可用的音频后端</translation>
+    </message>
+    <message>
+        <source>Output device</source>
+        <translation>输出设备</translation>
+    </message>
+    <message>
+        <source>Volume</source>
+        <translation>音量</translation>
+    </message>
+    <message>
+        <source>Every game; a game can set its own</source>
+        <translation>对所有游戏生效；每款游戏也可以单独设置</translation>
+    </message>
+    <message>
+        <source>Mute</source>
+        <translation>静音</translation>
+    </message>
+    <message>
+        <source>Mute when Lichii is in the background</source>
+        <translation>Lichii 位于后台时静音</translation>
+    </message>
+    <message>
+        <source>Picture</source>
+        <translation>画面</translation>
+    </message>
+    <message>
+        <source>Textures &amp; video</source>
+        <translation>纹理与视频</translation>
+    </message>
+    <message>
+        <source>Effects</source>
+        <translation>效果</translation>
+    </message>
+    <message>
+        <source>Vulkan</source>
+        <translation>Vulkan</translation>
+    </message>
+    <message>
+        <source>Scaling filter</source>
+        <translation>缩放滤镜</translation>
+    </message>
+    <message>
+        <source>RCAS sharpness</source>
+        <translation>RCAS 锐度</translation>
+    </message>
+    <message>
+        <source>Aspect ratio</source>
+        <translation>宽高比</translation>
+    </message>
+    <message>
+        <source>Fullscreen mode</source>
+        <translation>全屏模式</translation>
+    </message>
+    <message>
+        <source>Graphics API</source>
+        <translation>图形 API</translation>
+    </message>
+    <message>
+        <source>GPU</source>
+        <translation>GPU</translation>
+    </message>
+    <message>
+        <source>Max FPS</source>
+        <translation>最大 FPS</translation>
+    </message>
+    <message>
+        <source>Auto follows the game</source>
+        <translation>自动会跟随游戏设定</translation>
+    </message>
+    <message>
+        <source>Display refresh rate</source>
+        <translation>显示器刷新率</translation>
+    </message>
+    <message>
+        <source>Refresh rate reported to Switch 2 games, not a second FPS cap.</source>
+        <translation>向 Switch 2 游戏报告的刷新率，不是第二重 FPS 限制。</translation>
+    </message>
+    <message>
+        <source>Frame pacing override</source>
+        <translation>帧节奏覆盖</translation>
+    </message>
+    <message>
+        <source>Overrides the host presenter. Auto follows Max FPS.</source>
+        <translation>覆盖宿主的呈现方式。自动会跟随最大 FPS。</translation>
+    </message>
+    <message>
+        <source>VSync</source>
+        <translation>垂直同步</translation>
+    </message>
+    <message>
+        <source>Upscaling</source>
+        <translation>画面放大</translation>
+    </message>
+    <message>
+        <source>NVIDIA DLSS quality</source>
+        <translation>NVIDIA DLSS 质量</translation>
+    </message>
+    <message>
+        <source>NVIDIA DLSS model preset</source>
+        <translation>NVIDIA DLSS 模型预设</translation>
+    </message>
+    <message>
+        <source>Frame generation</source>
+        <translation>帧生成</translation>
+    </message>
+    <message>
+        <source>Adds frames between rendered frames</source>
+        <translation>在已渲染的帧之间插入额外帧</translation>
+    </message>
+    <message>
+        <source>Type</source>
+        <translation>类型</translation>
+    </message>
+    <message>
+        <source>Multiplier</source>
+        <translation>倍数</translation>
+    </message>
+    <message>
+        <source>Target frame rate</source>
+        <translation>目标帧率</translation>
+    </message>
+    <message>
+        <source>Frame generation only. 0 uses the multiplier.</source>
+        <translation>仅用于帧生成。为 0 时使用倍数。</translation>
+    </message>
+    <message>
+        <source>Flow scale</source>
+        <translation>光流缩放</translation>
+    </message>
+    <message>
+        <source>With Auto off, set the scale manually</source>
+        <translation>关闭自动时，手动设置缩放比例</translation>
+    </message>
+    <message>
+        <source>Queue target</source>
+        <translation>队列目标</translation>
+    </message>
+    <message>
+        <source>Keep the HUD still</source>
+        <translation>保持 HUD 静止</translation>
+    </message>
+    <message>
+        <source>FlyHigh only</source>
+        <translation>仅 FlyHigh</translation>
+    </message>
+    <message>
+        <source>Precise motion</source>
+        <translation>精确运动</translation>
+    </message>
+    <message>
+        <source>FlyHigh only. More GPU time per pair</source>
+        <translation>仅 FlyHigh。每对帧占用更多 GPU 时间</translation>
+    </message>
+    <message>
+        <source>GPU priority</source>
+        <translation>GPU 优先级</translation>
+    </message>
+    <message>
+        <source>FlyHigh only. Windows only</source>
+        <translation>仅 FlyHigh。仅限 Windows</translation>
+    </message>
+    <message>
+        <source>Async shader compilation</source>
+        <translation>异步着色器编译</translation>
+    </message>
+    <message>
+        <source>Less stutter, but objects may briefly disappear.</source>
+        <translation>减少卡顿，但物体可能会短暂消失。</translation>
+    </message>
+    <message>
+        <source>Skip CPU inner invalidation</source>
+        <translation>跳过 CPU 内部失效检查</translation>
+    </message>
+    <message>
+        <source>Reduces CPU work but can cause games to hang.</source>
+        <translation>减少 CPU 开销，但可能导致游戏卡死。</translation>
+    </message>
+    <message>
+        <source>GPU mode</source>
+        <translation>GPU 模式</translation>
+    </message>
+    <message>
+        <source>The first thing to try for missing effects</source>
+        <translation>出现特效缺失时首先尝试的选项</translation>
+    </message>
+    <message>
+        <source>DMA accuracy</source>
+        <translation>DMA 精度</translation>
+    </message>
+    <message>
+        <source>GPU fence behaviour</source>
+        <translation>GPU 栅栏行为</translation>
+    </message>
+    <message>
+        <source>Shaders</source>
+        <translation>着色器</translation>
+    </message>
+    <message>
+        <source>Precache shaders before a game starts</source>
+        <translation>在游戏启动前预缓存着色器</translation>
+    </message>
+    <message>
+        <source>Build all cached shaders first</source>
+        <translation>先构建所有已缓存的着色器</translation>
+    </message>
+    <message>
+        <source>Longer start, fewer hitches</source>
+        <translation>启动更慢，卡顿更少</translation>
+    </message>
+    <message>
+        <source>Switch 2 draws with unbuilt shaders</source>
+        <translation>使用尚未构建的着色器进行 Switch 2 绘制时</translation>
+    </message>
+    <message>
+        <source>Wait per frame</source>
+        <translation>每帧等待</translation>
+    </message>
+    <message>
+        <source>Skip Switch 2 mesh draws with unbuilt shaders</source>
+        <translation>跳过使用未构建着色器的 Switch 2 网格绘制</translation>
+    </message>
+    <message>
+        <source>Textures and memory</source>
+        <translation>纹理与内存</translation>
+    </message>
+    <message>
+        <source>ASTC decoding</source>
+        <translation>ASTC 解码</translation>
+    </message>
+    <message>
+        <source>ASTC recompression</source>
+        <translation>ASTC 重压缩</translation>
+    </message>
+    <message>
+        <source>VRAM use</source>
+        <translation>显存占用</translation>
+    </message>
+    <message>
+        <source>Anisotropic filtering</source>
+        <translation>各向异性过滤</translation>
+    </message>
+    <message>
+        <source>Video</source>
+        <translation>视频</translation>
+    </message>
+    <message>
+        <source>Video decoding (NVDEC)</source>
+        <translation>视频解码 (NVDEC)</translation>
+    </message>
+    <message>
+        <source>Match video playback frame rate</source>
+        <translation>匹配视频播放帧率</translation>
+    </message>
+    <message>
+        <source>Sync and pacing</source>
+        <translation>同步与节奏</translation>
+    </message>
+    <message>
+        <source>Sync memory operations</source>
+        <translation>同步内存操作</translation>
+    </message>
+    <message>
+        <source>Reactive flushing</source>
+        <translation>响应式刷新</translation>
+    </message>
+    <message>
+        <source>Buffer history</source>
+        <translation>缓冲区历史</translation>
+    </message>
+    <message>
+        <source>Compute pipelines</source>
+        <translation>计算管线</translation>
+    </message>
+    <message>
+        <source>Intel Vulkan driver only</source>
+        <translation>仅限 Intel Vulkan 驱动</translation>
+    </message>
+    <message>
+        <source>Performance</source>
+        <translation>性能</translation>
+    </message>
+    <message>
+        <source>Force maximum GPU clocks</source>
+        <translation>强制 GPU 最高频率</translation>
+    </message>
+    <message>
+        <source>Uses more power</source>
+        <translation>会增加功耗</translation>
+    </message>
+    <message>
+        <source>Render thread</source>
+        <translation>渲染线程</translation>
+    </message>
+    <message>
+        <source>Splits Vulkan recording onto a separate core</source>
+        <translation>将 Vulkan 命令录制分配到单独的核心</translation>
+    </message>
+    <message>
+        <source>Hacks</source>
+        <translation>取巧选项</translation>
+    </message>
+    <message>
+        <source>Changing these from their default may cause issues</source>
+        <translation>更改这些选项的默认值可能导致问题</translation>
+    </message>
+    <message>
+        <source>Fix bloom effects</source>
+        <translation>修复泛光效果</translation>
+    </message>
+    <message>
+        <source>For games with incorrect bloom</source>
+        <translation>适用于泛光效果不正确的游戏</translation>
+    </message>
+    <message>
+        <source>GPU unswizzle</source>
+        <translation>GPU 反交错</translation>
+    </message>
+    <message>
+        <source>Pin GPU threads to their own cores</source>
+        <translation>将 GPU 线程固定到各自的核心</translation>
+    </message>
+    <message>
+        <source>HDR</source>
+        <translation>HDR</translation>
+    </message>
+    <message>
+        <source>HDR output</source>
+        <translation>HDR 输出</translation>
+    </message>
+    <message>
+        <source>Needs an HDR-capable display and Vulkan</source>
+        <translation>需要支持 HDR 的显示器和 Vulkan</translation>
+    </message>
+    <message>
+        <source>HDR format</source>
+        <translation>HDR 格式</translation>
+    </message>
+    <message>
+        <source>Reference white</source>
+        <translation>参考白</translation>
+    </message>
+    <message>
+        <source>Peak brightness</source>
+        <translation>峰值亮度</translation>
+    </message>
+    <message>
+        <source>Post-processing</source>
+        <translation>后处理</translation>
+    </message>
+    <message>
+        <source>Post-processing effects</source>
+        <translation>后处理效果</translation>
+    </message>
+    <message>
+        <source>Vulkan extensions</source>
+        <translation>Vulkan 扩展</translation>
+    </message>
+    <message>
+        <source>Extended dynamic state</source>
+        <translation>扩展动态状态</translation>
+    </message>
+    <message>
+        <source>Unavailable on macOS</source>
+        <translation>macOS 上不可用</translation>
+    </message>
+    <message>
+        <source>Mesh shaders</source>
+        <translation>Mesh 着色器</translation>
+    </message>
+    <message>
+        <source>Sample shading</source>
+        <translation>采样着色</translation>
+    </message>
+    <message>
+        <source>Player %1</source>
+        <translation>玩家 %1</translation>
+    </message>
+    <message>
+        <source>Vibration</source>
+        <translation>震动</translation>
+    </message>
+    <message>
+        <source>Console mode</source>
+        <translation>游玩模式</translation>
+    </message>
+    <message>
+        <source>Motion</source>
+        <translation>体感</translation>
+    </message>
+    <message>
+        <source>Advanced</source>
+        <translation>高级</translation>
+    </message>
+    <message>
+        <source>Joy-Con colours</source>
+        <translation>Joy-Con 颜色</translation>
+    </message>
+    <message>
+        <source>Left body, left buttons, right body, right buttons</source>
+        <translation>左机身、左按键、右机身、右按键</translation>
+    </message>
+    <message>
+        <source>Emulated devices</source>
+        <translation>模拟设备</translation>
+    </message>
+    <message>
+        <source>Keyboard</source>
+        <translation>键盘</translation>
+    </message>
+    <message>
+        <source>Mouse</source>
+        <translation>鼠标</translation>
+    </message>
+    <message>
+        <source>Use left Joy-Con 2 for mouse mode</source>
+        <translation>使用左 Joy-Con 2 进入鼠标模式</translation>
+    </message>
+    <message>
+        <source>Restart the game after changing</source>
+        <translation>更改后请重启游戏</translation>
+    </message>
+    <message>
+        <source>Both hands</source>
+        <translation>双手</translation>
+    </message>
+    <message>
+        <source>Ring Controller</source>
+        <translation>健身环控制器</translation>
+    </message>
+    <message>
+        <source>Debug controller</source>
+        <translation>调试控制器</translation>
+    </message>
+    <message>
+        <source>Infrared Camera</source>
+        <translation>红外摄像头</translation>
+    </message>
+    <message>
+        <source>Other</source>
+        <translation>其他</translation>
+    </message>
+    <message>
+        <source>Emulate analog with keyboard input</source>
+        <translation>使用键盘输入模拟摇杆</translation>
+    </message>
+    <message>
+        <source>XInput 8 player support</source>
+        <translation>XInput 8 人支持</translation>
+    </message>
+    <message>
+        <source>Disables the web applet. Requires restarting Lichii.</source>
+        <translation>禁用网络小程序。需要重启 Lichii。</translation>
+    </message>
+    <message>
+        <source>UDP controllers</source>
+        <translation>UDP 控制器</translation>
+    </message>
+    <message>
+        <source>Not needed for motion</source>
+        <translation>体感不需要此项</translation>
+    </message>
+    <message>
+        <source>Controller navigation</source>
+        <translation>控制器导航</translation>
+    </message>
+    <message>
+        <source>Direct Joy-Con driver</source>
+        <translation>直接 Joy-Con 驱动</translation>
+    </message>
+    <message>
+        <source>Requires restarting Lichii</source>
+        <translation>需要重启 Lichii</translation>
+    </message>
+    <message>
+        <source>JoyCon2Link Direct</source>
+        <translation>JoyCon2Link 直连</translation>
+    </message>
+    <message>
+        <source>Direct Pro Controller driver</source>
+        <translation>直接 Pro 控制器驱动</translation>
+    </message>
+    <message>
+        <source>Experimental. Requires restarting Lichii.</source>
+        <translation>实验性功能。需要重启 Lichii。</translation>
+    </message>
+    <message>
+        <source>Random amiibo ID</source>
+        <translation>随机 amiibo ID</translation>
+    </message>
+    <message>
+        <source>Disable SDL WGI/XInput</source>
+        <translation>禁用 SDL WGI/XInput</translation>
+    </message>
+    <message>
+        <source>Microphone</source>
+        <translation>麦克风</translation>
+    </message>
+    <message>
+        <source>Console</source>
+        <translation>主机</translation>
+    </message>
+    <message>
+        <source>Add a profile</source>
+        <translation>添加用户</translation>
+    </message>
+    <message>
+        <source>Language</source>
+        <translation>语言</translation>
+    </message>
+    <message>
+        <source>The language games use</source>
+        <translation>游戏使用的语言</translation>
+    </message>
+    <message>
+        <source>Time zone</source>
+        <translation>时区</translation>
+    </message>
+    <message>
+        <source>Custom clock</source>
+        <translation>自定义时钟</translation>
+    </message>
+    <message>
+        <source>RNG seed</source>
+        <translation>随机数种子</translation>
+    </message>
+    <message>
+        <source>Device name</source>
+        <translation>设备名称</translation>
+    </message>
+    <message>
+        <source>CPU clocks</source>
+        <translation>CPU 频率</translation>
+    </message>
+    <message>
+        <source>GPU clocks</source>
+        <translation>GPU 频率</translation>
+    </message>
+    <message>
+        <source>Game speed</source>
+        <translation>游戏速度</translation>
+    </message>
+    <message>
+        <source>100% is full speed</source>
+        <translation>100% 为正常速度</translation>
+    </message>
+    <message>
+        <source>Turbo speed</source>
+        <translation>加速速度</translation>
+    </message>
+    <message>
+        <source>Slow speed</source>
+        <translation>减速速度</translation>
+    </message>
+    <message>
+        <source>Synchronise core speed</source>
+        <translation>同步核心速度</translation>
+    </message>
+    <message>
+        <source>Multicore CPU emulation</source>
+        <translation>多核 CPU 模拟</translation>
+    </message>
+    <message>
+        <source>Off is for diagnosing crashes</source>
+        <translation>关闭可用于诊断崩溃</translation>
+    </message>
+    <message>
+        <source>Memory layout</source>
+        <translation>内存布局</translation>
+    </message>
+    <message>
+        <source>Switch 1 games. Switch 2 games always get 12 GB.</source>
+        <translation>适用于 Switch 1 游戏。Switch 2 游戏始终为 12 GB。</translation>
+    </message>
+    <message>
+        <source>Core</source>
+        <translation>核心</translation>
+    </message>
+    <message>
+        <source>Users</source>
+        <translation>用户</translation>
+    </message>
+    <message>
+        <source>Changes reach the running game after it restarts</source>
+        <translation>更改会在游戏重启后生效</translation>
+    </message>
+    <message>
+        <source>When a game starts</source>
+        <translation>当游戏启动时</translation>
+    </message>
+    <message>
+        <source>Airplane mode</source>
+        <translation>飞行模式</translation>
+    </message>
+    <message>
+        <source>Games see no network at all</source>
+        <translation>游戏将完全看不到网络</translation>
+    </message>
+    <message>
+        <source>LAN play</source>
+        <translation>局域网联机</translation>
+    </message>
+    <message>
+        <source>Find players on your network and in rooms</source>
+        <translation>在你的网络和房间中查找玩家</translation>
+    </message>
+    <message>
+        <source>Host redirect</source>
+        <translation>主机重定向</translation>
+    </message>
+    <message>
+        <source>Unavailable while a game runs</source>
+        <translation>游戏运行时不可用</translation>
+    </message>
+    <message>
+        <source>Host names</source>
+        <translation>主机名</translation>
+    </message>
+    <message>
+        <source>Server address</source>
+        <translation>服务器地址</translation>
+    </message>
+    <message>
+        <source>CA certificate</source>
+        <translation>CA 证书</translation>
+    </message>
+    <message>
+        <source>Block all other network access</source>
+        <translation>阻止所有其他网络访问</translation>
+    </message>
+    <message>
+        <source>Storage directories</source>
+        <translation>存储目录</translation>
+    </message>
+    <message>
+        <source>Moving these does not move the files</source>
+        <translation>移动这些位置不会移动已有文件</translation>
+    </message>
+    <message>
+        <source>NAND</source>
+        <translation>NAND</translation>
+    </message>
+    <message>
+        <source>SD card</source>
+        <translation>SD 卡</translation>
+    </message>
+    <message>
+        <source>Save data</source>
+        <translation>存档数据</translation>
+    </message>
+    <message>
+        <source>Patch manager</source>
+        <translation>补丁管理器</translation>
+    </message>
+    <message>
+        <source>Mod load root</source>
+        <translation>Mod 加载根目录</translation>
+    </message>
+    <message>
+        <source>Caching</source>
+        <translation>缓存</translation>
+    </message>
+    <message>
+        <source>Cache game list metadata</source>
+        <translation>缓存游戏列表元数据</translation>
+    </message>
+    <message>
+        <source>Applet mode preference</source>
+        <translation>小程序模式偏好</translation>
+    </message>
+    <message>
+        <source>Lichii's own version of each console applet, or the real one</source>
+        <translation>每个主机小程序使用 Lichii 自带的版本，还是真实版本</translation>
+    </message>
+    <message>
+        <source>Amiibo editor</source>
+        <translation>amiibo 编辑器</translation>
+    </message>
+    <message>
+        <source>Controller configuration</source>
+        <translation>控制器配置</translation>
+    </message>
+    <message>
+        <source>Error</source>
+        <translation>错误</translation>
+    </message>
+    <message>
+        <source>Player select</source>
+        <translation>玩家选择</translation>
+    </message>
+    <message>
+        <source>Software keyboard</source>
+        <translation>软件键盘</translation>
+    </message>
+    <message>
+        <source>Mii Edit</source>
+        <translation>Mii 编辑</translation>
+    </message>
+    <message>
+        <source>Online web</source>
+        <translation>在线网络</translation>
+    </message>
+    <message>
+        <source>Photo viewer</source>
+        <translation>相册查看器</translation>
+    </message>
+    <message>
+        <source>Offline web</source>
+        <translation>离线网络</translation>
+    </message>
+    <message>
+        <source>Overlay applet</source>
+        <translation>叠加小程序</translation>
+    </message>
+    <message>
+        <source>Region</source>
+        <translation>地区</translation>
+    </message>
+    <message>
+        <source>This language isn't valid for this region</source>
+        <translation>该语言在此地区不可用</translation>
+    </message>
+    <message>
+        <source>Ask for a profile</source>
+        <translation>询问用户</translation>
+    </message>
+    <message>
+        <source>Pick who plays each time a game starts</source>
+        <translation>每次游戏启动时选择游玩者</translation>
+    </message>
+    <message>
+        <source>Network adapter</source>
+        <translation>网络适配器</translation>
+    </message>
+    <message>
+        <source>Reset metadata cache</source>
+        <translation>重置元数据缓存</translation>
+    </message>
+    <message>
+        <source>Rebuilds titles, icons and play data in the list</source>
+        <translation>重建列表中的标题、图标和游玩数据</translation>
+    </message>
+    <message>
+        <source>Reset</source>
+        <translation>重置</translation>
+    </message>
+    <message>
+        <source>Current</source>
+        <translation>当前</translation>
+    </message>
+    <message>
+        <source>Make current</source>
+        <translation>设为当前</translation>
+    </message>
+    <message>
+        <source>Edit %1</source>
+        <translation>编辑 %1</translation>
+    </message>
+    <message>
+        <source>Edit name and picture</source>
+        <translation>编辑名称和头像</translation>
+    </message>
+    <message>
+        <source>Clear all</source>
+        <translation>全部清除</translation>
+    </message>
+    <message>
+        <source>Restore defaults</source>
+        <translation>恢复默认值</translation>
+    </message>
+    <message>
+        <source>Display &amp; speed</source>
+        <translation>显示与速度</translation>
+    </message>
+    <message>
+        <source>Playing</source>
+        <translation>正在游玩</translation>
+    </message>
+    <message>
+        <source>Window &amp; library</source>
+        <translation>窗口与游戏库</translation>
+    </message>
+    <message>
+        <source>Multiplayer &amp; TAS</source>
+        <translation>多人联机与 TAS</translation>
+    </message>
+    <message>
+        <source>Restore default</source>
+        <translation>恢复默认</translation>
+    </message>
+    <message>
+        <source>Not set</source>
+        <translation>未设置</translation>
+    </message>
+    <message>
+        <source>Keyboard: %1</source>
+        <translation>键盘：%1</translation>
+    </message>
+    <message>
+        <source>not set</source>
+        <translation>未设置</translation>
+    </message>
+    <message>
+        <source>Controller: %1</source>
+        <translation>控制器：%1</translation>
+    </message>
+    <message>
+        <source>Binding actions</source>
+        <translation>绑定操作</translation>
+    </message>
+    <message>
+        <source>Edit</source>
+        <translation>编辑</translation>
+    </message>
+    <message>
+        <source>Clear</source>
+        <translation>清除</translation>
+    </message>
+    <message>
+        <source>Behaviour</source>
+        <translation>行为</translation>
+    </message>
+    <message>
+        <source>Library</source>
+        <translation>游戏库</translation>
+    </message>
+    <message>
+        <source>Interface</source>
+        <translation>界面</translation>
+    </message>
+    <message>
+        <source>Add folder</source>
+        <translation>添加文件夹</translation>
+    </message>
+    <message>
+        <source>Ask before stopping a game</source>
+        <translation>停止游戏前询问</translation>
+    </message>
+    <message>
+        <source>Unsaved progress is lost when a game stops</source>
+        <translation>游戏停止时未保存的进度会丢失</translation>
+    </message>
+    <message>
+        <source>Pause when Lichii is in the background</source>
+        <translation>Lichii 位于后台时暂停</translation>
+    </message>
+    <message>
+        <source>The game waits while you use another window</source>
+        <translation>当你使用其他窗口时，游戏会等待</translation>
+    </message>
+    <message>
+        <source>Hide the mouse when idle</source>
+        <translation>空闲时隐藏鼠标</translation>
+    </message>
+    <message>
+        <source>Over the game window, after a few seconds</source>
+        <translation>在游戏窗口上方，几秒后隐藏</translation>
+    </message>
+    <message>
+        <source>Show fullscreen controls hint</source>
+        <translation>显示全屏操作提示</translation>
+    </message>
+    <message>
+        <source>How to open the in-game menu and leave fullscreen</source>
+        <translation>如何打开游戏内菜单并退出全屏</translation>
+    </message>
+    <message>
+        <source>Show shader building popup in fullscreen</source>
+        <translation>全屏时显示着色器构建弹窗</translation>
+    </message>
+    <message>
+        <source>When turned off, exit fullscreen and expand the in-game bar if collapsed to view shader progress</source>
+        <translation>关闭后，可退出全屏并展开折叠的游戏内状态栏来查看着色器进度</translation>
+    </message>
+    <message>
+        <source>Use system title bar</source>
+        <translation>使用系统标题栏</translation>
+    </message>
+    <message>
+        <source>Your desktop draws the title bar. Restart Lichii to apply.</source>
+        <translation>由桌面绘制标题栏。重启 Lichii 后生效。</translation>
+    </message>
+    <message>
+        <source>Gamemode</source>
+        <translation>Gamemode</translation>
+    </message>
+    <message>
+        <source>Linux</source>
+        <translation>Linux</translation>
+    </message>
+    <message>
+        <source>Force X11</source>
+        <translation>强制使用 X11</translation>
+    </message>
+    <message>
+        <source>Linux, when Wayland misbehaves</source>
+        <translation>Linux 下 Wayland 出现异常时使用</translation>
+    </message>
+    <message>
+        <source>Updates</source>
+        <translation>更新</translation>
+    </message>
+    <message>
+        <source>Check for updates when Lichii starts</source>
+        <translation>Lichii 启动时检查更新</translation>
+    </message>
+    <message>
+        <source>Update channel</source>
+        <translation>更新通道</translation>
+    </message>
+    <message>
+        <source>Nightly: the newest nx2 build, checked every 4 hours. Untested.</source>
+        <translation>Nightly：最新的 nx2 构建，每 4 小时检查一次，未经测试。</translation>
+    </message>
+    <message>
+        <source>Game folders</source>
+        <translation>游戏文件夹</translation>
+    </message>
+    <message>
+        <source>Lichii scans these for games</source>
+        <translation>Lichii 会在这些文件夹中扫描游戏</translation>
+    </message>
+    <message>
+        <source>External content</source>
+        <translation>外部内容</translation>
+    </message>
+    <message>
+        <source>Updates and DLC without installing them</source>
+        <translation>无需安装即可使用更新和 DLC</translation>
+    </message>
+    <message>
+        <source>Reset all settings</source>
+        <translation>重置所有设置</translation>
+    </message>
+    <message>
+        <source>Also removes every game’s own settings</source>
+        <translation>同时移除每款游戏自己的设置</translation>
+    </message>
+    <message>
+        <source>Screenshots</source>
+        <translation>屏幕截图</translation>
+    </message>
+    <message>
+        <source>Ask where to save</source>
+        <translation>询问保存位置</translation>
+    </message>
+    <message>
+        <source>Windows</source>
+        <translation>Windows</translation>
+    </message>
+    <message>
+        <source>Height</source>
+        <translation>高度</translation>
+    </message>
+    <message>
+        <source>Game list</source>
+        <translation>游戏列表</translation>
+    </message>
+    <message>
+        <source>First line</source>
+        <translation>第一行</translation>
+    </message>
+    <message>
+        <source>Second line</source>
+        <translation>第二行</translation>
+    </message>
+    <message>
+        <source>Add-ons column</source>
+        <translation>附加内容列</translation>
+    </message>
+    <message>
+        <source>Size column</source>
+        <translation>大小列</translation>
+    </message>
+    <message>
+        <source>Format column</source>
+        <translation>格式列</translation>
+    </message>
+    <message>
+        <source>Play time column</source>
+        <translation>游玩时间列</translation>
+    </message>
+    <message>
+        <source>Show game banner</source>
+        <translation>显示游戏横幅</translation>
+    </message>
+    <message>
+        <source>Banner and background artwork above the library</source>
+        <translation>在游戏库上方显示横幅和背景图</translation>
+    </message>
+    <message>
+        <source>Show console badges</source>
+        <translation>显示主机徽标</translation>
+    </message>
+    <message>
+        <source>Marks Switch 1 and Switch 2 games in the All library</source>
+        <translation>在“全部”游戏库中标记 Switch 1 和 Switch 2 游戏</translation>
+    </message>
+    <message>
+        <source>Download artwork automatically</source>
+        <translation>自动下载封面图</translation>
+    </message>
+    <message>
+        <source>Banners and missing icons from SteamGridDB</source>
+        <translation>从 SteamGridDB 获取横幅和缺失的图标</translation>
+    </message>
+    <message>
+        <source>SteamGridDB API key</source>
+        <translation>SteamGridDB API 密钥</translation>
+    </message>
+    <message>
+        <source>Optional: not needed for artwork</source>
+        <translation>可选：获取封面图不需要</translation>
+    </message>
+    <message>
+        <source>Lichii Web Service</source>
+        <translation>Lichii Web 服务</translation>
+    </message>
+    <message>
+        <source>Used when you host or join a public room</source>
+        <translation>在创建或加入公开房间时使用</translation>
+    </message>
+    <message>
+        <source>Username</source>
+        <translation>用户名</translation>
+    </message>
+    <message>
+        <source>4–20 characters</source>
+        <translation>4–20 个字符</translation>
+    </message>
+    <message>
+        <source>Discord Presence</source>
+        <translation>Discord 状态</translation>
+    </message>
+    <message>
+        <source>Show Current Game in your Discord Status</source>
+        <translation>在 Discord 状态中显示当前游戏</translation>
+    </message>
+    <message>
+        <source>Requires a running Discord desktop client</source>
+        <translation>需要运行中的 Discord 桌面客户端</translation>
+    </message>
+    <message>
+        <source>Mod Store</source>
+        <translation>Mod 商店</translation>
+    </message>
+    <message>
+        <source>More for %1</source>
+        <translation>%1 的更多内容</translation>
+    </message>
+    <message>
+        <source>Open location</source>
+        <translation>打开所在位置</translation>
+    </message>
+    <message>
+        <source>Remove folder</source>
+        <translation>移除文件夹</translation>
+    </message>
+    <message>
+        <source>Updates and DLC here apply without installing</source>
+        <translation>此处的更新和 DLC 无需安装即可生效</translation>
+    </message>
+    <message>
+        <source>No update and DLC folders</source>
+        <translation>没有更新和 DLC 文件夹</translation>
+    </message>
+    <message>
+        <source>Lichii reads updates and DLC from them without installing</source>
+        <translation>Lichii 会直接从中读取更新和 DLC，无需安装</translation>
+    </message>
+    <message>
+        <source>Also scan game folders for updates and DLC</source>
+        <translation>同时扫描游戏文件夹中的更新和 DLC</translation>
+    </message>
+    <message>
+        <source>For updates and DLC kept next to the games</source>
+        <translation>适用于与游戏放在一起的更新和 DLC</translation>
+    </message>
+    <message>
+        <source>Auto</source>
+        <translation>自动</translation>
+    </message>
+    <message>
+        <source>Picks for your GPU</source>
+        <translation>针对你的 GPU 自动选择</translation>
+    </message>
+    <message>
+        <source>Older or integrated GPUs</source>
+        <translation>较旧或集成 GPU</translation>
+    </message>
+    <message>
+        <source>Most gaming laptops</source>
+        <translation>大多数游戏笔记本</translation>
+    </message>
+    <message>
+        <source>Desktop GPUs</source>
+        <translation>桌面 GPU</translation>
+    </message>
+    <message>
+        <source>No GPU identified</source>
+        <translation>未识别到 GPU</translation>
+    </message>
+    <message>
+        <source> → %1</source>
+        <translation> → %1</translation>
+    </message>
+    <message>
+        <source>Open</source>
+        <translation>打开</translation>
+    </message>
+    <message>
+        <source>Get Started</source>
+        <translation>开始使用</translation>
+    </message>
+    <message>
+        <source>Run the first-start setup again: keys, firmware, folders</source>
+        <translation>重新运行首次启动设置：密钥、固件、文件夹</translation>
+    </message>
+    <message>
+        <source>Dark</source>
+        <translation>深色</translation>
+    </message>
+    <message>
+        <source>Light</source>
+        <translation>浅色</translation>
+    </message>
+    <message>
+        <source>Look</source>
+        <translation>外观</translation>
+    </message>
+    <message>
+        <source>Dark or Light</source>
+        <translation>深色或浅色</translation>
+    </message>
+    <message>
+        <source>Default</source>
+        <translation>默认</translation>
+    </message>
+    <message>
+        <source>Background brightness</source>
+        <translation>背景亮度</translation>
+    </message>
+    <message>
+        <source>Lift the dark look towards grey, or soften the light look's white</source>
+        <translation>让深色外观更偏灰，或让浅色外观的白色更柔和</translation>
+    </message>
+    <message>
+        <source>Start in Big Picture mode</source>
+        <translation>以 Big Picture 模式启动</translation>
+    </message>
+    <message>
+        <source>Open the fullscreen couch and controller library view on launch (or toggle from View → Big Picture Mode or Hotkeys)</source>
+        <translation>启动时打开全屏沙发端控制器游戏库视图（也可以通过 视图 → Big Picture 模式 或热键切换）</translation>
+    </message>
+    <message>
+        <source>Big Picture boot animation</source>
+        <translation>Big Picture 启动动画</translation>
+    </message>
+    <message>
+        <source>Play the Lichii intro animation when entering Big Picture mode</source>
+        <translation>进入 Big Picture 模式时播放 Lichii 开场动画</translation>
+    </message>
+    <message>
+        <source>Launcher language</source>
+        <translation>启动器语言</translation>
+    </message>
+    <message>
+        <source>Menus and settings. Games use System › Language.</source>
+        <translation>菜单和设置界面的语言。游戏语言请到 系统 › 语言 中设置。</translation>
+    </message>
+    <message>
+        <source>Change</source>
+        <translation>更改</translation>
+    </message>
+    <message>
+        <source>Folder</source>
+        <translation>文件夹</translation>
+    </message>
+    <message>
+        <source>iiDB artwork API key</source>
+        <translation>iiDB 封面图 API 密钥</translation>
+    </message>
+    <message>
+        <source>Add key</source>
+        <translation>添加密钥</translation>
+    </message>
+    <message>
+        <source>Generate</source>
+        <translation>生成</translation>
+    </message>
+    <message>
+        <source>Token</source>
+        <translation>令牌</translation>
+    </message>
+    <message>
+        <source>Can only change while you are not hosting a public room</source>
+        <translation>仅在未创建公开房间时可以更改</translation>
+    </message>
+    <message>
+        <source>API base URL</source>
+        <translation>API 基础地址</translation>
+    </message>
+    <message>
+        <source>Where the Mod Store downloads mods from</source>
+        <translation>Mod 商店下载 Mod 的来源地址</translation>
+    </message>
+    <message>
+        <source>Bug reports</source>
+        <translation>问题报告</translation>
+    </message>
+    <message>
+        <source>Mention an ID if you ask about a report</source>
+        <translation>咨询报告时请提供报告 ID</translation>
+    </message>
+    <message>
+        <source>Logging</source>
+        <translation>日志</translation>
+    </message>
+    <message>
+        <source>Log filter</source>
+        <translation>日志过滤器</translation>
+    </message>
+    <message>
+        <source>GPU logging level</source>
+        <translation>GPU 日志级别</translation>
+    </message>
+    <message>
+        <source>Extended logging</source>
+        <translation>扩展日志</translation>
+    </message>
+    <message>
+        <source>Resets when Lichii closes</source>
+        <translation>Lichii 关闭时重置</translation>
+    </message>
+    <message>
+        <source>Write the log on every line</source>
+        <translation>每写一行日志都刷新输出</translation>
+    </message>
+    <message>
+        <source>Keeps the log after a crash</source>
+        <translation>崩溃后保留日志</translation>
+    </message>
+    <message>
+        <source>Show the log in a console</source>
+        <translation>在控制台中显示日志</translation>
+    </message>
+    <message>
+        <source>Hide your user name in logs</source>
+        <translation>在日志中隐藏你的用户名</translation>
+    </message>
+    <message>
+        <source>FS access log</source>
+        <translation>文件系统访问日志</translation>
+    </message>
+    <message>
+        <source>For modders</source>
+        <translation>供 Mod 制作者使用</translation>
+    </message>
+    <message>
+        <source>Debugger</source>
+        <translation>调试器</translation>
+    </message>
+    <message>
+        <source>GDB stub</source>
+        <translation>GDB 桩</translation>
+    </message>
+    <message>
+        <source>Lets a debugger attach to the game</source>
+        <translation>允许调试器附加到游戏</translation>
+    </message>
+    <message>
+        <source>Port</source>
+        <translation>端口</translation>
+    </message>
+    <message>
+        <source>Homebrew</source>
+        <translation>自制程序</translation>
+    </message>
+    <message>
+        <source>Arguments</source>
+        <translation>命令行参数</translation>
+    </message>
+    <message>
+        <source>Vulkan validation</source>
+        <translation>Vulkan 验证层</translation>
+    </message>
+    <message>
+        <source>Needs the Vulkan SDK; slows everything</source>
+        <translation>需要 Vulkan SDK；会拖慢一切</translation>
+    </message>
+    <message>
+        <source>RenderDoc hotkey</source>
+        <translation>RenderDoc 热键</translation>
+    </message>
+    <message>
+        <source>Dump guest shaders</source>
+        <translation>转储客户机着色器</translation>
+    </message>
+    <message>
+        <source>Dump SPIR-V shaders</source>
+        <translation>转储 SPIR-V 着色器</translation>
+    </message>
+    <message>
+        <source>Dump Maxwell macros</source>
+        <translation>转储 Maxwell 宏</translation>
+    </message>
+    <message>
+        <source>Disable macro JIT</source>
+        <translation>禁用宏 JIT</translation>
+    </message>
+    <message>
+        <source>Disable macro HLE</source>
+        <translation>禁用宏 HLE</translation>
+    </message>
+    <message>
+        <source>Graphics debug</source>
+        <translation>图形调试</translation>
+    </message>
+    <message>
+        <source>Driver workarounds</source>
+        <translation>驱动变通选项</translation>
+    </message>
+    <message>
+        <source>Change only when support asks</source>
+        <translation>仅在支持人员要求时更改</translation>
+    </message>
+    <message>
+        <source>Check Vulkan at startup</source>
+        <translation>启动时检查 Vulkan</translation>
+    </message>
+    <message>
+        <source>Log folder</source>
+        <translation>日志文件夹</translation>
+    </message>
+    <message>
+        <source>Send automatic reports</source>
+        <translation>发送自动报告</translation>
+    </message>
+    <message>
+        <source>A small anonymized report when a game crashes or doesn’t start</source>
+        <translation>游戏崩溃或无法启动时发送一份小型匿名报告</translation>
+    </message>
+    <message>
+        <source>Automatic</source>
+        <translation>自动</translation>
+    </message>
+    <message>
+        <source>View</source>
+        <translation>查看</translation>
+    </message>
+    <message>
+        <source>Deleted</source>
+        <translation>已删除</translation>
+    </message>
+    <message>
+        <source>Copy ID</source>
+        <translation>复制 ID</translation>
+    </message>
+    <message>
+        <source>Keep a pipeline cache on disk</source>
+        <translation>在磁盘上保留管线缓存</translation>
+    </message>
+    <message>
+        <source>Use the driver pipeline cache</source>
+        <translation>使用驱动管线缓存</translation>
+    </message>
+    <message>
+        <source>Barrier feedback loops</source>
+        <translation>屏障反馈循环</translation>
+    </message>
+    <message>
+        <source>Vertex input dynamic state</source>
+        <translation>顶点输入动态状态</translation>
+    </message>
+    <message>
+        <source>Asynchronous presentation</source>
+        <translation>异步呈现</translation>
+    </message>
+    <message>
+        <source>Switch 2 compute write mark</source>
+        <translation>Switch 2 计算写入标记</translation>
+    </message>
+    <message>
+        <source>GPU unswizzle texture size</source>
+        <translation>GPU 反交错纹理大小</translation>
+    </message>
+    <message>
+        <source>GPU unswizzle stream size</source>
+        <translation>GPU 反交错流大小</translation>
+    </message>
+    <message>
+        <source>GPU unswizzle chunk size</source>
+        <translation>GPU 反交错块大小</translation>
+    </message>
+    <message>
+        <source>Host MMU emulation</source>
+        <translation>宿主 MMU 模拟</translation>
+    </message>
+    <message>
+        <source>CPU fastmem, used with Unsafe CPU accuracy</source>
+        <translation>CPU 快速内存，配合“不安全”CPU 精度使用</translation>
+    </message>
+    <message>
+        <source>Dump root</source>
+        <translation>转储根目录</translation>
+    </message>
+    <message>
+        <source>Dump decompressed NSOs</source>
+        <translation>转储解压后的 NSO</translation>
+    </message>
+    <message>
+        <source>Dump ExeFS</source>
+        <translation>转储 ExeFS</translation>
+    </message>
+    <message>
+        <source>Low</source>
+        <translation>低</translation>
+    </message>
+    <message>
+        <source>Mid</source>
+        <translation>中</translation>
+    </message>
+    <message>
+        <source>High</source>
+        <translation>高</translation>
+    </message>
+    <message>
+        <source>Graphics preset</source>
+        <translation>图形预设</translation>
+    </message>
+    <message>
+        <source>Custom graphics settings</source>
+        <translation>自定义图形设置</translation>
+    </message>
+    <message>
+        <source>%1: %2 resolution, %3, %4. Game overrides stay.</source>
+        <translation>%1：%2 分辨率，%3，%4。游戏单独的覆盖设置会保留。</translation>
+    </message>
+    <message>
+        <source>Anti-aliasing</source>
+        <translation>抗锯齿</translation>
+    </message>
+    <message>
+        <source>Fullscreen when a game starts</source>
+        <translation>游戏启动时进入全屏</translation>
+    </message>
+    <message>
+        <source>Game DLSS</source>
+        <translation>游戏 DLSS</translation>
+    </message>
+    <message>
+        <source>NVIDIA DLSS</source>
+        <translation>NVIDIA DLSS</translation>
+    </message>
+    <message>
+        <source>FSR 4</source>
+        <translation>FSR 4</translation>
+    </message>
+    <message>
+        <source>Game upscaling</source>
+        <translation>游戏超分辨率</translation>
+    </message>
+    <message>
+        <source>Replaces the upscaler a game ships with. Only what this PC supports.</source>
+        <translation>替换游戏自带的超分辨率方案。仅显示这台电脑支持的选项。</translation>
+    </message>
+    <message>
+        <source>Map buttons</source>
+        <translation>映射按键</translation>
+    </message>
+    <message>
+        <source>Select a binding, then press a controller button</source>
+        <translation>选择一个绑定，然后按下控制器按键</translation>
+    </message>
+    <message>
+        <source>Click a binding, then press the button on your controller</source>
+        <translation>点击一个绑定，然后按下你的控制器按键</translation>
+    </message>
+    <message>
+        <source>Off</source>
+        <translation>关闭</translation>
+    </message>
+    <message>
+        <source>%1%</source>
+        <translation>%1%</translation>
+    </message>
+    <message>
+        <source>Configure</source>
+        <translation>配置</translation>
+    </message>
+    <message>
+        <source>Standard</source>
+        <translation>标准</translation>
+    </message>
+    <message>
+        <source>HD rumble (RenHDrum)</source>
+        <translation>HD 震动 (RenHDrum)</translation>
+    </message>
+    <message>
+        <source>Connected</source>
+        <translation>已连接</translation>
+    </message>
+    <message>
+        <source>Controller type</source>
+        <translation>控制器类型</translation>
+    </message>
+    <message>
+        <source>What the game sees</source>
+        <translation>游戏所看到的类型</translation>
+    </message>
+    <message>
+        <source>Input device</source>
+        <translation>输入设备</translation>
+    </message>
+    <message>
+        <source>New profile</source>
+        <translation>新建用户配置</translation>
+    </message>
+    <message>
+        <source>Save profile</source>
+        <translation>保存用户配置</translation>
+    </message>
+    <message>
+        <source>None</source>
+        <translation>无</translation>
+    </message>
+    <message>
+        <source>Player %1 profile</source>
+        <translation>玩家 %1 用户配置</translation>
+    </message>
+    <message>
+        <source>All players</source>
+        <translation>所有玩家</translation>
+    </message>
+    <message>
+        <source>RenHDrum drives DualSense haptics over USB or Bluetooth. Use only one wired DualSense. Switch 2 Pro HD rumble, Xbox One S motor translation and Steam Controller (2026) grips are experimental. Other controllers use standard rumble.</source>
+        <translation>RenHDrum 通过 USB 或蓝牙驱动 DualSense 触觉反馈。请只使用一个有线 DualSense。Switch 2 Pro 的 HD 震动、Xbox One S 马达转换以及 Steam Controller (2026) 握持反馈均为实验性功能。其他控制器使用标准震动。</translation>
+    </message>
+    <message>
+        <source>Rumble mode</source>
+        <translation>震动模式</translation>
+    </message>
+    <message>
+        <source>All players · Standard fallback per controller</source>
+        <translation>所有玩家 · 各控制器回退为标准震动</translation>
+    </message>
+    <message>
+        <source>Strength</source>
+        <translation>强度</translation>
+    </message>
+    <message>
+        <source>Rumble strength for this player</source>
+        <translation>该玩家的震动强度</translation>
+    </message>
+    <message>
+        <source>Vibration options</source>
+        <translation>震动选项</translation>
+    </message>
+    <message>
+        <source>Per-controller strength and tests</source>
+        <translation>按控制器设置强度并测试</translation>
+    </message>
+    <message>
+        <source>Motion and touch</source>
+        <translation>体感与触摸</translation>
+    </message>
+    <message>
+        <source>UDP servers, touch from button</source>
+        <translation>UDP 服务器、按键触发触摸</translation>
+    </message>
+    <message>
+        <source>Left body</source>
+        <translation>左机身</translation>
+    </message>
+    <message>
+        <source>Left buttons</source>
+        <translation>左按键</translation>
+    </message>
+    <message>
+        <source>Right body</source>
+        <translation>右机身</translation>
+    </message>
+    <message>
+        <source>Right buttons</source>
+        <translation>右按键</translation>
+    </message>
+    <message>
+        <source>Touchscreen</source>
+        <translation>触摸屏</translation>
+    </message>
+    <message>
+        <source>Retro controller types</source>
+        <translation>复古控制器类型</translation>
+    </message>
+    <message>
+        <source>NES, SNES, N64, Genesis and Poké Ball Plus. Listed after reopening Settings.</source>
+        <translation>NES、SNES、N64、Mega Drive 和精灵球 Plus。重新打开设置后显示。</translation>
+    </message>
+    <message>
+        <source>The microphone games hear</source>
+        <translation>游戏所听到的麦克风</translation>
+    </message>
+    <message>
+        <source>Microphone volume</source>
+        <translation>麦克风音量</translation>
+    </message>
+    <message>
+        <source>Gain applied to the input</source>
+        <translation>应用于输入的增益</translation>
+    </message>
+    <message>
+        <source>Start a test and speak to check the input level</source>
+        <translation>开始测试并说话以检查输入电平</translation>
+    </message>
+    <message>
+        <source>Input level</source>
+        <translation>输入电平</translation>
+    </message>
+    <message>
+        <source>Move up</source>
+        <translation>上移</translation>
+    </message>
+    <message>
+        <source>Move down</source>
+        <translation>下移</translation>
+    </message>
+    <message>
+        <source>Scan subfolders</source>
+        <translation>扫描子文件夹</translation>
+    </message>
+    <message>
+        <source>User NAND</source>
+        <translation>用户 NAND</translation>
+    </message>
+    <message>
+        <source>System NAND</source>
+        <translation>系统 NAND</translation>
+    </message>
+    <message>
+        <source>Built-in location</source>
+        <translation>内置位置</translation>
+    </message>
+    <message>
+        <source>Subfolders</source>
+        <translation>子文件夹</translation>
+    </message>
+    <message>
+        <source>Subfolders scanned</source>
+        <translation>已扫描的子文件夹</translation>
+    </message>
+    <message>
+        <source>1 folder added</source>
+        <translation>已添加 1 个文件夹</translation>
+    </message>
+    <message>
+        <source>%1 folders added</source>
+        <translation>已添加 %1 个文件夹</translation>
+    </message>
+    <message>
+        <source>Select game folder</source>
+        <translation>选择游戏文件夹</translation>
+    </message>
 </context>
 <context>
     <name>ConfigureFilesystem</name>
@@ -14405,6 +16157,285 @@ Try again without the recipe? The game still runs from the NX archive, but the o
         <location line="+3"/>
         <source>about %n minute(s)</source>
         <translation>约 %n 分钟</translation>
+    </message>
+</context>
+<context>
+    <name>Spotlight::SettingsPage</name>
+    <message>
+        <source>Decrease</source>
+        <translation>减少</translation>
+    </message>
+    <message>
+        <source>Increase</source>
+        <translation>增加</translation>
+    </message>
+    <message>
+        <source>Unlimited</source>
+        <translation>无限制</translation>
+    </message>
+    <message>
+        <source>Auto</source>
+        <translation>自动</translation>
+    </message>
+    <message>
+        <source>On</source>
+        <translation>开启</translation>
+    </message>
+    <message>
+        <source>Off</source>
+        <translation>关闭</translation>
+    </message>
+    <message>
+        <source>Low-end</source>
+        <translation>低端</translation>
+    </message>
+    <message>
+        <source>Mid-range</source>
+        <translation>中端</translation>
+    </message>
+    <message>
+        <source>High-end</source>
+        <translation>高端</translation>
+    </message>
+    <message>
+        <source>Custom</source>
+        <translation>自定义</translation>
+    </message>
+    <message>
+        <source>Library</source>
+        <translation>游戏库</translation>
+    </message>
+    <message>
+        <source>Apply the changes and return to the library</source>
+        <translation>应用更改并返回游戏库</translation>
+    </message>
+    <message>
+        <source>Settings</source>
+        <translation>设置</translation>
+    </message>
+    <message>
+        <source>Search settings</source>
+        <translation>搜索设置</translation>
+    </message>
+    <message>
+        <source>Game settings</source>
+        <translation>游戏设置</translation>
+    </message>
+    <message>
+        <source>Global settings</source>
+        <translation>全局设置</translation>
+    </message>
+    <message>
+        <source>Reset game</source>
+        <translation>重置游戏</translation>
+    </message>
+    <message>
+        <source>Reset settings</source>
+        <translation>重置设置</translation>
+    </message>
+    <message>
+        <source>Navigate</source>
+        <translation>导航</translation>
+    </message>
+    <message>
+        <source>Select</source>
+        <translation>选择</translation>
+    </message>
+    <message>
+        <source>Prev</source>
+        <translation>上一项</translation>
+    </message>
+    <message>
+        <source>Next</source>
+        <translation>下一项</translation>
+    </message>
+    <message>
+        <source>Back</source>
+        <translation>返回</translation>
+    </message>
+    <message>
+        <source>No matching settings</source>
+        <translation>没有匹配的设置</translation>
+    </message>
+    <message>
+        <source>Clear filters</source>
+        <translation>清除筛选</translation>
+    </message>
+    <message>
+        <source>Quick settings</source>
+        <translation>快速设置</translation>
+    </message>
+    <message>
+        <source>More</source>
+        <translation>更多</translation>
+    </message>
+    <message>
+        <source>Show %1 in %2</source>
+        <translation>在 %2 中显示 %1</translation>
+    </message>
+    <message>
+        <source>Search results</source>
+        <translation>搜索结果</translation>
+    </message>
+    <message>
+        <source>%1×</source>
+        <translation>%1×</translation>
+    </message>
+    <message>
+        <source>LSFG</source>
+        <translation>LSFG</translation>
+    </message>
+    <message>
+        <source>Optical Flow</source>
+        <translation>光流</translation>
+    </message>
+    <message>
+        <source>DLSS FG</source>
+        <translation>DLSS 帧生成</translation>
+    </message>
+    <message>
+        <source>FlyHigh</source>
+        <translation>FlyHigh</translation>
+    </message>
+    <message>
+        <source>FSR 1</source>
+        <translation>FSR 1</translation>
+    </message>
+    <message>
+        <source>FSR 1 Soft</source>
+        <translation>FSR 1 Soft</translation>
+    </message>
+    <message>
+        <source>SGSR</source>
+        <translation>SGSR</translation>
+    </message>
+    <message>
+        <source>SGSR EdgeDir</source>
+        <translation>SGSR EdgeDir</translation>
+    </message>
+    <message>
+        <source>Use global setting</source>
+        <translation>使用全局设置</translation>
+    </message>
+    <message>
+        <source>Changed</source>
+        <translation>已更改</translation>
+    </message>
+    <message>
+        <source>Global</source>
+        <translation>全局</translation>
+    </message>
+    <message>
+        <source>Changed · Global: %1</source>
+        <translation>已更改 · 全局：%1</translation>
+    </message>
+    <message>
+        <source>Global · %1</source>
+        <translation>全局 · %1</translation>
+    </message>
+    <message>
+        <source>%1%</source>
+        <translation>%1%</translation>
+    </message>
+    <message>
+        <source>Game speed</source>
+        <translation>游戏速度</translation>
+    </message>
+    <message>
+        <source>Custom limit</source>
+        <translation>自定义限制</translation>
+    </message>
+    <message>
+        <source>Game speed (%)</source>
+        <translation>游戏速度 (%)</translation>
+    </message>
+    <message>
+        <source>Custom FPS</source>
+        <translation>自定义 FPS</translation>
+    </message>
+    <message>
+        <source>Enter a whole number from %1 to %2.</source>
+        <translation>请输入 %1 到 %2 之间的整数。</translation>
+    </message>
+    <message>
+        <source>%1–%2%</source>
+        <translation>%1–%2%</translation>
+    </message>
+    <message>
+        <source>%1–%2 FPS</source>
+        <translation>%1–%2 FPS</translation>
+    </message>
+    <message>
+        <source>Apply</source>
+        <translation>应用</translation>
+    </message>
+    <message>
+        <source>Resolution</source>
+        <translation>分辨率</translation>
+    </message>
+    <message>
+        <source>Keeps turf points and special gauge gain accurate.</source>
+        <translation>保持涂地分数与特殊武器能量增长准确。</translation>
+    </message>
+    <message>
+        <source>Locked to 1×</source>
+        <translation>锁定为 1×</translation>
+    </message>
+    <message>
+        <source>%1p handheld · %2p docked</source>
+        <translation>掌机 %1p · 主机 %2p</translation>
+    </message>
+    <message>
+        <source>Max FPS</source>
+        <translation>最大 FPS</translation>
+    </message>
+    <message>
+        <source>Auto follows the game</source>
+        <translation>自动会跟随游戏设定</translation>
+    </message>
+    <message>
+        <source>100% is full speed</source>
+        <translation>100% 为正常速度</translation>
+    </message>
+    <message>
+        <source>Frame rate</source>
+        <translation>帧率</translation>
+    </message>
+    <message>
+        <source>Picture &amp; speed</source>
+        <translation>画面与速度</translation>
+    </message>
+    <message>
+        <source>Frame generation</source>
+        <translation>帧生成</translation>
+    </message>
+    <message>
+        <source>Adds frames between rendered frames</source>
+        <translation>在已渲染的帧之间插入额外帧</translation>
+    </message>
+    <message>
+        <source>Advanced graphics</source>
+        <translation>高级图形</translation>
+    </message>
+    <message>
+        <source>Graphics</source>
+        <translation>图形</translation>
+    </message>
+    <message>
+        <source>Async shader compilation</source>
+        <translation>异步着色器编译</translation>
+    </message>
+    <message>
+        <source>Less stutter, but objects may briefly disappear.</source>
+        <translation>减少卡顿，但物体可能会短暂消失。</translation>
+    </message>
+    <message>
+        <source>Skip CPU inner invalidation</source>
+        <translation>跳过 CPU 内部失效检查</translation>
+    </message>
+    <message>
+        <source>Reduces CPU work but can cause games to hang.</source>
+        <translation>减少 CPU 开销，但可能导致游戏卡死。</translation>
     </message>
 </context>
 </TS>

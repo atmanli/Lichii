@@ -22,6 +22,18 @@ You can also open the review from **Tools & help → Help → Apply Recommended 
 
 Neither is available while a game runs.
 
+## Sharing settings
+
+**Share**, next to **Reset settings** at the top of Settings and of a game's own settings, turns settings into a short line of text (a code) you can paste in a chat, keep as a backup, or move between games. It is not shown in Big Picture.
+
+- **Copy code for (page) settings**: every setting of the page you are on (Graphics, System, CPU, Audio or General; Applets in a game's settings), as the fields show them. Other pages have nothing to copy.
+- **Copy code for all settings**: every page above in one code.
+- **Paste code...**: sets that page's fields to match the code exactly, after showing what will change (**Show Details** lists each setting with its old value). As with any other edit, the settings are saved when you close Settings.
+
+To stay short, a code only writes out the values that differ from the defaults; everything it leaves out is a default, so pasting puts those back to default too. A Graphics code with one change reads like `LX1.gfx.anti_aliasing=0`; long codes are compressed. In a game's settings, a pasted value equal to your global one stays global.
+
+A code never carries your GPU or audio device, paths, accounts or controller setup, and pasting never changes them. Settings that only exist globally are skipped in a game's settings, and fields locked while a game runs are skipped too. A code from a newer Lichii asks you to update.
+
 ## General
 
 - `General/Force X11 as Graphics Backend`: Wayland on *NIX has prominent issues that are unlikely to be resolved; the kind that are "not our fault, it's Wayland issue", this "temporary" hack forces X11 as the backend, regardless of the desktop manager's default.

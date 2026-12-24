@@ -72,6 +72,7 @@
 #include "lichii/configuration/configure_system.h"
 #include "lichii/configuration/configure_ui.h"
 #include "lichii/configuration/configure_web.h"
+#include "lichii/configuration/settings_share.h"
 #include "lichii/configuration/shared_widget.h"
 #include "lichii/configuration/vibration_strengths.h"
 #include "lichii/hotkeys.h"
@@ -747,6 +748,28 @@ void ConfigureDialog::BuildSettings() {
     settings_page->SetBuilder(diagnostics, [this, diagnostics] { BuildDiagnostics(diagnostics); });
     SetupGraphics(graphics);
     SetupControls(controls);
+    SettingsShare::AddShareButton(
+        this, settings_page->ShareButton(),
+        {
+            .current_section =
+                [this, sections = QHash<int, QString>{{graphics, QStringLiteral("gfx")},
+                                                      {system_category, QStringLiteral("sys")},
+                                                      {cpu, QStringLiteral("cpu")},
+                                                      {audio, QStringLiteral("aud")},
+                                                      {general, QStringLiteral("gen")}}] {
+                    return sections.value(settings_page->CurrentCategory());
+                },
+            .build_fields =
+                [this] {
+                    system_tab.get();
+                    applets_tab.get();
+                    cpu_tab.get();
+                    graphics_advanced_tab.get();
+                    graphics_extensions_tab.get();
+                    audio_tab.get();
+                },
+            .builder = builder.get(),
+        });
     settings_page->SetCategory(quick);
 }
 

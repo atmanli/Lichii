@@ -3,7 +3,10 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <functional>
+#include <map>
 #include <system_error>
+#include <vector>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDialog>
@@ -40,6 +43,7 @@
 #include "lichii/bug_report_dialog.h"
 #include "lichii/bug_report_privacy_dialog.h"
 #include "lichii/util/controller_navigation.h"
+#include "lichii/configuration/settings_share.h"
 #include "lichii/configuration/shared_widget.h"
 #include "lichii/spotlight/fullscreen_hint.h"
 #include "lichii/spotlight/quick_settings.h"
@@ -809,6 +813,194 @@ private slots:
         QCoreApplication::processEvents();
         QVERIFY(long_title_label->isVisible());
         QVERIFY(!short_detail_label->isVisible());
+    }
+
+    // A code copied from one configuration, pasted into a second one, makes them match.
+    void ShareCodeMatchesSecondConfiguration() {
+        using Settings::BasicSetting;
+        using Settings::Category;
+        const auto fields_of = [](ConfigurationShared::Builder& builder,
+                                  std::vector<std::function<void(bool)>>& apply) {
+            std::vector<BasicSetting*> fields;
+            for (const auto category :
+                 {Category::Core, Category::System, Category::LibraryApplet, Category::Cpu,
+                  Category::Renderer, Category::RendererAdvanced, Category::RendererExtensions,
+                  Category::RendererHacks, Category::Audio}) {
+                for (auto* setting : Settings::values.linkage.by_category[category]) {
+                    const auto* widget = builder.BuildWidget(setting, apply);
+                    if (widget != nullptr && widget->Valid()) {
+                        fields.push_back(setting);
+                    }
+                }
+            }
+            return fields;
+        };
+        const auto change = [](BasicSetting& setting) {
+            if (setting.TypeId() == "bool") {
+                setting.LoadString(setting.DefaultToString() == "true" ? "false" : "true");
+            } else if (setting.IsEnum() || setting.Ranged()) {
+                const auto low = setting.MinVal();
+                setting.LoadString(setting.DefaultToString() == low ? setting.MaxVal() : low);
+            }
+        };
+        std::map<const BasicSetting*, std::string> before;
+        for (const auto& [category, settings] : Settings::values.linkage.by_category) {
+            for (const auto* setting : settings) {
+                before[setting] = setting->ToString();
+            }
+        }
+        SCOPE_EXIT {
+            for (const auto& [category, settings] : Settings::values.linkage.by_category) {
+                for (auto* setting : settings) {
+                    setting->LoadString(before[setting]);
+                }
+            }
+        };
+
+        Settings::SetConfiguringGlobal(true);
+        const QString gpu = QStringLiteral("vulkan_device");
+        QString code;
+        std::map<const BasicSetting*, std::string> first;
+        {
+            QWidget source;
+            ConfigurationShared::Builder builder(&source, true);
+            std::vector<std::function<void(bool)>> apply;
+            for (const auto& [category, settings] : Settings::values.linkage.by_category) {
+                for (auto* setting : settings) {
+                    if (setting->Save()) {
+                        change(*setting);
+                    }
+                }
+            }
+            for (const auto* setting : fields_of(builder, apply)) {
+                first[setting] = builder.FindWidget(*setting) != nullptr
+                                     ? builder.FindWidget(*setting)->Current(*setting)
+                                     : setting->ToString();
+            }
+            code = SettingsShare::CodeFor(QStringLiteral("all"), builder);
+        }
+        QVERIFY(code.startsWith(QStringLiteral("LX1")));
+        QString error;
+        const auto decoded = SettingsShare::Decode(code, error);
+        QVERIFY2(decoded.has_value(), qPrintable(error));
+        QVERIFY(decoded->entries.size() > 50);
+        for (const auto& entry : decoded->entries) {
+            QVERIFY(QString::fromStdString(entry.key) != gpu);
+        }
+
+        for (const auto& [category, settings] : Settings::values.linkage.by_category) {
+            for (auto* setting : settings) {
+                setting->LoadString(setting->DefaultToString());
+            }
+        }
+        const auto default_gpu = Settings::values.vulkan_device.ToString();
+        QWidget source;
+        ConfigurationShared::Builder builder(&source, true);
+        std::vector<std::function<void(bool)>> apply;
+        const auto fields = fields_of(builder, apply);
+        const auto changed = SettingsShare::FillFields(code, builder, error);
+        QVERIFY2(changed.has_value(), qPrintable(error));
+        QVERIFY(*changed > 50);
+        for (const auto& save : apply) {
+            save(false);
+        }
+        int compared = 0;
+        for (const auto* setting : fields) {
+            if (!setting->Save() || setting == &Settings::values.vulkan_device ||
+                setting == &Settings::values.audio_output_device_id ||
+                setting == &Settings::values.audio_input_device_id ||
+                setting == &Settings::values.device_name ||
+                setting == &Settings::values.current_user) {
+                continue;
+            }
+            QVERIFY2(setting->ToString() == first[setting],
+                     qPrintable(QStringLiteral("%1: %2 instead of %3")
+                                    .arg(QString::fromStdString(setting->GetLabel()),
+                                         QString::fromStdString(setting->ToString()),
+                                         QString::fromStdString(first[setting]))));
+            ++compared;
+        }
+        QVERIFY(compared > 50);
+        QCOMPARE(Settings::values.vulkan_device.ToString(), default_gpu);
+
+        // Pasting it again finds nothing left to change, and damaged codes change nothing.
+        QCOMPARE(SettingsShare::FillFields(code, builder, error).value_or(-1), 0);
+        QVERIFY(!SettingsShare::FillFields(code.left(code.size() / 2), builder, error));
+        QVERIFY(!error.isEmpty());
+        QVERIFY(!SettingsShare::FillFields(QStringLiteral("hello"), builder, error));
+    }
+
+    // In a game's settings, pasted values equal to the global ones keep following them.
+    void ShareCodeKeepsGameOnGlobalValues() {
+        auto& values = Settings::values;
+        Settings::SetConfiguringGlobal(false);
+        SCOPE_EXIT {
+            values.fps_limit.SetGlobal(true);
+            values.max_anisotropy.SetGlobal(true);
+            Settings::SetConfiguringGlobal(true);
+        };
+        QWidget source;
+        ConfigurationShared::Builder builder(&source, true);
+        std::vector<std::function<void(bool)>> apply;
+        QVERIFY(builder.BuildWidget(&values.fps_limit, apply));
+        QVERIFY(builder.BuildWidget(&values.max_anisotropy, apply));
+        QString error;
+        const auto save = [&] {
+            for (const auto& func : apply) {
+                func(false);
+            }
+        };
+        QCOMPARE(SettingsShare::FillFields(QStringLiteral("LX1.gfx.fps_limit=90"), builder, error)
+                     .value_or(-1),
+                 1);
+        save();
+        QVERIFY(!values.fps_limit.UsingGlobal());
+        QCOMPARE(values.fps_limit.GetValue(), 90U);
+        QVERIFY(values.max_anisotropy.UsingGlobal());
+        QCOMPARE(SettingsShare::CodeFor(QStringLiteral("gfx"), builder),
+                 QStringLiteral("LX1.gfx.fps_limit=90"));
+        QCOMPARE(SettingsShare::FillFields(QStringLiteral("LX1.gfx."), builder, error).value_or(-1),
+                 1);
+        save();
+        QVERIFY(values.fps_limit.UsingGlobal());
+    }
+
+    void ShareButtonStaysInHeader() {
+        QDialog dialog;
+        auto* page = new Spotlight::SettingsPage(&dialog, false);
+        auto* layout = new QVBoxLayout(&dialog);
+        layout->setContentsMargins(0, 0, 0, 0);
+        layout->addWidget(page);
+        const int graphics = page->AddCategory(QStringLiteral("Graphics"), {},
+                                               QStringLiteral("monitor"), Qt::yellow);
+        const int child = page->AddSubPage(graphics, QStringLiteral("Child"), {});
+        page->SetCategory(graphics);
+        QWidget source;
+        ConfigurationShared::Builder builder(&source, true);
+        QVERIFY(page->ShareButton()->isHidden());
+        SettingsShare::AddShareButton(
+            &dialog, page->ShareButton(),
+            {.current_section = [] { return QStringLiteral("gfx"); },
+             .build_fields = {},
+             .builder = &builder});
+        page->SetCategory(child);
+        QCOMPARE(page->CurrentCategory(), graphics);
+        page->SetCategory(graphics);
+        for (const QSize& size : {QSize{1287, 724}, QSize{960, 640}, QSize{800, 600}}) {
+            dialog.resize(size);
+            dialog.show();
+            QVERIFY(QTest::qWaitForWindowExposed(&dialog));
+            QCoreApplication::processEvents();
+            const auto on_page = [page](QWidget* widget) {
+                return QRect(widget->mapTo(page, QPoint(0, 0)), widget->size());
+            };
+            const QRect share = on_page(page->ShareButton());
+            const QRect reset = on_page(page->ResetButton());
+            QVERIFY(page->ShareButton()->isVisible());
+            QVERIFY(share.left() >= 0 && share.width() >= 32);
+            QVERIFY(share.right() < reset.left());
+            QVERIFY(reset.right() < page->width());
+        }
     }
 };
 

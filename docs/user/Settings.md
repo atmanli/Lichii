@@ -14,17 +14,18 @@ Before touching the settings, see the game boots with stock options. We try our 
 
 ## Recommended settings
 
-Lichii can switch to the developer's recommended settings. It never asks on its own: use the Help menu. They only change performance options on the Graphics (Advanced and Extras), System and CPU pages. Language, region, resolution, graphics backend and per-game settings stay as they are.
+Open **Settings → Quick settings** and choose **Save & review** next to **Apply recommended settings**. Lichii saves your current edits and shows the proposed global changes. Choose **Not now** to keep your edits without applying the recommendations.
 
-- `Help/Apply Recommended Settings...`: Asks whether to use them, then lists what changed.
-- `Help/Restore My Previous Settings`: Puts back the values you had before you first applied the recommended ones. It appears once the recommended settings have changed something.
+**Use recommended** applies the developer's Graphics, System and CPU settings to every game. It resets per-game overrides for those settings only. Language, region, resolution and graphics backend stay as they are.
+
+You can also open the review from **Tools & help → Help → Apply Recommended Settings**. Choose **Help → Restore My Previous Settings** to bring back the earliest value Lichii backed up for each global setting and per-game override.
 
 Neither is available while a game runs.
 
 ## General
 
 - `General/Force X11 as Graphics Backend`: Wayland on *NIX has prominent issues that are unlikely to be resolved; the kind that are "not our fault, it's Wayland issue", this "temporary" hack forces X11 as the backend, regardless of the desktop manager's default.
-- `General/Enable Gamemode`: This only does anything when you have Feral Interactive's Gamemode library installed somewhere, if you do, this will help boost FPS by telling the OS to explicitly prioritize *this* application for "gaming" - only for *NIX systems.
+- `General/Enable Gamemode`: Uses Feral Interactive's GameMode on Linux/*NIX when `libgamemode.so` is findable on `LD_LIBRARY_PATH` (you can also launch via `gamemode <program>`; see the [Arch Wiki: GameMode](https://wiki.archlinux.org/title/GameMode)).
 - `Hotkeys`: Deceptively to remove a hotkey you must right click and a menu will appear to remove that specific hotkey.
 - `UI/Language`: Changes language *of the interface* NOT the emulated program!
 - `Debug/Enable Auto Stub`: May help to "fix" some games by just lying and saying that everything they do returns "success" instead of outright crashing for any function/service that is NOT implemented.

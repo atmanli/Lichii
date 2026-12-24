@@ -67,6 +67,14 @@ static_assert((SlotCount << 2) <= 0x10000);
 static_assert(Placeholder(0, 0) != 0 && (Placeholder(0, 1) & 0xFFFF) != 0 &&
               (Placeholder(0, 2) & 0xFFFF) != 0);
 
+/// Bytes of a list's width word the host GPU dispatches with, on a device that dispatches at most
+/// `max_width` groups wide: nothing on the CPU sees the width, so it must fit by its size. Vulkan
+/// guarantees 16 bits (Intel's Windows driver reports 65536).
+[[nodiscard]] constexpr u32 DispatchWidthBytes(u32 max_width, bool is_moltenvk) {
+    // MoltenVK reports 2^30 groups, its placeholder for a limit Metal does not define.
+    return max_width >= (is_moltenvk ? 0x40000000U : 0x7fffffffU) ? 4 : 2;
+}
+
 /// The slot whose three words a QMD's grid (words 12-14) is, if it is one.
 [[nodiscard]] constexpr std::optional<u32> GridSlot(u32 x, u32 y, u32 z) {
     if (!IsPlaceholder(x) || x != Placeholder(PlaceholderSlot(x), 0)) {
@@ -840,7 +848,9 @@ template <typename Register>
 void NoteUploadMethod(UploadState& upload, u32 method, u32 argument, Register&& reg) {
     if (method == UploadExec) {
         upload.words = 0;
-        upload.size = reg(UploadLineLength) * reg(UploadLineCount);
+        // As ProcessExec: a size that does not fit in 32 bits is an upload of nothing.
+        const u64 size = u64{reg(UploadLineLength)} * reg(UploadLineCount);
+        upload.size = size > 0xFFFF'FFFFULL ? 0 : static_cast<u32>(size);
         upload.linear = (argument & 1) != 0;
     } else if (method == UploadData) {
         ++upload.words;

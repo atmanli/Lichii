@@ -105,20 +105,6 @@ AddDependentPackages(vulkan-headers vulkan-utility-libraries)
 # frozen
 AddJsonPackage(frozen)
 
-# DiscordRPC
-if (USE_DISCORD_PRESENCE)
-    if (ARCHITECTURE_arm64)
-        add_compile_definitions(RAPIDJSON_ENDIAN=RAPIDJSON_LITTLEENDIAN)
-    endif()
-
-    AddJsonPackage(discord-rpc)
-
-    if (DiscordRPC_ADDED)
-        target_include_directories(discord-rpc INTERFACE ${DiscordRPC_SOURCE_DIR}/include)
-        add_library(DiscordRPC::discord-rpc ALIAS discord-rpc)
-    endif()
-endif()
-
 # SimpleIni
 AddJsonPackage(simpleini)
 
@@ -157,8 +143,9 @@ if (ENABLE_LIBUSB)
     add_subdirectory(libusb)
 endif()
 
-# The prebuilt Windows SDL3 has no libusb, which SDL's Switch 2 controller driver needs
-if (MSVC AND ENABLE_LIBUSB AND LICHII_USE_BUNDLED_SDL3)
+# The prebuilt SDL3 lacks the raw Switch 2 rumble path and, on Windows, libusb too.
+# Linux needs the libusb enumeration fix even without RenHDrum (#3350).
+if (ENABLE_LIBUSB AND LICHII_USE_BUNDLED_SDL3 AND (MSVC OR LINUX))
     message(STATUS "Building SDL3 with libusb for Switch 2 controllers")
     AddJsonPackage(NAME sdl3 FORCE_BUNDLED_PACKAGE ON OPTIONS
         "SDL_SHARED OFF"
@@ -280,9 +267,6 @@ endif()
 if (MSVC)
     add_subdirectory(getopt)
 endif()
-
-# Glad
-add_subdirectory(glad)
 
 # VMA
 AddJsonPackage(vulkan-memory-allocator)

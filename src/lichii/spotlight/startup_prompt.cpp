@@ -3,6 +3,8 @@
 
 #include <utility>
 #include <QAbstractButton>
+#include <QApplication>
+#include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QKeyEvent>
 #include <QLabel>
@@ -10,7 +12,8 @@
 #include <QVBoxLayout>
 #include <QWindow>
 
-#include "lichii/spotlight/settings_page.h"
+#include "lichii/spotlight/big_picture.h"
+#include "lichii/spotlight/dialog.h"
 #include "lichii/spotlight/startup_prompt.h"
 #include "lichii/spotlight/theme.h"
 #include "lichii/spotlight/widgets.h"
@@ -134,11 +137,6 @@ StartupPrompt::StartupPrompt(QWidget* parent, Tone tone, const QString& title, c
     setStyleSheet(QStringLiteral("background: transparent;"));
     setWindowTitle(title);
 
-    column = new QVBoxLayout(this);
-    column->setContentsMargins(ShadowMargins + QMargins(Padding, Padding, Padding, Padding));
-    column->setSpacing(18);
-    column->setSizeConstraint(QLayout::SetFixedSize);
-
     const auto [icon, tint] = [tone]() -> std::pair<QStringView, QColor> {
         switch (tone) {
         case Tone::Info:
@@ -148,8 +146,19 @@ StartupPrompt::StartupPrompt(QWidget* parent, Tone tone, const QString& title, c
         case Tone::Warning:
             break;
         }
-        return {u"warning-circle", SettingsColor::Gold()};
+        return {u"warning-circle", Color::Warning()};
     }();
+    if (IsBigPictureActive()) {
+        if (QGuiApplication::platformName().startsWith(QStringLiteral("wayland"))) {
+            setWindowState(Qt::WindowFullScreen);
+        }
+        prompt = new PromptCard(this, title, text, icon, tint, false);
+        return;
+    }
+    column = new QVBoxLayout(this);
+    column->setContentsMargins(ShadowMargins + QMargins(Padding, Padding, Padding, Padding));
+    column->setSpacing(18);
+    column->setSizeConstraint(QLayout::SetFixedSize);
     auto* header = new QHBoxLayout;
     header->setSpacing(BadgeGap);
     const qreal ratio = devicePixelRatioF();
@@ -184,8 +193,10 @@ StartupPrompt::StartupPrompt(QWidget* parent, Tone tone, const QString& title, c
 }
 
 QAbstractButton* StartupPrompt::AddButton(const QString& label, bool accent) {
-    auto* button = new Pill(label, accent, this);
-    buttons->addWidget(button);
+    auto* button = prompt ? prompt->AddButton(label, accent) : new Pill(label, accent, this);
+    if (!prompt) {
+        buttons->addWidget(button);
+    }
     if (accent) {
         default_button = button;
     }
@@ -198,7 +209,11 @@ QAbstractButton* StartupPrompt::AddButton(const QString& label, bool accent) {
 
 QAbstractButton* StartupPrompt::AddCheckBox(const QString& label) {
     auto* box = new Check(label, this);
-    column->insertWidget(column->count() - 1, box);
+    if (prompt) {
+        prompt->AddCheckBox(box);
+    } else {
+        column->insertWidget(column->count() - 1, box);
+    }
     return box;
 }
 
@@ -217,6 +232,10 @@ void StartupPrompt::showEvent(QShowEvent* event) {
 
 void StartupPrompt::paintEvent(QPaintEvent*) {
     QPainter painter(this);
+    if (prompt) {
+        painter.fillRect(rect(), Color::WithAlpha(Color::DialogScrim(), 0x99));
+        return;
+    }
     painter.setRenderHint(QPainter::Antialiasing);
     const QRectF card = QRectF(rect().marginsRemoved(ShadowMargins)).adjusted(0.5, 0.5, -0.5, -0.5);
     painter.setPen(Qt::NoPen);
@@ -235,11 +254,48 @@ void StartupPrompt::paintEvent(QPaintEvent*) {
 }
 
 void StartupPrompt::mousePressEvent(QMouseEvent* event) {
-    if (event->button() == Qt::LeftButton && windowHandle() != nullptr &&
-        windowHandle()->startSystemMove()) {
+    if (!prompt && event->button() == Qt::LeftButton && windowHandle() != nullptr) {
+        drag_origin = event->position().toPoint();
+        drag_pending = true;
+        manual_drag = false;
         return;
     }
     QDialog::mousePressEvent(event);
+}
+
+void StartupPrompt::mouseMoveEvent(QMouseEvent* event) {
+    if (manual_drag) {
+        if (event->buttons() & Qt::LeftButton) {
+            move(event->globalPosition().toPoint() - manual_drag_offset);
+            return;
+        }
+        manual_drag = false;
+    }
+    if (drag_pending && (event->buttons() & Qt::LeftButton) &&
+        (event->position().toPoint() - drag_origin).manhattanLength() >=
+            QApplication::startDragDistance()) {
+        drag_pending = false;
+        if (windowHandle()->startSystemMove()) {
+            return;
+        }
+        const QString platform = QGuiApplication::platformName();
+        const bool is_wayland =
+            platform == QStringLiteral("wayland") || platform == QStringLiteral("wayland-egl");
+        if (!is_wayland && !isMaximized() && !isFullScreen()) {
+            manual_drag = true;
+            manual_drag_offset = event->globalPosition().toPoint() - frameGeometry().topLeft();
+            return;
+        }
+    }
+    QDialog::mouseMoveEvent(event);
+}
+
+void StartupPrompt::mouseReleaseEvent(QMouseEvent* event) {
+    if (event->button() == Qt::LeftButton) {
+        drag_pending = false;
+        manual_drag = false;
+    }
+    QDialog::mouseReleaseEvent(event);
 }
 
 void StartupPrompt::keyPressEvent(QKeyEvent* event) {

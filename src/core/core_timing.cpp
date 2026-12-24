@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdlib>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -15,7 +16,9 @@
 #include "common/cpu_features.h"
 #include "common/logging.h"
 #include "common/nextendo.h"
+#include "common/scope_exit.h"
 #include "common/thread_cpu_clock.h"
+#include "common/uint128.h"
 
 #ifdef _WIN32
 #include "common/windows/timer_resolution.h"
@@ -43,6 +46,49 @@ constexpr u32 CpuClockTargetMhz(Settings::CpuClock clock) {
     default:
         return CPU_CLOCK_BASE_MHZ;
     }
+}
+
+s64 GuestNsToHostNs(s64 guest_ns) {
+    if (guest_ns <= 0) {
+        return guest_ns;
+    }
+
+#if defined(HAS_NCE)
+    // Under NCE the patcher scales host CNTVCT by guest_cntfrq_factor only (guest CNTFRQ over
+    // host CNTFRQ): the guest counter runs at real time whatever the CPU clock or speed limit,
+    // so a guest timeout is already 1:1 with the host nanoseconds the kernel wait compares
+    // against. Converting here would scale every wait by target/base (and limit/100 again).
+    return guest_ns;
+#endif
+
+    // The guest controls the value, so the products go through the 128-bit helper instead of a
+    // plain signed multiply. Guard against u64 overflow (and MSVC _udiv128 traps) before dividing.
+    const auto scaled_by = [](s64 value, u64 numerator, u64 denominator) -> s64 {
+        constexpr u64 max_s64 = static_cast<u64>((std::numeric_limits<s64>::max)());
+        if (numerator > denominator &&
+            static_cast<u64>(value) >
+                Common::MultiplyAndDivide64(max_s64, denominator, numerator)) {
+            return (std::numeric_limits<s64>::max)();
+        }
+        const u64 scaled = Common::MultiplyAndDivide64(static_cast<u64>(value), numerator, denominator);
+        return static_cast<s64>((std::min)(scaled, max_s64));
+    };
+
+    // Inverse of the scale GetClockTicks() applies to the counter the guest reads.
+    s64 host_ns = guest_ns;
+    if (const u32 target = CpuClockTargetMhz(Settings::GuestCpuClock());
+        target != CPU_CLOCK_BASE_MHZ) {
+        host_ns = scaled_by(host_ns, CPU_CLOCK_BASE_MHZ, target);
+    }
+    // Core speed sync divides the counter by the limit, so guest nanoseconds are that fraction of
+    // host ones. The setting's range starts at 0, which cannot scale; skipping it keeps the
+    // counter and the timeouts in the same base, as GetClockTicks() does.
+    const u16 limit = Settings::SpeedLimit();
+    if (Settings::SyncCoreSpeedEnabled() && limit > 0) {
+        host_ns = scaled_by(host_ns, limit, 100);
+    }
+    // Never truncate a positive guest timeout to 0 (SVC callers treat non-positive as infinite).
+    return (std::max)(host_ns, s64{1});
 }
 
 #if defined(ARCHITECTURE_x86_64)
@@ -80,6 +126,9 @@ const std::atomic<u32>* CoreTiming::InlineCntpctMode() const {
 #endif
 
 namespace {
+// Only the host timer thread may skip a wake. It rechecks the queue after the callback.
+thread_local const CoreTiming* host_timer{};
+thread_local const EventType* firing_one_shot{};
 
 // One second of the timer thread's waits, for EDEN_NX2_HOSTTIMING_STATS.
 struct HostWaitWindow {
@@ -180,6 +229,7 @@ void CoreTiming::Initialize(std::function<void()>&& on_thread_init_) {
             if (Settings::values.pin_gpu_threads.GetValue()) {
                 Common::PinCurrentThread(Common::PinnedRole::GuestCore);
             }
+            host_timer = this;
             on_thread_init();
             has_started = true;
 
@@ -294,7 +344,9 @@ void CoreTiming::ScheduleEvent(std::chrono::nanoseconds ns_into_future,
         (*h).handle = h;
     }
 
-    event.Set();
+    if (host_timer != this || !event_type || firing_one_shot != event_type.get()) {
+        event.Set();
+    }
 }
 
 void CoreTiming::RescheduleEvent(std::chrono::nanoseconds ns_into_future,
@@ -311,27 +363,23 @@ void CoreTiming::RescheduleEvent(std::chrono::nanoseconds ns_into_future,
         bool updated = false;
         s64 previous_time = (std::numeric_limits<s64>::max)();
         std::optional<heap_t::handle_type> existing_handle;
+        std::vector<heap_t::handle_type> duplicate_handles;
         for (auto itr = event_queue.begin(); itr != event_queue.end(); ++itr) {
             if (itr->type_ptr == target_ptr) {
                 if (!existing_handle) {
                     existing_handle = itr->handle;
                     previous_time = itr->time;
                 } else {
-                    // Rare duplicate: fall back to erasing extras below.
+                    // Collect duplicate handles before erasing: fibonacci_heap::erase
+                    // consolidates the heap and invalidates in-flight iterators.
+                    duplicate_handles.push_back(itr->handle);
                     previous_time = (std::min)(previous_time, itr->time);
                 }
             }
         }
         if (existing_handle) {
-            // Erase any extra duplicates if more than one existed.
-            for (auto itr = event_queue.begin(); itr != event_queue.end();) {
-                if (itr->type_ptr == target_ptr && itr->handle != *existing_handle) {
-                    const auto to_erase = itr->handle;
-                    ++itr;
-                    event_queue.erase(to_erase);
-                } else {
-                    ++itr;
-                }
+            for (const auto& duplicate : duplicate_handles) {
+                event_queue.erase(duplicate);
             }
             const s64 prev_top = event_queue.top().time;
             event_queue.update(
@@ -358,7 +406,7 @@ void CoreTiming::RescheduleEvent(std::chrono::nanoseconds ns_into_future,
         }
     }
 
-    if (should_wake) {
+    if (should_wake && (host_timer != this || firing_one_shot != event_type.get())) {
         event.Set();
     }
 }
@@ -406,7 +454,8 @@ void CoreTiming::UnscheduleEvent(const std::shared_ptr<EventType>& event_type,
 }
 
 static u64 GetNextTickCount(u64 next_ticks) {
-    if (Settings::values.use_custom_cpu_ticks.GetValue() && !Common::Nextendo::GameOnlineEnabled()) {
+    if (Settings::values.use_custom_cpu_ticks.GetValue() &&
+        !Common::Nextendo::GameOnlineSupported()) {
         return Settings::values.cpu_ticks.GetValue();
     }
     return next_ticks;
@@ -427,7 +476,16 @@ void CoreTiming::ResetTicks() {
 }
 
 u64 CoreTiming::GetClockTicks() const {
+    return GetClockTicksIn(std::chrono::nanoseconds{0});
+}
+
+u64 CoreTiming::GetClockTicksIn(std::chrono::nanoseconds ahead) const {
     u64 fres = is_multicore ? Common::g_wall_clock.GetCNTPCT() : Common::g_wall_clock.CPUTickToGuestCNTPCT(cpu_ticks);
+    if (ahead.count() > 0) {
+        fres += Common::MultiplyAndDivide64(static_cast<u64>(ahead.count()),
+                                            Common::g_wall_clock.GetGuestCNTFRQ(),
+                                            1'000'000'000ULL);
+    }
     Settings::CpuClock clock;
     bool sync_core_speed;
 #if defined(ARCHITECTURE_x86_64)
@@ -485,7 +543,12 @@ CoreTiming::NextEvents CoreTiming::AdvanceEvents() {
 
                 basic_lock.unlock();
 
-                event_type->callback(evt_time, late);
+                {
+                    const auto* previous = firing_one_shot;
+                    firing_one_shot = event_type.get();
+                    SCOPE_EXIT { firing_one_shot = previous; };
+                    event_type->callback(evt_time, late);
+                }
 
                 basic_lock.lock();
             } else {

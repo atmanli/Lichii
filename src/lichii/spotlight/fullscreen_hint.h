@@ -21,6 +21,10 @@ public:
                       const QString& fullscreen);
     void ShowShaders(QWidget* anchor, int count);
     void SetShaderCount(int count);
+    QRect DismissRect() const;
+
+signals:
+    void Dismissed();
 
 protected:
     bool eventFilter(QObject* watched, QEvent* event) override;
@@ -32,7 +36,7 @@ protected:
 private:
     void ShowAt(QWidget* anchor);
     void Position();
-    QRect DismissRect() const;
+    QRect ButtonRect() const;
 
     Kind kind;
     QWidget* anchor = nullptr;
@@ -41,6 +45,7 @@ private:
     QString controller_key;
     QString exit_key;
     bool dismiss_hovered = false;
+    qreal scale = 1.0;
     QTimer* timer;
     QPropertyAnimation* fade;
 };

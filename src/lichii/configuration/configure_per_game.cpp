@@ -61,6 +61,7 @@
 #include "common/fs/fs_util.h"
 #include "common/fs/path_util.h"
 #include "common/nextendo.h"
+#include "common/nextendo_game_catalog.h"
 #include "common/settings_enums.h"
 #include "common/settings_input.h"
 #include "common/string_util.h"
@@ -83,9 +84,11 @@
 #include "lichii/configuration/configure_network.h"
 #include "lichii/configuration/configure_per_game.h"
 #include "lichii/configuration/configure_per_game_addons.h"
+#include "lichii/configuration/configure_profile_manager.h"
 #include "lichii/configuration/configure_system.h"
 #include "lichii/configuration/iidb_artwork_dialog.h"
 #include "lichii/configuration/iidb_key_dialog.h"
+#include "lichii/configuration/settings_dialog.h"
 #include "lichii/configuration/steamgriddb_match_dialog.h"
 #include "lichii/game/artwork_image.h"
 #include "lichii/mod_store/mod_store_install.h"
@@ -93,6 +96,8 @@
 #include "lichii/spotlight/dialog.h"
 #include "lichii/spotlight/hero_art.h"
 #include "lichii/spotlight/menu.h"
+#include "lichii/spotlight/quick_settings.h"
+#include "lichii/spotlight/settings_metrics.h"
 #include "lichii/spotlight/settings_page.h"
 #include "lichii/spotlight/theme.h"
 #include "lichii/spotlight/top_bar.h"
@@ -431,6 +436,17 @@ public:
     }
 
 protected:
+    void showEvent(QShowEvent* event) override {
+        if (Spotlight::IsBigPictureActive()) {
+            const Spotlight::SettingsMetrics metrics(this);
+            pill_height = metrics.Px(50, 36, 36);
+            setFont(Spotlight::Font(metrics.Px(20, 14, 14), 600));
+            setFixedHeight(pill_height);
+            updateGeometry();
+        }
+        QAbstractButton::showEvent(event);
+    }
+
     void paintEvent(QPaintEvent*) override {
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing);
@@ -620,7 +636,7 @@ ConfigurePerGame::ConfigurePerGame(QWidget* parent, u64 title_id_, const std::st
     ui->footer->setVisible(system.IsPoweredOn());
     BuildSettings();
     UpdateIconPreview({});
-    ConfigurationShared::FitToScreen(this, QSize(1280, 800));
+    ConfigurationShared::FitSettingsToScreen(this);
 }
 
 void ConfigurePerGame::BuildSettings() {
@@ -649,9 +665,27 @@ void ConfigurePerGame::BuildSettings() {
                                  title_id, 0)
             .has_value();
     const QString global_subtitle = tr("Only what you change here differs from global.");
+    const int quick = settings_page->AddQuickCategory();
+    const int graphics = settings_page->AddCategory(tr("Graphics"), global_subtitle,
+                                                    QStringLiteral("monitor"), Tints::Gold());
+    const int system_category = settings_page->AddCategory(
+        tr("System"), global_subtitle, QStringLiteral("hard-drives"), Tints::Green());
+    const int cpu = settings_page->AddCategory(tr("CPU"), global_subtitle, QStringLiteral("cpu"),
+                                               Tints::Blue());
+    const int audio = settings_page->AddCategory(tr("Audio"), global_subtitle,
+                                                 QStringLiteral("speaker-high"), Tints::Blue());
+    const int controls = settings_page->AddCategory(
+        tr("Input profiles"),
+        tr("Choose a saved profile for each slot. Button mapping is in global Controls."),
+        QStringLiteral("game-controller"), Tints::Blue());
+    const int network = settings_page->AddCategory(tr("Network"), global_subtitle,
+                                                   QStringLiteral("wifi-high"), Tints::Green());
+    const int applets = settings_page->AddCategory(
+        tr("Applets"), global_subtitle, QStringLiteral("squares-four"), Tints::Lavender());
+
     const int info =
         settings_page->AddCategory(tr("Info"), tr("What Lichii knows about this game and its file"),
-                                   QStringLiteral("info"), Tints::Lavender(), tr("Info and file"));
+                                   QStringLiteral("info"), Tints::Lavender());
     artwork_category = settings_page->AddCategory(
         tr("Artwork"),
         archive_icon_file ? tr("How this game looks in your library. Icons go into the game file.")
@@ -661,72 +695,51 @@ void ConfigurePerGame::BuildSettings() {
         tr("Add-ons"),
         tr("Turn mods, cheats, updates and DLC on per game. Changes apply next launch."),
         QStringLiteral("puzzle-piece"), Tints::Lavender());
-    const int system_category = settings_page->AddCategory(tr("System"), global_subtitle,
-                                                           QStringLiteral("cpu"), Color::Accent());
-    const int cpu = settings_page->AddCategory(
-        tr("CPU"),
-        tr("CPU choices apply to this game only. Available backends depend on the host and build."),
-        QStringLiteral("lightning"), Tints::Gold());
-    const int graphics = settings_page->AddCategory(
-        tr("Graphics"), tr("Rows use the global value until you change them."),
-        QStringLiteral("monitor"), Tints::Green());
-    const int audio = settings_page->AddCategory(tr("Audio"), global_subtitle,
-                                                 QStringLiteral("speaker-high"), Tints::Blue());
-    const int controls = settings_page->AddCategory(
-        tr("Input profiles"),
-        tr("Choose a saved profile for each slot. Button mapping is in global Controls."),
-        QStringLiteral("game-controller"), Tints::Blue());
-    const int network = settings_page->AddCategory(tr("Network"), global_subtitle,
-                                                   QStringLiteral("globe"), Tints::Green());
-    const int applets = settings_page->AddCategory(
-        tr("Applets"), global_subtitle, QStringLiteral("squares-four"), Tints::Lavender());
 
-    auto* banner = new QWidget;
-    auto* banner_layout = new QHBoxLayout(banner);
-    banner_layout->setContentsMargins(0, 4, 0, 6);
-    banner_layout->setSpacing(18);
-    game_banner_icon = new QLabel;
-    game_banner_icon->setFixedSize(72, 72);
-    banner_layout->addWidget(game_banner_icon, 0, Qt::AlignVCenter);
-    auto* identity = new QVBoxLayout;
-    identity->setSpacing(4);
-    game_banner_title = SettingsPage::Text({}, 24, 600);
-    game_banner_title->setFont(Spotlight::DisplayFont(24));
-    game_banner_title->setWordWrap(true);
-    game_banner_summary = SettingsPage::Text({}, 13, 400, true);
-    game_banner_summary->setWordWrap(true);
-    identity->addWidget(game_banner_title);
-    identity->addWidget(game_banner_summary);
-    auto* details = new QHBoxLayout;
-    details->setContentsMargins(0, 2, 0, 0);
-    details->setSpacing(8);
-    if (title_id != 0) {
-        details->addWidget(is_switch_2
-                               ? SmallBadge(tr("Switch 2"), Color::Accent(), Color::OnAccent())
-                               : SmallBadge(tr("Switch 1"), Color::Text(), Color::InverseInk()));
-    }
-    game_banner_version = SettingsPage::Text({}, 12, 500, true);
-    details->addWidget(game_banner_version, 1);
-    identity->addLayout(details);
-    banner_layout->addLayout(identity, 1);
-    auto* reset =
-        new Spotlight::PillButton(tr("Reset all"), QStringLiteral("arrow-counter-clockwise"));
+    settings_page->SetBuilder(quick, [this, quick, graphics] {
+        Spotlight::AddQuickSettings(
+            settings_page, quick, graphics_tab.get(), graphics_extensions_tab.get(),
+            system_tab.get(), Settings::ResolutionScaleLockedTo1X(title_id),
+            [this, graphics] { settings_page->SetTab(graphics, tr("Frame rate")); },
+            [this, graphics] { settings_page->SetTab(graphics, tr("Advanced graphics")); });
+    });
+    const auto open_global = [this](bool profiles) {
+        accept();
+        if (result() == QDialog::Accepted) {
+            emit GlobalSettingsRequested(profiles);
+        }
+    };
+    auto* users = new ConfigureProfileManager(system, this);
+    users->hide();
+    settings_page->SetProfileWidget(users->CreateSwitcher([open_global] { open_global(true); }));
+    auto* scope = settings_page->ScopeButton();
+    connect(scope, &QAbstractButton::clicked, this, [this, scope, open_global] {
+        Spotlight::Menu menu(scope);
+        menu.AddHeading(scope->toolTip(), Spotlight::Menu::Heading::Label);
+        auto* global =
+            menu.addAction(Spotlight::Icon(u"globe", Color::MenuInk(), 16), tr("Global settings"));
+        menu.addAction(Spotlight::Icon(u"check", Color::Accent(), 16), game_title);
+        if (menu.exec(scope->mapToGlobal(QPoint(0, scope->height()))) == global) {
+            open_global(false);
+        }
+    });
+    auto* reset = settings_page->ResetButton();
     reset->setToolTip(system.IsPoweredOn() ? tr("Reset all is unavailable while emulation runs.")
                                            : tr("Remove this game's custom configuration"));
     reset->setEnabled(!system.IsPoweredOn());
     connect(reset, &QAbstractButton::clicked, this, [this] {
-        if (QMessageBox::warning(
-                this, tr("Reset game settings"),
-                tr("Remove this game's custom configuration and close Game Settings?"),
-                QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes) != QMessageBox::Yes) {
+        SettingsCard::Message confirm(this, 470, tr("Reset game settings?"),
+                                      tr("Remove the custom configuration for %1 and return to "
+                                         "global settings? Other games and saves are not affected.")
+                                          .arg(game_title),
+                                      tr("Reset game"), tr("Cancel"));
+        if (confirm.exec() != QDialog::Accepted) {
             return;
         }
         QtCommon::Game::RemoveCustomConfiguration(title_id,
                                                   Common::FS::PathToUTF8String(file_path));
         done(QDialog::Rejected);
     });
-    banner_layout->addWidget(reset, 0, Qt::AlignVCenter);
-    settings_page->SetBanner(banner, {graphics});
     connect(ui->display_name, &QLineEdit::textChanged, this, [this] { UpdateSpotlightIdentity(); });
 
     settings_page->SetBuilder(info, [this, info] {
@@ -742,68 +755,49 @@ void ConfigurePerGame::BuildSettings() {
     });
     settings_page->SetBuilder(artwork_category, [this] { BuildArtworkPage(artwork_category); });
 
-    auto* mod_actions = new QWidget;
-    mod_actions->setProperty("spotlightTransparent", true);
-    auto* mod_actions_layout = new QHBoxLayout(mod_actions);
-    mod_actions_layout->setContentsMargins(0, 0, 0, 0);
-    mod_actions_layout->setSpacing(8);
     auto* add_folder = new ActionPill(tr("Add folder"), QStringLiteral("folder-open"),
                                       Color::Fill(), Color::Text());
     connect(add_folder, &QAbstractButton::clicked, addons_tab.get(),
             &ConfigurePerGameAddons::InstallModFolder);
-    mod_actions_layout->addWidget(add_folder);
     auto* add_zip =
         new ActionPill(tr("Add ZIP"), QStringLiteral("archive"), Color::Fill(), Color::Text());
     connect(add_zip, &QAbstractButton::clicked, addons_tab.get(),
             &ConfigurePerGameAddons::InstallModZip);
-    mod_actions_layout->addWidget(add_zip);
     auto* browse = new ActionPill(tr("Browse the Mod Store"), QStringLiteral("storefront"),
                                   Color::Control(), Color::Text(), Color::Stroke());
     connect(browse, &QAbstractButton::clicked, this, &ConfigurePerGame::BrowseModsRequested);
-    mod_actions_layout->addWidget(browse);
+    auto* mod_actions = SettingsPage::ActionBar({add_folder, add_zip, browse});
     const QString mods_chip = tr("Mods and cheats");
     const QString content_chip = tr("Updates and DLC");
     settings_page->SetAdvancedSections(
         addons, {
                     {tr("Your own files"),
                      tr("Cheats included"),
-                     0,
                      {QStringLiteral("addon_own")},
                      mods_chip,
                      mod_actions},
-                    {tr("From the Mod Store"), {}, 0, {QStringLiteral("addon_store")}, mods_chip},
-                    {tr("Game version"), {}, 0, {QStringLiteral("addon_version")}, content_chip},
+                    {tr("From the Mod Store"), {}, {QStringLiteral("addon_store")}, mods_chip},
+                    {tr("Game version"), {}, {QStringLiteral("addon_version")}, content_chip},
                     {tr("Installed"),
                      tr("Use Install update or DLC… in the game's menu"),
-                     0,
                      {QStringLiteral("addon_content")},
                      content_chip},
                 });
     settings_page->SetAdvancedBuilder(addons, [this, addons] { BuildAddons(addons); });
 
     settings_page->SetBuilder(controls, [this, controls] {
+        auto* rows = settings_page->AddSection(controls);
         const auto& profiles = input_tab->ProfileComboBoxes();
         for (size_t index = 0; index < profiles.size(); ++index) {
             auto* source = profiles[index];
-            auto* row = new QWidget;
-            row->setFixedHeight(46);
-            auto* layout = new QHBoxLayout(row);
-            layout->setContentsMargins(18, 0, 16, 0);
-            layout->setSpacing(14);
-            auto* copy = new QVBoxLayout;
-            copy->setSpacing(2);
-            const QString title = tr("Player %1 profile").arg(index + 1);
-            copy->addWidget(SettingsPage::Text(title, 14, 600));
-            auto* changed = SettingsPage::Text(tr("Changed for this game"), 12, 400, true);
-            copy->addWidget(changed);
-            layout->addLayout(copy, 1);
-            layout->addWidget(SettingsPage::BindCombo(source));
-            const auto update = [source, changed] {
-                changed->setVisible(source->currentIndex() > 0);
-            };
-            connect(source, &QComboBox::currentIndexChanged, changed, update);
-            update();
-            settings_page->AddBlock(controls, row, title);
+            const auto& global = Settings::values.players.GetValue(true)[index].profile_name;
+            auto* control = SettingsPage::WithOverride(
+                SettingsPage::BindCombo(source), [source] { return source->currentIndex() > 0; },
+                [source] { SettingsPage::SetComboIndex(source, 0); },
+                global.empty() ? tr("Default input") : QString::fromStdString(global));
+            SettingsPage::AddRow(rows, tr("Player %1 profile").arg(index + 1), {}, {}, {}, control);
+            connect(source, &QComboBox::currentIndexChanged, control,
+                    [control] { SettingsPage::RefreshOverride(control); });
         }
         settings_page->AddBlock(
             controls,
@@ -825,7 +819,7 @@ void ConfigurePerGame::BuildSettings() {
         if (auto* control = SettingsPage::BindSetting(airplane_mode)) {
             SettingsPage::AddRow(settings_page->AddSection(network, tr("Network")),
                                  tr("Airplane mode"), tr("Games see no network at all"),
-                                 QStringLiteral("globe"), Tints::Green(), control);
+                                 QStringLiteral("wifi-high"), Tints::Green(), control);
         }
     });
 
@@ -879,32 +873,25 @@ void ConfigurePerGame::BuildSettings() {
         }
         return item;
     };
-    const QString graphics_chip = tr("Graphics");
-    const QString advanced_chip = tr("Advanced");
-    const QString extra_chip = tr("Extras");
-    QStringList graphics_removed{
-        QStringLiteral("resolution_setup"),
-        QStringLiteral("frame_gen_dump_flow"),
-        QStringLiteral("use_asynchronous_gpu_emulation"),
-        QStringLiteral("bg_button"),
-        QStringLiteral("native_compute_write_mark"),
-        QStringLiteral("native_pipeline_wait_ms"),
-        QStringLiteral("skip_unbuilt_mesh_draws"),
-        QStringLiteral("frame_pacing_mode"),
-        QStringLiteral("use_disk_shader_cache"),
-        QStringLiteral("use_vulkan_driver_pipeline_cache"),
-        QStringLiteral("barrier_feedback_loops"),
-        QStringLiteral("vertex_input_dynamic_state"),
-        QStringLiteral("async_presentation"),
-        QStringLiteral("gpu_unswizzle_texture_size"),
-        QStringLiteral("gpu_unswizzle_stream_size"),
-        QStringLiteral("gpu_unswizzle_chunk_size"),
-        QStringLiteral("use_optimized_vertex_buffers"),
-        QStringLiteral("emulate_bgr565"),
-    };
+    const QString graphics_chip = tr("Picture");
+    const QString frame_rate = tr("Frame rate");
+    const QString textures = tr("Textures & video");
+    const QString effects = tr("Effects");
+    const QString advanced_chip = tr("Advanced graphics");
+    const QString extra_chip = tr("Vulkan");
+    QStringList global_only;
+    for (const std::string_view label : Config::desktop_global_only_settings) {
+        global_only.append(QString::fromLatin1(label.data(), static_cast<qsizetype>(label.size())));
+    }
+    QStringList graphics_removed = global_only;
+    graphics_removed << QStringLiteral("fps_limit") << QStringLiteral("resolution_setup")
+                     << QStringLiteral("bg_button") << QStringLiteral("use_optimized_vertex_buffers");
     if (!is_switch_2) {
         graphics_removed.append(QStringLiteral("nx2_frame_rate_limit"));
     }
+#ifndef _WIN32
+    graphics_removed.append(QStringLiteral("frame_gen_flyhigh_gpu_priority"));
+#endif
     struct TitleSection {
         u64 program_id;
         QString name;
@@ -926,31 +913,26 @@ void ConfigurePerGame::BuildSettings() {
                       row("oot_anti_aliasing", tr("Anti-aliasing"))}},
     };
     QList<AdvancedSection> graphics_sections{
-        {tr("Preset"), {}, 0, {QStringLiteral("preset")}, graphics_chip},
-        {tr("Picture"),
+        {{},
          {},
-         0,
-         {QStringLiteral("resolution_setup"), row("scaling_filter", tr("Scaling filter")),
+         {QStringLiteral("preset"), QStringLiteral("resolution_setup"),
+          row("scaling_filter", tr("Scaling filter")),
           row(">fsr_sharpening_slider", tr("RCAS sharpness")),
           row("anti_aliasing", tr("Anti-aliasing")), row("aspect_ratio", tr("Aspect ratio")),
-          row("fullscreen_mode", tr("Fullscreen mode"))},
+          row("fullscreen_mode", tr("Fullscreen mode")), row("backend", tr("Graphics API")),
+          row("vulkan_device", tr("GPU"))},
          graphics_chip},
-        {tr("Frame rate"),
+        {{},
          {},
-         0,
          {row("fps_limit", tr("Max FPS"), tr("Auto follows the game")),
           row("nx2_frame_rate_limit", tr("Display refresh rate"),
-              tr("The refresh rate games are told the screen runs at (Switch 2)")),
+              tr("Refresh rate reported to Switch 2 games, not a second FPS cap.")),
+          row("frame_pacing_mode", tr("Frame pacing override"),
+              tr("Overrides Max FPS on the host presenter; Auto follows Max FPS")),
           row("use_vsync", tr("VSync"))},
-         graphics_chip},
-        {tr("API settings"),
-         {},
-         0,
-         {row("backend", tr("Graphics API")), row("vulkan_device", tr("GPU"))},
-         graphics_chip},
+         frame_rate},
         {tr("Upscaling"),
          tr("On supported builds and devices"),
-         1,
          {row("game_dlss_network", tr("Use the game's own DLSS")),
           row("nvidia_dlss", tr("NVIDIA DLSS")),
           row(">nvidia_dlss_quality", tr("NVIDIA DLSS quality")),
@@ -959,33 +941,22 @@ void ConfigurePerGame::BuildSettings() {
          graphics_chip},
         {tr("Frame generation"),
          {},
-         1,
-         {row("frame_gen", tr("Frame generation")), row(">frame_gen_type", tr("Type")),
-          row(">frame_gen_multiplier", tr("Multiplier")),
+         {row("frame_gen", tr("Frame generation"), tr("Adds frames between rendered frames")),
+          row(">frame_gen_type", tr("Type")), row(">frame_gen_multiplier", tr("Multiplier")),
           row(">frame_gen_target_rate", tr("Target frame rate")),
           row(">frame_gen_flow_scale_auto", tr("Auto flow scale")),
           row(">frame_gen_flow_scale", tr("Flow scale")),
           row(">frame_gen_queue_target", tr("Queue target")),
-          row(">frame_gen_flyhigh_protect_hud", tr("Keep the HUD still"), tr("FlyHigh only"))},
-         graphics_chip},
-        {tr("HDR"),
-         {},
-         1,
-         {row("hdr_mode", tr("HDR output")), row(">hdr_swapchain", tr("HDR format")),
-          row(">hdr_reference_white", tr("Reference white")),
-          row(">hdr_peak_luminance", tr("Peak brightness"))},
-         graphics_chip},
-        {tr("Post-processing"),
-         {},
-         1,
-         {row("post_shader_enabled", tr("Post-processing effects"))},
-         graphics_chip},
+          row(">frame_gen_flyhigh_protect_hud", tr("Keep the HUD still"), tr("FlyHigh only")),
+          row(">frame_gen_flyhigh_precise_motion", tr("Precise motion"), tr("FlyHigh only")),
+          row(">frame_gen_flyhigh_gpu_priority", tr("GPU priority"),
+              tr("FlyHigh only. Windows only"))},
+         frame_rate},
     };
     for (const auto& title_section : title_sections) {
         if (title_section.program_id == title_id) {
-            graphics_sections.push_back(AdvancedSection{title_section.name,
-                                                        tr("Only for this game"), 1,
-                                                        title_section.items, graphics_chip});
+            graphics_sections.push_back(AdvancedSection{
+                title_section.name, tr("Only for this game"), title_section.items, graphics_chip});
             continue;
         }
         for (const QString& item : title_section.items) {
@@ -993,37 +964,38 @@ void ConfigurePerGame::BuildSettings() {
         }
     }
     graphics_sections += QList<AdvancedSection>{
-        {tr("Accuracy"),
-         tr("Change when this game draws incorrectly"),
-         0,
-         {row("gpu_accuracy", tr("GPU mode"), tr("The first thing to try for missing effects")),
+        {{},
+         {},
+         {row("use_asynchronous_shaders", tr("Async shader compilation"),
+              tr("Less stutter, but objects may briefly disappear.")),
+          row("skip_cpu_inner_invalidation", tr("Skip CPU inner invalidation"),
+              tr("Reduces CPU work but can cause games to hang.")),
+          row("gpu_accuracy", tr("GPU mode"), tr("The first thing to try for missing effects")),
           row("dma_accuracy", tr("DMA accuracy")),
           row("gpu_fence_behavior", tr("GPU fence behaviour"))},
          advanced_chip},
         {tr("Shaders"),
          {},
-         0,
          {row("precache_shaders", tr("Precache shaders before a game starts")),
           row("build_all_cached_shaders", tr("Build all cached shaders first")),
-          row("native_async_draws", tr("Switch 2 draws with unbuilt shaders"))},
+          row("native_async_draws", tr("Switch 2 draws with unbuilt shaders")),
+          row(">native_pipeline_wait_ms", tr("Wait per frame")),
+          row(">skip_unbuilt_mesh_draws", tr("Skip Switch 2 mesh draws with unbuilt shaders"))},
          advanced_chip},
         {tr("Textures and memory"),
          {},
-         0,
          {row("accelerate_astc", tr("ASTC decoding")),
           row("astc_recompression", tr("ASTC recompression")),
           row("vram_usage_mode", tr("VRAM use")),
           row("max_anisotropy", tr("Anisotropic filtering"))},
-         advanced_chip},
+         textures},
         {tr("Video"),
          {},
-         1,
          {row("nvdec_emulation", tr("Video decoding (NVDEC)")),
           row("use_video_framerate", tr("Match video playback frame rate"))},
-         advanced_chip},
+         textures},
         {tr("Sync and pacing"),
          {},
-         1,
          {row("sync_memory_operations", tr("Sync memory operations")),
           row("use_reactive_flushing", tr("Reactive flushing")),
           row("enable_buffer_history", tr("Buffer history")),
@@ -1031,22 +1003,28 @@ void ConfigurePerGame::BuildSettings() {
          advanced_chip},
         {tr("Performance"),
          {},
-         1,
          {row("force_max_clock", tr("Force maximum GPU clocks"), tr("Vulkan")),
-          row("render_thread", tr("Render thread"), tr("Experimental"))},
+          row("render_thread", tr("Render thread"),
+              tr("Splits Vulkan recording onto a separate core"))},
          advanced_chip},
         {tr("Hacks"),
          tr("Changing these from their default may cause issues"),
-         0,
-         {row("use_asynchronous_shaders", tr("Don't wait for shaders still compiling")),
-          row("skip_cpu_inner_invalidation", tr("Skip CPU inner invalidation")),
-          row("fix_bloom_effects", tr("Fix bloom effects")),
+         {row("fix_bloom_effects", tr("Fix bloom effects")),
           row("gpu_unswizzle_enabled", tr("GPU unswizzle")),
           row("pin_gpu_threads", tr("Pin GPU threads to their own cores"))},
-         extra_chip},
+         advanced_chip},
+        {tr("HDR"),
+         {},
+         {row("hdr_mode", tr("HDR output")), row(">hdr_swapchain", tr("HDR format")),
+          row(">hdr_reference_white", tr("Reference white")),
+          row(">hdr_peak_luminance", tr("Peak brightness"))},
+         effects},
+        {tr("Post-processing"),
+         {},
+         {row("post_shader_enabled", tr("Post-processing effects"))},
+         effects},
         {tr("Vulkan extensions"),
          {},
-         1,
          {row("dyna_state", tr("Extended dynamic state")), row("mesh_shaders", tr("Mesh shaders")),
           row("sample_shading_fraction", tr("Sample shading"))},
          extra_chip},
@@ -1054,34 +1032,8 @@ void ConfigurePerGame::BuildSettings() {
     settings_page->SetAdvancedSections(graphics, std::move(graphics_sections), graphics_removed);
     settings_page->SetAdvancedBuilder(graphics, [this, graphics] {
         AddPresetRow(graphics);
-        if (Settings::ResolutionScaleLockedTo1X(title_id)) {
-            settings_page->AddAdvancedRow(
-                graphics, QStringLiteral("resolution_setup"), tr("Resolution"),
-                tr("Keeps turf points and special gauge gain accurate."),
-                SmallBadge(tr("Locked to 1x"), Color::Control(), Color::Text()));
-            return;
-        }
-        auto* source = SettingsPage::Editor(graphics_tab.get(), Settings::values.resolution_setup);
-        auto* control = source != nullptr ? SettingsPage::BindSetting(source) : nullptr;
-        auto* detail =
-            control != nullptr
-                ? settings_page->AddAdvancedRow(graphics, QStringLiteral("resolution_setup"),
-                                                tr("Resolution"), {}, control)
-                : nullptr;
-        if (detail == nullptr) {
-            return;
-        }
-        const auto update = [source, detail] {
-            Settings::ResolutionScalingInfo scaling_info{};
-            Settings::TranslateResolutionInfo(Settings::values.resolution_setup.GetValue(true),
-                                              scaling_info);
-            detail->setText(source->property("custom").toBool()
-                                ? tr("Global: %1×").arg(scaling_info.up_factor)
-                                : QString{});
-            detail->setVisible(!detail->text().isEmpty());
-        };
-        SettingsPage::WatchOverride(source, detail, update);
-        update();
+        Spotlight::AddPictureAndFpsRows(settings_page, graphics, graphics_tab.get(),
+                                        Settings::ResolutionScaleLockedTo1X(title_id));
     });
 
     settings_page->SetAdvancedSections(
@@ -1089,16 +1041,14 @@ void ConfigurePerGame::BuildSettings() {
         {
             {tr("System"),
              tr("Pick a compatible language and region if a game starts in the wrong locale"),
-             0,
              {row("use_docked_mode", tr("Console mode")), row("language_index", tr("Language")),
               row("region_index", tr("Region")), row("time_zone_index", tr("Time zone")),
               row("custom_rtc", tr("Custom RTC date")), row("rng_seed", tr("RNG seed")),
               row("fast_cpu_time", tr("CPU clocks")), QStringLiteral("nextendo_cpu_clock_note"),
               row("fast_gpu_time", tr("GPU clocks"))},
-             tr("System")},
-            {tr("Core"),
+             tr("Console")},
+            {{},
              {},
-             1,
              {row("use_multi_core", tr("Multicore CPU emulation")),
               row("memory_layout_mode", tr("Memory layout")), QStringLiteral("use_speed_limit"),
               row(">speed_limit", tr("Limit speed percent")),
@@ -1106,9 +1056,14 @@ void ConfigurePerGame::BuildSettings() {
               row("turbo_speed_limit", tr("Turbo speed")),
               row("sync_core_speed", tr("Synchronize core speed")),
               QStringLiteral("nextendo_sync_core_note")},
-             tr("System")},
+             tr("Core")},
         });
-    if (Common::Nextendo::OnlinePlayActive()) {
+    // As at boot: without a catalogue a Switch 1 title stays locked until the download decides.
+    const auto nextendo_catalog = Common::Nextendo::LoadCachedGameCatalog();
+    if (Common::Nextendo::OnlinePlayActive() &&
+        ((!nextendo_catalog && (title_id >> 56) != 0x04) ||
+         Common::Nextendo::IsTitleSupported(
+             nextendo_catalog.value_or(Common::Nextendo::GameCatalog{}), title_id))) {
         const auto note = ConfigureNetwork::ClockOverrideNote();
         settings_page->AddAdvancedNote(system_category, QStringLiteral("nextendo_cpu_clock_note"),
                                        note);
@@ -1127,29 +1082,27 @@ void ConfigurePerGame::BuildSettings() {
         cpu,
         {{tr("CPU"),
           {},
-          0,
           {row("cpu_backend", tr("Backend"), tr("Hypervisor requires multicore.")),
            row("cpu_accuracy", tr("Accuracy")),
-           row("cpu_ticks", tr("Custom CPU ticks"), tr("77–65535"))}}},
-        {QStringLiteral("cpuopt_unsafe_host_mmu"), QStringLiteral("cpuopt_unsafe_unfuse_fma"),
-         QStringLiteral("cpuopt_unsafe_reduce_fp_error"),
-         QStringLiteral("cpuopt_unsafe_ignore_standard_fpcr"),
-         QStringLiteral("cpuopt_unsafe_inaccurate_nan"),
-         QStringLiteral("cpuopt_unsafe_fastmem_check"),
-         QStringLiteral("cpuopt_unsafe_ignore_global_monitor")});
+           row("cpu_ticks", tr("Custom CPU ticks"), tr("77–65535")),
+#ifdef ARCHITECTURE_x86_64
+           row("static_cpu", tr("Compile CPU code at startup"),
+               tr("For 64-bit games with shared multicore Dynarmic. Uses more time and memory at startup.")),
+#endif
+           row("yield_backoff", tr("Back off spinning threads"),
+               tr("Gives the host CPU core away when a guest thread spins on empty yields"))}}},
+        global_only);
     settings_page->SetAdvancedSections(
         audio,
         {{tr("Audio"),
           tr("The output engine determines the device list"),
-          0,
           {row("output_engine", tr("Output engine")), row("output_device", tr("Output device")),
            row("input_device", tr("Input device")), row("volume", tr("Volume"))}}},
-        {QStringLiteral("sound_index")});
+        global_only);
     settings_page->SetAdvancedSections(
         applets,
         {{tr("Applet mode preference"),
           tr("Real applets need their firmware files"),
-          0,
           {QStringLiteral("controller_applet_mode"), QStringLiteral("error_applet_mode"),
            QStringLiteral("player_select_applet_mode"), QStringLiteral("swkbd_applet_mode"),
            QStringLiteral("mii_edit_applet_mode"), QStringLiteral("web_applet_mode"),
@@ -1176,7 +1129,7 @@ void ConfigurePerGame::BuildSettings() {
                 }
             }
         }
-        game_banner_summary->setText(
+        settings_page->ScopeButton()->setToolTip(
             count == 0 ? tr("Uses your global settings.")
             : count == 1
                 ? tr("Uses your global settings, except 1 change. Presets never overwrite these.")
@@ -1184,10 +1137,10 @@ void ConfigurePerGame::BuildSettings() {
                      nullptr, count));
     };
     for (auto* editor : editors) {
-        SettingsPage::WatchOverride(editor, game_banner_summary, update_count);
+        SettingsPage::WatchOverride(editor, settings_page->ScopeButton(), update_count);
     }
     update_count();
-    settings_page->SetCategory(graphics);
+    settings_page->SetCategory(quick);
 }
 
 void ConfigurePerGame::BuildInfoPage(int category) {
@@ -1195,16 +1148,24 @@ void ConfigurePerGame::BuildInfoPage(int category) {
     namespace Color = Spotlight::Color;
     auto* page = new QWidget;
     page->setProperty("spotlightTransparent", true);
-    auto* layout = new QHBoxLayout(page);
+    const bool bp = Spotlight::IsBigPictureActive();
+    const Spotlight::SettingsMetrics metrics(this);
+    auto* layout = new QBoxLayout(metrics.Phone() ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight,
+                                  page);
     layout->setContentsMargins(0, 0, 0, 0);
-    layout->setSpacing(16);
+    layout->setSpacing(bp ? metrics.Px(28, 18, 14) : 16);
     info_image = new QLabel;
-    info_image->setFixedSize(132, 132);
+    const int side = bp ? metrics.Px(180, 128, 150) : 132;
+    info_image->setFixedSize(side, side);
     layout->addWidget(info_image, 0, Qt::AlignTop);
-    auto* card = new RoundedBox(Color::FillFaint(), Color::StrokeSubtle(), 18);
+    auto* card = bp ? new QWidget : new RoundedBox(Color::FillFaint(), Color::StrokeSubtle(), 18);
     auto* rows = new QVBoxLayout(card);
     rows->setContentsMargins(0, 0, 0, 0);
     rows->setSpacing(0);
+    if (bp) {
+        card->setProperty("spotlightTransparent", true);
+        rows->setSpacing(metrics.Px(14, 10, 10));
+    }
     const QString type = ui->display_format->text();
     const bool archive = is_nup_file || icon_in_file;
     const QString format = is_nup_file ? tr("NUP archive")
@@ -1224,6 +1185,19 @@ void ConfigurePerGame::BuildInfoPage(int category) {
     };
     for (const auto& [label, value] : entries) {
         if (value.isEmpty()) {
+            continue;
+        }
+        if (bp) {
+            auto* field = new QVBoxLayout;
+            field->setSpacing(2);
+            field->addWidget(SettingsPage::Text(label, metrics.Px(17, 12, 12), 500, true));
+            auto* text = SettingsPage::Text(value, metrics.Px(23, 15, 15), 500);
+            text->setTextInteractionFlags(Qt::TextSelectableByMouse);
+            text->setWordWrap(true);
+            text->setMinimumWidth(0);
+            text->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+            field->addWidget(text);
+            rows->addLayout(field);
             continue;
         }
         if (rows->count() > 0) {
@@ -1258,7 +1232,14 @@ void ConfigurePerGame::BuildInfoPage(int category) {
         rows->addWidget(row);
     }
     layout->addWidget(card, 1, Qt::AlignTop);
-    settings_page->AddBlock(category, page, tr("Info and file"));
+    if (bp) {
+        auto* group = settings_page->AddSection(category, tr("Info and file"));
+        const int pad = metrics.Px(18, 12, 12);
+        layout->setContentsMargins(pad, pad, pad, pad);
+        group->addWidget(page);
+    } else {
+        settings_page->AddBlock(category, page, tr("Info and file"));
+    }
     UpdateIconPreview(shown_icon);
 }
 
@@ -1270,19 +1251,26 @@ void ConfigurePerGame::BuildArtworkPage(int category) {
     auto* layout = new QVBoxLayout(page);
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(18);
-    auto* top = new QHBoxLayout;
+    const bool bp = Spotlight::IsBigPictureActive();
+    const Spotlight::SettingsMetrics metrics(this);
+    auto* top = new QBoxLayout(metrics.Phone() ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight);
     top->setSpacing(18);
     artwork_image = new QLabel;
-    artwork_image->setFixedSize(180, 180);
+    const int side_length = bp ? metrics.Px(270, 180, 150) : 180;
+    artwork_image->setFixedSize(side_length, side_length);
     top->addWidget(artwork_image, 0, Qt::AlignTop);
     auto* side = new QVBoxLayout;
     side->setSpacing(18);
     auto* name_block = new QVBoxLayout;
     name_block->setSpacing(8);
-    name_block->addWidget(SettingsPage::Text(tr("Name"), 13, 600, true));
+    name_block->addWidget(SettingsPage::Text(tr("Name"), bp ? metrics.Px(21, 14, 13) : 13, 600, true));
     auto* name_row = new QHBoxLayout;
     name_row->setSpacing(8);
-    ui->display_name->setFixedHeight(40);
+    ui->display_name->setFixedHeight(bp ? metrics.Px(54, 38, 42) : 40);
+    if (bp) {
+        ui->display_name->setStyleSheet(QStringLiteral("QLineEdit { font-size:%1px; }")
+                                            .arg(metrics.Px(20, 14, 14)));
+    }
     ui->display_name->setFont(Spotlight::Font(14, 500));
     name_row->addWidget(ui->display_name, 1);
     auto* restore_name = new Spotlight::CircleButton(QStringLiteral("arrow-counter-clockwise"), 38);
@@ -1296,6 +1284,9 @@ void ConfigurePerGame::BuildArtworkPage(int category) {
     auto* name_hint =
         SettingsPage::Text(tr("Clear the custom name to use the name from the game file."), 12, 400);
     Spotlight::SetTextColor(name_hint, Color::TextMuted());
+    if (bp) {
+        name_hint->setFont(Spotlight::Font(metrics.Px(17, 12, 12)));
+    }
     name_hint->setWordWrap(true);
     name_block->addWidget(name_hint);
     side->addLayout(name_block);
@@ -1321,7 +1312,7 @@ void ConfigurePerGame::BuildArtworkPage(int category) {
     detect_row->addWidget(ui->allow_online_detection);
     detect_row->addStretch();
     icon_layout->addLayout(detect_row);
-    auto* actions = new QHBoxLayout;
+    auto* actions = new QBoxLayout(metrics.Phone() ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight);
     actions->setSpacing(8);
     actions->addWidget(
         mirror(ui->button_upload_icon, QStringLiteral("image"), fill, Color::Text()));
@@ -1379,7 +1370,8 @@ void ConfigurePerGame::AddBannerBlock(QVBoxLayout* layout) {
     block->setSpacing(8);
     block->addWidget(SettingsPage::Text(tr("Banner"), 13, 600, true));
     banner_image = new QLabel;
-    banner_image->setFixedSize(BannerPreviewSize);
+    const Spotlight::SettingsMetrics metrics(this);
+    banner_image->setFixedSize(metrics.Phone() ? QSize(290, 90) : BannerPreviewSize);
     block->addWidget(banner_image);
     banner_source = SettingsPage::Text({}, 12, 400);
     Spotlight::SetTextColor(banner_source, Color::TextMuted());
@@ -1392,7 +1384,7 @@ void ConfigurePerGame::AddBannerBlock(QVBoxLayout* layout) {
         new ActionPill(tr("Change match"), QStringLiteral("magnifying-glass"), fill, Color::Text());
     banner_reset = new ActionPill(tr("Use automatic"), QStringLiteral("arrow-counter-clockwise"),
                                   fill, Color::Text());
-    auto* actions = new QHBoxLayout;
+    auto* actions = new QBoxLayout(metrics.Phone() ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight);
     actions->setSpacing(8);
     actions->addWidget(choose);
     actions->addWidget(match);
@@ -1448,13 +1440,13 @@ void ConfigurePerGame::UpdateBannerPreview() {
     auto& art = Spotlight::HeroArt::Instance();
     const QImage image = art.Image(title_id);
     const qreal dpr = banner_image->devicePixelRatioF();
-    QPixmap pixmap(BannerPreviewSize * dpr);
+    QPixmap pixmap(banner_image->size() * dpr);
     pixmap.setDevicePixelRatio(dpr);
     pixmap.fill(Qt::transparent);
     {
         QPainter painter(&pixmap);
         painter.setRenderHint(QPainter::Antialiasing);
-        const QRectF bounds(QPointF(0, 0), QSizeF(BannerPreviewSize));
+        const QRectF bounds(QPointF(0, 0), QSizeF(banner_image->size()));
         QPainterPath clip;
         clip.addRoundedRect(bounds, 12, 12);
         painter.setClipPath(clip);
@@ -1701,9 +1693,9 @@ void ConfigurePerGame::RebuildAddons() {
         }
         auto* copy = new QVBoxLayout;
         copy->setSpacing(2);
-        copy->addWidget(SettingsPage::Text(title, 14, 600));
+        copy->addWidget(SettingsPage::ElidingText(title, 14, 600));
         if (!detail.isEmpty()) {
-            copy->addWidget(SettingsPage::Text(detail, 12, 400, true));
+            copy->addWidget(SettingsPage::ElidingText(detail, 12, 400, true, Qt::ElideMiddle));
         }
         layout->addLayout(copy, 1);
         layout->addWidget(trailing, 0, Qt::AlignVCenter);
@@ -1719,6 +1711,7 @@ void ConfigurePerGame::RebuildAddons() {
         layout->setSpacing(12);
         auto* heading = new QLabel(title);
         heading->setFont(Spotlight::DisplayFont(18));
+        heading->setWordWrap(true);
         Spotlight::SetTextColor(heading, Color::Text());
         layout->addWidget(heading);
         layout->addWidget(NoteStrip(new QLabel(text), NoteKind::Info));
@@ -1887,13 +1880,9 @@ void ConfigurePerGame::UpdateSpotlightIdentity() {
                                                ? fallback
                                                : ui->display_name->placeholderText()
                                          : name;
-    game_banner_title->setText(title);
+    game_title = title;
     settings_page->SetGame(title, shown_icon);
     const QString version = ui->display_version->text();
-    const QString id = title_id == 0 ? QString{} : ui->display_title_id->text();
-    game_banner_version->setText(id.isEmpty() || version.isEmpty()
-                                     ? version + id
-                                     : tr("%1 · %2").arg(version, id));
     if (update_summary != nullptr) {
         update_summary->setText(version.isEmpty() ? tr("Unknown") : version);
     }
@@ -2054,7 +2043,8 @@ void ConfigurePerGame::LoadConfiguration() {
 
     file_icon = QPixmap{};
     if (!is_nup_file && control.second != nullptr) {
-        const auto bytes = control.second->ReadAllBytes();
+        // A package's icon entry can claim far more than its NCA holds.
+        const auto bytes = FileSys::ReadDeliveredBytes(*control.second, control.second->GetSize());
         file_icon.loadFromData(bytes.data(), static_cast<u32>(bytes.size()));
     } else if (loader != nullptr) {
         std::vector<u8> bytes;
@@ -2084,12 +2074,11 @@ void ConfigurePerGame::LoadConfiguration() {
 void ConfigurePerGame::UpdateIconPreview(const QPixmap& map) {
     shown_icon = map;
     const qreal dpr = devicePixelRatioF();
-    game_banner_icon->setPixmap(Spotlight::SettingsPage::WholeIcon(map, 72, dpr));
     if (artwork_image != nullptr) {
-        artwork_image->setPixmap(Spotlight::SettingsPage::WholeIcon(map, 180, dpr));
+        artwork_image->setPixmap(Spotlight::SettingsPage::WholeIcon(map, artwork_image->width(), dpr));
     }
     if (info_image != nullptr) {
-        info_image->setPixmap(Spotlight::SettingsPage::WholeIcon(map, 132, dpr));
+        info_image->setPixmap(Spotlight::SettingsPage::WholeIcon(map, info_image->width(), dpr));
     }
     UpdateSpotlightIdentity();
 }

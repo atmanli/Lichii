@@ -140,6 +140,11 @@ struct ImageBase {
     /// SparseTiles images: the guest byte ranges (offset, size) written since the last upload while
     /// CpuModified. Empty while CpuModified means all of it that can hold data.
     std::vector<std::pair<u64, u64>> dirty_ranges;
+    /// Layers / guest byte ranges replaced by guest CPU writes while gpu_written remained true
+    /// (UploadsByLayer / SparseTiles). Survive RefreshContents because host uploads read guest
+    /// memory without rewriting it; cleared on MarkModification or when gpu_written is cleared.
+    std::vector<u64> cpu_replaced_layers;
+    std::vector<std::pair<u64, u64>> cpu_replaced_ranges;
     u64 scale_tick = 0;
     bool has_scaled = false;
 
@@ -170,6 +175,9 @@ struct ImageBase {
     /// frame_tick + 1 of the first frame a render pass other than a clear wrote it, or 0.
     u64 first_written_frame = 0;
     bool xenoblade_gob_view = false;
+    /// The GPU wrote this image (MarkModification). Unlike GpuModified, a flush back to guest
+    /// memory keeps it: those bytes stay in this image's GOB order.
+    bool gpu_written = false;
     /// Levels whose every layer a shader last wrote through a storage view. Any other GPU write
     /// (render pass, clear, copy, alias copy) and an upload from guest memory clear them.
     u32 storage_written_levels = 0;

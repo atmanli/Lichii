@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <thread>
 #include "common/logging.h"
+#include "common/nx2_activity.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "common/thread.h"
@@ -98,6 +99,7 @@ void PhysicalCore::RunThread(KernelCore& kernel, Kernel::KThread* thread) {
                 return;
             }
 
+            Common::Nx2Activity::NoteGuestCode(m_core_index, true);
             if (thread->GetStepState() == StepState::StepPending) {
                 hr = interface->StepThread(thread);
 
@@ -107,6 +109,7 @@ void PhysicalCore::RunThread(KernelCore& kernel, Kernel::KThread* thread) {
             } else {
                 hr = interface->RunThread(thread);
             }
+            Common::Nx2Activity::NoteGuestCode(m_core_index, false);
 
             ExitContext();
         }
@@ -166,6 +169,10 @@ void PhysicalCore::RunThread(KernelCore& kernel, Kernel::KThread* thread) {
             }
             // Perform call.
             Svc::Call(system, interface->GetSvcNumber());
+            if (!m_is_single_core && !m_is_interrupted.load(std::memory_order_relaxed) &&
+                &kernel.CurrentPhysicalCore() == this) {
+                continue;
+            }
             return;
         }
 
@@ -185,9 +192,19 @@ void PhysicalCore::LoadContext(const KThread* thread) {
 
     auto* interface = process->GetArmInterface(m_core_index);
     if (interface) {
+        const u64 thread_id = thread->GetThreadId();
+        const u64 context_gen = thread->GetContextGen();
+        if (m_loaded_thread == thread && m_loaded_process == process &&
+            m_loaded_thread_id == thread_id && m_loaded_context_gen == context_gen) {
+            return;
+        }
         interface->SetContext(thread->GetContext());
         interface->SetTpidrroEl0(GetInteger(thread->GetTlsAddress()));
         interface->SetWatchpointArray(&process->GetWatchpoints());
+        m_loaded_thread = thread;
+        m_loaded_process = process;
+        m_loaded_thread_id = thread_id;
+        m_loaded_context_gen = context_gen;
     }
 }
 
@@ -205,6 +222,10 @@ void PhysicalCore::SaveContext(KThread* thread) const {
     auto* interface = process->GetArmInterface(m_core_index);
     if (interface) {
         interface->GetContext(thread->GetContext());
+        m_loaded_thread = thread;
+        m_loaded_process = process;
+        m_loaded_thread_id = thread->GetThreadId();
+        m_loaded_context_gen = thread->GetContextGen();
     }
 }
 

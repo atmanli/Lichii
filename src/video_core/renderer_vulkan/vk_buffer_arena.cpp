@@ -10,6 +10,7 @@
 #include <boost/container/static_vector.hpp>
 
 #include "common/logging.h"
+#include "common/settings.h"
 #include "video_core/buffer_cache/buffer_cache_base.h"
 #include "video_core/gpu_split.h"
 #include "video_core/nx2_perf.h"
@@ -41,7 +42,7 @@ constexpr VkMemoryBarrier POST_COPY_BARRIER{
 using VertexArray = boost::container::static_vector<VkDeviceSize, VideoCommon::NUM_VERTEX_BUFFERS>;
 using HandleArray = boost::container::static_vector<VkBuffer, VideoCommon::NUM_VERTEX_BUFFERS>;
 
-void RecordVerticesRange(Scheduler& scheduler, u32 first, bool extended,
+void RecordVerticesRange(Scheduler& scheduler, u32 first, bool extended, bool pass_strides,
                          std::span<const VkBuffer> buffers, std::span<const u64> offsets,
                          std::span<const u64> sizes, std::span<const u64> strides) {
     const size_t count = buffers.size();
@@ -51,8 +52,9 @@ void RecordVerticesRange(Scheduler& scheduler, u32 first, bool extended,
     if (count == 1) {
         if (extended) {
             scheduler.Record([first, buffer = buffers[0], offset = offsets[0], size = sizes[0],
-                              stride = strides[0]](vk::CommandBuffer cmdbuf) {
-                cmdbuf.BindVertexBuffers2EXT(first, 1, &buffer, &offset, &size, &stride);
+                              stride = strides[0], pass_strides](vk::CommandBuffer cmdbuf) {
+                cmdbuf.BindVertexBuffers2EXT(first, 1, &buffer, &offset, &size,
+                                             pass_strides ? &stride : nullptr);
             });
         } else {
             scheduler.Record([first, buffer = buffers[0], offset = offsets[0]](
@@ -77,10 +79,10 @@ void RecordVerticesRange(Scheduler& scheduler, u32 first, bool extended,
                 small_strides[i] = strides[i];
             }
             scheduler.Record([first, count = static_cast<u32>(count), small_buffers, small_offsets,
-                              small_sizes, small_strides](vk::CommandBuffer cmdbuf) {
+                              small_sizes, small_strides, pass_strides](vk::CommandBuffer cmdbuf) {
                 cmdbuf.BindVertexBuffers2EXT(first, count, small_buffers.data(),
                                              small_offsets.data(), small_sizes.data(),
-                                             small_strides.data());
+                                             pass_strides ? small_strides.data() : nullptr);
             });
         } else {
             scheduler.Record([first, count = static_cast<u32>(count), small_buffers,
@@ -96,10 +98,11 @@ void RecordVerticesRange(Scheduler& scheduler, u32 first, bool extended,
         VertexArray vec_sizes{sizes.begin(), sizes.end()};
         VertexArray vec_strides{strides.begin(), strides.end()};
         scheduler.Record([first, buffers = std::move(vec_buffers), offsets = std::move(vec_offsets),
-                          sizes = std::move(vec_sizes), strides = std::move(vec_strides)](
-                             vk::CommandBuffer cmdbuf) {
+                          sizes = std::move(vec_sizes), strides = std::move(vec_strides),
+                          pass_strides](vk::CommandBuffer cmdbuf) {
             cmdbuf.BindVertexBuffers2EXT(first, static_cast<u32>(buffers.size()), buffers.data(),
-                                         offsets.data(), sizes.data(), strides.data());
+                                         offsets.data(), sizes.data(),
+                                         pass_strides ? strides.data() : nullptr);
         });
         return;
     }
@@ -121,7 +124,10 @@ void RecordFeedback(Scheduler& scheduler, u32 first, HandleArray&& buffers, Vert
 } // Anonymous namespace
 
 BufferArena::BufferArena(const Device& device_, Scheduler& scheduler_)
-    : device{device_}, scheduler{scheduler_}, enabled{scheduler_.BufferArenaEnabled()} {
+    : device{device_}, scheduler{scheduler_}, enabled{scheduler_.BufferArenaEnabled()},
+      // As the pipeline cache's has_dynamic_vertex_input, which pipelines' keys must match.
+      pass_strides{!(device_.IsExtVertexInputDynamicStateSupported() &&
+                     Settings::values.vertex_input_dynamic_state.GetValue())} {
     checks_records.store(enabled, std::memory_order_relaxed);
     if (enabled) {
         LOG_INFO(Render_Vulkan, "EDEN_NX2_BUFFER_ARENA: buffer commands queued by value");
@@ -146,11 +152,12 @@ BufferArena::~BufferArena() {
              "immediate buffer side paths; {} buffer side records outside the arena (must be 0)",
              played_records, plays, direct_records, immediates.load(std::memory_order_relaxed),
              outside_records.load(std::memory_order_relaxed));
-    if (unlend_seen) {
+    if (unlend_seen || clock.OutOfOrderMaps() != 0) {
         LOG_INFO(Render_Vulkan,
                  "Buffer arena clock: must be 0: {} stamps taken on GPURender outside a lent call, "
-                 "{} collected batches whose stamp moved before the post",
-                 unowned_stamps, moved_collects);
+                 "{} collected batches whose stamp moved before the post, {} batches mapped out of "
+                 "order",
+                 unowned_stamps, moved_collects, clock.OutOfOrderMaps());
     }
 }
 
@@ -255,7 +262,7 @@ void BufferArena::BindVertices(u32 first, std::span<const VkBuffer> buffers,
             }
         }
         const size_t len = end - begin;
-        RecordVerticesRange(scheduler, first + static_cast<u32>(begin), extended,
+        RecordVerticesRange(scheduler, first + static_cast<u32>(begin), extended, pass_strides,
                             buffers.subspan(begin, len), offsets.subspan(begin, len),
                             extended ? sizes.subspan(begin, len) : std::span<const u64>{},
                             extended ? strides.subspan(begin, len) : std::span<const u64>{});
@@ -298,8 +305,8 @@ void BufferArena::BindTransformFeedback(u32 first, std::span<const VkBuffer> buf
     Submit(Op::BindTransformFeedback, BindFeedbackBody{first}, std::span<const VertexBinding>{bindings});
 }
 
-u64 BufferArena::Now() const noexcept {
-    return enabled ? clock.Now() : scheduler.CurrentTick();
+u64 BufferArena::NowSlow() const noexcept {
+    return scheduler.CurrentTick();
 }
 
 bool BufferArena::IsFree(u64 stamp) const noexcept {
@@ -307,6 +314,19 @@ bool BufferArena::IsFree(u64 stamp) const noexcept {
         return scheduler.IsFree(stamp);
     }
     return clock.IsFree(stamp, [this](u64 tick) { return scheduler.IsFree(tick); });
+}
+
+bool BufferArena::IsFreeFastSlow(u64 stamp, u64 now) const noexcept {
+    if (!enabled) {
+        return scheduler.IsFree(stamp);
+    }
+    back_clock_stamp = now >> 6;
+    back_mapped_cache = clock.Mapped();
+    back_gpu_tick_cache = scheduler.KnownGpuTick();
+    if (stamp > back_mapped_cache) [[likely]] {
+        return false;
+    }
+    return clock.TickAt(stamp, back_mapped_cache) <= back_gpu_tick_cache;
 }
 
 std::optional<u64> BufferArena::TickOf(u64 stamp) const noexcept {
@@ -364,7 +384,8 @@ void BufferArena::RebindVerticesIfNewCommandBuffer(u32 enabled_mask) {
             return;
         }
         NoteVerticesBound(run_first, buffers.size());
-        RecordVerticesRange(scheduler, run_first, run_extended, buffers, offsets, sizes, strides);
+        RecordVerticesRange(scheduler, run_first, run_extended, pass_strides, buffers, offsets,
+                            sizes, strides);
         buffers.clear();
         offsets.clear();
         sizes.clear();
@@ -651,8 +672,9 @@ void BufferArena::Exec(const BindVertexBody& body, std::span<const u8>) {
     }
     if (body.extended) {
         scheduler.Record([index = body.index, buffer = body.buffer, vk_offset, vk_size,
-                          stride = body.stride](vk::CommandBuffer cmdbuf) {
-            cmdbuf.BindVertexBuffers2EXT(index, 1, &buffer, &vk_offset, &vk_size, &stride);
+                          stride = body.stride, pass = pass_strides](vk::CommandBuffer cmdbuf) {
+            cmdbuf.BindVertexBuffers2EXT(index, 1, &buffer, &vk_offset, &vk_size,
+                                         pass ? &stride : nullptr);
         });
         return;
     }
@@ -723,8 +745,8 @@ void BufferArena::Exec(const BindVerticesBody& body, std::span<const VertexBindi
             strides.push_back(binding.stride);
         }
     }
-    RecordVerticesRange(scheduler, body.first + static_cast<u32>(begin), body.extended, buffers,
-                        offsets, sizes, strides);
+    RecordVerticesRange(scheduler, body.first + static_cast<u32>(begin), body.extended,
+                        pass_strides, buffers, offsets, sizes, strides);
 }
 
 void BufferArena::Exec(const BindFeedbackBody& body, std::span<const VertexBinding> bindings) {

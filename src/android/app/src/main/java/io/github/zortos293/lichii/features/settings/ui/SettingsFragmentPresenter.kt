@@ -35,14 +35,12 @@ import io.github.zortos293.lichii.utils.NativePostProcessing
 import io.github.zortos293.lichii.utils.DirectoryInitialization
 import io.github.zortos293.lichii.utils.FullscreenHelper
 import androidx.core.content.edit
-import androidx.fragment.app.FragmentActivity
 import io.github.zortos293.lichii.fragments.MessageDialogFragment
 
 class SettingsFragmentPresenter(
     private val settingsViewModel: SettingsViewModel,
     private val adapter: SettingsAdapter,
-    private var menuTag: MenuTag,
-    private var activity: FragmentActivity?
+    private var menuTag: MenuTag
 ) {
     private var settingsList = ArrayList<SettingsItem>()
 
@@ -59,7 +57,7 @@ class SettingsFragmentPresenter(
     // Extension for altering settings list based on each setting's properties
     fun ArrayList<SettingsItem>.add(key: String) {
         val item = SettingsItem.settingsItems[key]!!
-        if (settingsViewModel.game != null && !item.setting.isSwitchable) {
+        if (!item.available || (settingsViewModel.game != null && !item.setting.isSwitchable)) {
             return
         }
 
@@ -515,6 +513,7 @@ class SettingsFragmentPresenter(
             add(IntSetting.MEMORY_LAYOUT.key)
             add(BooleanSetting.USE_CUSTOM_CPU_TICKS.key)
             add(IntSetting.CPU_TICKS.key)
+            add(BooleanSetting.YIELD_BACKOFF.key)
 
             if (!NativeConfig.isPerGameConfigLoaded()) {
                 add(HeaderSetting(R.string.network))
@@ -539,11 +538,12 @@ class SettingsFragmentPresenter(
                 add(IntSetting.FSR_SHARPENING_SLIDER.key)
             }
             add(IntSetting.RENDERER_ANTI_ALIASING.key)
-            add(IntSetting.OOT_ANTI_ALIASING.key)
+            add(IntSetting.RENDERER_ACCURACY.key)
+            add(BooleanSetting.RENDERER_USE_DISK_SHADER_CACHE.key)
 
             add(HeaderSetting(R.string.advanced))
 
-            add(IntSetting.RENDERER_ACCURACY.key)
+            add(IntSetting.OOT_ANTI_ALIASING.key)
             add(IntSetting.DMA_ACCURACY.key)
             add(IntSetting.GPU_FENCE_BEHAVIOR.key)
             add(IntSetting.MAX_ANISOTROPY.key)
@@ -552,7 +552,6 @@ class SettingsFragmentPresenter(
             add(IntSetting.RENDERER_NVDEC_EMULATION.key)
 
             add(BooleanSetting.SYNC_MEMORY_OPERATIONS.key)
-            add(BooleanSetting.RENDERER_USE_DISK_SHADER_CACHE.key)
             add(BooleanSetting.RENDERER_FORCE_MAX_CLOCK.key)
             add(BooleanSetting.RENDERER_REACTIVE_FLUSHING.key)
             add(BooleanSetting.ENABLE_BUFFER_HISTORY.key)
@@ -1353,9 +1352,7 @@ class SettingsFragmentPresenter(
             add(HeaderSetting(R.string.app_settings))
             add(IntSetting.APP_LANGUAGE.key)
 
-            if (NativeLibrary.isUpdateCheckerEnabled()) {
-                add(BooleanSetting.ENABLE_UPDATE_CHECKS.key)
-            }
+            add(BooleanSetting.ENABLE_UPDATE_CHECKS.key)
 
             add(BooleanSetting.ENABLE_QUICK_SETTINGS.key)
             add(BooleanSetting.INVERT_CONFIRM_BACK_CONTROLLER_BUTTONS.key)
@@ -1531,9 +1528,7 @@ class SettingsFragmentPresenter(
 
             add(HeaderSetting(R.string.cpu))
 
-            if (NativeLibrary.isNceSupported()) {
-                add(IntSetting.CPU_BACKEND.key)
-            }
+            add(IntSetting.CPU_BACKEND.key)
             add(IntSetting.CPU_ACCURACY.key)
             add(BooleanSetting.USE_AUTO_STUB.key)
             add(SettingsItem.FASTMEM_COMBINED)

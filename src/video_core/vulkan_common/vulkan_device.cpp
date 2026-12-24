@@ -23,15 +23,20 @@
 #include <fmt/format.h>
 
 #include "common/assert.h"
+#include "common/crash_record.h"
 #include "common/fs/fs.h"
 #include "common/fs/path_util.h"
 #include "common/literals.h"
 #include "common/logging.h"
+#include "common/memory_detect.h"
 #include <ranges>
 #include "common/settings.h"
 #include "common/settings_enums.h"
 #include "video_core/nx2_stutter_trace.h"
+#include "video_core/vulkan_common/graphics_pipeline_library_policy.h"
+#include "video_core/vulkan_common/integrated_vram_cap.h"
 #include "video_core/vulkan_common/nsight_aftermath_tracker.h"
+#include "video_core/vulkan_common/push_descriptor_policy.h"
 #include "video_core/vulkan_common/vma.h"
 #include "video_core/vulkan_common/vulkan_address_map.h"
 #include "video_core/vulkan_common/vulkan_device.h"
@@ -750,6 +755,22 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
 #endif
     }
 
+    if (extensions.push_descriptor &&
+        ShouldDisablePushDescriptors(driver_id, properties.properties.driverVersion)) {
+        if (driver_id == VK_DRIVER_ID_QUALCOMM_PROPRIETARY) {
+            LOG_WARNING(
+                Render_Vulkan,
+                "Disabling push descriptors on Qualcomm 512.676.53 to avoid heap corruption");
+        } else if (driver_id == VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA) {
+            LOG_WARNING(
+                Render_Vulkan,
+                "Disabling push descriptors on Mesa ANV to avoid severe performance loss (#3618)");
+        } else {
+            LOG_WARNING(Render_Vulkan, "Disabling push descriptors on this driver");
+        }
+        RemoveExtension(extensions.push_descriptor, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
+    }
+
     if (is_nvidia) {
         const auto arch = GetNvidiaArch();
         if (arch >= NvidiaArchitecture::Arch_AmpereOrNewer) {
@@ -1310,6 +1331,7 @@ void Device::ReportLoss(std::source_location location) const {
     LOG_CRITICAL(Render_Vulkan, "Device loss occurred! First seen at {}:{} ({}) on thread {}",
                  location.file_name(), location.line(), location.function_name(),
                  std::hash<std::thread::id>{}(std::this_thread::get_id()));
+    Common::CrashRecord::WriteHere(Common::CrashRecord::Kind::DeviceLost, location);
     ReportDeviceFault();
     if (nsight_aftermath_tracker) {
         // Give Nsight Aftermath time to write its dump.
@@ -1937,6 +1959,17 @@ bool Device::GetSuitability(bool requires_swapchain) {
     // Store base properties
     properties.properties = properties2.properties;
 
+    if (extensions.push_descriptor) {
+        const u32 reported = properties.push_descriptor.maxPushDescriptors;
+        properties.push_descriptor.maxPushDescriptors =
+            UsableMaxPushDescriptors(properties.driver.driverID, reported);
+        if (properties.push_descriptor.maxPushDescriptors != reported) {
+            LOG_INFO(Render_Vulkan,
+                     "Push descriptor sets limited to {} descriptors (the driver reports {})",
+                     properties.push_descriptor.maxPushDescriptors, reported);
+        }
+    }
+
     // Unload extensions if feature support is insufficient.
     RemoveUnsuitableExtensions();
 
@@ -2200,11 +2233,13 @@ void Device::RemoveUnsuitableExtensions() {
                                VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
     }
 
-    if (!extensions.graphics_pipeline_library || !extensions.pipeline_library ||
-        !features.graphics_pipeline_library.graphicsPipelineLibrary ||
-        !properties.graphics_pipeline_library.graphicsPipelineLibraryFastLinking ||
-        !properties.graphics_pipeline_library.graphicsPipelineLibraryIndependentInterpolationDecoration ||
-        GetDriverID() != VK_DRIVER_ID_NVIDIA_PROPRIETARY ||
+    if (!CanUseFastLinkedGraphicsPipelineLibrary(
+            extensions.graphics_pipeline_library, extensions.pipeline_library,
+            features.graphics_pipeline_library.graphicsPipelineLibrary != VK_FALSE,
+            properties.graphics_pipeline_library.graphicsPipelineLibraryFastLinking != VK_FALSE,
+            properties.graphics_pipeline_library
+                    .graphicsPipelineLibraryIndependentInterpolationDecoration != VK_FALSE,
+            GetDriverID()) ||
         !Settings::values.use_graphics_pipeline_library.GetValue()) {
         RemoveExtensionFeature(extensions.graphics_pipeline_library,
                                features.graphics_pipeline_library,
@@ -2281,9 +2316,10 @@ void Device::RemoveUnsuitableExtensions() {
         if (extensions.cooperative_matrix) {
             shapes = physical.GetCooperativeMatrixPropertiesKHR();
         }
-        const auto has_shape = [&](u32 columns) {
+        // Whether the driver offers rows x columns x 16 fp16 subgroup matrices without saturation.
+        const auto has_shape = [&](u32 rows, u32 columns) {
             return std::ranges::any_of(shapes, [=](const VkCooperativeMatrixPropertiesKHR& shape) {
-                return shape.MSize == 16 && shape.NSize == columns && shape.KSize == 16 &&
+                return shape.MSize == rows && shape.NSize == columns && shape.KSize == 16 &&
                        shape.AType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
                        shape.BType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
                        shape.CType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
@@ -2329,7 +2365,7 @@ void Device::RemoveUnsuitableExtensions() {
                             extensions.subgroup_size_control &&
                             features.subgroup_size_control.computeFullSubgroups;
         cooperative_hmma_16x8x16 =
-            usable && has_shape(8) &&
+            usable && has_shape(16, 8) &&
             (properties.subgroup_properties.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0 &&
             properties.subgroup_properties.subgroupSize == GuestWarpSize &&
             // Compute subgroups may vary between these sizes (always with SPIR-V 1.6), and the
@@ -2337,7 +2373,27 @@ void Device::RemoveUnsuitableExtensions() {
             properties.subgroup_size_control.minSubgroupSize == GuestWarpSize &&
             properties.subgroup_size_control.maxSubgroupSize == GuestWarpSize;
         cooperative_hmma_16x16x16 =
-            usable && has_shape(16) && IsGuestWarpSizeSupported(VK_SHADER_STAGE_COMPUTE_BIT);
+            usable && has_shape(16, 16) && IsGuestWarpSizeSupported(VK_SHADER_STAGE_COMPUTE_BIT);
+        // RDNA4 is the only AMD generation with bfloat16 shapes.
+        const bool rdna4_matrices =
+            std::ranges::any_of(shapes, [](const VkCooperativeMatrixPropertiesKHR& shape) {
+                return shape.AType == VK_COMPONENT_TYPE_BFLOAT16_KHR;
+            });
+        // AMD's compiler crashes in register coalescing on RDNA3 and RDNA3.5 when chained
+        // multiply-adds start from a matrix built from one scalar (#3643), or when a block
+        // continues one matrix from another block and one of its own. Both seen from 2.0.353 to
+        // 2.0.424, the newest driver at the time.
+        broken_cooperative_hmma_chains = cooperative_hmma_16x16x16 &&
+                                         driver_id == VK_DRIVER_ID_AMD_PROPRIETARY &&
+                                         !rdna4_matrices;
+        stale_task_draws = extensions.mesh_shader && rdna4_matrices &&
+                           (driver_id == VK_DRIVER_ID_AMD_PROPRIETARY ||
+                            driver_id == VK_DRIVER_ID_AMD_OPEN_SOURCE) &&
+                           properties.properties.driverVersion < VK_MAKE_VERSION(2, 0, 373);
+        if (stale_task_draws) {
+            LOG_INFO(Render_Vulkan, "AMD RDNA4 driver before 2.0.373: command buffers are not "
+                                    "reused, because mesh draws in reused ones can crash it");
+        }
         // Apple GPUs through MoltenVK have 8x8x8 shapes only. HMMA then runs on 8x8 tiles with
         // fp16 inputs and an fp32 accumulator, which it rounds to fp16 as Ampere does. Other
         // drivers keep the paths above.
@@ -2369,8 +2425,11 @@ void Device::RemoveUnsuitableExtensions() {
         };
         fp8_matrix_shapes = has_fp32_result_shape(VK_COMPONENT_TYPE_FLOAT16_KHR) &&
                             has_fp32_result_shape(VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT);
-        extensions.cooperative_matrix =
-            cooperative_hmma_16x8x16 || cooperative_hmma_16x16x16 || cooperative_hmma_8x8x8;
+        // Intel Xe2 only has 8x16x16: each HMMA is one transposed product.
+        cooperative_hmma_8x16x16 =
+            usable && has_shape(8, 16) && IsGuestWarpSizeSupported(VK_SHADER_STAGE_COMPUTE_BIT);
+        extensions.cooperative_matrix = cooperative_hmma_16x8x16 || cooperative_hmma_16x16x16 ||
+                                        cooperative_hmma_8x8x8 || cooperative_hmma_8x16x16;
         features.cooperative_matrix.cooperativeMatrixRobustBufferAccess = VK_FALSE;
         RemoveExtensionFeatureIfUnsuitable(extensions.cooperative_matrix,
                                            features.cooperative_matrix,
@@ -2568,7 +2627,7 @@ u64 Device::GetDeviceMemorySlack() const {
 
 u64 Device::GetDeviceMemoryBudget() const {
     u64 result = GetDeviceHeapMemoryBudget();
-    if (is_integrated && !IsMoltenVK()) {
+    if (CapsDeviceMemoryBudget()) {
         // An integrated GPU's device-local heap is system memory (a Radeon 780M reported a 21 GB
         // budget): following it let the texture cache fill that much RAM before collecting, and
         // kept ASTC uncompressed. Its budget is at most the share CollectPhysicalMemoryInfo
@@ -2668,8 +2727,15 @@ void Device::CollectPhysicalMemoryInfo() {
     }
     if (is_integrated) {
         const s64 available_memory = static_cast<s64>(device_access_memory - device_initial_usage);
-        const u64 memory_size = Settings::values.vram_usage_mode.GetValue() == Settings::VramUsageMode::Aggressive ? 6_GiB : 4_GiB;
-        device_access_memory = static_cast<u64>(std::max<s64>(std::min<s64>(available_memory - 8_GiB, memory_size), std::min<s64>(local_memory, memory_size)));
+        const bool aggressive =
+            Settings::values.vram_usage_mode.GetValue() == Settings::VramUsageMode::Aggressive;
+        const Common::HostRam host_ram = Common::GetHostRam();
+        const u64 memory_size =
+            SelectIntegratedVramCap(Settings::CurrentProgramIsSwitch2(), aggressive, host_ram.bytes,
+                                    host_ram.installed, available_memory);
+        device_access_memory = static_cast<u64>(
+            std::max<s64>(std::min<s64>(available_memory - 8_GiB, static_cast<s64>(memory_size)),
+                          std::min<s64>(local_memory, static_cast<s64>(memory_size))));
     } else {
         const u64 reserve_memory = std::min<u64>(device_access_memory / 8, 1_GiB);
         device_access_memory -= reserve_memory;

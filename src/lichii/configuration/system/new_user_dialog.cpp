@@ -12,11 +12,12 @@
 #include "core/file_sys/romfs.h"
 #include "core/hle/service/filesystem/filesystem.h"
 #include "new_user_dialog.h"
+#include "qt_common/abstract/file_picker.h"
 #include "qt_common/qt_common.h"
 #include "ui_new_user_dialog.h"
+#include "lichii/spotlight/big_picture.h"
 #include "lichii/spotlight/theme.h"
 
-#include <QFileDialog>
 #include <QFontDatabase>
 #include <QLayout>
 #include <QMessageBox>
@@ -79,6 +80,21 @@ void NewUserDialog::setup(Common::UUID uuid, const std::string& username, const 
     mono.setPixelSize(14);
     ui->uuid->setFont(mono);
     ui->uuid->setMinimumWidth(366);
+    auto* details = new QToolButton(this);
+    details->setText(ui->label->text());
+    details->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    details->setCheckable(true);
+    ui->uuidColumn->insertWidget(0, details, 0, Qt::AlignLeft);
+    ui->label->hide();
+    const auto show_details = [this, details](bool visible) {
+        details->setArrowType(visible ? Qt::DownArrow : Qt::RightArrow);
+        ui->uuid->setVisible(visible);
+        ui->uuidVerified->setVisible(visible);
+        ui->generate->setVisible(visible && !m_editing);
+        ui->label_3->setVisible(visible);
+    };
+    connect(details, &QToolButton::toggled, this, show_details);
+    show_details(false);
     ui->revert->setIcon(
         Spotlight::Icon(QStringLiteral("arrow-counter-clockwise"), Spotlight::Color::Text(), 16));
     ui->revert->setToolTip(tr("Use the default picture"));
@@ -99,6 +115,11 @@ void NewUserDialog::setup(Common::UUID uuid, const std::string& username, const 
                                         "QToolButton:hover { background: #ff8fae; }")
                              .arg(Spotlight::CssColor(Spotlight::Color::DialogSolid())));
     connect(badge, &QToolButton::clicked, this, &NewUserDialog::setAvatar);
+    if (Spotlight::IsBigPictureActive()) {
+        ui->image->setFocusPolicy(Qt::NoFocus);
+        badge->setFocusPolicy(Qt::NoFocus);
+        ui->username->setFocus(Qt::TabFocusReason);
+    }
 
     m_scene = new QGraphicsScene;
     ui->image->setScene(m_scene);
@@ -144,6 +165,7 @@ void NewUserDialog::setup(Common::UUID uuid, const std::string& username, const 
     connect(ui->selectImage, &QAbstractButton::clicked, this, &NewUserDialog::selectImage);
     connect(ui->setAvatar, &QAbstractButton::clicked, this, &NewUserDialog::setAvatar);
     connect(ui->generate, &QAbstractButton::clicked, this, &NewUserDialog::generateUUID);
+    connect(ui->generate, &QAbstractButton::clicked, this, &NewUserDialog::verifyUser);
 
     connect(this, &NewUserDialog::isDefaultAvatarChanged, this, &NewUserDialog::updateRevertButton);
     connect(this, &QDialog::accepted, this, &NewUserDialog::dispatchUser);
@@ -168,8 +190,8 @@ void NewUserDialog::setIsDefaultAvatar(bool newIsDefaultAvatar) {
 }
 
 void NewUserDialog::selectImage() {
-    const auto file = QFileDialog::getOpenFileName(this, tr("Select User Image"), QString(),
-                                                   tr("Image Formats (*.jpg *.jpeg *.png *.bmp)"));
+    const auto file = QtCommon::FilePicker::ChooseOpenFile(
+        this, tr("Select User Image"), QString(), tr("Image Formats (*.jpg *.jpeg *.png *.bmp)"));
     if (file.isEmpty()) {
         return;
     }

@@ -221,6 +221,9 @@
     <addaction name="menuInstall_Firmware"/>
     <addaction name="action_Verify_installed_contents"/>
     <addaction name="action_Data_Manager"/>
+    <addaction name="action_Export_Settings"/>
+    <addaction name="action_Import_Settings"/>
+    <addaction name="action_Undo_Settings_Import"/>
     <addaction name="action_Mod_Store"/>
     <addaction name="separator"/>
     <addaction name="menu_cabinet_applet"/>
@@ -438,9 +441,6 @@
    </property>
   </action>
   <action name="action_Report_Bug">
-   <property name="enabled">
-    <bool>false</bool>
-   </property>
    <property name="text">
     <string>&amp;Report a Bug...</string>
    </property>
@@ -616,6 +616,21 @@
     <string>&amp;Data Manager</string>
    </property>
   </action>
+  <action name="action_Export_Settings">
+   <property name="text">
+    <string>&amp;Export Settings...</string>
+   </property>
+  </action>
+  <action name="action_Import_Settings">
+   <property name="text">
+    <string>&amp;Import Settings...</string>
+   </property>
+  </action>
+  <action name="action_Undo_Settings_Import">
+   <property name="text">
+    <string>&amp;Undo Settings Import</string>
+   </property>
+  </action>
   <action name="action_Mod_Store">
    <property name="text">
     <string>&amp;Mod Store</string>
@@ -653,6 +668,14 @@
    </property>
    <property name="text">
     <string>Show Game &amp;Name</string>
+   </property>
+  </action>
+  <action name="action_Show_Console_Badges">
+   <property name="checkable">
+    <bool>true</bool>
+   </property>
+   <property name="text">
+    <string>Show Console &amp;Badges</string>
    </property>
   </action>
   <action name="action_Show_Performance_Overlay">

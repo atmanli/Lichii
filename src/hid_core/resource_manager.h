@@ -28,7 +28,6 @@ class KSharedMemory;
 namespace Service::HID {
 class AppletResource;
 class CaptureButton;
-class Controller_Stubbed;
 class ConsoleSixAxis;
 class DebugMouse;
 class DebugPad;
@@ -108,14 +107,17 @@ public:
     Result GetVibrationDeviceInfo(Core::HID::VibrationDeviceInfo& device_info,
                                   const Core::HID::VibrationDeviceHandle& handle);
     Result SendVibrationValue(u64 aruid, const Core::HID::VibrationDeviceHandle& handle,
-                              const Core::HID::VibrationValue& value);
+                              const Core::HID::VibrationValue& value, bool nx2_mode2 = false);
 
     Result GetTouchScreenFirmwareVersion(Core::HID::FirmwareVersion& firmware) const;
 
-    void UpdateControllers(std::chrono::nanoseconds ns_late);
-    void UpdateNpad(std::chrono::nanoseconds ns_late);
-    void UpdateMouseKeyboard(std::chrono::nanoseconds ns_late);
-    void UpdateMotion(std::chrono::nanoseconds ns_late);
+    void UpdateControllers();
+    void UpdateNpad();
+    /// One npad update that writes the current pad state without the turbo and forced-motion
+    /// step. The debug server's frame-step input calls it right after each present's count.
+    void PublishNpad();
+    void UpdateMouseKeyboard();
+    void UpdateMotion();
 
 private:
     Result CreateAppletResourceImpl(u64 aruid);

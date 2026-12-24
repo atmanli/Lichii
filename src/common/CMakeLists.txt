@@ -3,17 +3,11 @@
 
 # GPL-2.0-or-later
 
-if(DEFINED ENV{AZURECIREPO})
-    set(BUILD_REPOSITORY $ENV{AZURECIREPO})
-endif()
 if(DEFINED ENV{TITLEBARFORMATIDLE})
     set(TITLE_BAR_FORMAT_IDLE $ENV{TITLEBARFORMATIDLE})
 endif()
 if(DEFINED ENV{TITLEBARFORMATRUNNING})
     set(TITLE_BAR_FORMAT_RUNNING $ENV{TITLEBARFORMATRUNNING})
-endif()
-if(DEFINED ENV{DISPLAYVERSION})
-    set(DISPLAY_VERSION $ENV{DISPLAYVERSION})
 endif()
 
 include(GenerateSCMRev)
@@ -28,6 +22,7 @@ add_library(
     assert.cpp
     assert.h
     atomic_ops.h
+    atomic_ref.h
     bit_field.h
     bit_util.h
     bounded_threadsafe_queue.h
@@ -39,6 +34,8 @@ add_library(
     container_hash.h
     core_pinning.cpp
     core_pinning.h
+    crash_record.cpp
+    crash_record.h
     demangle.cpp
     demangle.h
     device_power_state.cpp
@@ -50,8 +47,14 @@ add_library(
     dkb_cpu_trace.h
     jit_symbols.cpp
     jit_symbols.h
+    code_module.cpp
+    code_module.h
+    nx2_activity.cpp
+    nx2_activity.h
+    nx2_module_table.h
     nx2_sampler.cpp
     nx2_sampler.h
+    nx2_stack_snapshot.cpp
     dynamic_library.cpp
     dynamic_library.h
     elf.h
@@ -279,6 +282,11 @@ else()
     target_link_libraries(common PUBLIC Boost::headers)
 endif()
 target_link_libraries(common PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+if (APPLE)
+    # device_power_state.cpp reads the battery through IOKit's power sources. Builds without Qt
+    # or SDL, such as the fuzzers, do not get IOKit from anywhere else.
+    target_link_libraries(common PRIVATE "-framework IOKit" "-framework CoreFoundation")
+endif()
 target_link_libraries(common PUBLIC Boost::filesystem Boost::context httplib::httplib nlohmann_json::nlohmann_json)
 
 if (lz4_ADDED)

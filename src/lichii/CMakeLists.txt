@@ -20,12 +20,18 @@ if(LICHII_TESTS)
     # The bundled Qt has no Test module
     find_package(Qt6 QUIET OPTIONAL_COMPONENTS Test)
     if(TARGET Qt6::Test)
+        add_subdirectory(../tests/qt_big_picture_boot ${CMAKE_BINARY_DIR}/qt_big_picture_boot_tests)
+        add_subdirectory(../tests/qt_big_picture_nav ${CMAKE_BINARY_DIR}/qt_big_picture_nav_tests)
         add_subdirectory(../tests/qt_compatibility ${CMAKE_BINARY_DIR}/qt_compatibility_tests)
         add_subdirectory(../tests/qt_iidb ${CMAKE_BINARY_DIR}/qt_iidb_tests)
         add_subdirectory(../tests/qt_mod_store ${CMAKE_BINARY_DIR}/qt_mod_store_tests)
         add_subdirectory(../tests/qt_nup ${CMAKE_BINARY_DIR}/qt_nup_tests)
         add_subdirectory(../tests/qt_sgdb ${CMAKE_BINARY_DIR}/qt_sgdb_tests)
+        add_subdirectory(../tests/qt_settings ${CMAKE_BINARY_DIR}/qt_settings_tests)
+        add_subdirectory(../tests/qt_settings_transfer ${CMAKE_BINARY_DIR}/qt_settings_transfer_tests)
+        add_subdirectory(../tests/qt_spotlight_surfaces ${CMAKE_BINARY_DIR}/qt_spotlight_surfaces_tests)
         add_subdirectory(../tests/qt_whats_new ${CMAKE_BINARY_DIR}/qt_whats_new_tests)
+        add_subdirectory(../tests/qt_window_frame ${CMAKE_BINARY_DIR}/qt_window_frame_tests)
     else()
         message(STATUS "Qt6Test not found: skipping the Qt frontend tests")
     endif()
@@ -188,6 +194,7 @@ add_executable(lichii
     configuration/shared_widget.cpp
     configuration/shared_widget.h
     configuration/vibration_strengths.h
+    configuration/vulkan_device_selection.h
     debugger/console.cpp
     debugger/console.h
     debugger/controller.cpp
@@ -201,6 +208,7 @@ add_executable(lichii
     game/game_tree.h game/game_tree.cpp
     game/game_card.h game/game_card.cpp
     game/folder_badge.h game/folder_badge.cpp
+    game/console_badge.h game/console_badge.cpp
     game/search_field.h game/search_field.cpp
 
     hotkeys.cpp
@@ -212,6 +220,7 @@ add_executable(lichii
 
     main.cpp
     nx2_switches.h
+    pc_trial.h pc_trial.cpp
 
     multiplayer/chat_room.cpp
     multiplayer/chat_room.h
@@ -229,6 +238,8 @@ add_executable(lichii
     multiplayer/lobby.h
     multiplayer/lobby.ui
     multiplayer/lobby_p.h
+    multiplayer/lobby_room_view.cpp
+    multiplayer/lobby_room_view.h
     multiplayer/message.cpp
     multiplayer/message.h
     multiplayer/moderation_dialog.cpp
@@ -250,6 +261,9 @@ add_executable(lichii
     util/overlay_dialog.cpp
     util/overlay_dialog.h
     util/overlay_dialog.ui
+    util/qt_base_translation.h
+    util/settings_archive.cpp
+    util/settings_archive.h
     util/sequence_dialog/sequence_dialog.cpp
     util/sequence_dialog/sequence_dialog.h
     util/url_request_interceptor.cpp
@@ -265,19 +279,31 @@ add_executable(lichii
 
     lichii.qrc
     whats_new.qrc
+    bug_report_privacy.qrc
     lichii.rc
     migration_dialog.h migration_dialog.cpp
     nup_dialogs.h nup_dialogs.cpp
     shader_warm_dialog.h shader_warm_dialog.cpp
     recommended_settings_dialog.h recommended_settings_dialog.cpp
+    settings_transfer_dialog.h settings_transfer_dialog.cpp
     whats_new_dialog.h whats_new_dialog.cpp
+    automatic_reports_dialog.h automatic_reports_dialog.cpp
     bug_report_dialog.h bug_report_dialog.cpp
+    bug_report_privacy_dialog.h bug_report_privacy_dialog.cpp
+    bug_reporter.h bug_reporter.cpp
     migration_worker.h migration_worker.cpp
     libqt_common.h libqt_common.cpp
 
     deps_dialog.cpp deps_dialog.h
 
     spotlight/theme.cpp spotlight/theme.h
+    spotlight/banner_switch.h
+    spotlight/big_picture.cpp spotlight/big_picture.h
+    spotlight/big_picture_boot.cpp spotlight/big_picture_boot.h
+    spotlight/big_picture_nav.cpp spotlight/big_picture_nav.h
+    spotlight/controller_keyboard.cpp spotlight/controller_keyboard.h
+    spotlight/reduced_motion.cpp spotlight/reduced_motion.h
+    spotlight/file_picker.cpp
     spotlight/hero.cpp spotlight/hero.h
     spotlight/dither.cpp spotlight/dither.h
     spotlight/hero_art.cpp spotlight/hero_art.h
@@ -286,6 +312,7 @@ add_executable(lichii
     spotlight/menu.cpp spotlight/menu.h
     spotlight/notice.cpp spotlight/notice.h
     spotlight/nextendo_live.cpp spotlight/nextendo_live.h
+    spotlight/quick_settings.cpp spotlight/quick_settings.h
     spotlight/settings_page.cpp spotlight/settings_page.h
     spotlight/settings_get_started.cpp spotlight/settings_get_started.h
     spotlight/top_bar.cpp spotlight/top_bar.h
@@ -314,7 +341,9 @@ add_executable(lichii
     game/carousel.h game/carousel.cpp
 )
 
-set_target_properties(lichii PROPERTIES OUTPUT_NAME "lichii")
+set_target_properties(lichii PROPERTIES
+    OUTPUT_NAME "lichii"
+    AUTOGEN_ORIGIN_DEPENDS OFF)
 target_compile_definitions(lichii PRIVATE
     LICHII_USE_PENDING_RELEASE_NOTES=$<BOOL:${LICHII_USE_PENDING_RELEASE_NOTES}>)
 
@@ -354,6 +383,10 @@ endif()
 
 file(GLOB_RECURSE ICONS ${PROJECT_SOURCE_DIR}/dist/icons/*)
 file(GLOB_RECURSE THEMES ${PROJECT_SOURCE_DIR}/dist/qt_themes/*)
+# Only .qrc files in icons/themes need Qt autogen (AUTORCC); skip scanning 1,200+ static assets.
+set(_lichii_static_assets ${ICONS} ${THEMES})
+list(FILTER _lichii_static_assets EXCLUDE REGEX "\\.qrc$")
+set_source_files_properties(${_lichii_static_assets} PROPERTIES SKIP_AUTOGEN ON)
 
 if (ENABLE_UPDATE_CHECKER)
     target_compile_definitions(lichii PUBLIC ENABLE_UPDATE_CHECKER)
@@ -376,17 +409,14 @@ if (ENABLE_QT_TRANSLATION)
                     -source-language en_US
                     -target-language en_US
                     ${SRCS}
-                    ${UIS}
                     -ts ${LICHII_QT_LANGUAGES}/en.ts
                 DEPENDS
                     ${SRCS}
-                    ${UIS}
                 WORKING_DIRECTORY
                     ${CMAKE_CURRENT_SOURCE_DIR})
         else()
             qt_create_translation(QM_FILES
                 ${SRCS}
-                ${UIS}
                 ${LICHII_QT_LANGUAGES}/en.ts
             OPTIONS
                 -source-language en_US
@@ -402,15 +432,13 @@ if (ENABLE_QT_TRANSLATION)
                     -source-language en_US
                     -target-language en_US
                     ${SRCS}
-                    ${UIS}
                     -ts ${GENERATED_PLURALS_FILE}
                 DEPENDS
                     ${SRCS}
-                    ${UIS}
                 WORKING_DIRECTORY
                     ${CMAKE_CURRENT_SOURCE_DIR})
         else()
-            qt_create_translation(QM_FILES ${SRCS} ${UIS} ${GENERATED_PLURALS_FILE} OPTIONS -pluralonly -source-language en_US -target-language en_US)
+            qt_create_translation(QM_FILES ${SRCS} ${GENERATED_PLURALS_FILE} OPTIONS -pluralonly -source-language en_US -target-language en_US)
         endif()
 
         add_custom_target(translation ALL DEPENDS ${LICHII_QT_LANGUAGES}/en.ts ${GENERATED_PLURALS_FILE})
@@ -437,14 +465,58 @@ if (ENABLE_QT_TRANSLATION)
 
     # Add the QRC file to package in all QM files
     qt_add_resources(LANGUAGES ${LANGUAGES_QRC})
+
+    # Qt's own texts (standard buttons, the macOS application menu, Qt's dialogs) come from Qt's
+    # qtbase_<language>.qm. The packages don't ship Qt's translations (windeployqt runs with
+    # --no-translations, macdeployqt doesn't copy them), so embed the ones for the languages above,
+    # from the Qt this builds with, under their own prefix so the language list doesn't see them.
+    # Only the languages shipped above, so it doesn't grow with the rest of Qt's, and never English,
+    # which needs none. A Qt without its translations embeds none, and Qt's texts stay in English.
+    set(QT_LANGUAGES_QRC ${CMAKE_CURRENT_BINARY_DIR}/qt_languages.qrc)
+    file(WRITE ${QT_LANGUAGES_QRC} "<RCC><qresource prefix=\"qt_languages\">\n")
+    # Not Arabic: qtbase_ar.qm translates QT_LAYOUT_DIRECTION to RTL, so installing it would turn
+    # the whole UI right-to-left. Lichii runs left-to-right in Arabic today and its custom-painted
+    # parts are untested mirrored; a right-to-left UI is a change of its own.
+    set(QT_LANGUAGES_SKIPPED ar)
+    set(QT_LANGUAGES_EMBEDDED)
+    foreach (TS ${LANGUAGES_TS})
+        get_filename_component(LANGUAGE ${TS} NAME_WE)
+        string(REGEX REPLACE "_.*" "" LANGUAGE_BASE ${LANGUAGE})
+        if (LANGUAGE_BASE IN_LIST QT_LANGUAGES_SKIPPED)
+            continue()
+        endif()
+        foreach (CANDIDATE ${LANGUAGE} ${LANGUAGE_BASE})
+            set(QT_QM "${QT6_INSTALL_PREFIX}/${QT6_INSTALL_TRANSLATIONS}/qtbase_${CANDIDATE}.qm")
+            if (EXISTS "${QT_QM}")
+                if (NOT CANDIDATE IN_LIST QT_LANGUAGES_EMBEDDED)
+                    list(APPEND QT_LANGUAGES_EMBEDDED ${CANDIDATE})
+                    # Copied next to the .qrc and listed by a name of our own: Qt's path can hold
+                    # characters that the .qrc's XML (&, <) or the dependency list
+                    # qt_add_resources reads back from it (;) would misread.
+                    configure_file("${QT_QM}" "${CMAKE_CURRENT_BINARY_DIR}/qt_languages/qtbase_${CANDIDATE}.qm" COPYONLY)
+                    file(APPEND ${QT_LANGUAGES_QRC} "<file alias=\"qtbase_${CANDIDATE}.qm\">qt_languages/qtbase_${CANDIDATE}.qm</file>\n")
+                endif()
+                break()
+            endif()
+        endforeach()
+    endforeach()
+    file(APPEND ${QT_LANGUAGES_QRC} "</qresource></RCC>")
+    if (QT_LANGUAGES_EMBEDDED)
+        message(STATUS "Qt's own translations embedded: ${QT_LANGUAGES_EMBEDDED}")
+    else()
+        message(STATUS "Qt's own translations embedded: none (no qtbase_*.qm in ${QT6_INSTALL_PREFIX}/${QT6_INSTALL_TRANSLATIONS})")
+    endif()
+    qt_add_resources(QT_LANGUAGES ${QT_LANGUAGES_QRC})
 else()
     set(LANGUAGES)
+    set(QT_LANGUAGES)
 endif()
 
 target_sources(lichii
     PRIVATE
         ${ICONS}
         ${LANGUAGES}
+        ${QT_LANGUAGES}
         ${THEMES})
 
 # TODO(crueter): Move Assets.car/icon/icns handling to its own Module.
@@ -503,6 +575,9 @@ endif()
 
 target_link_libraries(lichii PRIVATE nlohmann_json::nlohmann_json)
 target_link_libraries(lichii PRIVATE common core input_common frontend_common network video_core qt_common)
+if (ENABLE_RENHDRUM)
+    target_compile_definitions(lichii PRIVATE HAVE_RENHDRUM)
+endif()
 target_link_libraries(lichii PRIVATE Boost::headers Qt6::Widgets Qt6::Concurrent Qt6::Network QuaZip::QuaZip LibArchive::LibArchive)
 # Unpacks NVIDIA's files from the Streamline release (nvidia_dlss_panel.cpp).
 target_link_libraries(lichii PRIVATE ZLIB::ZLIB)
@@ -510,12 +585,15 @@ if (WIN32)
     target_link_libraries(lichii PRIVATE advapi32 shell32)
 endif()
 target_link_libraries(lichii PRIVATE ${PLATFORM_LIBRARIES} Threads::Threads)
-if (ENABLE_OPENGL)
-    target_link_libraries(lichii PRIVATE glad)
-endif()
-
 if (UNIX AND NOT APPLE)
     target_link_libraries(lichii PRIVATE Qt6::DBus)
+endif()
+
+if (APPLE)
+    get_property(_noto_sans_files GLOBAL PROPERTY LICHII_NOTO_SANS_FILES)
+    set_source_files_properties(${_noto_sans_files} PROPERTIES
+        MACOSX_PACKAGE_LOCATION Resources/fonts)
+    target_sources(lichii PRIVATE ${_noto_sans_files})
 endif()
 
 get_target_property(FLYHIGH_DIR video_core FLYHIGH_RUNTIME_DIR)

@@ -6,11 +6,13 @@
 #include <QAction>
 #include <QApplication>
 #include <QCursor>
+#include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QMenu>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPointer>
 #include <QTimer>
 #include <QVBoxLayout>
 #include <QWindow>
@@ -18,8 +20,12 @@
 #ifdef Q_OS_WIN
 #include <QtMath>
 #include <qt_windows.h>
+#include <dwmapi.h>
 #include <shellapi.h>
 #include <windowsx.h>
+#ifdef _MSC_VER
+#pragma comment(lib, "Dwmapi.lib")
+#endif
 #endif
 
 #include "lichii/game/search_field.h"
@@ -153,7 +159,7 @@ public:
 
 protected:
     bool eventFilter(QObject* watched, QEvent* event) override {
-        if (event->type() == QEvent::MouseButtonPress) {
+        if (event->type() == QEvent::MouseButtonPress && button && button->isVisible()) {
             const auto* press = static_cast<QMouseEvent*>(event);
             if (button->rect().contains(button->mapFromGlobal(press->globalPosition().toPoint()))) {
                 static_cast<QWidget*>(watched)->setAttribute(Qt::WA_NoMouseReplay);
@@ -163,7 +169,7 @@ protected:
     }
 
 private:
-    QWidget* button;
+    QPointer<QWidget> button;
 };
 
 /// "Emulation ▾": a pill with a caret, accent-ringed while its menu is open.
@@ -286,6 +292,29 @@ void SyncClientGeometry(QWidget& window) {
     RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
 }
 
+// Undocumented messages Windows sends a captioned window to paint its themed caption and frame.
+constexpr UINT NcUahDrawCaption = 0x00AE;
+constexpr UINT NcUahDrawFrame = 0x00AF;
+
+// On Windows 10 (where NativeWindowCorners applies a window region that disables DWM non-client
+// rendering) or whenever DWM non-client rendering is off, DefWindowProc(WM_NCPAINT) paints classic
+// caption buttons and a 1 px caption-bottom line into the window DC over the client area. On
+// Windows 11 with DWM composing the frame normally, leaving WM_NCPAINT to DefWindowProc keeps
+// DWM's rounded border and drop shadow intact.
+bool SuppressNonClientPaint(HWND hwnd) {
+    if (!SystemRoundsWindows()) {
+        return true;
+    }
+    BOOL nc_rendering = FALSE;
+    if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_NCRENDERING_ENABLED, &nc_rendering,
+                                     sizeof(nc_rendering))) ||
+        !nc_rendering) {
+        return true;
+    }
+    RECT rgn_box{};
+    return GetWindowRgnBox(hwnd, &rgn_box) != ERROR;
+}
+
 qintptr NativeResizeHit(QWidget& window, const MSG& msg) {
     RECT bounds{};
     if (IsZoomed(msg.hwnd) || !GetWindowRect(msg.hwnd, &bounds)) {
@@ -326,7 +355,38 @@ bool WindowsWindowFrame::HandleMessage(QWidget& window, void* message, qintptr* 
         return false;
     }
 
+    // DefWindowProc paints classic non-client chrome (caption buttons and the 1 px caption-bottom
+    // rule) into the window DC for these messages once WM_NCCALCSIZE removes the non-client area,
+    // especially on Windows 10 where SetWindowRgn disables DWM non-client composition.
     switch (msg.message) {
+    case NcUahDrawCaption:
+    case NcUahDrawFrame:
+        *result = 0;
+        return true;
+    case WM_NCPAINT:
+        if (SuppressNonClientPaint(msg.hwnd)) {
+            *result = 0;
+            return true;
+        }
+        return false;
+    case WM_NCACTIVATE:
+        if (IsIconic(msg.hwnd)) {
+            return false;
+        }
+        // An lParam of -1 updates the activation state without repainting the non-client area.
+        *result = DefWindowProcW(msg.hwnd, WM_NCACTIVATE, msg.wParam, -1);
+        return true;
+    case WM_SETTEXT:
+    case WM_SETICON:
+        // Without WS_CAPTION DefWindowProc updates the title or icon (taskbar, Alt+Tab) without
+        // painting a caption. Restoring the style without SWP_FRAMECHANGED keeps the frame intact.
+        SetWindowLongPtrW(msg.hwnd, GWL_STYLE, style & ~WS_CAPTION);
+        *result = DefWindowProcW(msg.hwnd, msg.message, msg.wParam, msg.lParam);
+        if (IsWindow(msg.hwnd)) {
+            SetWindowLongPtrW(msg.hwnd, GWL_STYLE,
+                              GetWindowLongPtrW(msg.hwnd, GWL_STYLE) | (style & WS_CAPTION));
+        }
+        return true;
     case WM_NCCALCSIZE: {
         auto& bounds = msg.wParam ? reinterpret_cast<NCCALCSIZE_PARAMS*>(msg.lParam)->rgrc[0]
                                   : *reinterpret_cast<RECT*>(msg.lParam);
@@ -352,7 +412,9 @@ bool WindowsWindowFrame::HandleMessage(QWidget& window, void* message, qintptr* 
             return true;
         }
         auto* child = CaptionChildAt(window, msg);
-        if ((style & WS_MAXIMIZEBOX) && MaximizeButton(child)) {
+        // Only Windows 11 shows Snap Layouts on HTMAXBUTTON hover; on Windows 10 leaving the
+        // button in HTCLIENT keeps DefWindowProc from handling HTMAXBUTTON non-client mouse events.
+        if (SystemRoundsWindows() && (style & WS_MAXIMIZEBOX) && MaximizeButton(child)) {
             *result = HTMAXBUTTON;
             return true;
         }
@@ -434,6 +496,7 @@ void WindowsWindowFrame::SetHoveredMaximize(WindowButton* button) {
 FrameEdges::FrameEdges(QWidget* parent) : QWidget(parent) {
     setAttribute(Qt::WA_NoSystemBackground);
     setMouseTracking(true);
+    setProperty("spotlightFrameEdges", true);
 }
 
 void FrameEdges::paintEvent(QPaintEvent*) {
@@ -459,8 +522,26 @@ void FrameEdges::resizeEvent(QResizeEvent*) {
     setMask(QRegion(rect()) - QRegion(rect().adjusted(Size, Size, -Size, -Size)));
 }
 
+void FrameEdges::leaveEvent(QEvent*) {
+    if (manual_resize_edges == Qt::Edges()) {
+        unsetCursor();
+    }
+}
+
 void FrameEdges::mouseMoveEvent(QMouseEvent* event) {
+    if (manual_resize_edges != Qt::Edges()) {
+        if (event->buttons() & Qt::LeftButton) {
+            ApplyManualResize(event->globalPosition().toPoint());
+            event->accept();
+            return;
+        }
+        manual_resize_edges = Qt::Edges();
+    }
     const auto edges = EdgesAt(event->pos());
+    if (edges == Qt::Edges()) {
+        unsetCursor();
+        return;
+    }
     const bool horizontal = edges & (Qt::LeftEdge | Qt::RightEdge);
     const bool vertical = edges & (Qt::TopEdge | Qt::BottomEdge);
     if (horizontal && vertical) {
@@ -473,27 +554,98 @@ void FrameEdges::mouseMoveEvent(QMouseEvent* event) {
 }
 
 void FrameEdges::mousePressEvent(QMouseEvent* event) {
-    if (event->button() == Qt::LeftButton && window()->windowHandle() &&
-        window()->windowHandle()->startSystemResize(EdgesAt(event->pos()))) {
-        event->accept();
-        return;
+    const auto edges = EdgesAt(event->pos());
+    if (event->button() == Qt::LeftButton && edges != Qt::Edges()) {
+        if (window()->windowHandle() && window()->windowHandle()->startSystemResize(edges)) {
+            event->accept();
+            return;
+        }
+        const QString platform = QGuiApplication::platformName();
+        const bool is_wayland =
+            platform == QStringLiteral("wayland") || platform == QStringLiteral("wayland-egl");
+        if (!is_wayland) {
+            manual_resize_edges = edges;
+            resize_origin = event->globalPosition().toPoint();
+            resize_start_geometry = window()->geometry();
+            event->accept();
+            return;
+        }
     }
     QWidget::mousePressEvent(event);
 }
 
+void FrameEdges::mouseReleaseEvent(QMouseEvent* event) {
+    if (event->button() == Qt::LeftButton && manual_resize_edges != Qt::Edges()) {
+        manual_resize_edges = Qt::Edges();
+        event->accept();
+        return;
+    }
+    QWidget::mouseReleaseEvent(event);
+}
+
 Qt::Edges FrameEdges::EdgesAt(QPoint point) const {
     Qt::Edges result;
-    if (point.x() < Size) {
+    const bool on_left = point.x() < Size;
+    const bool on_right = point.x() >= width() - Size;
+    const bool on_top = point.y() < Size;
+    const bool on_bottom = point.y() >= height() - Size;
+    if (on_left) {
         result |= Qt::LeftEdge;
-    } else if (point.x() >= width() - Size) {
+    } else if (on_right) {
         result |= Qt::RightEdge;
     }
-    if (point.y() < Size) {
+    if (on_top) {
         result |= Qt::TopEdge;
-    } else if (point.y() >= height() - Size) {
+    } else if (on_bottom) {
         result |= Qt::BottomEdge;
     }
+    // Expand corner diagonal hit zones along the outer edge strip so rounded corners stay easy to
+    // grab.
+    if (on_left || on_right) {
+        if (point.y() < CornerSize) {
+            result |= Qt::TopEdge;
+        } else if (point.y() >= height() - CornerSize) {
+            result |= Qt::BottomEdge;
+        }
+    }
+    if (on_top || on_bottom) {
+        if (point.x() < CornerSize) {
+            result |= Qt::LeftEdge;
+        } else if (point.x() >= width() - CornerSize) {
+            result |= Qt::RightEdge;
+        }
+    }
     return result;
+}
+
+void FrameEdges::ApplyManualResize(QPoint global_pos) {
+    QWidget* top = window();
+    if (top == nullptr || top->isMaximized() || top->isFullScreen()) {
+        return;
+    }
+    const QPoint delta = global_pos - resize_origin;
+    const QSize min_size = top->minimumSize().expandedTo(QSize(1, 1));
+    const QSize max_size = top->maximumSize();
+    QRect geom = resize_start_geometry;
+    if (manual_resize_edges & Qt::LeftEdge) {
+        const int new_width =
+            std::clamp(resize_start_geometry.width() - delta.x(), min_size.width(), max_size.width());
+        geom.setLeft(resize_start_geometry.right() - new_width + 1);
+    } else if (manual_resize_edges & Qt::RightEdge) {
+        const int new_width =
+            std::clamp(resize_start_geometry.width() + delta.x(), min_size.width(), max_size.width());
+        geom.setWidth(new_width);
+    }
+    if (manual_resize_edges & Qt::TopEdge) {
+        const int new_height = std::clamp(resize_start_geometry.height() - delta.y(),
+                                          min_size.height(), max_size.height());
+        geom.setTop(resize_start_geometry.bottom() - new_height + 1);
+    } else if (manual_resize_edges & Qt::BottomEdge) {
+        const int new_height = std::clamp(resize_start_geometry.height() + delta.y(),
+                                          min_size.height(), max_size.height());
+        geom.setHeight(new_height);
+    }
+    top->setGeometry(geom);
 }
 
 WindowDragBar::WindowDragBar(QWidget* parent) : QWidget(parent) {}
@@ -502,12 +654,14 @@ void WindowDragBar::AddWindowControls(QHBoxLayout* row) {
     if (!ClientFrame()) {
         return;
     }
-    auto* controls = new QHBoxLayout;
+    window_controls = new QWidget(this);
+    window_controls->setStyleSheet(QStringLiteral("background: transparent;"));
+    auto* controls = new QHBoxLayout(window_controls);
     controls->setContentsMargins(5, 0, 0, 0);
     controls->setSpacing(3);
     using enum WindowButton::Kind;
     const auto add = [&](WindowButton::Kind kind, const QString& description) {
-        auto* button = new WindowButton(kind, this);
+        auto* button = new WindowButton(kind, window_controls);
         button->setToolTip(description);
         button->setAccessibleName(description);
         controls->addWidget(button);
@@ -515,13 +669,20 @@ void WindowDragBar::AddWindowControls(QHBoxLayout* row) {
     add(Minimize, QWidget::tr("Minimize window"));
     add(Maximize, QWidget::tr("Maximize or restore window"));
     add(Close, QWidget::tr("Close window"));
-    row->addLayout(controls);
+    row->addWidget(window_controls);
+}
+
+void WindowDragBar::SetWindowControlsVisible(bool visible) {
+    if (window_controls != nullptr) {
+        window_controls->setVisible(visible);
+    }
 }
 
 void WindowDragBar::mousePressEvent(QMouseEvent* event) {
-    if (ClientFrame() && event->button() == Qt::LeftButton) {
+    if (ClientFrame() && !window()->isFullScreen() && event->button() == Qt::LeftButton) {
         drag_origin = event->position().toPoint();
         drag_pending = true;
+        manual_drag = false;
         event->accept();
         return;
     }
@@ -529,11 +690,29 @@ void WindowDragBar::mousePressEvent(QMouseEvent* event) {
 }
 
 void WindowDragBar::mouseMoveEvent(QMouseEvent* event) {
+    if (manual_drag) {
+        if (event->buttons() & Qt::LeftButton) {
+            window()->move(event->globalPosition().toPoint() - manual_drag_offset);
+            event->accept();
+            return;
+        }
+        manual_drag = false;
+    }
     if (drag_pending && (event->buttons() & Qt::LeftButton) &&
         (event->position().toPoint() - drag_origin).manhattanLength() >=
             QApplication::startDragDistance()) {
         drag_pending = false;
         if (window()->windowHandle() && window()->windowHandle()->startSystemMove()) {
+            event->accept();
+            return;
+        }
+        const QString platform = QGuiApplication::platformName();
+        const bool is_wayland =
+            platform == QStringLiteral("wayland") || platform == QStringLiteral("wayland-egl");
+        if (!is_wayland && !window()->isMaximized() && !window()->isFullScreen()) {
+            manual_drag = true;
+            manual_drag_offset =
+                event->globalPosition().toPoint() - window()->frameGeometry().topLeft();
             event->accept();
             return;
         }
@@ -544,13 +723,15 @@ void WindowDragBar::mouseMoveEvent(QMouseEvent* event) {
 void WindowDragBar::mouseReleaseEvent(QMouseEvent* event) {
     if (event->button() == Qt::LeftButton) {
         drag_pending = false;
+        manual_drag = false;
     }
     QWidget::mouseReleaseEvent(event);
 }
 
 void WindowDragBar::mouseDoubleClickEvent(QMouseEvent* event) {
-    if (ClientFrame() && event->button() == Qt::LeftButton) {
+    if (ClientFrame() && !window()->isFullScreen() && event->button() == Qt::LeftButton) {
         drag_pending = false;
+        manual_drag = false;
         ToggleMaximized(window());
         event->accept();
         return;
@@ -558,8 +739,8 @@ void WindowDragBar::mouseDoubleClickEvent(QMouseEvent* event) {
     QWidget::mouseDoubleClickEvent(event);
 }
 
-TopBar::TopBar(GameListSearchField* search, QMenu* add, QAction* settings, QMenu* more,
-               QWidget* parent)
+TopBar::TopBar(GameListSearchField* search, QMenu* multiplayer, QMenu* add, QAction* settings,
+               QMenu* more, QWidget* parent)
     : WindowDragBar(parent), row(new QHBoxLayout), compact_row(new QHBoxLayout),
       platforms(new SegmentedControl({tr("All"), tr("Switch 2"), tr("Switch 1")},
                                      SegmentedControl::Kind::Light, 40, this)),
@@ -576,14 +757,14 @@ TopBar::TopBar(GameListSearchField* search, QMenu* add, QAction* settings, QMenu
     compact_row->setContentsMargins(row->contentsMargins());
     compact_row->setSpacing(row->spacing());
 
-    auto* logo = new QLabel(this);
+    logo = new QLabel(this);
     logo->setPixmap(
         QIcon(QStringLiteral(":/img/lichii.ico")).pixmap({26, 26}, devicePixelRatioF()));
     logo->setFixedSize(26, 26);
     logo->setAttribute(Qt::WA_TransparentForMouseEvents);
     row->addWidget(logo);
 
-    auto* wordmark = new QLabel(tr("Lichii"), this);
+    wordmark = new QLabel(tr("Lichii"), this);
     wordmark->setFont(DisplayFont(18));
     wordmark->setAttribute(Qt::WA_TransparentForMouseEvents);
     row->addWidget(wordmark);
@@ -595,56 +776,260 @@ TopBar::TopBar(GameListSearchField* search, QMenu* add, QAction* settings, QMenu
         emit PlatformChanged(static_cast<Lichii::LibraryPlatform>(index));
     });
     row->addWidget(platforms);
+
+    const auto link_menu = [this](QAbstractButton* button, QMenu* menu, bool align_left = false) {
+        menu->installEventFilter(new MenuButtonPress(button, menu));
+        const auto open_menu = [button, menu, align_left] {
+            button->setDown(false);
+            const int x = align_left ? 0 : button->width() - menu->sizeHint().width();
+            menu->popup(button->mapToGlobal(QPoint(x, button->height() + 5)));
+        };
+        connect(button, &QAbstractButton::pressed, this, open_menu);
+        connect(button, &QAbstractButton::clicked, this, [menu, open_menu] {
+            if (IsBigPictureActive() && !menu->isVisible()) {
+                open_menu();
+            }
+        });
+    };
+
+    if (multiplayer != nullptr) {
+        multiplayer_button = new PillButton(tr("Multiplayer"), QStringLiteral("users"),
+                                            PillButton::Kind::Control, 40, this);
+        multiplayer_button->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+        multiplayer_button->setToolTip(tr("Multiplayer rooms and public lobby"));
+        multiplayer_button->setAccessibleName(tr("Multiplayer"));
+        row->addWidget(multiplayer_button);
+        connect(multiplayer_button, &QAbstractButton::pressed, multiplayer_button,
+                [button = multiplayer_button] { button->SetKind(PillButton::Kind::Light); });
+        connect(multiplayer, &QMenu::aboutToHide, multiplayer_button,
+                [button = multiplayer_button] { button->SetKind(PillButton::Kind::Control); });
+        link_menu(multiplayer_button, multiplayer, true);
+    }
+
     row->addStretch();
     row->addWidget(search);
 
-    const auto add_button = [&](QString icon, const QString& description) {
-        auto* button = new CircleButton(std::move(icon), 38, this);
-        button->setToolTip(description);
-        button->setAccessibleName(description);
+    add_button = new CircleButton(QStringLiteral("plus"), 38, this);
+    add_button->setToolTip(tr("Add or load games"));
+    add_button->setAccessibleName(add_button->toolTip());
+    row->addWidget(add_button);
+    link_menu(add_button, add);
+
+    const auto action_button = [this](const QString& text, const QString& icon) {
+        auto* button = new PillButton(text, icon, PillButton::Kind::Control, 40, this);
+        button->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+        button->setAccessibleName(text);
         row->addWidget(button);
         return button;
     };
-    const auto link_menu = [this](CircleButton* button, QMenu* menu) {
-        menu->installEventFilter(new MenuButtonPress(button, menu));
-        connect(button, &QAbstractButton::pressed, this, [button, menu] {
-            button->setDown(false);
-            menu->popup(button->mapToGlobal(
-                QPoint(button->width() - menu->sizeHint().width(), button->height() + 5)));
-        });
-    };
-    link_menu(add_button(QStringLiteral("plus"), tr("Add or load games")), add);
-    auto* configure = add_button(QStringLiteral("gear-six"), tr("Settings"));
-    configure->setEnabled(settings->isEnabled());
-    connect(settings, &QAction::changed, configure,
-            [configure, settings] { configure->setEnabled(settings->isEnabled()); });
-    connect(configure, &QAbstractButton::clicked, settings, &QAction::trigger);
-    link_menu(add_button(QStringLiteral("dots-three"), tr("More menus")), more);
+    settings_button = action_button(tr("Settings"), QStringLiteral("gear-six"));
+    settings_button->setEnabled(settings->isEnabled());
+    connect(settings, &QAction::changed, settings_button,
+            [btn = settings_button, settings] { btn->setEnabled(settings->isEnabled()); });
+    connect(settings_button, &QAbstractButton::clicked, settings, &QAction::trigger);
+    more_button = action_button(tr("Tools & help"), QStringLiteral("dots-three"));
+    link_menu(more_button, more);
     AddWindowControls(row);
     wide_minimum = row->minimumSize().width();
-    const int filters_width = platforms->sizeHint().width() + search_field->minimumWidth();
+    const int multiplayer_width =
+        multiplayer_button != nullptr ? multiplayer_button->sizeHint().width() + row->spacing() : 0;
+    const int filters_width =
+        platforms->sizeHint().width() + multiplayer_width + search_field->minimumWidth();
     compact_minimum = std::max(wide_minimum - filters_width - 2 * row->spacing(),
                                filters_width + row->spacing() + row->contentsMargins().left() +
                                    row->contentsMargins().right());
 }
 
+void TopBar::SetPhoneViews(QWidget* views, QAction* search) {
+    phone_views = views;
+    phone_search = new CircleButton(QStringLiteral("magnifying-glass"), 38, this);
+    phone_search->setAccessibleName(tr("Search games"));
+    phone_search->hide();
+    row->insertWidget(row->indexOf(add_button), phone_search);
+    connect(phone_search, &QAbstractButton::clicked, search, &QAction::trigger);
+}
+
+void TopBar::SetFormFactor(BigPictureFormFactor factor, qreal next_scale) {
+    const qreal clamped = std::clamp(next_scale, 0.72, 2.0);
+    if (form_factor == factor && qFuzzyCompare(tv_scale, clamped)) {
+        return;
+    }
+    form_factor = factor;
+    tv_scale = clamped;
+    const bool bp = factor != BigPictureFormFactor::Desktop;
+    const bool tv = factor == BigPictureFormFactor::TV;
+    const bool tablet = factor == BigPictureFormFactor::Tablet;
+    const bool phone = factor == BigPictureFormFactor::Phone;
+
+    SetWindowControlsVisible(!bp);
+
+    const int logo_side = tv ? qRound(39.0 * tv_scale) : tablet ? 28 : 26;
+    logo->setFixedSize(logo_side, logo_side);
+    logo->setPixmap(QIcon(QStringLiteral(":/img/lichii.ico"))
+                        .pixmap({logo_side, logo_side}, devicePixelRatioF()));
+    wordmark->setFont(DisplayFont(tv ? qRound(27.0 * tv_scale) : tablet ? 20 : 18));
+
+    const int ctrl_h = tv ? qRound(60.0 * tv_scale) : phone ? 38 : 40;
+    const int action_px = tv ? qRound(21.0 * tv_scale) : bp ? 14 : 0;
+    platforms->SetControlHeight(ctrl_h);
+    if (add_button != nullptr) {
+        add_button->SetDiameter(tv ? ctrl_h : bp ? ctrl_h : 38);
+    }
+    if (multiplayer_button != nullptr) {
+        multiplayer_button->SetButtonHeight(ctrl_h, action_px);
+        multiplayer_button->setText(phone ? QString{} : tr("Multiplayer"));
+    }
+    if (settings_button != nullptr) {
+        settings_button->SetButtonHeight(ctrl_h, action_px);
+        settings_button->setText(phone ? QString{} : tr("Settings"));
+    }
+    if (more_button != nullptr) {
+        more_button->SetButtonHeight(ctrl_h, action_px);
+        more_button->setText(phone ? QString{} : tr("Tools & help"));
+    }
+
+    const int search_max_w = tv ? qRound(400.0 * tv_scale) : tablet ? 280 : 300;
+    search_field->SetFieldHeight(ctrl_h, search_max_w);
+    search_field->setMinimumWidth(phone ? 84 : tv ? qRound(220.0 * tv_scale) : 145);
+
+    const int side = tv ? qRound(96.0 * tv_scale) : phone ? 16 : tablet ? 48 : 22;
+    const int right_side = bp ? side : (ClientFrame() ? 14 : 20);
+    const int top_pad = tv ? qRound(48.0 * tv_scale) : tablet ? 28 : phone ? 8 : 0;
+    const int gap = tv ? qRound(14.0 * tv_scale) : phone ? 6 : tablet ? 8 : 10;
+    row->setContentsMargins(side, top_pad, right_side, 0);
+    row->setSpacing(gap);
+    compact_row->setContentsMargins(side, 0, right_side, bp ? (tablet ? 4 : 8) : 0);
+    compact_row->setSpacing(gap);
+
+    UpdateResponsiveLayout(width());
+}
+
+void TopBar::SetPlatform(Lichii::LibraryPlatform platform) {
+    if (platforms != nullptr) {
+        platforms->SetCurrentIndex(static_cast<int>(platform));
+    }
+}
+
+void TopBar::CyclePlatform(int delta) {
+    constexpr int Count = 3;
+    const int next = (platforms->CurrentIndex() + delta + Count) % Count;
+    platforms->SetCurrentIndex(next);
+}
+
+QRect TopBar::BrandMarkRectIn(const QWidget* target) const {
+    if (logo == nullptr || target == nullptr) {
+        return {};
+    }
+    return QRect(logo->mapTo(target, QPoint(0, 0)), logo->size());
+}
+
+QRect TopBar::BrandWordmarkRectIn(const QWidget* target) const {
+    if (wordmark == nullptr || target == nullptr) {
+        return {};
+    }
+    return QRect(wordmark->mapTo(target, QPoint(0, 0)), wordmark->size());
+}
+
+int TopBar::BrandWordmarkPixelSize() const {
+    return wordmark != nullptr ? wordmark->font().pixelSize() : 18;
+}
+
 QSize TopBar::minimumSizeHint() const {
+    if (form_factor == BigPictureFormFactor::Phone) {
+        return {320, height()};
+    }
     return {compact_minimum, height()};
 }
 
-void TopBar::resizeEvent(QResizeEvent* event) {
-    const bool needs_compact = event->size().width() < wide_minimum;
-    if (needs_compact != compact) {
+void TopBar::UpdateResponsiveLayout(int width) {
+    const bool bp = form_factor != BigPictureFormFactor::Desktop;
+    const bool tv = form_factor == BigPictureFormFactor::TV;
+    const bool phone = form_factor == BigPictureFormFactor::Phone;
+
+    const bool tablet = form_factor == BigPictureFormFactor::Tablet;
+    if (tv) {
+        const int side = qRound(96.0 * tv_scale);
+        const int top_pad = qRound(48.0 * tv_scale);
+        row->setContentsMargins(side, top_pad, side, 0);
+        compact_row->setContentsMargins(side, 0, side, 8);
+    }
+
+    const int live_wide_min =
+        bp ? row->contentsMargins().left() + row->contentsMargins().right() +
+                 logo->sizeHint().width() + wordmark->sizeHint().width() +
+                 platforms->sizeHint().width() +
+                 (multiplayer_button != nullptr ? multiplayer_button->sizeHint().width() : 0) +
+                 search_field->minimumWidth() +
+                 (add_button != nullptr ? add_button->sizeHint().width() : 0) +
+                 (settings_button != nullptr ? settings_button->sizeHint().width() : 0) +
+                 (more_button != nullptr ? more_button->sizeHint().width() : 0) +
+                 qRound(120.0 * tv_scale)
+           : wide_minimum;
+    const bool needs_compact =
+        bp ? (phone || tablet || width < live_wide_min) : (width < wide_minimum);
+    const bool want_phone_layout = needs_compact && phone;
+
+    if (needs_compact != compact || want_phone_layout != compact_phone_layout) {
         compact = needs_compact;
+        compact_phone_layout = want_phone_layout;
+        if (phone_search) {
+            phone_search->setVisible(want_phone_layout);
+            search_field->setVisible(!want_phone_layout);
+        }
+        row->removeWidget(platforms);
+        compact_row->removeWidget(platforms);
+        if (multiplayer_button != nullptr) {
+            row->removeWidget(multiplayer_button);
+            compact_row->removeWidget(multiplayer_button);
+        }
+        row->removeWidget(search_field);
+        compact_row->removeWidget(search_field);
+        while (QLayoutItem* item = compact_row->takeAt(0)) {
+            delete item;
+        }
+
         if (compact) {
             compact_row->addWidget(platforms);
-            compact_row->addWidget(search_field, 1);
+            if (multiplayer_button != nullptr) {
+                if (want_phone_layout) {
+                    const int add_index = add_button != nullptr ? row->indexOf(add_button) : -1;
+                    row->insertWidget(add_index >= 0 ? add_index : row->count(),
+                                      multiplayer_button);
+                } else {
+                    compact_row->addWidget(multiplayer_button);
+                }
+            }
+            if (!want_phone_layout) {
+                compact_row->addStretch(1);
+            }
+            if (want_phone_layout && phone_views) {
+                compact_row->addStretch();
+                compact_row->addWidget(phone_views);
+            } else {
+                compact_row->addWidget(search_field, 1);
+            }
         } else {
             row->insertWidget(3, platforms);
-            row->insertWidget(5, search_field);
+            if (multiplayer_button != nullptr) {
+                row->insertWidget(4, multiplayer_button);
+            }
+            const int add_index = add_button != nullptr ? row->indexOf(add_button) : -1;
+            row->insertWidget(add_index >= 0 ? add_index : row->count(), search_field);
         }
-        setFixedHeight(compact ? 108 : 64);
     }
+
+    const int tv_wide_h = qRound(120.0 * tv_scale);
+    const int tv_compact_h = qRound(184.0 * tv_scale);
+    const int target_h = bp ? (compact ? (phone ? 104 : tablet ? 116 : tv_compact_h)
+                                       : (tv ? tv_wide_h : 64))
+                            : (compact ? 108 : 64);
+    if (height() != target_h) {
+        setFixedHeight(target_h);
+    }
+}
+
+void TopBar::resizeEvent(QResizeEvent* event) {
+    UpdateResponsiveLayout(event->size().width());
     WindowDragBar::resizeEvent(event);
 }
 
@@ -724,6 +1109,13 @@ void RunningTitleBar::SetFloating(bool value) {
         frame->removeWidget(this);
         setGeometry(0, 0, parentWidget()->width(), height());
         raise();
+        for (auto* child : parentWidget()->children()) {
+            if (auto* widget = qobject_cast<QWidget*>(child);
+                widget != nullptr && widget->property("spotlightFrameEdges").toBool()) {
+                widget->raise();
+                break;
+            }
+        }
     } else {
         frame->insertWidget(0, this);
     }

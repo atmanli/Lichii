@@ -180,6 +180,9 @@ struct StorageBufferDescriptor {
     u32 indirect_offset{~0U};
     /// How far the program's stores reach past the pointer (unbounded unless proven)
     StorageWriteExtent write_extent{};
+    /// When set, the constant buffer holds an Ampere bindless cbuf descriptor (`cx[URn][offset]`):
+    /// bits 0..44 = (gpu_va >> 4), bits 45..62 = (size >> 4).
+    bool is_bindless_cbuf{false};
 
     auto operator<=>(const StorageBufferDescriptor&) const = default;
 };
@@ -287,6 +290,8 @@ struct MeshInfo {
     [[nodiscard]] u32 PrimitiveVertices() const noexcept {
         return topology == 0 ? 1 : topology == 1 ? 2 : 3;
     }
+
+    bool operator==(const MeshInfo&) const = default;
 };
 
 struct Info {
@@ -312,6 +317,10 @@ struct Info {
     std::array<Interpolation, 32> interpolation{};
     VaryingState loads;
     VaryingState stores;
+    /// The stores mask right after the header's output map replaced it, before direct stores are
+    /// added back: what an indexed attribute store may write. Backends read its position, generics
+    /// and clip distances.
+    VaryingState indexed_stores;
     VaryingState passthrough;
 
     std::map<IR::Attribute, IR::Attribute> legacy_stores_mapping;
@@ -570,6 +579,68 @@ std::optional<u32> EvaluateHandleProgram(std::span<const u32> code, ReadCbuf&& r
     }
     if (size != 1) return std::nullopt;
     return stack[0];
+}
+
+/// Visits every constant-buffer access of a handle program: calls `on_cbuf(index, begin, end)`
+/// with `[offset, offset + 4)` for static Cbuf ops and `[0, ~0U)` for CbufDynamic ops.
+template <typename OnCbuf>
+inline void ForEachHandleProgramCbuf(std::span<const u32> code, OnCbuf&& on_cbuf) noexcept {
+    for (size_t pc = 0; pc < code.size();) {
+        const HandleOp op = static_cast<HandleOp>(code[pc++]);
+        switch (op) {
+        case HandleOp::Immediate:
+        case HandleOp::Storage:
+        case HandleOp::Tee:
+        case HandleOp::Load:
+            ++pc;
+            break;
+        case HandleOp::Cbuf:
+            if (pc + 1 < code.size()) {
+                const u32 index = code[pc];
+                const u32 offset = code[pc + 1];
+                on_cbuf(index, offset, offset + 4);
+            }
+            pc += 2;
+            break;
+        case HandleOp::CbufDynamic:
+            if (pc < code.size()) {
+                on_cbuf(code[pc], 0U, ~0U);
+            }
+            ++pc;
+            break;
+        default:
+            break;
+        }
+    }
+}
+
+/// Visits every storage-buffer binding read by a handle program (`HandleOp::Storage`).
+template <typename OnStorage>
+inline void ForEachHandleProgramStorage(std::span<const u32> code, OnStorage&& on_storage) noexcept {
+    for (size_t pc = 0; pc < code.size();) {
+        const HandleOp op = static_cast<HandleOp>(code[pc++]);
+        switch (op) {
+        case HandleOp::Immediate:
+        case HandleOp::Tee:
+        case HandleOp::Load:
+            ++pc;
+            break;
+        case HandleOp::Storage:
+            if (pc < code.size()) {
+                on_storage(code[pc]);
+            }
+            ++pc;
+            break;
+        case HandleOp::Cbuf:
+            pc += 2;
+            break;
+        case HandleOp::CbufDynamic:
+            ++pc;
+            break;
+        default:
+            break;
+        }
+    }
 }
 
 } // namespace Shader

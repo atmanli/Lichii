@@ -10,6 +10,7 @@
 #endif
 
 #include "lichii/game/common.h"
+#include "lichii/spotlight/big_picture.h"
 
 class QAction;
 class GameListSearchField;
@@ -19,6 +20,8 @@ class QMenu;
 
 namespace Spotlight {
 
+class CircleButton;
+class PillButton;
 class SegmentedControl;
 
 #ifdef Q_OS_MACOS
@@ -79,13 +82,21 @@ public:
 protected:
     void paintEvent(QPaintEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
+    void leaveEvent(QEvent* event) override;
     void mouseMoveEvent(QMouseEvent* event) override;
     void mousePressEvent(QMouseEvent* event) override;
+    void mouseReleaseEvent(QMouseEvent* event) override;
 
 private:
     Qt::Edges EdgesAt(QPoint point) const;
+    void ApplyManualResize(QPoint global_pos);
 
     static constexpr int Size = 6;
+    static constexpr int CornerSize = 16;
+
+    Qt::Edges manual_resize_edges;
+    QPoint resize_origin;
+    QRect resize_start_geometry;
 };
 
 class WindowDragBar : public QWidget {
@@ -94,6 +105,7 @@ class WindowDragBar : public QWidget {
 public:
     explicit WindowDragBar(QWidget* parent);
     void AddWindowControls(QHBoxLayout* row);
+    void SetWindowControlsVisible(bool visible);
 
 protected:
     void mousePressEvent(QMouseEvent* event) override;
@@ -102,18 +114,32 @@ protected:
     void mouseDoubleClickEvent(QMouseEvent* event) override;
 
 private:
+    QWidget* window_controls = nullptr;
     QPoint drag_origin;
+    QPoint manual_drag_offset;
     bool drag_pending = false;
+    bool manual_drag = false;
 };
 
 class TopBar final : public WindowDragBar {
     Q_OBJECT
 
 public:
-    TopBar(GameListSearchField* search, QMenu* add, QAction* settings, QMenu* more,
-           QWidget* parent = nullptr);
+    TopBar(GameListSearchField* search, QMenu* multiplayer, QMenu* add, QAction* settings,
+           QMenu* more, QWidget* parent = nullptr);
 
     QSize minimumSizeHint() const override;
+    void SetFormFactor(BigPictureFormFactor factor, qreal tv_scale = 1.0);
+    void SetPlatform(Lichii::LibraryPlatform platform);
+    void CyclePlatform(int delta);
+    void SetPhoneViews(QWidget* views, QAction* search);
+    QRect BrandMarkRectIn(const QWidget* target) const;
+    QRect BrandWordmarkRectIn(const QWidget* target) const;
+    int BrandWordmarkPixelSize() const;
+    /// Whether controls wrapped to a row below the brand.
+    bool IsCompact() const {
+        return compact;
+    }
 
 signals:
     void PlatformChanged(Lichii::LibraryPlatform platform);
@@ -122,13 +148,26 @@ protected:
     void resizeEvent(QResizeEvent* event) override;
 
 private:
+    void UpdateResponsiveLayout(int width);
+
     QHBoxLayout* row;
     QHBoxLayout* compact_row;
+    QLabel* logo = nullptr;
+    QLabel* wordmark = nullptr;
     SegmentedControl* platforms;
+    PillButton* multiplayer_button = nullptr;
+    CircleButton* add_button = nullptr;
+    PillButton* settings_button = nullptr;
+    PillButton* more_button = nullptr;
     GameListSearchField* search_field;
+    QWidget* phone_views = nullptr;
+    CircleButton* phone_search = nullptr;
+    BigPictureFormFactor form_factor = BigPictureFormFactor::Desktop;
+    qreal tv_scale = 1.0;
     int wide_minimum = 0;
     int compact_minimum = 0;
     bool compact = false;
+    bool compact_phone_layout = false;
 };
 
 class RunningTitleBar final : public WindowDragBar {

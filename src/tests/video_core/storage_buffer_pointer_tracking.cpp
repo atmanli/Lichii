@@ -99,6 +99,26 @@ TEST_CASE("Kernel parameter pointers win over 16-byte aligned strides",
     CHECK(fixture.TrackedOffsets() == std::vector<u32>{0x178});
 }
 
+TEST_CASE("A word that only decides a select is not taken for the pointer",
+          "[shader][storage_buffer]") {
+    // The address is chosen by a select whose condition compares a constant buffer word (a
+    // pointer against null, say), and the address itself reaches no constant buffer pointer. The
+    // word only steers which value is used, so binding its buffer reads the access through the
+    // wrong one.
+    KernelProgram fixture;
+    fixture.env.native = GENERATE(false, true);
+    const u32 compared = GENERATE(0x180U, 0x790U); // inside and outside the NVN bias range
+    CAPTURE(fixture.env.native, compared);
+    IR::IREmitter ir{fixture.entry};
+    const IR::U32 lane{ir.LocalInvocationIdX()};
+    const IR::U1 present{ir.INotEqual(Word(ir, compared), ir.Imm32(0))};
+    const IR::U32 cell{IR::U32{ir.Select(present, ir.ShiftLeftLogical(lane, ir.Imm32(4)),
+                                         ir.ShiftLeftLogical(lane, ir.Imm32(5)))}};
+    const IR::U32 low{ir.IAdd(cell, ir.LocalInvocationIdY())};
+    static_cast<void>(ir.LoadGlobal32(Address(ir, low, ir.LocalInvocationIdZ())));
+    CHECK(fixture.TrackedOffsets().empty());
+}
+
 TEST_CASE("Filter tap offset tables are not taken for the weight pointer",
           "[shader][storage_buffer]") {
     KernelProgram fixture;
@@ -653,4 +673,36 @@ TEST_CASE("Iterator analysis handles deep loop-carried shader graphs",
     IR::IREmitter entry{fixture.entry};
     entry.WriteGlobal32(Address(entry, Word(entry, 0x310), Word(entry, 0x314)), entry.Imm32(1));
     CHECK(fixture.TrackedOffsets() == std::vector<u32>{0x310});
+}
+
+TEST_CASE("Bindless cbuf descriptor loads promote to storage buffers",
+          "[shader][storage_buffer]") {
+    KernelProgram fixture;
+    fixture.env.native = true;
+    // Bank 17 is not reported as a raw pointer by IsCbufStorageBufferPointer.
+    IR::IREmitter ir{fixture.entry};
+    fixture.entry.AppendNewInst(IR::Opcode::GetCbufU32x2, {ir.Imm32(17), ir.Imm32(0x540)});
+    const IR::Value pair{&fixture.entry.back()};
+    const IR::U32 lo{ir.CompositeExtract(pair, 0)};
+    const IR::U32 hi{ir.CompositeExtract(pair, 1)};
+    const IR::U32 addr_lo{ir.ShiftLeftLogical(lo, ir.Imm32(4))};
+    const IR::U32 addr_hi{ir.BitwiseOr(
+        ir.ShiftLeftLogical(ir.BitwiseAnd(hi, ir.Imm32(0x1fff)), ir.Imm32(4)),
+        ir.ShiftRightLogical(lo, ir.Imm32(28)))};
+    const IR::U64 base_addr{Address(ir, addr_lo, addr_hi)};
+    const IR::U64 load_addr{ir.IAdd(base_addr, ir.Imm64(u64{0x18}))};
+    (void)ir.LoadGlobal32(load_addr);
+
+    CHECK(fixture.TrackedOffsets() == std::vector<u32>{0x540});
+    REQUIRE(fixture.program.info.storage_buffers_descriptors.size() == 1);
+    const auto& desc = fixture.program.info.storage_buffers_descriptors[0];
+    CHECK(desc.cbuf_index == 17U);
+    CHECK(desc.cbuf_offset == 0x540U);
+    CHECK_FALSE(desc.is_written);
+    CHECK(desc.is_bindless_cbuf);
+    const bool has_load_storage =
+        std::ranges::any_of(fixture.entry.Instructions(), [](const IR::Inst& inst) {
+            return inst.GetOpcode() == IR::Opcode::LoadStorage32;
+        });
+    CHECK(has_load_storage);
 }

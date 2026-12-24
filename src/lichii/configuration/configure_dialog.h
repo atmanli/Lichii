@@ -84,13 +84,17 @@ public:
     ~ConfigureDialog() override;
 
     void ApplyConfiguration();
+    void ShowProfiles();
+    /// Runs the Get Started wizard; returns true if the user asked to map Player 1's buttons.
+    bool RunGetStarted(QWidget* wizard_parent = nullptr);
+    void SetGameScope(const QString& title, std::function<void()> open);
 
     /// Drop the controller edits that were not applied; the Controls tab changes them live.
     void RestoreInputConfiguration();
 
-    /// A new interface language was applied: the dialog closed to be opened again translated.
-    bool ReopenRequested() const {
-        return reopen_requested;
+    enum class FollowUp { Close, Reopen, ReviewRecommendedSettings };
+    FollowUp NextAction() const {
+        return follow_up;
     }
 
 private slots:
@@ -129,7 +133,8 @@ private:
     void BuildGeneral(int general, int controls);
     void BuildGraphics(int graphics);
     void BuildControls(int category);
-    void BuildShortcuts(int general);
+    void BuildShortcuts(int hotkeys);
+    void BuildDiagnostics(int diagnostics);
     void BuildSystem(int system_page);
     void RebuildProfiles();
     void EnsureInput();
@@ -144,7 +149,8 @@ private:
     void RebuildGameFolders();
     QString GameFolderSummary() const;
     void AddGameFolder();
-    void OpenGetStarted(int controls, const QList<Spotlight::PresetCard*>& presets);
+    bool OpenGetStarted(int controls, const QList<Spotlight::PresetCard*>& presets,
+                        QWidget* wizard_parent = nullptr);
 
     std::unique_ptr<Ui::ConfigureDialog> ui;
     HotkeyRegistry& registry;
@@ -156,10 +162,15 @@ private:
     const std::vector<VkDeviceInfo::Record>& devices;
     InputCommon::InputSubsystem* input_subsystem;
     int mapping_page = -1;
+    int system_category = -1;
+    int controls_category = -1;
+    int general_category = -1;
+    QList<Spotlight::PresetCard*> get_started_presets;
     QVBoxLayout* profile_rows = nullptr;
     QAbstractButton* add_profile = nullptr;
     bool input_initialized = false;
     QList<int> vibration_strength;
+    QComboBox* rumble_mode{};
     /// Sliders moved (by the player, or by the Vibration dialog's changes) since the page was
     /// built or last applied: only these are written.
     QList<bool> vibration_touched;
@@ -210,11 +221,14 @@ private:
 
     Spotlight::SettingsPage* settings_page = nullptr;
     Spotlight::ToggleSwitch* start_fullscreen = nullptr;
+    Spotlight::ToggleSwitch* start_big_picture = nullptr;
+    Spotlight::ToggleSwitch* big_picture_boot_animation = nullptr;
+    Spotlight::ToggleSwitch* automatic_reports = nullptr;
     QSlider* background_tone = nullptr;
     QVector<UISettings::GameDir> game_dirs;
     Spotlight::ToggleSwitch* scan_game_folders = nullptr;
     QVBoxLayout* folders_layout = nullptr;
     QLabel* folder_summary = nullptr;
     bool game_dirs_changed = false;
-    bool reopen_requested = false;
+    FollowUp follow_up = FollowUp::Close;
 };

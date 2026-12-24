@@ -21,6 +21,7 @@
 
 #include "common/assert.h"
 #include "common/common_types.h"
+#include "common/crash_record.h"
 #include "common/scope_exit.h"
 
 namespace VideoCommon {
@@ -34,7 +35,7 @@ namespace VideoCommon {
 class Nx2RenderFollower {
 public:
     static constexpr std::chrono::nanoseconds DefaultSpin = std::chrono::microseconds{30};
-    static constexpr std::chrono::nanoseconds DefaultRenderSpin = std::chrono::microseconds{4};
+    static constexpr std::chrono::nanoseconds DefaultRenderSpin = std::chrono::microseconds{40};
     static constexpr size_t DefaultBytes = size_t{8} << 20;
     static constexpr size_t Align = 16;
 
@@ -129,6 +130,7 @@ public:
                                 return played.load(std::memory_order_acquire) >= number;
                             }) == Waited::Parked;
         if (lent_error) {
+            Common::CrashRecord::SetOutOfMemory(lent_out_of_memory);
             std::rethrow_exception(std::exchange(lent_error, nullptr));
         }
         return parked;
@@ -184,6 +186,8 @@ public:
                     header.play(argument);
                 } catch (...) {
                     lent_error = std::current_exception();
+                    // The thread that gets the error handles it from here on.
+                    lent_out_of_memory = Common::CrashRecord::SetOutOfMemory(false);
                 }
             }
             read_at += header.bytes;
@@ -263,8 +267,12 @@ private:
         const u64 offset = RingOffset(write);
         if (offset + bytes > capacity) {
             const u64 pad = capacity - offset;
-            waited |= RoomWait(
-                [&] { return write + pad - freed.load(std::memory_order_acquire) <= capacity; });
+            if (write + pad - freed_cache > capacity) {
+                waited |= RoomWait([&] {
+                    freed_cache = freed.load(std::memory_order_acquire);
+                    return write + pad - freed_cache <= capacity;
+                });
+            }
             const Header header{static_cast<u32>(pad), Kind::Pad, 0, 0, nullptr};
             std::memcpy(Base() + offset, &header, sizeof(header));
             write += pad;
@@ -277,8 +285,12 @@ private:
                           return played.load(std::memory_order_acquire) == pushed;
                       }) != Waited::No;
         }
-        waited |= RoomWait(
-            [&] { return write + bytes - freed.load(std::memory_order_acquire) <= capacity; });
+        if (write + bytes - freed_cache > capacity) [[unlikely]] {
+            waited |= RoomWait([&] {
+                freed_cache = freed.load(std::memory_order_acquire);
+                return write + bytes - freed_cache <= capacity;
+            });
+        }
         at = Base() + RingOffset(write);
         return waited;
     }
@@ -289,8 +301,10 @@ private:
         std::memcpy(at, &header, sizeof(header));
         positions[number & slot_mask] = position;
         write += bytes;
-        const u64 depth = number - played.load(std::memory_order_relaxed);
-        max_depth = depth > max_depth ? depth : max_depth;
+        if ((number & 63) == 0) [[unlikely]] {
+            const u64 depth = number - played.load(std::memory_order_relaxed);
+            max_depth = depth > max_depth ? depth : max_depth;
+        }
         // The position before the count: Floor reads it after an acquire of the count.
         sent_packets.store(number, std::memory_order_release);
         sent.store(write, std::memory_order_seq_cst);
@@ -408,7 +422,8 @@ private:
     std::unique_ptr<u64[]> positions;
 
     // E's side.
-    alignas(64) u64 write{};
+    alignas(128) u64 write{};
+    u64 freed_cache{};
     u64 pushed{};
     u64 max_depth{};
     u64 room_waits{};
@@ -417,18 +432,19 @@ private:
     std::atomic<u64> sent_packets{};
 
     // R's side.
-    alignas(64) u64 read_at{};
+    alignas(128) u64 read_at{};
     u64 lent{};
     u64 out_of_order{};
     std::exception_ptr lent_error;
+    bool lent_out_of_memory{};
     std::atomic<u64> freed{};
     std::atomic<u64> played{};
 
-    alignas(64) std::atomic<u32> r_wake{};
+    alignas(128) std::atomic<u32> r_wake{};
     std::atomic<bool> r_sleeping{};
     std::atomic<u32>* r_wake_ptr{&r_wake};
     std::atomic<bool>* r_sleeping_ptr{&r_sleeping};
-    alignas(64) std::atomic<u32> e_wake{};
+    alignas(128) std::atomic<u32> e_wake{};
     std::atomic<bool> e_waiting{};
 };
 

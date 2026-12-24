@@ -14,6 +14,7 @@
 
 #include <fmt/format.h>
 #include <fmt/ostream.h>
+#include "common/atomic_ref.h"
 #include "dynarmic/mcl/integer_of_size.hpp"
 #include "dynarmic/backend/x64/xbyak.h"
 
@@ -35,10 +36,10 @@ static void RecordFastmemFault(u64 jit_state, bool recompile) {
     const auto* state = std::bit_cast<const A64JitState*>(jit_state);
     const auto* config = std::bit_cast<const A64::UserConfig*>(state->user_config);
     if (auto* counters = config->counters) {
-        static_assert(std::atomic_ref<u64>::is_always_lock_free);
-        std::atomic_ref{counters->fastmem_faults}.fetch_add(1, std::memory_order_relaxed);
+        static_assert(::Common::AtomicRef<u64>::is_always_lock_free);
+        ::Common::AtomicRef<u64>{counters->fastmem_faults}.fetch_add(1, std::memory_order_relaxed);
         if (recompile) {
-            std::atomic_ref{counters->fastmem_recompiles}.fetch_add(1, std::memory_order_relaxed);
+            ::Common::AtomicRef<u64>{counters->fastmem_recompiles}.fetch_add(1, std::memory_order_relaxed);
         }
     }
 }
@@ -48,9 +49,9 @@ static void RecordInvalidatedBlocks(u64 jit_state, size_t count, size_t bytes) {
     const auto* state = std::bit_cast<const A64JitState*>(jit_state);
     const auto* config = std::bit_cast<const A64::UserConfig*>(state->user_config);
     if (auto* counters = config->counters; counters != nullptr && count != 0) {
-        static_assert(std::atomic_ref<u64>::is_always_lock_free);
-        std::atomic_ref{counters->blocks_invalidated}.fetch_add(count, std::memory_order_relaxed);
-        std::atomic_ref{counters->invalidated_bytes}.fetch_add(bytes, std::memory_order_relaxed);
+        static_assert(::Common::AtomicRef<u64>::is_always_lock_free);
+        ::Common::AtomicRef<u64>{counters->blocks_invalidated}.fetch_add(count, std::memory_order_relaxed);
+        ::Common::AtomicRef<u64>{counters->invalidated_bytes}.fetch_add(bytes, std::memory_order_relaxed);
     }
 }
 
@@ -308,6 +309,36 @@ void A64EmitX64::GenFastmemFallbacks() {
                     PerfMapRegister(excl_fn, code.getCurr(), fmt::format("a64_exclusive_write_fallback_{}", bitsize));
                 }
             }
+
+            if (ordered || !conf.fp_memory_in_xmm) {
+                continue;
+            }
+            // Move the value through a GPR for the fallbacks above. The push also keeps the stack
+            // aligned for them.
+            const Xbyak::Reg64 tmp = vaddr_idx == rax.getIdx() ? rcx : rax;
+            for (const size_t bitsize : {32, 64}) {
+                for (int value_idx = 1; value_idx < 16; ++value_idx) {
+                    code.align();
+                    const auto read_fn = code.getCurr<void (*)()>();
+                    read_fallbacks[ordered][FallbackXmmIndex(bitsize)][vaddr_idx][value_idx] = read_fn;
+                    code.push(tmp);
+                    code.call(read_fallbacks[ordered][FallbackBitsizeIndex(bitsize)][vaddr_idx][tmp.getIdx()]);
+                    code.movq(Xbyak::Xmm{value_idx}, tmp);
+                    code.pop(tmp);
+                    code.ret();
+                    PerfMapRegister(read_fn, code.getCurr(), fmt::format("a64_read_fallback_xmm_{}", bitsize));
+
+                    code.align();
+                    const auto write_fn = code.getCurr<void (*)()>();
+                    write_fallbacks[ordered][FallbackXmmIndex(bitsize)][vaddr_idx][value_idx] = write_fn;
+                    code.push(tmp);
+                    code.movq(tmp, Xbyak::Xmm{value_idx});
+                    code.call(write_fallbacks[ordered][FallbackBitsizeIndex(bitsize)][vaddr_idx][tmp.getIdx()]);
+                    code.pop(tmp);
+                    code.ret();
+                    PerfMapRegister(write_fn, code.getCurr(), fmt::format("a64_write_fallback_xmm_{}", bitsize));
+                }
+            }
         }
     }
 }
@@ -482,7 +513,7 @@ bool AtomicFallback(const A64::UserConfig* conf, u64 vaddr, u64* value, const u3
     const bool use_monitor = conf->global_monitor != nullptr &&
                              !conf->HasOptimization(OptimizationFlag::Unsafe_IgnoreGlobalMonitor);
     const auto pending = [halt_reason](u32 mask) {
-        return (std::atomic_ref<const u32>{*halt_reason}.load(std::memory_order_relaxed) & mask) != 0;
+        return (::Common::AtomicRef<const u32>{*halt_reason}.load(std::memory_order_relaxed) & mask) != 0;
     };
     for (;;) {
         T old_val;

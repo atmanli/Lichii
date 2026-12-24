@@ -471,6 +471,10 @@ struct HalfIR {
             return fp(std::ceil(f(0)));
         case IR::Opcode::FPTrunc32:
             return fp(std::trunc(f(0)));
+        case IR::Opcode::FPFloor16:
+            return half_fp(std::floor(f(0)));
+        case IR::Opcode::FPCeil16:
+            return half_fp(std::ceil(f(0)));
         case IR::Opcode::FPTrunc16:
             return half_fp(std::trunc(f(0)));
         case IR::Opcode::FPRoundEven16: {
@@ -1381,7 +1385,10 @@ TEST_CASE("Fast Fusion scoped load marks production IR coherent without changing
 
 TEST_CASE("Fast Fusion captured half rounds preserve special values and clear the upper half",
           "[video_core][ampere][fast_fusion_logged]") {
-    for (const auto instruction : {CapturedHalfTrunc, CapturedHalfRound}) {
+    constexpr Instruction CapturedHalfFloorF16{{0x000e7307, 0x00000006, 0x00104800, 0x001e3000}};
+    constexpr Instruction CapturedHalfCeilF16{{0x000e7307, 0x00000006, 0x00108800, 0x001e3000}};
+    for (const auto instruction :
+         {CapturedHalfTrunc, CapturedHalfRound, CapturedHalfFloorF16, CapturedHalfCeilF16}) {
         DYNAMIC_SECTION("mode " << instruction.words[2]) {
             for (const bool high : {false, true}) {
                 auto selected = instruction;
@@ -1402,9 +1409,11 @@ TEST_CASE("Fast Fusion captured half rounds preserve special values and clear th
                         else
                             CHECK(output == half);
                     } else {
-                        const f64 expected = instruction.words[2] == 0x0010c800
-                                                 ? std::trunc(HalfValue(u16(half)))
-                                                 : f64(s32(RoundedHalfInteger(u16(half))));
+                        const f64 input = HalfValue(u16(half));
+                        const f64 expected = instruction.words[2] == 0x0010c800   ? std::trunc(input)
+                                             : instruction.words[2] == 0x00104800 ? std::floor(input)
+                                             : instruction.words[2] == 0x00108800 ? std::ceil(input)
+                                                                                  : f64(s32(RoundedHalfInteger(u16(half))));
                         CHECK(HalfValue(u16(output)) == expected);
                         CHECK((output & 0x8000) == (half & 0x8000));
                     }
@@ -1677,9 +1686,9 @@ TEST_CASE("Fast Fusion bounded callees reject branch and fallthrough entry",
     CHECK(accepted);
 }
 
-TEST_CASE("Fast Fusion dead call intervals preserve source PCs and never accept reachable WARPSYNC",
+TEST_CASE("Fast Fusion dead call intervals preserve source PCs and never accept reachable unsupported barriers",
           "[video_core][ampere][fast_fusion_logged]") {
-    const Instruction warp_sync{{0x00007348, 7, 0x03800000, 0}};
+    const Instruction unsupported_bar{{0x00007b1d, 7, 0x03800000, 0}};
     const std::array<Instruction, 13> original{{
         {{0x00097802, 0x30, 0xf00, 0}},
         {{0x08087227, 3, 0x078e00ff, 0}},
@@ -1692,7 +1701,7 @@ TEST_CASE("Fast Fusion dead call intervals preserve source PCs and never accept 
         CapturedImmediatePackedFloatTrunc,
         {{0x00047202, 9, 0xf00, 0}},
         {{0x04007950, 0xffffff50, 0x03c3ffff, 0}},
-        warp_sync,
+        unsupported_bar,
         {{0x04007950, 0xffffff30, 0x03c3ffff, 0}},
     }};
     const auto lowered = LowerToMaxwell(original);
@@ -1723,9 +1732,9 @@ TEST_CASE("Fast Fusion dead call intervals preserve source PCs and never accept 
         code.push_back(Instruction{{0x7000U | opcode, 0xffffff60, 0x0383ffff, 0}});
         CHECK_FALSE(LowerToMaxwell(code));
     }
-    const auto reachable = LowerToMaxwell(std::array{warp_sync, Exit});
+    const auto reachable = LowerToMaxwell(std::array{unsupported_bar, Exit});
     CHECK_FALSE(reachable);
-    CHECK(reachable.error == "unsupported native opcode");
+    CHECK(reachable.error == "native workgroup barrier mode");
 }
 
 TEST_CASE("Fast Fusion captured register-lane shuffle preserves modes masks and predicates",
@@ -1899,11 +1908,15 @@ TEST_CASE("Fast Fusion logged opcode support keeps nearby unsupported modes reje
     reject(CapturedHalfConversion, 15);
     reject(CapturedHalfFloor, 9);
     reject(CapturedHalfFloor, 12);
-    reject(CapturedIntegerHalf, 10);
     reject(CapturedIntegerHalf, 14);
-    reject(CapturedFloatUp, 15);
+    // Bits 75-76 are the destination width: I2F.F16.U32 is the same conversion as the S32 one.
+    auto integer_half = CapturedIntegerHalf;
+    integer_half.words[2] ^= 1U << 10;
+    CHECK(static_cast<bool>(LowerToMaxwell(std::array{integer_half, Exit})));
+    reject(CapturedFloatUp, 14);
     for (const auto instruction : {CapturedHalfTrunc, CapturedHalfRound}) {
-        reject(instruction, 14);
+        reject(instruction, 13);
+        reject(instruction, 16);
         auto modified = instruction;
         modified.words[1] |= 1U << 29;
         CHECK_FALSE(LowerToMaxwell(std::array{modified, Exit}));

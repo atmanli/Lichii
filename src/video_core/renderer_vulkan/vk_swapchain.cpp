@@ -19,6 +19,7 @@
 
 #include "common/display_hdr.h"
 #include "common/logging.h"
+#include "common/nx2_activity.h"
 #include "common/settings.h"
 #include "common/settings_enums.h"
 #include "common/thread.h"
@@ -302,6 +303,7 @@ bool Swapchain::AcquireNextImage(bool may_flush, u32 game_frame_presents) {
                                                        *present_semaphores[frame_index],
                                                        VK_NULL_HANDLE, &image_index);
     }();
+    Common::Nx2Activity::NoteDisplayWait(Common::Nx2Activity::DisplayWait::Acquire, began);
     switch (ClassifyAcquire(result)) {
     case AcquireAction::Present:
         is_suboptimal |= result == VK_SUBOPTIMAL_KHR;
@@ -376,11 +378,13 @@ bool Swapchain::Present(VkSemaphore render_semaphore, u64 present_id) {
         .pResults = nullptr,
     };
     const WaitScope waiting{*this, "vkQueuePresentKHR", image_index, scheduler.CurrentTick()};
+    const Common::Nx2Activity::WorkScope presenting{Common::Nx2Activity::Work::Present};
     const auto use_lock = LockForUse();
     std::scoped_lock lock{scheduler.submit_mutex};
     bool accepted = false;
     const auto began = std::chrono::steady_clock::now();
     const VkResult result = present_queue.Present(present_info);
+    Common::Nx2Activity::NoteDisplayWait(Common::Nx2Activity::DisplayWait::Present, began);
     const PresentResult outcome = ClassifyPresent(result);
     is_outdated |= RecreateAfterPresent(outcome);
     switch (outcome) {
@@ -389,6 +393,7 @@ bool Swapchain::Present(VkSemaphore render_semaphore, u64 present_id) {
             LOG_DEBUG(Render_Vulkan, "Suboptimal swapchain");
         }
         accepted = true;
+        Common::Nx2Activity::NoteHostPresent();
         break;
     case PresentResult::OutOfDate:
     case PresentResult::NotQueued:
@@ -580,24 +585,14 @@ void Swapchain::CreateSwapchain(const VkSurfaceCapabilitiesKHR& capabilities) {
         swapchain_ci.queueFamilyIndexCount = static_cast<u32>(queue_indices.size());
         swapchain_ci.pQueueFamilyIndices = queue_indices.data();
     }
-    // According to Vulkan spec, when using VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR,
-    // the base format (imageFormat) MUST be included in pViewFormats
-    const std::array view_formats{
-        swapchain_ci.imageFormat,  // Base format MUST be first
-        VK_FORMAT_B8G8R8A8_UNORM,
-        VK_FORMAT_B8G8R8A8_SRGB,
-#ifdef __ANDROID__
-        VK_FORMAT_R8G8B8A8_UNORM,  // Android may use RGBA
-        VK_FORMAT_R8G8B8A8_SRGB,
-#endif
-    };
+    const auto view_formats = SwapchainViewFormats(swapchain_ci.imageFormat);
     VkImageFormatListCreateInfo format_list{
         .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO_KHR,
         .pNext = nullptr,
         .viewFormatCount = static_cast<u32>(view_formats.size()),
         .pViewFormats = view_formats.data(),
     };
-    if (device.IsKhrSwapchainMutableFormatEnabled() &&
+    if (view_formats[1] != VK_FORMAT_UNDEFINED && device.IsKhrSwapchainMutableFormatEnabled() &&
         surface_format.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
         format_list.pNext = std::exchange(swapchain_ci.pNext, &format_list);
         swapchain_ci.flags |= VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR;

@@ -4,18 +4,22 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <functional>
+#include <latch>
 #include <memory>
 #include <optional>
 #include <random>
 #include <span>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "common/page_table.h"
 #include "common/scope_exit.h"
@@ -70,6 +74,10 @@ struct GpuSplitTestAccess {
 
     static u64 Published(const GpuSplit& split) {
         return split.published.load(std::memory_order_acquire);
+    }
+
+    static u64 Consumed(const GpuSplit& split) {
+        return split.consumed.load(std::memory_order_acquire);
     }
 
     static u64 BackIdleAt(const GpuSplit& split) {
@@ -350,7 +358,9 @@ public:
         std::span<const std::pair<DAddr, std::size_t>> sequences) override {
         constant_data.insert(constant_data.end(), sequences.begin(), sequences.end());
     }
-    void Draw(bool, u32) override {}
+    void Draw(bool indexed, u32 instances) override {
+        draws.emplace_back(indexed, instances);
+    }
     void DrawTexture() override {}
     void Clear(u32) override {}
     void DispatchCompute() override {}
@@ -393,6 +403,7 @@ public:
 
     Ranges inner;
     Ranges constant_data;
+    std::vector<std::pair<bool, u32>> draws; ///< Each draw: indexed, instance count
 };
 
 /// A Turing MME instruction that sends the next macro parameter to `method` (as in
@@ -477,6 +488,76 @@ TEST_CASE("Maxwell3D fast method dispatch issues deferred instanced draws as Cal
     f.Call(MAXWELL3D_REG_INDEX(global_base_instance_index), 9, true);
     f.Compare();
     REQUIRE_FALSE(f.fast.draw_manager.HasDeferredDraw());
+}
+
+TEST_CASE("An instanced vertex array draw is not drawn again by the next draw",
+          "[video_core][maxwell_fast_method]") {
+    // vertex_array_instance_first and _subsequent each draw at once, one instance of the array.
+    // Nothing is left to draw later: the next draw.begin (instance id First), or any method that
+    // ends an instance loop, must not draw that array again.
+    Fixture f;
+    InvalidationRecorder recorder;
+    const bool fast = GENERATE(false, true);
+    CAPTURE(fast);
+    Maxwell3D& engine = fast ? f.fast : f.slow;
+    engine.BindRasterizer(&recorder);
+    const auto call = [&](u32 method, u32 argument) {
+        engine.CallMethod(f.system, method, argument, true);
+    };
+    constexpr u32 triangles = 4;
+    constexpr u32 array = (triangles << 28) | (3U << 16); // three vertices from the first
+    call(MAXWELL3D_REG_INDEX(vertex_array_instance_first), array);
+    call(MAXWELL3D_REG_INDEX(vertex_array_instance_subsequent), array);
+    REQUIRE(recorder.draws == std::vector<std::pair<bool, u32>>{{false, 1}, {false, 1}});
+    CHECK_FALSE(engine.draw_manager.HasDeferredDraw());
+    // A constant buffer upload ends an instance loop.
+    call(CbData, 7);
+    CHECK(recorder.draws.size() == 2);
+    // A plain draw draws once, one instance.
+    call(DrawBegin, triangles);
+    call(MAXWELL3D_REG_INDEX(vertex_buffer.first), 0);
+    call(MAXWELL3D_REG_INDEX(vertex_buffer.count), 3);
+    call(DrawEnd, 0);
+    CHECK(recorder.draws ==
+          std::vector<std::pair<bool, u32>>{{false, 1}, {false, 1}, {false, 1}});
+}
+
+TEST_CASE("A split front sends the draw.end that follows an instanced vertex array draw",
+          "[video_core][maxwell_fast_method][gpu_split_dependencies]") {
+    // In an instance loop (draw.begin with instance id Subsequent) the back's draw.end draws
+    // nothing, so the front drops a draw.end that repeats the register's value. An instanced
+    // vertex array method draws at once and ends the loop on the back: the front must end it too,
+    // or the draw.end of the next draw (instance id Unchanged) is dropped and that draw is lost.
+    using Access = VideoCommon::GpuSplitTestAccess;
+    const auto fixture = std::make_unique<Fixture>(); // On the heap: fixture and split are large
+    Fixture& f = *fixture;
+    const auto split_owner = std::make_unique<VideoCommon::GpuSplit>();
+    VideoCommon::GpuSplit& split = *split_owner;
+    Access::Start(split, f.system);
+    SCOPE_EXIT { split.Stop(); };
+    InvalidationRecorder recorder;
+    Maxwell3D& engine = f.fast;
+    engine.BindRasterizer(&recorder);
+    const auto call = [&](u32 method, u32 argument) {
+        engine.FrontCallMethod(f.system, split, method, argument, true);
+    };
+    constexpr u32 triangles = 4;
+    constexpr u32 subsequent = 1U << 26;
+    constexpr u32 unchanged = 2U << 26;
+    // A draw in an instance loop: its draw.end draws nothing yet.
+    call(DrawBegin, subsequent | triangles);
+    call(MAXWELL3D_REG_INDEX(vertex_buffer.first), 0);
+    call(MAXWELL3D_REG_INDEX(vertex_buffer.count), 3);
+    call(DrawEnd, 0);
+    // The array draws its instance (and the loop's deferred draw is issued before it).
+    call(MAXWELL3D_REG_INDEX(vertex_array_instance_first), (triangles << 28) | (3U << 16));
+    split.Drain(VideoCommon::DrainSite::Other);
+    const size_t before = recorder.draws.size();
+    // A plain draw with instance id Unchanged: draw.end repeats the register's value.
+    call(DrawBegin, unchanged | triangles);
+    call(DrawEnd, 0);
+    split.Drain(VideoCommon::DrainSite::Other);
+    CHECK(recorder.draws.size() == before + 1);
 }
 
 TEST_CASE("Maxwell3D constant buffer word runs match single CallMethod writes",
@@ -1292,6 +1373,148 @@ TEST_CASE("Split keeps a mirror pending until its own fenced report completes",
     fences[1].Release();
     REQUIRE_FALSE(split.QueuedSemaphoreWriteAt(0x1000).has_value());
     REQUIRE_FALSE(split.QueuedSemaphoreWriteAt(0x2000).has_value());
+}
+
+namespace {
+
+/// Turns a render thread switch on for a test that depends on it, whatever the environment says.
+class ScopedRenderSwitch {
+public:
+    explicit ScopedRenderSwitch(const char* name_) : name{name_} {
+        if (const char* const value = std::getenv(name)) {
+            previous = value;
+        }
+        Set("1");
+    }
+    ~ScopedRenderSwitch() {
+        Set(previous ? previous->c_str() : nullptr);
+    }
+    ScopedRenderSwitch(const ScopedRenderSwitch&) = delete;
+    ScopedRenderSwitch& operator=(const ScopedRenderSwitch&) = delete;
+
+private:
+    void Set(const char* value) {
+#ifdef _WIN32
+        _putenv_s(name, value ? value : "");
+#else
+        if (value) {
+            setenv(name, value, 1);
+        } else {
+            unsetenv(name);
+        }
+#endif
+    }
+
+    const char* name;
+    std::optional<std::string> previous;
+};
+
+} // namespace
+
+TEST_CASE("Split holds a posted fence's entry before GPURender makes the fence",
+          "[video_core][gpu_split_dependencies][render_follower]") {
+    using Access = VideoCommon::GpuSplitTestAccess;
+    using VideoCommon::GpuSplit;
+    auto& split = GpuSplit::Get();
+    REQUIRE_FALSE(split.Active());
+    // The back posts past an unplayed packet, and Drain waits for GPURender.
+    const ScopedRenderSwitch ring{"EDEN_NX2_RENDER_RING"};
+    const ScopedRenderSwitch played_position{"EDEN_NX2_RENDER_PLAYED"};
+    ScopedSystemTestContext context;
+    Core::System system;
+    system.Initialize();
+    const bool ampere = Tegra::g_nx2_ampere.exchange(true);
+    const auto backend = Settings::values.renderer_backend.GetValue();
+    Settings::values.renderer_backend.SetValue(Settings::RendererBackend::Vulkan);
+    std::latch play{1};
+    GpuSplit::FencedHold fence;
+    bool played = false;
+    SCOPE_EXIT {
+        if (!played) {
+            play.count_down();
+        }
+        split.Stop();
+        split.ConfigureRenderFollower(false, false, false);
+        Settings::values.renderer_backend.SetValue(backend);
+        Tegra::g_nx2_ampere.store(ampere);
+    };
+    split.ConfigureRenderFollower(true, true, true);
+    split.MaybeStart(system);
+    REQUIRE(split.Active());
+
+    split.Defer([&] {
+        split.PostOp(GpuSplit::PostedOp::SignalFence, [&] {
+            play.wait();
+            fence = split.TrackFencedWrite();
+        });
+    });
+    split.NoteSemaphoreWrite(0x1000, 7, true, false, GpuSplit::Landing::Fenced);
+    split.Publish();
+    // The back is done with the entry while GPURender has yet to play it.
+    while (Access::Consumed(split) != Access::End(split)) {
+        std::this_thread::yield();
+    }
+    REQUIRE(split.QueuedSemaphoreWriteAt(0x1000).has_value());
+    play.count_down();
+    played = true;
+    split.Drain(VideoCommon::DrainSite::Other);
+    // GPURender made the fence: the write lands once it ran, not before.
+    const auto queued = split.QueuedSemaphoreWriteAt(0x1000);
+    REQUIRE(queued.has_value());
+    REQUIRE(queued->fenced);
+    fence.Release();
+    REQUIRE_FALSE(split.QueuedSemaphoreWriteAt(0x1000).has_value());
+}
+
+TEST_CASE("Split lowers a fence list's hold to a posted fence's entry",
+          "[video_core][gpu_split_dependencies][render_follower]") {
+    using Access = VideoCommon::GpuSplitTestAccess;
+    using VideoCommon::GpuSplit;
+    auto& split = GpuSplit::Get();
+    REQUIRE_FALSE(split.Active());
+    // The back posts past an unplayed packet, and Drain waits for GPURender.
+    const ScopedRenderSwitch ring{"EDEN_NX2_RENDER_RING"};
+    const ScopedRenderSwitch played_position{"EDEN_NX2_RENDER_PLAYED"};
+    ScopedSystemTestContext context;
+    Core::System system;
+    system.Initialize();
+    const bool ampere = Tegra::g_nx2_ampere.exchange(true);
+    const auto backend = Settings::values.renderer_backend.GetValue();
+    Settings::values.renderer_backend.SetValue(Settings::RendererBackend::Vulkan);
+    std::latch play{1};
+    GpuSplit::FencedHold uncommitted;
+    // As FenceManager::HoldUncommitted.
+    const auto hold_uncommitted = [&] { split.TrackFencedWrite(uncommitted); };
+    SCOPE_EXIT {
+        split.Stop();
+        split.ConfigureRenderFollower(false, false, false);
+        Settings::values.renderer_backend.SetValue(backend);
+        Tegra::g_nx2_ampere.store(ampere);
+    };
+    split.ConfigureRenderFollower(true, true, true);
+    split.MaybeStart(system);
+    REQUIRE(split.Active());
+    // A reset takes no hold when it is posted, so it starts the list with the sealed position.
+    split.Defer([&] {
+        split.PostOp(GpuSplit::PostedOp::QueryReset, [&] {
+            play.wait();
+            hold_uncommitted();
+        });
+    });
+    split.Defer([&] { split.PostOp(GpuSplit::PostedOp::SignalFence, hold_uncommitted); });
+    split.NoteSemaphoreWrite(0x1000, 7, true, false, GpuSplit::Landing::Fenced);
+    split.Defer([] {});
+    split.Publish();
+    while (Access::Consumed(split) != Access::End(split)) {
+        std::this_thread::yield();
+    }
+    play.count_down();
+    split.Drain(VideoCommon::DrainSite::Other);
+    CHECK(static_cast<bool>(uncommitted));
+    // The fence that owns `uncommitted` has not completed.
+    CHECK(split.QueuedSemaphoreWriteAt(0x1000).has_value());
+    uncommitted.Release();
+    CHECK_FALSE(split.QueuedSemaphoreWriteAt(0x1000).has_value());
 }
 
 TEST_CASE("Split seals fenced reports and discards stale completions across starts",
@@ -2586,6 +2809,95 @@ TEST_CASE("Split front passes an acquire on a QMD release the back ran before it
     CHECK(f.memory.Read<u32>(other) == 3);
 }
 
+TEST_CASE("Acquires on a queue semaphore word with direct releases ignore the second page's counter",
+          "[video_core][gpu_split_dependencies]") {
+    using Access = VideoCommon::GpuSplitTestAccess;
+    using Descriptor = Tegra::NativeQmdScheduler::Descriptor;
+    using MethodCall = Tegra::Engines::Puller::MethodCall;
+    constexpr u32 Enable = 1U << 23;
+    constexpr u32 OneWord = 1U << 30;
+    constexpr u32 Maximum = 1U << 19;
+    constexpr u32 AcquireGequal = 4;
+    constexpr u32 OneWordRelease = 2 | (1U << 24);
+    constexpr GPUVAddr region = MappedPages::gpu_address;
+    constexpr GPUVAddr word = region + 0x10;
+    constexpr GPUVAddr second_page_word = word + 0x1000;
+    constexpr GPUVAddr qmd_address = region + 0x800;
+    const auto fixture = std::make_unique<Fixture>();
+    Fixture& f = *fixture;
+    f.system.Initialize();
+    Tegra::Nx2ClearGpuWrittenPages();
+    MappedPages pages{f};
+    FencedReports fences{f.memory};
+    const auto compute_owner = std::make_unique<Tegra::Engines::KeplerCompute>(f.memory);
+    Tegra::Engines::KeplerCompute& compute = *compute_owner;
+    Tegra::MacroEngine macros{true};
+    std::array<u32, 128> positions{};
+    compute.SetNativeMacroMode(&macros, positions);
+    compute.BindRasterizer(&fences);
+    Tegra::Control::ChannelState channel_state{0};
+    Tegra::DmaPusher dma_pusher{f.system, f.memory, channel_state};
+    dma_pusher.BindRasterizer(&fences);
+    const auto accuracy = Settings::values.current_gpu_accuracy;
+    Settings::values.current_gpu_accuracy = Settings::GpuAccuracy::Low;
+    const bool ampere = Tegra::g_nx2_ampere.exchange(true);
+    Tegra::Nx2ClearSemaphoreRegions();
+    Tegra::Nx2AddSemaphoreRegion(region);
+    auto& split = VideoCommon::GpuSplit::Get();
+    Access::Start(split, f.system);
+    Access::SetFrontMacros(split);
+    SCOPE_EXIT {
+        split.Stop();
+        Tegra::Nx2ClearSemaphoreRegions();
+        Tegra::g_nx2_ampere = ampere;
+        Settings::values.current_gpu_accuracy = accuracy;
+    };
+    const auto semaphore = [&](GPUVAddr address, u32 value, u32 trigger) {
+        const std::array<std::pair<u32, u32>, 4> methods{{
+            {0x4, static_cast<u32>(address >> 32)},
+            {0x5, static_cast<u32>(address)},
+            {0x6, value},
+            {0x7, trigger},
+        }};
+        for (const auto& [method, argument] : methods) {
+            dma_pusher.puller.CallMethod(dma_pusher, MethodCall{method, argument});
+        }
+    };
+    // A compute job whose completion raises the word to `payload`, as NVN2 queues do.
+    const auto complete = [&](u32 payload) {
+        Descriptor qmd{};
+        qmd[18] = 0x30;
+        qmd[24] = static_cast<u32>(word);
+        qmd[25] = Enable | OneWord | Maximum;
+        qmd[26] = payload;
+        std::memcpy(pages.backing + (qmd_address - region), qmd.data(), sizeof(qmd));
+        const auto send = [&](u32 method, u32 argument) {
+            compute.FrontCallMethod(f.system, split, method, argument, true, nullptr);
+        };
+        send(0xc6, static_cast<u32>((qmd_address >> 8) >> 32));
+        send(0xc7, static_cast<u32>(qmd_address >> 8));
+        for (u32 i = 0; i < 64; ++i) {
+            send(0xc8 + i, qmd[i]);
+        }
+        split.Drain(VideoCommon::DrainSite::Other);
+    };
+
+    complete(5);
+    REQUIRE(f.memory.Read<u32>(word) == 5);
+    // The queue's progress counter, far ahead of the word's own.
+    semaphore(second_page_word, 0x1000, OneWordRelease);
+    split.Drain(VideoCommon::DrainSite::Other);
+    fences.RunFence();
+    CHECK(f.memory.Read<u32>(second_page_word) == 0x1000);
+    CHECK(f.memory.Read<u32>(word) == 5);
+
+    semaphore(word, 6, AcquireGequal);
+    CHECK(dma_pusher.puller.HasPendingAcquire());
+    CHECK_FALSE(dma_pusher.puller.ResumeAcquire(dma_pusher));
+    complete(6);
+    CHECK(dma_pusher.puller.ResumeAcquire(dma_pusher));
+}
+
 TEST_CASE("Split front passes equal and mask acquires only on what their word settles at",
           "[video_core][gpu_split_dependencies]") {
     using Access = VideoCommon::GpuSplitTestAccess;
@@ -2816,12 +3128,12 @@ TEST_CASE("Split front passes equal and mask acquires only on what their word se
     CHECK(dma_pusher.puller.ResumeAcquire(dma_pusher));
     drains(0);
 
-    // GPU acquires read a diverted word from the mirror shadow without draining when no write is queued.
+    // A queue semaphore word with direct releases is read without draining when no write is queued.
     Tegra::Nx2AddSemaphoreRegion(word & ~GPUVAddr{0xfff});
-    Tegra::Nx2MirrorShadow::Get().NoteDirectRelease(word_device, word);
+    Tegra::Nx2DirectReleaseWords::Get().Note(word);
     CHECK(acquire(Equal, 11));
     drains(0);
-    Tegra::Nx2MirrorShadow::Get().Clear();
+    Tegra::Nx2DirectReleaseWords::Get().Clear();
     Tegra::Nx2RemoveSemaphoreRegion(word & ~GPUVAddr{0xfff});
 
     // SettledWordAt reports Elsewhere on the syncpoint shim while an increment is in flight.
@@ -3199,4 +3511,129 @@ TEST_CASE("Split back runs counter resets and render enable modes in order withi
     const u64 serial = recorder.events[0].serial;
     CHECK(recorder.events ==
           std::vector<Event>{{false, serial}, {true, 0}, {false, serial}, {false, serial}});
+}
+
+TEST_CASE("Split front elides unchanged bind_groups writes and batches CbBind changes",
+          "[video_core][gpu_split_dependencies]") {
+    using Access = VideoCommon::GpuSplitTestAccess;
+    const auto fixture = std::make_unique<Fixture>();
+    Fixture& f = *fixture;
+    const auto split_owner = std::make_unique<VideoCommon::GpuSplit>();
+    VideoCommon::GpuSplit& split = *split_owner;
+    Access::Initialize(split, f.system);
+
+    auto& engine = f.fast;
+    constexpr u32 bind_method = MAXWELL3D_REG_INDEX(bind_groups[0].raw_config);
+    constexpr u32 cb_size = MAXWELL3D_REG_INDEX(const_buffer.size);
+    constexpr u32 cb_addr_h = MAXWELL3D_REG_INDEX(const_buffer.address_high);
+    constexpr u32 cb_addr_l = MAXWELL3D_REG_INDEX(const_buffer.address_low);
+    // Match real Vulkan dirty tables where bind_groups[stage].raw_config sets no extra dirty flags.
+    engine.dirty.tables[0][bind_method] = 0;
+    engine.dirty.tables[1][bind_method] = 0;
+    // Enable slot 0 at address 0x10000, size 0x100.
+    engine.FrontCallMethod(f.system, split, cb_size, 0x100, true);
+    engine.FrontCallMethod(f.system, split, cb_addr_h, 0, true);
+    engine.FrontCallMethod(f.system, split, cb_addr_l, 0x10000, true);
+    engine.FrontCallMethod(f.system, split, bind_method, 0x1, true);
+    const u64 pos_after_first = split.Position();
+    // Repeating the exact same bind_groups write with unchanged const_buffer must be elided.
+    engine.FrontCallMethod(f.system, split, bind_method, 0x1, true);
+    CHECK(split.Position() == pos_after_first);
+    // Changing the const_buffer address and re-binding must NOT be elided.
+    engine.FrontCallMethod(f.system, split, cb_addr_l, 0x20000, true);
+    engine.FrontCallMethod(f.system, split, bind_method, 0x1, true);
+    CHECK(split.Position() > pos_after_first);
+    Access::RunBack(split);
+    CHECK(engine.regs.const_buffer.address_low == 0x20000);
+    CHECK(engine.regs.bind_groups[0].raw_config == 0x1);
+    CHECK(engine.state.shader_stages[0].const_buffers[0].address == 0x20000);
+    CHECK(engine.state.shader_stages[0].const_buffers[0].size == 0x100);
+    CHECK(engine.state.shader_stages[0].const_buffers[0].enabled);
+}
+
+TEST_CASE("Deferred inline invalidations reach the buffer cache even with SkipCpuInnerInvalidation",
+          "[video_core][invalidation_accumulator]") {
+    struct InvalRecorder final : VideoCore::RasterizerInterface {
+        void Draw(bool, u32) override {}
+        void DrawTexture() override {}
+        void Clear(u32) override {}
+        void DispatchCompute() override {}
+        void ResetCounter(VideoCommon::QueryType) override {}
+        void Query(GPUVAddr, VideoCommon::QueryType, VideoCommon::QueryPropertiesFlags, u32,
+                   u32) override {}
+        void BindGraphicsUniformBuffer(size_t, u32, GPUVAddr, u32) override {}
+        void DisableGraphicsUniformBuffer(size_t, u32) override {}
+        void SignalFence(std::function<void()>&& func) override {
+            func();
+        }
+        void SyncOperation(std::function<void()>&& func) override {
+            func();
+        }
+        void SignalSyncPoint(u32) override {}
+        void SignalReference() override {}
+        void ReleaseFences(bool) override {}
+        void FlushAll() override {}
+        void FlushRegion(DAddr, u64, VideoCommon::CacheType) override {}
+        bool MustFlushRegion(DAddr, u64, VideoCommon::CacheType) override {
+            return false;
+        }
+        VideoCore::RasterizerDownloadArea GetFlushArea(DAddr addr, u64 size) override {
+            return {addr, addr + size, false};
+        }
+        void InvalidateRegion(DAddr addr, u64 size, VideoCommon::CacheType which) override {
+            invalidations.emplace_back(addr, size, which);
+        }
+        void OnCacheInvalidation(DAddr, u64) override {}
+        bool OnCPUWrite(DAddr, u64) override {
+            return false;
+        }
+        void InvalidateGPUCache() override {}
+        void UnmapMemory(DAddr, u64) override {}
+        void ModifyGPUMemory(size_t, GPUVAddr, u64) override {}
+        void FlushAndInvalidateRegion(DAddr, u64, VideoCommon::CacheType) override {}
+        void WaitForIdle() override {}
+        void FragmentBarrier() override {}
+        void TiledCacheBarrier() override {}
+        void FlushCommands() override {}
+        void TickFrame() override {}
+        Tegra::Engines::AccelerateDMAInterface& AccessAccelerateDMA() override {
+            std::terminate();
+        }
+        void AccelerateInlineToMemory(GPUVAddr, size_t, std::span<const u8>) override {}
+
+        std::vector<std::tuple<DAddr, u64, VideoCommon::CacheType>> invalidations;
+    };
+
+    const bool saved_skip = Settings::values.skip_cpu_inner_invalidation.GetValue();
+    const bool saved_keep = Settings::values.keep_cpu_inner_invalidation;
+    SCOPE_EXIT {
+        Settings::values.skip_cpu_inner_invalidation.SetValue(saved_skip);
+        Settings::values.keep_cpu_inner_invalidation = saved_keep;
+    };
+    Settings::values.skip_cpu_inner_invalidation.SetValue(true);
+    Settings::values.keep_cpu_inner_invalidation = false;
+
+    const auto fixture = std::make_unique<Fixture>();
+    Fixture& f = *fixture;
+    InvalRecorder recorder;
+    f.memory.BindRasterizer(&recorder);
+
+    constexpr GPUVAddr gpu_base = 0x100000;
+    constexpr DAddr dev_base = 0x200000;
+    f.memory.Map(gpu_base, dev_base, 0x4000, Tegra::PTEKind::PITCH, false);
+
+    // Deferred inline-to-memory invalidation must still invalidate all caches (including BufferCache).
+    f.memory.AccumulateInvalidation(gpu_base + 0x100, 0x70);
+    f.memory.FlushCaching();
+    REQUIRE(recorder.invalidations.size() == 1);
+    CHECK(True(std::get<2>(recorder.invalidations[0]) & VideoCommon::CacheType::BufferCache));
+
+    // Regular cached block writes (WriteBlockCached -> InnerInvalidation) still skip BufferCache.
+    recorder.invalidations.clear();
+    const u32 word = 0x12345678;
+    f.memory.WriteBlockCached(gpu_base + 0x2000, &word, sizeof(word));
+    f.memory.FlushCaching();
+    REQUIRE(recorder.invalidations.size() == 1);
+    CHECK_FALSE(True(std::get<2>(recorder.invalidations[0]) & VideoCommon::CacheType::BufferCache));
+    CHECK(True(std::get<2>(recorder.invalidations[0]) & VideoCommon::CacheType::TextureCache));
 }

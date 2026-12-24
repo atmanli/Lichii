@@ -31,12 +31,17 @@
 #include "video_core/renderer_vulkan/vk_buffer_cache.h"
 #include "video_core/renderer_vulkan/vk_descriptor_buffer.h"
 #include "video_core/renderer_vulkan/vk_descriptor_pool.h"
+#include "video_core/renderer_vulkan/vk_pipeline_library.h"
 #include "video_core/renderer_vulkan/vk_texture_cache.h"
 #include "video_core/renderer_vulkan/vk_update_descriptor.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
 namespace VideoCore {
 class ShaderNotify;
+}
+
+namespace VideoCommon::Nx2FastDraw {
+struct Delta;
 }
 
 namespace Vulkan {
@@ -145,6 +150,7 @@ public:
         GuestDescriptorQueue& guest_descriptor_queue,
         DescriptorBufferRing& descriptor_buffer_ring, const PipelineBuildQueue& build_queue,
         Common::ThreadWorker* fragment_workers,
+        GraphicsPipelineLibraryCache* library_cache,
         PipelineStatistics* pipeline_statistics, RenderPassCache& render_pass_cache,
         const GraphicsPipelineCacheKey& key, std::array<std::vector<u32>, NUM_STAGES> stages,
         const std::array<const Shader::Info*, NUM_STAGES>& infos,
@@ -156,6 +162,8 @@ public:
     static std::pair<u64, u64> TakeTextureMemoCounts() noexcept;
 
     bool HasDynamicVertexInput() const noexcept { return key.state.dynamic_vertex_input; }
+
+    [[nodiscard]] const Framebuffer* DrawFramebuffer() const;
     /// EDEN_NX2_VERTEX_BIND_CHECK: has the arena check the vertex buffers this draw reads.
     void CheckVertexReads() const;
     u64 DynamicAttributeTypes() const noexcept { return key.state.attribute_types; }
@@ -296,30 +304,59 @@ public:
 
         // Hot scalar header fields grouped up front so they share the initial cache lines.
         u64 stamp{};
+        size_t channel_id{};
         /// When non-zero, enabled vertex buffer slots to rebind on a new command buffer epoch.
         u32 ensure_vertex_mask{};
+        bool handles_deferred{};
         std::array<u16, NUM_STAGES> stage_entries{};
         /// Texture and image handles as read from memory, in descriptor order.
-        boost::container::small_vector<u32, 24> handles;
+        boost::container::small_vector<u32, 4> handles;
         /// Buffer descriptor entries, stage by stage.
         boost::container::small_vector<DescriptorUpdateEntry, 24> entries;
+        /// Clean small uniform binds deferred from GPUBack to GPURender (zero payload copy).
+        boost::container::small_vector<VideoCommon::DeferredStreamUniform, 16> stream_uniforms;
+        /// Snapshotted slices of hot stream-written handle cbufs & small UBOs in the SPSC ring.
+        struct InlineCbufSlice {
+            GPUVAddr gpu_begin;
+            u32 size;
+            u32 ring_offset;
+        };
+        std::array<InlineCbufSlice, 6> inline_cbuf_slices;
+        u64 inline_ring_end{};
+        u8 inline_cbuf_count{};
         /// The buffer commands, played on GPURender as the draw's stamp.
         VideoCommon::CommandArena commands;
     };
     /// Per stage, the constant buffers the back reads handles and storage buffer descriptors
-    /// from (all of them where a handle is computed at draw time).
+    /// Constant buffer slots per stage that ConfigureBack reads storage descriptors or handles
+    /// from, and the exact byte span [first, second) read in each slot (~0U = whole buffer).
     [[nodiscard]] const std::array<u32, NUM_STAGES>& HandleConstBuffers() const noexcept {
         return handle_cbufs;
+    }
+    [[nodiscard]] std::pair<u32, u32> HandleConstBufferRange(size_t stage,
+                                                             u32 slot) const noexcept {
+        return handle_cbuf_ranges[stage][slot];
     }
     /// Whether the pipeline's draws can go unlent: built, no texture or image buffers. Task and
     /// mesh pipelines need EDEN_NX2_RENDER_UNLEND_MESH and native mesh shaders (the rasterizer).
     [[nodiscard]] bool CanUnlend() const noexcept {
-        return !unlend_texel_buffers && IsBuilt() && !Failed();
+        if (can_unlend_fast.load(std::memory_order_relaxed)) [[likely]] {
+            return true;
+        }
+        if (!unlend_texel_buffers && IsBuilt() && !Failed()) {
+            can_unlend_fast.store(true, std::memory_order_relaxed);
+            return true;
+        }
+        return false;
+    }
+    [[nodiscard]] bool HasUnlendImages() const noexcept {
+        return unlend_images;
     }
     /// The back: the buffer bindings and the handle values, from the engine set by SetEngine.
-    void ConfigureBack(bool is_indexed, BackHalf& half, GuestDescriptorQueue& capture);
+    void ConfigureBack(bool is_indexed, BackHalf& half, GuestDescriptorQueue& capture,
+                       const VideoCommon::Nx2FastDraw::Delta* delta = nullptr);
     /// GPURender: the images, the descriptors and the binding, from `view`.
-    bool ConfigureRender(const BackHalf& half, const Tegra::Engines::Maxwell3D& view);
+    bool ConfigureRender(BackHalf& half, Tegra::Engines::Maxwell3D& view);
 
     bool Configure(bool is_indexed, std::optional<PreparedBinding>* deferred = nullptr) {
         return configure_func(this, is_indexed, deferred);
@@ -380,6 +417,10 @@ public:
 
     void SetMappedPointers(VideoCommon::EvictedPointerSlots::Slots slots) noexcept {
         mapped_pointers = std::move(slots);
+    }
+
+    void SetDepthFeedback(VideoCommon::DepthFeedback feedback) noexcept {
+        depth_feedback = feedback;
     }
 
     /// Moves out the SPIR-V kept after the build, with the stage infos: for a built pipeline being
@@ -508,6 +549,12 @@ private:
 
     void KeepImageDescriptors(size_t stage, size_t first_entry);
 
+    bool CheckDepthFeedbackLoop(std::span<const VideoCommon::ImageViewInOut> views,
+                                const std::array<bool, NUM_STAGES>& stages, size_t fragment_entry,
+                                bool views_retired, bool& resolved_depth_feedback,
+                                std::span<const std::vector<VideoCommon::ImageViewInOut>* const>
+                                    fragment_arrays = {});
+
     bool CheckColorFeedbackLoop(std::span<const VideoCommon::ImageViewInOut> views,
                                 const std::array<bool, NUM_STAGES>& stages, size_t fragment_entry,
                                 bool views_retired,
@@ -535,6 +582,7 @@ private:
     void Validate();
 
     const GraphicsPipelineCacheKey key;
+    u8 color_slots{};
     Tegra::Engines::Maxwell3D* maxwell3d;
     Tegra::MemoryManager* gpu_memory;
     const Device& device;
@@ -548,6 +596,7 @@ private:
 
     bool (*configure_func)(GraphicsPipeline*, bool, std::optional<PreparedBinding>*){};
     std::array<bool, NUM_STAGES> stages_present{};
+    mutable std::atomic<bool> can_unlend_fast{false};
     bool unlend_texel_buffers{};
     bool unlend_images{};
 
@@ -563,10 +612,82 @@ private:
     std::array<std::vector<u8>, NUM_STAGES> kept_spirv; ///< zstd, after the build
 
     std::array<Shader::Info, NUM_STAGES> stage_infos;
+    VideoCommon::DepthFeedback depth_feedback{VideoCommon::DepthFeedback::None};
     std::array<u32, NUM_STAGES> handle_cbufs{};
+    std::array<std::array<std::pair<u32, u32>, Tegra::Engines::Maxwell3D::Regs::MaxConstBuffers>,
+               NUM_STAGES>
+        handle_cbuf_ranges{};
+    /// Subset of handle_cbufs / SSBOs read specifically by texture & image descriptor handle eval.
+    std::array<u32, NUM_STAGES> handle_only_cbufs{};
+    std::array<std::array<std::pair<u32, u32>, Tegra::Engines::Maxwell3D::Regs::MaxConstBuffers>,
+               NUM_STAGES>
+        handle_only_cbuf_ranges{};
+    std::array<u64, NUM_STAGES> handle_only_ssbos{};
+    std::array<u32, NUM_STAGES> ssbo_only_cbufs{};
+    std::array<std::array<std::pair<u32, u32>, Tegra::Engines::Maxwell3D::Regs::MaxConstBuffers>,
+               NUM_STAGES>
+        ssbo_only_cbuf_ranges{};
+    bool has_any_ssbo{};
+    bool ssbo_has_indirect{};
+    bool handle_has_indirect_ssbo_ptr{};
+    bool back_has_indirect_reads{};
+    u8 stages_present_mask{};
+    u8 ssbo_stages_mask{};
+    u8 handle_cbuf_stages_mask{};
+    u8 handle_ssbo_stages_mask{};
+    /// Per-pipeline ConfigureBack cache: reuses resolved texture/image handles (and skips SSBO
+    /// re-binding/updating when this pipeline ran immediately before) while all watched cbuf
+    /// byte spans and dirty serials are unchanged.
+    struct BackCacheCbuf {
+        u8 stage{};
+        u8 slot{};
+        bool single_page{};
+        GPUVAddr gpu_addr{};
+        DAddr dev_addr{};
+        u32 size{};
+        u32 watch_size{};
+    };
+    struct SsboBackCache {
+        const Tegra::Engines::Maxwell3D* engine{};
+        const Tegra::MemoryManager* memory{};
+        size_t channel_id{};
+        u64 host_serial{};
+        u64 map_serial{};
+        u64 deletions{};
+        u64 ext_cpu_serial{};
+        u64 tracked_write_serial{};
+        u64 gpu_serial{};
+        u64 sync_serial{};
+        u64 draw_generation{};
+        u64 cb_write_serial{};
+        u64 root_tables_serial{};
+        boost::container::small_vector<BackCacheCbuf, 4> cbufs;
+        bool valid{};
+    };
+    SsboBackCache ssbo_back_cache{};
+    struct BackCache {
+        const Tegra::Engines::Maxwell3D* engine{};
+        const Tegra::MemoryManager* memory{};
+        size_t channel_id{};
+        u64 host_serial{};
+        u64 map_serial{};
+        u64 deletions{};
+        u64 ext_cpu_serial{};
+        u64 tracked_write_serial{};
+        u64 gpu_serial{};
+        u64 sync_serial{};
+        u64 draw_generation{};
+        u64 cb_write_serial{};
+        u64 root_tables_serial{};
+        boost::container::small_vector<BackCacheCbuf, 8> cbufs;
+        boost::container::small_vector<u32, 24> handles;
+        bool valid{};
+    };
+    BackCache back_cache{};
     std::array<u32, 5> enabled_uniform_buffer_masks{};
     VideoCommon::UniformBufferSizes uniform_buffer_sizes{};
     u32 num_descriptor_entries{};
+    u32 num_buffer_entries{};
     /// Set 1 (Shader::IsSeparateTextureArray): its layout and bindings, which stages keep their
     /// large texture arrays there, and the set the draw being configured binds (and the one the
     /// delta draws keep).
@@ -580,6 +701,9 @@ private:
     std::vector<SampledImage> sampled_images;
     u32 num_textures{};
     bool fragment_has_color0_output{};
+    /// The guest scissors that can bound a draw: those a pass without attachments is cut to where
+    /// the texture cache cuts them (CutsAttachmentlessRenderArea).
+    u32 bounding_scissors{};
     bool on_far_plane{};
     u32 color_output_mask{};
     /// Generic attributes the vertex stage loads, and with static vertex input the vertex
@@ -667,7 +791,10 @@ private:
     DescriptorAllocator descriptor_allocator;
     VkPipelineLayout pipeline_layout{}; ///< Owned by the PipelineLayoutCache
     vk::DescriptorUpdateTemplate descriptor_update_template;
-    std::array<vk::Pipeline, 4> linked_libraries;
+    GraphicsPipelineLibraryCache* const library_cache;
+    std::array<u128, NUM_STAGES> spirv_hashes{};
+    std::array<vk::Pipeline, 2> interface_libraries;
+    std::array<std::shared_ptr<const GplLibrary>, 2> shader_libraries;
     vk::Pipeline pipeline;
 
     DescriptorBufferLayout descriptor_buffer_layout;

@@ -12,7 +12,6 @@
 #include "common/common_types.h"
 #include "common/logging.h"
 #include "common/settings.h"
-#include "core/core_timing.h"
 #include "core/hle/kernel/k_event.h"
 #include "core/hle/kernel/k_readable_event.h"
 #include "core/hle/service/kernel_helpers.h"
@@ -32,7 +31,7 @@ namespace Service::HID {
 NPad::NPad(Core::HID::HIDCore& hid_core_, KernelHelpers::ServiceContext& service_context_)
     : hid_core{hid_core_}
     , service_context{service_context_}
-    , npad_resource{hid_core_.kernel, service_context}
+    , npad_resource{service_context}
     , abstracted_pads{{
         AbstractPad{hid_core_.kernel},
         AbstractPad{hid_core_.kernel},
@@ -434,24 +433,35 @@ void NPad::WriteEmptyEntry(NpadInternalState* npad) {
     npad->gc_trigger_lifo.WriteNextEntry(dummy_gc_state);
 }
 
-void NPad::RequestPadStateUpdate(Kernel::KernelCore& kernel, u64 aruid, Core::HID::NpadIdType npad_id) {
+void NPad::RequestPadStateUpdate(Kernel::KernelCore& kernel, u64 aruid, Core::HID::NpadIdType npad_id,
+                                 bool step_status) {
     std::scoped_lock lock{*applet_resource_holder.shared_mutex};
     auto& controller = GetControllerFromNpadIdType(aruid, npad_id);
     const auto controller_type = controller.device->GetNpadStyleIndex();
 
-    if (!controller.device->IsConnected() && controller.is_connected) {
-        DisconnectNpad(kernel, aruid, npad_id);
-        return;
-    }
-    if (!controller.device->IsConnected()) {
-        return;
-    }
-    if (controller.device->IsConnected() && !controller.is_connected) {
-        InitNewlyAddedController(kernel, aruid, npad_id);
+    if (!step_status) {
+        // The present path leaves connection changes to the timer: they signal a kernel event, and
+        // the calling guest fiber must not be switched out while it holds the lock.
+        if (!controller.is_connected || !controller.device->IsConnected()) {
+            return;
+        }
+    } else {
+        if (!controller.device->IsConnected() && controller.is_connected) {
+            DisconnectNpad(kernel, aruid, npad_id);
+            return;
+        }
+        if (!controller.device->IsConnected()) {
+            return;
+        }
+        if (controller.device->IsConnected() && !controller.is_connected) {
+            InitNewlyAddedController(kernel, aruid, npad_id);
+        }
     }
 
     // This function is unique to Lichii for the turbo buttons and motion to work properly
-    controller.device->StatusUpdate();
+    if (step_status) {
+        controller.device->StatusUpdate();
+    }
 
     auto& pad_entry = controller.npad_pad_state;
     auto& trigger_entry = controller.npad_trigger_state;
@@ -503,7 +513,7 @@ void NPad::RequestPadStateUpdate(Kernel::KernelCore& kernel, u64 aruid, Core::HI
     }
 }
 
-void NPad::OnUpdate(Kernel::KernelCore& kernel, const Core::Timing::CoreTiming& core_timing) {
+void NPad::OnUpdate(Kernel::KernelCore& kernel, bool step_status) {
     if (ref_counter == 0) {
         hid_core.SetJoycon2GuestMouseActive(false);
         return;
@@ -526,7 +536,11 @@ void NPad::OnUpdate(Kernel::KernelCore& kernel, const Core::Timing::CoreTiming& 
 
         using Core::HID::NpadButton;
         NpadButton mouse_buttons = NpadButton::None;
-        if (nmouse || jcms) {
+        if (!step_status) {
+            // The present path keeps the timer's mouse buttons: the samplers keep their own
+            // schedule, and a sampler can release kernel objects while the lock is held.
+            mouse_buttons = timer_mouse_buttons[aruid_index];
+        } else if (nmouse || jcms) {
             const auto& p1 = controller_data[aruid_index][0];
             const auto& p1_state = data->shared_memory_format->npad.npad_entry[0].internal_state;
             const bool pair_active =
@@ -545,6 +559,9 @@ void NPad::OnUpdate(Kernel::KernelCore& kernel, const Core::Timing::CoreTiming& 
                     mouse_buttons |= *buttons;
                 }
             }
+        }
+        if (step_status) {
+            timer_mouse_buttons[aruid_index] = mouse_buttons;
         }
         for (std::size_t i = 0; i < controller_data[aruid_index].size(); ++i) {
             auto& controller = controller_data[aruid_index][i];
@@ -570,7 +587,12 @@ void NPad::OnUpdate(Kernel::KernelCore& kernel, const Core::Timing::CoreTiming& 
                 continue;
             }
 
-            RequestPadStateUpdate(kernel, aruid, controller.device->GetNpadIdType());
+            // The timer connects it first (RequestPadStateUpdate).
+            if (!step_status && !controller.is_connected) {
+                continue;
+            }
+
+            RequestPadStateUpdate(kernel, aruid, controller.device->GetNpadIdType(), step_status);
             auto& pad_state = controller.npad_pad_state;
             auto& libnx_state = controller.npad_libnx_state;
             auto& trigger_state = controller.npad_trigger_state;
@@ -632,7 +654,8 @@ void NPad::OnUpdate(Kernel::KernelCore& kernel, const Core::Timing::CoreTiming& 
                     npad->joy_dual_lifo.ReadCurrentEntry().state.sampling_number + 1;
                 npad->joy_dual_lifo.WriteNextEntry(pad_state);
                 const auto style = controller.GetJoyDualStyleSet(supported_styles);
-                if (controller.is_connected && npad->style_tag.raw != style) {
+                // A style change signals a kernel event: the timer makes it (see step_status).
+                if (step_status && controller.is_connected && npad->style_tag.raw != style) {
                     npad->style_tag.raw = style;
                     npad_resource.SignalStyleSetUpdateEvent(kernel, aruid,
                                                             controller.device->GetNpadIdType());
@@ -693,15 +716,19 @@ void NPad::OnUpdate(Kernel::KernelCore& kernel, const Core::Timing::CoreTiming& 
             press_state |= static_cast<u64>(pad_state.npad_buttons.raw);
         }
     }
-    hid_core.SetJoycon2GuestMouseActive(guest_mouse_active);
+    if (step_status) {
+        hid_core.SetJoycon2GuestMouseActive(guest_mouse_active);
+    }
 }
 
 Result NPad::SetSupportedNpadStyleSet(Kernel::KernelCore& kernel, u64 aruid, Core::HID::NpadStyleSet supported_style_set) {
     std::scoped_lock lock{mutex};
     const Result result = npad_resource.SetSupportedNpadStyleSet(aruid, supported_style_set);
     if (result.IsSuccess()) {
+        std::erase(style_set_aruids, aruid);
+        style_set_aruids.push_back(aruid);
         hid_core.SetSupportedStyleTag({supported_style_set});
-        OnUpdate(kernel, {});
+        OnUpdate(kernel);
     }
     return result;
 }
@@ -741,7 +768,7 @@ Result NPad::SetSupportedNpadIdType(Kernel::KernelCore& kernel, u64 aruid, std::
     Result result = npad_resource.SetSupportedNpadIdType(aruid, supported_npad_list);
 
     if (result.IsSuccess()) {
-        OnUpdate(kernel, {});
+        OnUpdate(kernel);
     }
 
     return result;
@@ -761,7 +788,7 @@ Result NPad::SetNpadHandheldActivationMode(Kernel::KernelCore& kernel, u64 aruid
     std::scoped_lock lock{mutex};
     Result result = npad_resource.SetNpadHandheldActivationMode(aruid, mode);
     if (result.IsSuccess()) {
-        OnUpdate(kernel, {});
+        OnUpdate(kernel);
     }
     return result;
 }
@@ -1169,7 +1196,7 @@ Result NPad::ApplyNpadSystemCommonPolicy(Kernel::KernelCore& kernel, u64 aruid) 
     std::scoped_lock lock{mutex};
     const Result result = npad_resource.ApplyNpadSystemCommonPolicy(aruid, false);
     if (result.IsSuccess()) {
-        OnUpdate(kernel, {});
+        OnUpdate(kernel);
     }
     return result;
 }
@@ -1178,7 +1205,7 @@ Result NPad::ApplyNpadSystemCommonPolicyFull(Kernel::KernelCore& kernel, u64 aru
     std::scoped_lock lock{mutex};
     const Result result = npad_resource.ApplyNpadSystemCommonPolicy(aruid, true);
     if (result.IsSuccess()) {
-        OnUpdate(kernel, {});
+        OnUpdate(kernel);
     }
     return result;
 }
@@ -1187,7 +1214,7 @@ Result NPad::ClearNpadSystemCommonPolicy(Kernel::KernelCore& kernel, u64 aruid) 
     std::scoped_lock lock{mutex};
     const Result result = npad_resource.ClearNpadSystemCommonPolicy(aruid);
     if (result.IsSuccess()) {
-        OnUpdate(kernel, {});
+        OnUpdate(kernel);
     }
     return result;
 }
@@ -1217,6 +1244,25 @@ void NPad::UnregisterAppletResourceUserId(u64 aruid) {
         controller.shared_memory = nullptr;
     }
     npad_resource.UnregisterAppletResourceUserId(aruid);
+}
+
+void NPad::ReleaseSupportedNpadStyleSet(u64 aruid) {
+    std::scoped_lock lock{mutex};
+    const bool applied = !style_set_aruids.empty() && style_set_aruids.back() == aruid;
+    std::erase(style_set_aruids, aruid);
+    if (!applied || style_set_aruids.empty()) {
+        return;
+    }
+    Core::HID::NpadStyleSet style_set{};
+    Result result{ResultSuccess};
+    {
+        // Not held across SetSupportedStyleTag: its controller callbacks take the shared lock.
+        std::scoped_lock shared_lock{*applet_resource_holder.shared_mutex};
+        result = npad_resource.GetSupportedNpadStyleSet(style_set, style_set_aruids.back());
+    }
+    if (result.IsSuccess()) {
+        hid_core.SetSupportedStyleTag({style_set});
+    }
 }
 
 void NPad::SetNpadExternals(std::shared_ptr<AppletResource> resource,

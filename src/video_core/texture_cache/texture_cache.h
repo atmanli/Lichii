@@ -3487,6 +3487,20 @@ void TextureCache<P>::WriteDmaCopy(GPUVAddr src_addr, GPUVAddr dest_addr, size_t
             MarkImageWritten(image_id, image, *dest, size);
         }
     });
+    NoteBufferReplaced(dest_addr, size);
+}
+
+template <class P>
+void TextureCache<P>::NoteBufferReplaced(GPUVAddr gpu_addr, size_t size) {
+    const std::optional<DAddr> begin = gpu_memory->GpuToCpuAddress(gpu_addr);
+    if (!begin || !gpu_memory->IsContinuousRange(gpu_addr, size)) {
+        return;
+    }
+    ForEachImageInRegion(*begin, size, [&](ImageId, Image& image) {
+        if (*begin <= image.cpu_addr && image.cpu_addr_end <= *begin + size) {
+            image.buffer_tick = modification_tick;
+        }
+    });
 }
 
 template <class P>
@@ -3511,7 +3525,9 @@ bool TextureCache<P>::PrepareComputeStorageWrite(BufferType dst_buffer, u64 dst_
             if (!exact_size && image.cpu_addr != device_addr && image.gpu_addr != gpu_addr) {
                 return;
             }
-            if (device_addr <= image.cpu_addr && image.cpu_addr_end - device_addr <= write_size) {
+            // The others are left as they are, scaled up if they were
+            if (device_addr <= image.cpu_addr && image.cpu_addr_end - device_addr <= write_size &&
+                runtime.CanCopyComputeStorage(image)) {
                 covered.push_back(image_id);
             }
         });
@@ -3522,7 +3538,6 @@ bool TextureCache<P>::PrepareComputeStorageWrite(BufferType dst_buffer, u64 dst_
             return slot_images[lhs].guest_size_bytes > slot_images[rhs].guest_size_bytes;
         });
         boost::container::small_vector<ImageId, 4> prepared;
-        bool recorded = false;
         for (const ImageId image_id : covered) {
             Image& image = slot_images[image_id];
             const bool subsumed_by_alias =
@@ -3536,6 +3551,7 @@ bool TextureCache<P>::PrepareComputeStorageWrite(BufferType dst_buffer, u64 dst_
                     });
                 });
             if (subsumed_by_alias) {
+                image.buffer_tick = modification_tick;
                 continue;
             }
             const bool has_newer_clean_alias =
@@ -3579,7 +3595,10 @@ bool TextureCache<P>::PrepareComputeStorageWrite(BufferType dst_buffer, u64 dst_
                 }
                 SynchronizeAliases(image_id);
             }
-            if (False(image.flags & ImageFlagBits::GpuModified)) {
+            // The buffer may hold newer bytes than an image nothing wrote since it was copied there
+            // or from there: DMA fills and copies and other shaders' writes only reach the buffer.
+            if (False(image.flags & ImageFlagBits::GpuModified) ||
+                image.modification_tick <= image.buffer_tick) {
                 continue;
             }
             ScaleDown(image);
@@ -3587,10 +3606,10 @@ bool TextureCache<P>::PrepareComputeStorageWrite(BufferType dst_buffer, u64 dst_
             if (runtime.CopyImageToBufferForCompute(image, dst_buffer, img_offset,
                                                     image.guest_size_bytes)) {
                 prepared.push_back(image_id);
-                recorded = true;
+                image.buffer_tick = modification_tick;
             }
         }
-        return recorded;
+        return !prepared.empty();
     } else {
         return false;
     }
@@ -3618,7 +3637,9 @@ void TextureCache<P>::SyncComputeStorageWrite(BufferType src_buffer, u64 src_off
             if (!exact_size && image.cpu_addr != device_addr && image.gpu_addr != gpu_addr) {
                 return;
             }
-            if (device_addr <= image.cpu_addr && image.cpu_addr_end - device_addr <= write_size) {
+            // The others are left as they are, scaled up if they were
+            if (device_addr <= image.cpu_addr && image.cpu_addr_end - device_addr <= write_size &&
+                runtime.CanCopyComputeStorage(image)) {
                 covered.push_back(image_id);
             }
         });
@@ -3644,6 +3665,8 @@ void TextureCache<P>::SyncComputeStorageWrite(BufferType src_buffer, u64 src_off
                     });
                 });
             if (subsumed_by_alias) {
+                // Its alias's contents, which the buffer has, are what it will take.
+                image.buffer_tick = modification_tick;
                 continue;
             }
             ScaleDown(image);
@@ -3661,6 +3684,7 @@ void TextureCache<P>::SyncComputeStorageWrite(BufferType src_buffer, u64 src_off
                 TrackImage(image, image_id);
             }
             MarkModification(image);
+            image.buffer_tick = modification_tick;
         }
     }
 }

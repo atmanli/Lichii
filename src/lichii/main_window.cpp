@@ -108,6 +108,7 @@
 #include "configuration/configure_input.h"
 #include "configuration/configure_network.h"
 #include "configuration/configure_per_game.h"
+#include "configuration/configure_profile_manager.h"
 #include "configuration/configure_tas.h"
 
 #include "util/clickable_label.h"
@@ -832,6 +833,10 @@ MainWindow::MainWindow(bool has_broken_vulkan)
 
     if (Settings::values.use_dev_keys.GetValue()) {
         Core::Crypto::KeyManager::Instance().ReloadKeys();
+    }
+
+    if (QtCommon::system->GetProfileManager().UserSaveFileLocked()) {
+        ConfigureProfileManager::ShowUsersUnreadable(this);
     }
 
     std::optional<Core::LaunchParams> launch;
@@ -3441,6 +3446,16 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
     }
     if (boot_in_progress || close_pending || mod_store_open) {
         return;
+    }
+    // The game reads the users itself and would start over with a temporary one. Reading them here
+    // lets a launch go ahead as soon as the file can be read again.
+    if (!QtCommon::system->IsPoweredOn()) {
+        auto& profiles = QtCommon::system->GetProfileManager();
+        profiles.ResetUserSaveFile();
+        if (profiles.UserSaveFileLocked()) {
+            ConfigureProfileManager::ShowUsersUnreadable(this);
+            return;
+        }
     }
     if (whats_new_dialog) {
         whats_new_dialog->close();

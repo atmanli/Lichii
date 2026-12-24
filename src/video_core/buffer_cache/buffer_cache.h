@@ -3121,7 +3121,7 @@ void BufferCache<P>::BindHostIndexBuffer() {
             std::span<const u8> indices;
             const auto& index_buffer = draw_state.index_buffer;
             const u32 guest_size = (std::min)(
-                static_cast<u32>(index_buffer.EndAddress() - index_buffer.StartAddress()),
+                static_cast<u32>(maxwell3d->IndexBufferSize(index_buffer)),
                 index_buffer.first + index_buffer.count);
             if (!draw_state.inline_index_draw_indexes.empty()) {
                 indices = std::span{draw_state.inline_index_draw_indexes.data(), size};
@@ -4469,8 +4469,7 @@ void BufferCache<P>::UpdateIndexBuffer() {
     }
 
     const GPUVAddr gpu_addr_begin = index_buffer_ref.StartAddress();
-    const GPUVAddr gpu_addr_end = index_buffer_ref.EndAddress();
-    const u32 address_size = static_cast<u32>(gpu_addr_end - gpu_addr_begin);
+    const u32 address_size = static_cast<u32>(maxwell3d->IndexBufferSize(index_buffer_ref));
     const u32 draw_size = (index_buffer_ref.count + index_buffer_ref.first) * u32(index_buffer_ref.FormatSizeInBytes());
     const u32 size = (std::min)(address_size, draw_size);
     if (size == 0) {

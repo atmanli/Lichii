@@ -36,7 +36,8 @@ struct HandheldConfig;
 
 class TouchResource {
 public:
-    TouchResource(Core::System& system_);
+    TouchResource(Core::System& system_,
+                  std::shared_ptr<Service::Set::ISystemSettingsServer> set_sys);
     ~TouchResource();
 
     Result ActivateTouch();

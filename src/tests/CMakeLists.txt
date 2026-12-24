@@ -40,6 +40,7 @@ add_executable(tests
     video_core/depth_image_reuse.cpp
     video_core/back_idle_trace.cpp
     video_core/list_macro_trace.cpp
+    video_core/line_stipple_factor.cpp
     video_core/host_mip_limits.cpp
     video_core/writeback_ranges.cpp
     video_core/writeback_switches.cpp

@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <array>
 #include <deque>
 #include <span>
 
@@ -34,6 +35,18 @@ struct BlitImagePipelineKey {
     Tegra::Engines::Fermi2D::Operation operation;
 };
 
+/// How a masked colour clear writes its slot: float and normalized formats blend the clear colour
+/// in by the channel mask; integer formats, which have no blend feature, write their channels
+/// through the write mask. Each takes a shader whose output has the attachment's numeric type.
+enum class ClearColorNumeric : u8 {
+    Float,
+    Uint,
+    Sint,
+};
+
+/// The numeric type of a masked colour clear of an attachment of host format `format`.
+[[nodiscard]] ClearColorNumeric ClearColorNumericOf(VideoCore::Surface::PixelFormat format);
+
 struct ClearColorPipelineKey {
     constexpr auto operator<=>(const ClearColorPipelineKey&) const noexcept = default;
 
@@ -41,6 +54,9 @@ struct ClearColorPipelineKey {
     u32 color_slot;
     u32 num_slots;
     VkSampleCountFlagBits samples;
+    ClearColorNumeric numeric;
+    /// The channel mask, for integer formats only (float formats take it as blend constants).
+    u8 color_mask;
 };
 
 struct BlitDepthStencilPipelineKey {
@@ -52,7 +68,27 @@ struct BlitDepthStencilPipelineKey {
     u32 stencil_compare_mask;
     u32 stencil_ref;
     VkSampleCountFlagBits samples;
+    /// The colour slots of the pass, each given a zero write mask.
+    u32 num_slots;
 };
+
+/// The colour blend state of the stencil clear pipeline for `key`. Its shader writes no colour,
+/// so each of the pass's colour slots gets a zero write mask, or the undefined output would land
+/// in it.
+[[nodiscard]] VkPipelineColorBlendStateCreateInfo MakeClearStencilColorBlendState(
+    const BlitDepthStencilPipelineKey& key);
+
+/// The SPIR-V of the masked colour clear's fragment shader for `numeric` and `color_slot`: one
+/// output, of that numeric type, at that slot. The pass's other colour slots get no output, since
+/// Metal refuses an output whose type doesn't match its attachment, even with a zero write mask.
+[[nodiscard]] std::span<const u32> ClearColorFragmentCode(ClearColorNumeric numeric,
+                                                          u32 color_slot);
+
+/// The colour blend attachments of the masked colour clear pipeline for `key`: only its slot
+/// writes, blending by the channel mask for float formats and through the write mask for integer
+/// ones; every other slot has a zero write mask.
+[[nodiscard]] std::array<VkPipelineColorBlendAttachmentState, VideoCommon::NUM_RT>
+MakeClearColorBlendAttachments(const ClearColorPipelineKey& key);
 
 enum class MSAACopyFormatClass : u32 {
     Float,
@@ -146,8 +182,11 @@ public:
 
     void ConvertS8D24ToABGR8(const Framebuffer* dst_framebuffer, ImageView& src_image_view);
 
+    /// Clears the channels of `color_mask` of a colour slot. `clear_value` holds floats for
+    /// ClearColorNumeric::Float and the integer bits otherwise.
     void ClearColor(const Framebuffer* dst_framebuffer, u32 color_slot, u8 color_mask,
-                    const std::array<f32, 4>& clear_color, const Region2D& dst_region);
+                    const VkClearColorValue& clear_value, ClearColorNumeric numeric,
+                    const Region2D& dst_region);
 
     void ClearDepthStencil(const Framebuffer* dst_framebuffer, bool depth_clear, f32 clear_depth,
                            u8 stencil_mask, u32 stencil_ref, u32 stencil_compare_mask,
@@ -261,7 +300,6 @@ private:
     vk::ShaderModule blit_depth_msaa_frag;
     vk::ShaderModule blit_depth_stencil_msaa_frag;
     vk::ShaderModule clear_color_vert;
-    vk::ShaderModule clear_color_frag;
     vk::ShaderModule clear_stencil_frag;
     vk::ShaderModule convert_depth_to_float_frag;
     vk::ShaderModule convert_float_to_depth_frag;

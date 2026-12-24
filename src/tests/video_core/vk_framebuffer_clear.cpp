@@ -38,18 +38,14 @@ struct FramebufferTestAccess {
     static void Bind(Vulkan::TextureCache& cache, Vulkan::Image& color, Vulkan::Image& depth) {
         const auto view = [&](Vulkan::Image& image) {
             const ImageViewInfo info{ImageViewType::e2D, image.info.format, {{0, 0}, {1, 1}}};
-            const auto id = cache.slot_image_views.insert(cache.runtime, info, ImageId{}, image);
-            const auto [x, y] = SamplesLog2(image.info.num_samples);
-            auto& size = cache.slot_image_views[id].size;
-            size.width >>= x;
-            size.height >>= y;
-            return id;
+            return cache.slot_image_views.insert(cache.runtime, info, ImageId{}, image);
         };
         auto& targets = cache.render_targets;
         targets.color_buffer_ids[3] = view(color);
         targets.depth_buffer_id = view(depth);
-        const auto& size = cache.GetImageView(targets.color_buffer_ids[3]).size;
-        targets.size = {size.width, size.height};
+        // The guest's surface clip is in pixels, an image's size in samples.
+        const auto [x, y] = SamplesLog2(color.info.num_samples);
+        targets.size = {color.info.size.width >> x, color.info.size.height >> y};
     }
 };
 

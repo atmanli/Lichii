@@ -3,6 +3,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -38,7 +39,13 @@ class Scheduler;
 /// Vulkan side so it can be tested on its own.
 class FrameDumpSchedule {
 public:
-    enum class Step { None, Start, Finish };
+    enum class Step { None, Start, Extend, Finish };
+
+    /// Starting a capture can stall the GPU thread past the game's next present. That present then
+    /// follows the previous frame's last draws, before the scene. A capture with less work than
+    /// this goes on (Extend) for up to MaxCaptureTicks presents that follow new work.
+    static constexpr u32 MinCaptureWork = 16;
+    static constexpr u32 MaxCaptureTicks = 4;
 
     /// EDEN_NX2_FRAME_DUMP_AT: seconds after boot ("45"), a frame number ("2700f"), or "file" to
     /// capture once `trigger_file` exists. EDEN_NX2_FRAME_DUMP_SAMPLED reads back both the
@@ -48,9 +55,14 @@ public:
     /// runs.
     bool Arm(bool sampled, bool buffers, u64 id, bool shaders = false);
     /// Once per presented frame: whether a capture starts with the next frame or has ended.
-    Step Tick(double elapsed_seconds);
+    /// `captured_work` is the draws and dispatches the running capture holds.
+    Step Tick(double elapsed_seconds, u32 captured_work = MinCaptureWork);
     /// The capture Tick started could not begin.
     void Abort();
+    /// Ends the running capture at the next Tick, however little it holds.
+    void EndAtNextTick() noexcept {
+        capture_ticks = MaxCaptureTicks;
+    }
 
     [[nodiscard]] bool Capturing() const noexcept {
         return capturing;
@@ -83,11 +95,40 @@ private:
     bool shaders{};
     bool capturing{};
     bool done{};
+    u32 capture_ticks{};
+    u32 counted_work{};
     std::filesystem::path trigger_file;
     u64 trigger_frame{~0ULL};
     double trigger_seconds{std::numeric_limits<double>::infinity()};
     u64 frame{};
     u64 capture_id{};
+};
+
+/// How long an extended capture waits for the rest of the scene. A game that freezes or pauses may
+/// not present again, and then the capture ends with what it held at the last present.
+class FrameDumpPatience {
+public:
+    using Clock = std::chrono::steady_clock;
+    static constexpr std::chrono::seconds IdleLimit{3};
+    /// Shorter than the time a bug bundle waits for its capture.
+    static constexpr std::chrono::seconds TotalLimit{60};
+
+    FrameDumpPatience(Clock::time_point now, u32 work_)
+        : started{now}, last_work{now}, work{work_} {}
+
+    /// `work_` is the draws and dispatches captured so far.
+    [[nodiscard]] bool RanOut(Clock::time_point now, u32 work_) {
+        if (work != work_) {
+            work = work_;
+            last_work = now;
+        }
+        return now - last_work >= IdleLimit || now - started >= TotalLimit;
+    }
+
+private:
+    Clock::time_point started;
+    Clock::time_point last_work;
+    u32 work;
 };
 
 /// Whether pipelines keep the textures each draw and dispatch samples: only while a capture that
@@ -257,6 +298,8 @@ private:
         bool shader_line{};
         bool raw{};
         bool summary{};
+        /// A summary to write only when the extended capture gets no further.
+        bool fallback{};
         bool truncated{};
     };
 
@@ -272,6 +315,7 @@ private:
     void Drain();
     void Enqueue(Job job);
     void WriterLoop();
+    void WriteSummary(const Job& job);
     void Write(const Job& job);
     void WriteBuffer(const Job& job);
     void WriteFile(const std::string& name, std::span<const u8> data);
@@ -309,6 +353,8 @@ private:
     std::vector<std::pair<GPUVAddr, u32>> pass_sampled;
     /// (compute shader hash, image address, format/level/layer) already read back this frame.
     std::vector<std::tuple<u64, GPUVAddr, u32>> dispatch_sampled;
+    /// (image address, draws and dispatches before it) of the presents already read back.
+    std::vector<std::pair<GPUVAddr, u32>> seen_presents;
     /// (shader hash, storage, binding index, device address, size) already recorded this frame.
     std::vector<std::tuple<u64, bool, u32, u64, u32, u32>> seen_buffers;
     /// Content hashes of the buffer files written; writer thread only.
@@ -320,6 +366,10 @@ private:
     u32 pass_first_draw{};
     u32 draws{};
     u32 dispatches{};
+    /// draws + dispatches, for the writer thread.
+    std::atomic<u32> work{};
+    /// The writer ended an extended capture on its own; it drops everything recorded after.
+    std::atomic<bool> gave_up{};
 
     std::thread writer;
     std::mutex queue_mutex;

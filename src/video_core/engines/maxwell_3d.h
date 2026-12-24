@@ -2251,8 +2251,9 @@ public:
                 return (GPUVAddr{start_addr_high} << 32) | GPUVAddr{start_addr_low};
             }
 
+            /// One past the last byte: the limit registers hold the last byte's address.
             GPUVAddr EndAddress() const {
-                return (GPUVAddr{limit_addr_high} << 32) | GPUVAddr{limit_addr_low};
+                return ((GPUVAddr{limit_addr_high} << 32) | GPUVAddr{limit_addr_low}) + 1;
             }
 
             /// Adjust the index buffer offset so it points to the first desired index.
@@ -2641,6 +2642,15 @@ public:
         u64 NativeVertexStreamSize(std::size_t index) const {
             const std::size_t method = 0x600 / sizeof(u32) + index * 2;
             return (u64{reg_array[method] & 0xffU} << 32) | reg_array[method + 1];
+        }
+
+        /// SET_INDEX_BUFFER_SIZE_A/B, where C597/C797 take the index buffer's byte count. They have
+        /// no limit address.
+        static constexpr u32 NativeIndexBufferSizeMethod = 0x238 / sizeof(u32);
+
+        u64 NativeIndexBufferSize() const {
+            return (u64{reg_array[NativeIndexBufferSizeMethod] & 0xffU} << 32) |
+                   reg_array[NativeIndexBufferSizeMethod + 1];
         }
 
         // clang-format off
@@ -3321,6 +3331,11 @@ public:
     }
 
     u32 GetMaxCurrentVertices();
+
+    /// Bytes from the start of `index_buffer` to its end, at most the largest u32. On native
+    /// channels they come from the size registers. While those hold zero, as when never written,
+    /// the size is unknown and this is the largest u32, so that the draw's own size decides.
+    u64 IndexBufferSize(const Regs::IndexBuffer& index_buffer);
 
     size_t EstimateIndexBufferSize();
 

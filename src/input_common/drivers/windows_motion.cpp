@@ -71,8 +71,10 @@ bool WindowsMotion::WaitUntil(std::stop_token stop_token,
 }
 
 void WindowsMotion::ClearMotion() {
+    // The dedicated controller has only a motion input. Reset bypasses configuration's
+    // sample-storage gate and notifies bound inputs without generating a mapping gesture.
+    ResetControllerInput(identifier);
     available.store(false, std::memory_order_relaxed);
-    SetMotion(identifier, 0, BasicMotion{.delta_timestamp = 0});
 }
 
 void WindowsMotion::Run(std::stop_token stop_token) {
@@ -97,6 +99,8 @@ void WindowsMotion::Run(std::stop_token stop_token) {
                 status = frame.status;
             }
             auto interval = 100ms;
+            // A quiet gyro is not necessarily disconnected: WinMotion zeroes stale gyro
+            // readings but retains gravity. Preserve that idle behavior and resume on reports.
             if (frame.status == winmotion::Status::ready && frame.has_pair()) {
                 const auto now = Clock::now();
                 interval = std::chrono::milliseconds{std::clamp(

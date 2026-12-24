@@ -39,6 +39,24 @@ add_library(input_common STATIC
     main.h
 )
 
+option(ENABLE_WINDOWS_MOTION "Use WinMotion for built-in Windows motion" OFF)
+if (ENABLE_WINDOWS_MOTION)
+    if (NOT WIN32 OR NOT MSVC)
+        message(FATAL_ERROR "This WinMotion example requires the Windows SDK and MSVC or clang-cl.")
+    endif()
+    set(WINMOTION_SOURCE_DIR "" CACHE PATH "Path to a pinned WinMotion source checkout")
+    if (NOT TARGET WinMotion::WinMotion)
+        if (WINMOTION_SOURCE_DIR)
+            add_subdirectory("${WINMOTION_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/winmotion")
+        else()
+            find_package(WinMotion 0.1 CONFIG REQUIRED)
+        endif()
+    endif()
+    target_sources(input_common PRIVATE drivers/windows_motion.cpp drivers/windows_motion.h)
+    target_compile_definitions(input_common PUBLIC HAVE_WINDOWS_MOTION)
+    target_link_libraries(input_common PRIVATE WinMotion::WinMotion)
+endif()
+
 if (MSVC)
     target_compile_options(input_common PRIVATE
         /we4242 # 'identifier': conversion from 'type1' to 'type2', possible loss of data

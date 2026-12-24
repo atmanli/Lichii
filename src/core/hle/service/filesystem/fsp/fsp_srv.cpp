@@ -208,21 +208,29 @@ Result FSP_SRV::OpenFileSystemWithPatch(OutInterface<IFileSystem> out_interface,
     // FIXME: many issues with this
     ASSERT(type == FileSystemProxyType::Manual);
     constexpr auto manual_type = FileSys::ContentRecordType::HtmlDocument;
-    auto manual_romfs = romfs_controller->OpenPatchedRomFS(open_program_id, manual_type);
+    // The first source with a manual that can be read. ExtractRomFS gives an empty directory for
+    // no file at all.
+    const auto extract = [](const FileSys::VirtualFile& romfs) {
+        return romfs != nullptr ? FileSys::ExtractRomFS(romfs) : nullptr;
+    };
+    auto extracted_romfs = extract(romfs_controller->OpenPatchedRomFS(open_program_id, manual_type));
     const bool is_add_on = (open_program_id & FileSys::AOC_TITLE_ID_OFFSET) != 0;
-    if (manual_romfs == nullptr && !is_add_on &&
+    if (extracted_romfs == nullptr && !is_add_on &&
         FileSys::GetBaseTitleID(open_program_id) ==
             FileSys::GetBaseTitleID(system.GetApplicationProcessProgramID())) {
-        // The application's own container, when the content provider does not list it.
-        system.GetAppLoader().ReadManualRomFS(manual_romfs);
+        // The application's own container, when the content provider does not list it. Mods apply
+        // to its manual as they do to a listed one's.
+        if (FileSys::VirtualFile manual_romfs;
+            system.GetAppLoader().ReadManualRomFS(manual_romfs) == Loader::ResultStatus::Success) {
+            const FileSys::PatchManager pm{open_program_id, fsc, content_provider};
+            extracted_romfs = extract(pm.PatchRomFS(nullptr, std::move(manual_romfs), manual_type));
+        }
     }
-    auto extracted_romfs = manual_romfs != nullptr ? FileSys::ExtractRomFS(manual_romfs) : nullptr;
     if (const u64 switch1_id = FileSys::GetSwitch1ApplicationID(open_program_id);
         extracted_romfs == nullptr && switch1_id != open_program_id) {
         // A NUP carries no manual. A Switch 2 Edition's is the Switch 1 application's, if the
         // user has that one too.
-        manual_romfs = romfs_controller->OpenPatchedRomFS(switch1_id, manual_type);
-        extracted_romfs = manual_romfs != nullptr ? FileSys::ExtractRomFS(manual_romfs) : nullptr;
+        extracted_romfs = extract(romfs_controller->OpenPatchedRomFS(switch1_id, manual_type));
         if (extracted_romfs != nullptr) {
             LOG_INFO(Service_FS, "Using the manual of the Switch 1 application {:016X}",
                      switch1_id);

@@ -175,6 +175,7 @@ add_executable(tests
     core/vfs_bounds.cpp
     core/compressed_storage_read_count.cpp
     core/vfs_real.cpp
+    core/multi_wait_bounds.cpp
     core/vfs_file_flush.cpp
     core/transactional_save.cpp
     core/kip_ini.cpp

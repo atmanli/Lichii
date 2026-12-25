@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <optional>
+
 #include <QWidget>
 
 #include "lichii/game/common.h"
@@ -22,7 +24,7 @@ class LibraryHeader final : public QWidget {
 public:
     LibraryHeader(QAction* grid, QAction* list, QMenu* artwork_size, QWidget* parent = nullptr);
     void SetCount(int games);
-    void SetSortLabel(const QString& column_name);
+    void SetSortLabel(std::optional<Lichii::LibrarySort> sort_key, const QString& column_name);
     void SetFormFactor(BigPictureFormFactor factor, qreal tv_scale = 1.0);
     QWidget* ViewButtonsForPhone() const { return view_buttons; }
 
@@ -33,6 +35,7 @@ protected:
     void changeEvent(QEvent* event) override;
 
 private:
+    QString SortLabel(Lichii::LibrarySort key) const;
     void RetranslateUI();
 
     QLabel* heading;
@@ -45,6 +48,7 @@ private:
     QMenu* artwork_size_menu = nullptr;
     QLabel* sort_heading_label = nullptr;
     int game_count = 0;
+    std::optional<Lichii::LibrarySort> current_sort = Lichii::LibrarySort::Recent;
     QString current_column_name;
     BigPictureFormFactor form_factor = BigPictureFormFactor::Desktop;
     qreal tv_scale = 1.0;

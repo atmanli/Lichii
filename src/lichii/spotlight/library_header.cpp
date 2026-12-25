@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <array>
-#include <tuple>
 #include <utility>
 
 #include <QActionGroup>
@@ -231,14 +230,14 @@ LibraryHeader::LibraryHeader(QAction* grid, QAction* list, QMenu* artwork_size, 
     }
     using enum Lichii::LibrarySort;
     const std::array options{
-        std::tuple{Recent, tr("Recently played"), tr("Recently played")},
-        std::tuple{Name, tr("Name"), tr("Name (A–Z)")},
-        std::tuple{PlayTime, tr("Play time"), tr("Play time (most first)")},
-        std::tuple{Size, tr("Size"), tr("Size (largest first)")},
+        std::pair{Recent, tr("Recently played")},
+        std::pair{Name, tr("Name (A–Z)")},
+        std::pair{PlayTime, tr("Play time (most first)")},
+        std::pair{Size, tr("Size (largest first)")},
     };
-    for (const auto& [key, sort_label, text] : options) {
+    for (const auto& [key, text] : options) {
         auto* choice = menu->addAction(text);
-        choice->setData(sort_label);
+        choice->setData(static_cast<int>(key));
         choice->setCheckable(true);
         choice->setChecked(key == Recent);
         sort_choices->addAction(choice);
@@ -310,12 +309,33 @@ void LibraryHeader::SetCount(int games) {
     count->setText(games == 1 ? tr("1 game") : tr("%1 games").arg(games));
 }
 
-void LibraryHeader::SetSortLabel(const QString& column_name) {
+QString LibraryHeader::SortLabel(Lichii::LibrarySort key) const {
+    using enum Lichii::LibrarySort;
+    switch (key) {
+    case Name:
+        return tr("Name");
+    case PlayTime:
+        return tr("Play time");
+    case Size:
+        return tr("Size");
+    case Recent:
+        return tr("Recently played");
+    }
+    return tr("Recently played");
+}
+
+void LibraryHeader::SetSortLabel(std::optional<Lichii::LibrarySort> sort_key,
+                                 const QString& column_name) {
+    current_sort = sort_key;
     current_column_name = column_name;
-    const auto label = column_name.isEmpty() ? tr("Recently played") : column_name;
+    const auto label = sort_key ? SortLabel(*sort_key)
+                       : column_name.isEmpty() ? tr("Recently played")
+                                               : column_name;
     sort->setText(label);
+    const bool has_key = sort_key.has_value();
+    sort_choices->setExclusive(has_key);
     for (auto* choice : sort_choices->actions()) {
-        choice->setChecked(choice->data().toString() == label);
+        choice->setChecked(has_key && choice->data().toInt() == static_cast<int>(*sort_key));
     }
 }
 
@@ -329,26 +349,17 @@ void LibraryHeader::RetranslateUI() {
     if (sort_heading_label != nullptr) {
         sort_heading_label->setText(tr("Sort by"));
     }
-    const std::array labels{
-        std::pair{tr("Recently played"), tr("Recently played")},
-        std::pair{tr("Name"), tr("Name (A–Z)")},
-        std::pair{tr("Play time"), tr("Play time (most first)")},
-        std::pair{tr("Size"), tr("Size (largest first)")},
+    const std::array menu_texts{
+        tr("Recently played"),
+        tr("Name (A–Z)"),
+        tr("Play time (most first)"),
+        tr("Size (largest first)"),
     };
     const auto actions = sort_choices->actions();
-    QString active_label;
-    for (int i = 0; i < actions.size() && i < static_cast<int>(labels.size()); ++i) {
-        actions[i]->setData(labels[static_cast<std::size_t>(i)].first);
-        actions[i]->setText(labels[static_cast<std::size_t>(i)].second);
-        if (actions[i]->isChecked()) {
-            active_label = labels[static_cast<std::size_t>(i)].first;
-        }
+    for (int i = 0; i < actions.size() && i < static_cast<int>(menu_texts.size()); ++i) {
+        actions[i]->setText(menu_texts[static_cast<std::size_t>(i)]);
     }
-    if (!active_label.isEmpty()) {
-        sort->setText(active_label);
-    } else {
-        SetSortLabel(current_column_name);
-    }
+    SetSortLabel(current_sort, current_column_name);
     size_button->setText(tr("Artwork size"));
     size_button->setAccessibleName(tr("Artwork size"));
     size_button->setToolTip(tr("Change artwork size for this library view"));

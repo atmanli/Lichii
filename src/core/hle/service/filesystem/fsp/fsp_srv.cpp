@@ -235,7 +235,8 @@ Result FSP_SRV::OpenFileSystemWithPatch(OutInterface<IFileSystem> out_interface,
         // to its manual as they do to a listed one's.
         if (FileSys::VirtualFile manual_romfs;
             system.GetAppLoader().ReadManualRomFS(manual_romfs) == Loader::ResultStatus::Success) {
-            const FileSys::PatchManager pm{open_program_id, fsc, content_provider};
+            const FileSys::PatchManager pm{system.GetApplicationProcessProgramID(), fsc,
+                                           content_provider};
             extracted_romfs = extract(pm.PatchRomFS(nullptr, std::move(manual_romfs), manual_type));
         }
     }

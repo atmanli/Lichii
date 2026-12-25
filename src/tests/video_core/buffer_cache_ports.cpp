@@ -15,6 +15,7 @@
 #include <optional>
 #include <span>
 #include <thread>
+#include <utility>
 #include <vector>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
@@ -130,7 +131,7 @@ struct Runtime {
         CopyBuffer(dst, &src, copies, true, true);
     }
     void CopyBuffer(Buffer& dst, Buffer* src, std::span<const VideoCommon::BufferCopy> copies, bool,
-                    bool) {
+                    bool = false) {
         for (const auto& copy : copies) {
             REQUIRE(copy.src_offset + copy.size <= src->bytes.size());
             REQUIRE(copy.dst_offset + copy.size <= dst.bytes.size());
@@ -197,11 +198,22 @@ struct Runtime {
     void PreCopyBarrier() {}
     void PostCopyBarrier() {}
     void BindUniformBuffer(Buffer&, u32, u32) {}
+    bool WidensUint8IndicesOnHost() const {
+        return widens_uint8;
+    }
+    void BindHostUint8IndexBuffer(std::span<const u8> indices) {
+        uint8_indices = indices.size();
+    }
+    void BindIndexBuffer(Tegra::Engines::Maxwell3D::Regs::PrimitiveTopology,
+                         Tegra::Engines::Maxwell3D::Regs::IndexFormat, u32, u32, Buffer&, u32,
+                         u32) {}
     std::span<u8> BindMappedUniformBuffer(size_t, u32, u32 size) {
         stream.resize(size);
         return stream;
     }
 
+    bool widens_uint8{};
+    size_t uint8_indices{};
     u32 alignment{256};
     u32 allocations{}, downloads{}, uploads{}, finishes{}, waits{};
     u32 host_read_barriers{}, host_read_waits{}, queued_host_reads{};
@@ -582,6 +594,9 @@ struct BufferCacheTestAccess {
     }
     static void UpdateIndex(Cache& cache) {
         cache.UpdateIndexBuffer();
+    }
+    static void BindIndex(Cache& cache) {
+        cache.BindHostIndexBuffer();
     }
     static BufferId InlineIndexBuffer(Cache& cache) {
         return cache.inline_buffer_id;
@@ -3536,27 +3551,31 @@ struct IndexFixture : Fixture {
     }
 
     static constexpr u32 Start = 0x100000; ///< mapped by the fixture
+    static constexpr u32 Mapped = 0x10000;
     static constexpr u32 DrawSize = (4 + 60) * 2;
     Tegra::Control::ChannelState state{0};
 };
 
 } // Anonymous namespace
 
-TEST_CASE("Native channels take the index buffer size from its registers", "[buffer_ports]") {
+TEST_CASE("A draw on a native channel binds every index it asks for", "[buffer_ports]") {
+    // The host reads them all, so those past the size the registers give must be there too. The
+    // limit address isn't a register of these channels: whatever it holds is left out
     IndexFixture f{true};
-    // The limit address isn't a register of theirs: whatever it holds is left out
-    for (const u64 limit : {u64{0}, u64{IndexFixture::Start} + 2, u64{IndexFixture::Start} - 2}) {
-        CAPTURE(limit);
+    using IndexFormat = Tegra::Engines::Maxwell3D::Regs::IndexFormat;
+    const auto [format, bytes] = GENERATE(std::pair{IndexFormat::UnsignedByte, 1U},
+                                          std::pair{IndexFormat::UnsignedShort, 2U},
+                                          std::pair{IndexFormat::UnsignedInt, 4U});
+    CAPTURE(bytes);
+    f.Engine().regs.index_buffer.format = format;
+    const u32 draw_size = (4 + 60) * bytes;
+    for (const u64 limit : {u64{0}, u64{IndexFixture::Start} + 2, u64{IndexFixture::Start} - 1}) {
         f.SetLimit(limit);
-        f.SetNativeSize(0x40);
-        CHECK(f.BoundSize() == 0x40);
-        f.SetNativeSize(0x4000);
-        CHECK(f.BoundSize() == IndexFixture::DrawSize);
-        f.SetNativeSize(0x1'0000'0010);
-        CHECK(f.BoundSize() == IndexFixture::DrawSize);
-        // Never written: the draw's own size, not an empty buffer
-        f.SetNativeSize(0);
-        CHECK(f.BoundSize() == IndexFixture::DrawSize);
+        for (const u64 size : {u64{0}, u64{1}, u64{draw_size} - 1, u64{draw_size}, u64{0x4000}}) {
+            CAPTURE(limit, size);
+            f.SetNativeSize(size);
+            CHECK(f.BoundSize() == draw_size);
+        }
     }
 }
 
@@ -3596,8 +3615,8 @@ TEST_CASE("Index buffer limits far from the start leave the draw's own size", "[
     }
 }
 
-TEST_CASE("Index buffer size estimates follow the native size registers", "[buffer_ports]") {
-    IndexFixture f{true};
+TEST_CASE("Index buffer size estimates follow the limit address", "[buffer_ports]") {
+    IndexFixture f{false};
     auto& engine = f.Engine();
     // Stream 0 holds 0x100 vertices, which caps the estimate at four 16-bit indices each
     auto& stream = engine.regs.vertex_streams[0];
@@ -3607,20 +3626,65 @@ TEST_CASE("Index buffer size estimates follow the native size registers", "[buff
     engine.regs.vertex_attrib_format[0].constant.Assign(0);
     engine.regs.vertex_attrib_format[0].size.Assign(
         Tegra::Engines::Maxwell3D::Regs::VertexAttribute::Size::Size_R32_G32);
-    engine.regs.reg_array[0x604 / 4] = 0x1000;
+    engine.regs.vertex_stream_limits[0].address_low = 0xfff;
     REQUIRE(engine.GetMaxCurrentVertices() == 0x100);
-    f.SetLimit(u64{IndexFixture::Start} + 2);
-    f.SetNativeSize(0x40);
+    f.SetLimit(u64{IndexFixture::Start} + 0x3f);
     CHECK(engine.EstimateIndexBufferSize() == 0x40);
-    f.SetNativeSize(0);
+    f.SetLimit(0);
     CHECK(engine.EstimateIndexBufferSize() == 0x800);
 }
 
-TEST_CASE("The native index buffer size registers flag the index buffer", "[buffer_ports]") {
-    Tegra::Engines::Maxwell3D::DirtyState::Tables tables{};
-    VideoCommon::Dirty::SetupDirtyFlags(tables);
-    CHECK(tables[0][0x238 / 4] == VideoCommon::Dirty::IndexBuffer);
-    CHECK(tables[0][0x23c / 4] == VideoCommon::Dirty::IndexBuffer);
+TEST_CASE("8-bit indices widened on the host are all there", "[buffer_ports]") {
+    IndexFixture f{true};
+    f.runtime.widens_uint8 = true;
+    f.Engine().regs.index_buffer.format =
+        Tegra::Engines::Maxwell3D::Regs::IndexFormat::UnsignedByte;
+    f.SetNativeSize(5);
+    f.SetLimit(u64{IndexFixture::Start} + 2);
+    REQUIRE(f.BoundSize() == 4 + 60);
+    Access::BindIndex(*f.cache);
+    CHECK(f.runtime.uint8_indices == 4 + 60);
+}
+
+TEST_CASE("Index buffers of 64 MiB or more are cut to their first run", "[buffer_ports]") {
+    // Only the function is checked: RasterizerVulkan::Draw skips draws of so many 8-bit indices
+    IndexFixture f{GENERATE(false, true)};
+    f.runtime.widens_uint8 = true;
+    auto& indices = f.Engine().regs.index_buffer;
+    indices.format = Tegra::Engines::Maxwell3D::Regs::IndexFormat::UnsignedByte;
+    indices.first = 0;
+    indices.count = 64 << 20;
+    f.SetLimit(u64{IndexFixture::Start} - 2); // Wraps, and so leaves the draw's own size
+    REQUIRE(f.BoundSize() == IndexFixture::Mapped);
+    // The widened ones are read from guest memory: no more than is there
+    Access::BindIndex(*f.cache);
+    CHECK(f.runtime.uint8_indices == IndexFixture::Mapped);
+    // In 32 bits this one would wrap to four bytes. It leaves the test's address space, where the
+    // cut gives nothing
+    indices.format = Tegra::Engines::Maxwell3D::Regs::IndexFormat::UnsignedInt;
+    indices.first = 0x4000'0000;
+    indices.count = 1;
+    CHECK(f.BoundSize() == 0);
+}
+
+TEST_CASE("8-bit indices with nothing bound aren't read from guest memory", "[buffer_ports]") {
+    IndexFixture f{GENERATE(false, true)};
+    f.runtime.widens_uint8 = true;
+    auto& indices = f.Engine().regs.index_buffer;
+    indices.format = Tegra::Engines::Maxwell3D::Regs::IndexFormat::UnsignedByte;
+    SECTION("the start isn't mapped") {
+        indices.start_addr_low = IndexFixture::Start + IndexFixture::Mapped;
+    }
+    SECTION("the start is mapped, and the end is past the address space") {
+        constexpr u32 LastPage = 0xffff'f000;
+        f.memory->Map(LastPage, 0x20000, 0x1000, Tegra::PTEKind::PITCH, false);
+        indices.start_addr_low = LastPage + 0xff0;
+        REQUIRE(f.memory->GpuToCpuAddress(indices.StartAddress()));
+    }
+    f.SetLimit(u64{indices.start_addr_low} - 2); // Wraps, and so leaves the draw's own size
+    REQUIRE(f.BoundSize() == 0);
+    Access::BindIndex(*f.cache);
+    CHECK(f.runtime.uint8_indices == 0);
 }
 
 TEST_CASE("Claimed CPU writes keep their bytes when an earlier one downloads their page",

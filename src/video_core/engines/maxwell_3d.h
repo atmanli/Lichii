@@ -2645,13 +2645,8 @@ public:
         }
 
         /// SET_INDEX_BUFFER_SIZE_A/B, where C597/C797 take the index buffer's byte count. They have
-        /// no limit address.
+        /// no limit address. Draws don't use the size: the host reads every index they ask for.
         static constexpr u32 NativeIndexBufferSizeMethod = 0x238 / sizeof(u32);
-
-        u64 NativeIndexBufferSize() const {
-            return (u64{reg_array[NativeIndexBufferSizeMethod] & 0xffU} << 32) |
-                   reg_array[NativeIndexBufferSizeMethod + 1];
-        }
 
         // clang-format off
         union {
@@ -3332,9 +3327,8 @@ public:
 
     u32 GetMaxCurrentVertices();
 
-    /// Bytes from the start of `index_buffer` to its end, at most the largest u32. On native
-    /// channels they come from the size registers. While those hold zero, as when never written,
-    /// the size is unknown and this is the largest u32, so that the draw's own size decides.
+    /// Bytes from the start of `index_buffer` to its limit address, at most the largest u32. Native
+    /// channels have no limit address: there it is the largest u32, so the draw's own size decides.
     u64 IndexBufferSize(const Regs::IndexBuffer& index_buffer);
 
     size_t EstimateIndexBufferSize();

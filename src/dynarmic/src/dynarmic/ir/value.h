@@ -120,6 +120,8 @@ public:
     }
 
 private:
+    Value ResolveIdentity() const noexcept;
+
     Type type;
     union {
         Inst* inst;  // type == Type::Opaque

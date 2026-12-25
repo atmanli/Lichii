@@ -135,6 +135,33 @@ private:
     /// Marks the Shift key on the uppercase page as Caps Lock on or off
     void SetCapsLockShown(bool locked);
 
+    /// Puts a language of KeyboardLayouts on the letter keys.
+    void SetLayout(std::size_t index);
+
+    /// Disables the letter keys that hold a symbol the game doesn't accept.
+    void DisableSymbolKeys();
+
+    /// Switches to the next language, or the previous one with Shift, and keeps it for the next
+    /// software keyboard.
+    void SwitchLayout(bool backwards);
+
+    /// The text and the cursor, wherever this keyboard keeps them.
+    std::u16string EditedText() const;
+    s32 EditedCursor() const;
+
+    /// Replaces the character before the cursor.
+    void ReplaceCharacter(std::u16string_view string);
+
+    /// Types the text of a key, which can change the character that is being built.
+    void TypeKey(const QString& text);
+
+    /// Takes the last key back from the character that is being built. False if there is none.
+    bool EraseKey();
+
+    /// Whether the character before the cursor is still being built with the on-screen keys.
+    bool IsBuildingCharacter() const;
+    void SetBuildingCharacter();
+
     /// Processes a keyboard button click from the UI as normal keyboard input.
     void NormalKeyboardButtonClicked(QPushButton* button);
 
@@ -236,7 +263,7 @@ private:
     std::array<std::array<QPushButton*, NUM_COLUMNS_NUMPAD>, NUM_ROWS_NUMPAD> numberpad_buttons;
 
     // Contains a set of all buttons used in keyboard_buttons and numberpad_buttons.
-    std::array<QPushButton*, 112> all_buttons;
+    std::array<QPushButton*, 114> all_buttons;
     QPushButton* highlighted_button{};
 
     std::size_t row{0};
@@ -244,6 +271,15 @@ private:
 
     BottomOSKIndex bottom_osk_index{BottomOSKIndex::LowerCase};
     std::atomic<bool> caps_lock_enabled{false};
+
+    std::size_t layout_index{0};
+    // The language last picked with the language key.
+    static inline std::size_t picked_layout_index{0};
+
+    // The text and the cursor right after an on-screen key that the next one can still combine
+    // with. Any other change ends that.
+    std::u16string building_text;
+    s32 building_cursor{0};
 
     std::unique_ptr<InputInterpreter> input_interpreter;
     QTimer input_timer;

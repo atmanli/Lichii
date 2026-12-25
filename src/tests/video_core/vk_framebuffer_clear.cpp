@@ -28,6 +28,7 @@
 #include "video_core/renderer_vulkan/vk_staging_buffer_pool.h"
 #include "video_core/renderer_vulkan/vk_texture_cache.h"
 #include "video_core/renderer_vulkan/vk_update_descriptor.h"
+#include "video_core/texture_cache/clear_targets.h"
 #include "video_core/texture_cache/image_view_info.h"
 #include "video_core/texture_cache/samples_helper.h"
 #include "video_core/vulkan_common/vulkan_memory_allocator.h"
@@ -638,4 +639,81 @@ TEST_CASE("A copy to another sample count keeps the stencil without shader stenc
     CHECK(CopyThroughSamples(h, format, VK_IMAGE_ASPECT_STENCIL_BIT, {4}) == EachValue());
     CHECK(CopyThroughSamples(h, format, VK_IMAGE_ASPECT_STENCIL_BIT, {4, 4}) == EachValue());
     CHECK(CopyThroughSamples(h, format, VK_IMAGE_ASPECT_DEPTH_BIT, {4}) == EachValue());
+}
+
+// A clear the game runs under a condition (occlusion queries, say) has to follow it on the GPU.
+TEST_CASE("A whole clear follows host conditional rendering",
+          "[video_core][vulkan][texture_cache]") {
+    ClearHarness h;
+    if (!h.test.device->IsExtConditionalRendering()) {
+        SKIP("The device has no conditional rendering");
+    }
+    const bool condition = GENERATE(false, true);
+    CAPTURE(condition);
+    Target target{h.runtime, 0x100000};
+    std::array<Vulkan::ImageView*, VideoCommon::NUM_RT> colors{&target.view};
+    const Vulkan::Framebuffer framebuffer{h.runtime, colors, nullptr, TargetsKey()};
+    const auto predicate = h.allocator.CreateBuffer(
+        VkBufferCreateInfo{
+            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            .pNext = nullptr,
+            .flags = 0,
+            .size = sizeof(u32),
+            .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                     VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT,
+            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+            .queueFamilyIndexCount = 0,
+            .pQueueFamilyIndices = nullptr,
+        },
+        Vulkan::MemoryUsage::DeviceLocal);
+    ZeroTargets(h.scheduler, {&target});
+    h.scheduler.Record([buffer = *predicate, condition](Vulkan::vk::CommandBuffer cmdbuf) {
+        cmdbuf.FillBuffer(buffer, 0, sizeof(u32), condition ? 1 : 0);
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
+                               VK_PIPELINE_STAGE_CONDITIONAL_RENDERING_BIT_EXT, 0,
+                               VkMemoryBarrier{
+                                   .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                                   .pNext = nullptr,
+                                   .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                                   .dstAccessMask = VK_ACCESS_CONDITIONAL_RENDERING_READ_BIT_EXT,
+                               });
+    });
+
+    // As RasterizerVulkan::ClearFramebuffer, for a clear of the whole target.
+    VkClearValue red{};
+    red.color.float32[0] = 1.0f;
+    const bool defer = VideoCommon::CanDeferClear({
+        .covers_render_area = true,
+        .covers_all_layers = true,
+        .writes_all = true,
+        .in_render_pass = h.scheduler.IsRenderPassActive(),
+        .conditional = true,
+    });
+    if (!defer) {
+        h.scheduler.RequestRenderpass(&framebuffer);
+    }
+    h.scheduler.Record([buffer = *predicate](Vulkan::vk::CommandBuffer cmdbuf) {
+        cmdbuf.BeginConditionalRenderingEXT(VkConditionalRenderingBeginInfoEXT{
+            .sType = VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT,
+            .pNext = nullptr,
+            .buffer = buffer,
+            .offset = 0,
+            .flags = 0,
+        });
+    });
+    if (defer) {
+        h.scheduler.DeferColorClear(&framebuffer, 0, red);
+        h.scheduler.RequestRenderpass(&framebuffer);
+    } else {
+        h.scheduler.Record([red](Vulkan::vk::CommandBuffer cmdbuf) {
+            const VkClearAttachment attachment{VK_IMAGE_ASPECT_COLOR_BIT, 0, red};
+            const VkClearRect rect{{{0, 0}, {TARGET_SIZE, TARGET_SIZE}}, 0, 1};
+            cmdbuf.ClearAttachments(attachment, rect);
+        });
+    }
+    h.scheduler.Record(
+        [](Vulkan::vk::CommandBuffer cmdbuf) { cmdbuf.EndConditionalRenderingEXT(); });
+
+    const auto texels = ReadTargets(h, {&target});
+    CHECK(u32{texels[0][0]} == (condition ? 255u : 0u));
 }

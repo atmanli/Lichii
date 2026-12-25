@@ -18,6 +18,7 @@
 #include <fmt/format.h>
 
 // Before the Vulkan headers: Xlib defines Success, which NvResult (nvdata.h) declares.
+#include "video_core/engines/maxwell_3d.h"
 #include "video_core/renderer_vulkan/vk_state_tracker.h"
 
 #include "common/alignment.h"
@@ -43,8 +44,10 @@
 #include "tests/core/system_test_context.h"
 #include "tests/video_core/vulkan_test_device.h"
 #include "video_core/renderer_vulkan/blit_image.h"
+#include "video_core/renderer_vulkan/vk_buffer_cache.h"
 #include "video_core/renderer_vulkan/vk_compute_pass.h"
 #include "video_core/renderer_vulkan/vk_descriptor_pool.h"
+#include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/renderer_vulkan/vk_render_pass_cache.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_staging_buffer_pool.h"
@@ -134,6 +137,8 @@ std::atomic<bool> no_storage_images{};
 // So do images of this format that are larger than a render target of the guest.
 constexpr u32 TargetSize = 512;
 std::atomic<VkFormat> no_scaled_copies{};
+// And the images a multisampled one is copied through. Not the sparse ones: those need no memory.
+std::atomic<bool> no_msaa_scratch{};
 PFN_vkGetDeviceProcAddr get_device_proc_addr{};
 PFN_vkAllocateMemory allocate_memory{};
 // Image views destroyed: a decode image's go with it.
@@ -186,6 +191,15 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateImage(VkDevice device, const VkImageCreateI
                                            const VkAllocationCallbacks* callbacks, VkImage* image) {
     if ((no_storage_images && info->usage == VK_IMAGE_USAGE_STORAGE_BIT) ||
         (info->format == no_scaled_copies && info->extent.width > TargetSize)) {
+        ++refusals;
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    constexpr VkImageUsageFlags attachment =
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    if (no_msaa_scratch && info->samples == VK_SAMPLE_COUNT_1_BIT &&
+        (info->flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) == 0 &&
+        ((info->usage & ~attachment) == VK_IMAGE_USAGE_TRANSFER_SRC_BIT ||
+         info->usage == (VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT))) {
         ++refusals;
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
@@ -308,6 +322,7 @@ struct Harness {
         largest_buffer = VK_WHOLE_SIZE;
         no_storage_images = false;
         no_scaled_copies = VK_FORMAT_UNDEFINED;
+        no_msaa_scratch = false;
         watch = {};
     }
 
@@ -565,6 +580,79 @@ struct DrawnDepthStencil {
     const TwiceTheSize scale;
     Harness h;
     GuestTextures guest{h, std::vector<u8>(guest_bytes)};
+    VideoCommon::ImageId id{};
+};
+
+// A multisampled image the GPU cleared, in a texture cache. Made on the heap, as Harness.
+struct DrawnMultisampled {
+    using PixelFormat = VideoCore::Surface::PixelFormat;
+    using Access = VideoCommon::UploadMemoryTestAccess;
+    static constexpr u32 Size = 256;
+    static constexpr size_t GuestBytes = size_t{Size} * Size * 4;
+    static constexpr u32 OldWord = 0x11223344;
+
+    DrawnMultisampled(PixelFormat format, bool scaled)
+        : word{format == PixelFormat::D32_FLOAT ? std::bit_cast<u32>(0.5f) : 0xFF0000FF},
+          scale{scaled} {
+        VideoCommon::ImageInfo info;
+        info.format = format;
+        info.type = VideoCommon::ImageType::e2D;
+        info.size = {Size, Size, 1};
+        info.num_samples = 4;
+        info.block = {0, 4, 0};
+        info.layer_stride = VideoCommon::CalculateLayerStride(info);
+        info.maybe_unaligned_layer_stride = VideoCommon::CalculateLayerSize(info);
+        REQUIRE(VideoCommon::CalculateGuestSizeInBytes(info) == GuestBytes);
+        FillGuest(OldWord);
+        id = Access::Insert(*guest.cache, info, GuestTextures::GpuAddr, GuestTextures::CpuAddr);
+        Access::RegisterAllocation(*guest.cache, id);
+        auto& image = Image();
+        h.runtime->TransitionImageLayout(image);
+        if (scaled) {
+            REQUIRE(image.ScaleUp());
+        }
+        h.scheduler->RequestOutsideRenderPassOperationContext();
+        h.scheduler->Record([handle = image.Handle(), depth = format == PixelFormat::D32_FLOAT](
+                                Vulkan::vk::CommandBuffer cmdbuf) {
+            if (depth) {
+                cmdbuf.ClearDepthStencilImage(
+                    handle, VK_IMAGE_LAYOUT_GENERAL, {.depth = 0.5f, .stencil = 0},
+                    VkImageSubresourceRange{VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1});
+                return;
+            }
+            cmdbuf.ClearColorImage(handle, VK_IMAGE_LAYOUT_GENERAL,
+                                   VkClearColorValue{.float32 = {1.0f, 0.0f, 0.0f, 1.0f}},
+                                   VkImageSubresourceRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1});
+        });
+        Access::MarkDrawn(*guest.cache, id);
+        h.scheduler->Finish();
+    }
+
+    void FillGuest(u32 value) {
+        const std::vector<u32> words(GuestBytes / sizeof(u32), value);
+        guest.device.WriteBlockUnsafe(GuestTextures::CpuAddr, words.data(), GuestBytes);
+    }
+    bool GuestHolds(u32 value) {
+        std::vector<u32> words(GuestBytes / sizeof(u32));
+        guest.device.ReadBlockUnsafe(GuestTextures::CpuAddr, words.data(), GuestBytes);
+        return std::ranges::all_of(words, [value](u32 texel) { return texel == value; });
+    }
+    Vulkan::Image& Image() {
+        return Access::Get(*guest.cache, id);
+    }
+    bool Cached() const {
+        return Access::Contains(*guest.cache, id);
+    }
+    void RefuseScratch() {
+        refusals = 0;
+        no_msaa_scratch = true;
+    }
+
+    const u32 word;
+    const TwiceTheSize scale;
+    Harness h;
+    // The image, and as many bytes after it to copy from.
+    GuestTextures guest{h, std::vector<u8>(GuestBytes * 2)};
     VideoCommon::ImageId id{};
 };
 
@@ -937,6 +1025,137 @@ TEST_CASE("A guest read of a depth and stencil image without memory to pack it i
         cache.DownloadMemory(GuestTextures::CpuAddr, drawn->guest_bytes);
         CHECK(drawn->GuestHolds(drawn->texel));
     }
+}
+
+TEST_CASE("The collector keeps a multisampled image it has no memory to copy out",
+          "[video_core][vulkan][collector_writeback][msaa_scratch]") {
+    using Drawn = DrawnMultisampled;
+    const auto format =
+        GENERATE(Drawn::PixelFormat::A8B8G8R8_UNORM, Drawn::PixelFormat::D32_FLOAT);
+    const bool scaled = GENERATE(false, true);
+    CAPTURE(format, scaled);
+    const auto drawn = std::make_unique<Drawn>(format, scaled);
+    auto& cache = *drawn->guest.cache;
+
+    drawn->RefuseScratch();
+    REQUIRE_NOTHROW(Drawn::Access::Collect(cache));
+    CHECK(refusals != 0);
+    REQUIRE(drawn->Cached());
+    CHECK(True(drawn->Image().flags & VideoCommon::ImageFlagBits::GpuModified));
+    CHECK(drawn->Image().IsRescaled() == scaled);
+    CHECK(drawn->GuestHolds(Drawn::OldWord));
+
+    no_msaa_scratch = false;
+    Drawn::Access::Collect(cache);
+    CHECK_FALSE(drawn->Cached());
+    // Scaling a multisampled image back doesn't keep its contents yet, with or without memory.
+    if (!scaled) {
+        CHECK(drawn->GuestHolds(drawn->word));
+    }
+}
+
+TEST_CASE("A guest read of a multisampled image without memory to copy it out is an error",
+          "[video_core][vulkan][msaa_scratch]") {
+    using Drawn = DrawnMultisampled;
+    const auto drawn = std::make_unique<Drawn>(Drawn::PixelFormat::A8B8G8R8_UNORM, false);
+    auto& cache = *drawn->guest.cache;
+    SECTION("without memory") {
+        drawn->RefuseScratch();
+        CHECK_THROWS_AS(cache.DownloadMemory(GuestTextures::CpuAddr, Drawn::GuestBytes),
+                        Vulkan::vk::Exception);
+        CHECK(refusals != 0);
+        CHECK(drawn->GuestHolds(Drawn::OldWord));
+    }
+    SECTION("with memory") {
+        cache.DownloadMemory(GuestTextures::CpuAddr, Drawn::GuestBytes);
+        CHECK(drawn->GuestHolds(drawn->word));
+    }
+}
+
+TEST_CASE("A multisampled upload without memory to copy it in is tried again",
+          "[video_core][vulkan][msaa_scratch]") {
+    using Drawn = DrawnMultisampled;
+    using VideoCommon::ImageFlagBits;
+    const bool scaled = GENERATE(false, true);
+    CAPTURE(scaled);
+    const auto drawn = std::make_unique<Drawn>(Drawn::PixelFormat::A8B8G8R8_UNORM, scaled);
+    auto& cache = *drawn->guest.cache;
+    constexpr u32 NewWord = 0x55667788;
+    drawn->FillGuest(NewWord);
+    drawn->Image().flags &= ~ImageFlagBits::GpuModified;
+    drawn->Image().flags |= ImageFlagBits::CpuModified;
+
+    drawn->RefuseScratch();
+    REQUIRE_NOTHROW(Drawn::Access::Refresh(cache, drawn->id));
+    CHECK(refusals != 0);
+    CHECK(True(drawn->Image().flags & ImageFlagBits::CpuModified));
+    CHECK(drawn->Image().IsRescaled() == scaled);
+    CHECK(Drawn::Access::Uploads(cache) == 0);
+
+    no_msaa_scratch = false;
+    Drawn::Access::Refresh(cache, drawn->id);
+    CHECK(False(drawn->Image().flags & ImageFlagBits::CpuModified));
+    CHECK(Drawn::Access::Uploads(cache) == 1);
+    // What the image holds now, read back over other bytes.
+    drawn->FillGuest(Drawn::OldWord);
+    Drawn::Access::MarkDrawn(cache, drawn->id);
+    cache.DownloadMemory(GuestTextures::CpuAddr, Drawn::GuestBytes);
+    // As above, scaling it back doesn't keep that.
+    if (!scaled) {
+        CHECK(drawn->GuestHolds(NewWord));
+    }
+}
+
+TEST_CASE("A DMA copy into a multisampled image without memory is left to the engine",
+          "[video_core][vulkan][msaa_scratch]") {
+    using Drawn = DrawnMultisampled;
+    const auto drawn = std::make_unique<Drawn>(Drawn::PixelFormat::A8B8G8R8_UNORM, false);
+    auto& h = drawn->h;
+    auto& guest = drawn->guest;
+    constexpr u32 NewWord = 0x55667788;
+    const std::vector<u32> words(Drawn::GuestBytes / sizeof(u32), NewWord);
+    guest.device.WriteBlockUnsafe(GuestTextures::CpuAddr + Drawn::GuestBytes, words.data(),
+                                  Drawn::GuestBytes);
+
+    Vulkan::GuestDescriptorQueue guest_queue{*h.device, 0x10000};
+    Vulkan::ComputePassDescriptorQueue pass_queue{*h.device, 0x1000};
+    Vulkan::BufferCacheRuntime runtime{*h.device,   *h.allocator, *h.scheduler,  *h.staging,
+                                       guest_queue, pass_queue,   *h.descriptors};
+    const auto buffers = std::make_unique<Vulkan::BufferCache>(guest.device, runtime);
+    buffers->CreateChannel(guest.state);
+    buffers->BindToChannel(0);
+    Vulkan::AccelerateDMA dma{*buffers, *guest.cache, *h.scheduler};
+    Tegra::DMA::ImageOperand to{.bytes_per_pixel = 4,
+                                .params = {.block_size = {},
+                                           .width = Drawn::Size,
+                                           .height = Drawn::Size,
+                                           .depth = 1,
+                                           .layer = 0,
+                                           .origin = {}},
+                                .address = GuestTextures::GpuAddr};
+    to.params.block_size.height.Assign(4);
+    const Tegra::DMA::BufferOperand from{.pitch = Drawn::Size * 4,
+                                         .width = Drawn::Size,
+                                         .height = Drawn::Size,
+                                         .address = GuestTextures::GpuAddr + Drawn::GuestBytes};
+    const Tegra::DMA::ImageCopy size{.length_x = Drawn::Size, .length_y = Drawn::Size};
+
+    drawn->RefuseScratch();
+    bool copied = true;
+    REQUIRE_NOTHROW(copied = dma.BufferToImage(size, from, to));
+    CHECK(refusals != 0);
+    CHECK_FALSE(copied);
+
+    // The image still holds what was drawn.
+    no_msaa_scratch = false;
+    guest.cache->DownloadMemory(GuestTextures::CpuAddr, Drawn::GuestBytes);
+    CHECK(drawn->GuestHolds(drawn->word));
+
+    Drawn::Access::MarkDrawn(*guest.cache, drawn->id);
+    CHECK(dma.BufferToImage(size, from, to));
+    guest.cache->DownloadMemory(GuestTextures::CpuAddr, Drawn::GuestBytes);
+    CHECK(drawn->GuestHolds(NewWord));
+    h.scheduler->Finish();
 }
 
 TEST_CASE("ETC2 and EAC images hold decoded texels on a device that can't sample them",

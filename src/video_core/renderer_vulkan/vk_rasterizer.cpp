@@ -11,6 +11,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <memory>
+#include <new>
 #include <limits>
 #include <cstdio>
 #include <cstdlib>
@@ -7161,7 +7162,12 @@ bool AccelerateDMA::DmaBufferImageCopy(const Tegra::DMA::ImageCopy& copy_info,
 
     if constexpr (IS_IMAGE_UPLOAD) {
         texture_cache.PrepareImage(image_id, true, false);
-        image->UploadMemory(buffer->Handle(), offset, copy_span);
+        try {
+            image->UploadMemory(buffer->Handle(), offset, copy_span);
+        } catch (const std::bad_alloc&) {
+            // The engine makes the copy in guest memory instead.
+            return false;
+        }
     } else {
         if (offset % BytesPerBlock(image->info.format)) {
             return false;

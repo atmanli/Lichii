@@ -31,6 +31,7 @@
 #include "video_core/engines/kepler_compute.h"
 #include "video_core/engines/maxwell_dma.h"
 #include "video_core/gpu.h"
+#include "video_core/gpu_split.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
 #include "video_core/memory_manager.h"
 #include "video_core/nx2.h"
@@ -169,6 +170,24 @@ struct ScopedSynchronousPipelines {
     const bool previous = Settings::values.use_asynchronous_shaders.GetValue();
 };
 
+/// Has a rasterizer made while it lives hand its host work to a render thread, once the split runs.
+struct ScopedRenderThread {
+    ScopedRenderThread() {
+        Settings::values.render_thread.SetValue(true);
+        Settings::values.renderer_backend.SetValue(Settings::RendererBackend::Vulkan);
+    }
+    ~ScopedRenderThread() {
+        Settings::values.render_thread.SetValue(render_thread);
+        Settings::values.renderer_backend.SetValue(backend);
+        Tegra::g_nx2_ampere.store(ampere);
+        Tegra::Nx2ClearGpuWrittenPages();
+    }
+
+    const bool render_thread = Settings::values.render_thread.GetValue();
+    const Settings::RendererBackend backend = Settings::values.renderer_backend.GetValue();
+    const bool ampere = Tegra::g_nx2_ampere.load();
+};
+
 /// Watches the commands a device records: Vulkan takes no dispatch inside a render pass.
 class CommandWatch {
 public:
@@ -291,6 +310,11 @@ struct Fixture {
 
     /// Copies one image to another with the 2D engine, which makes the images there are none of.
     void Blit(GPUVAddr source, GPUVAddr destination) {
+        REQUIRE(TryBlit(source, destination));
+    }
+
+    /// The same, for other threads: a failed REQUIRE there ends the process.
+    [[nodiscard]] bool TryBlit(GPUVAddr source, GPUVAddr destination) {
         const auto surface = [this](GPUVAddr address) {
             Fermi2D::Surface result{};
             result.format = format;
@@ -316,7 +340,7 @@ struct Fixture {
             .src_x1 = static_cast<s32>(ImageWidth),
             .src_y1 = static_cast<s32>(ImageHeight),
         };
-        REQUIRE(rasterizer->AccelerateSurfaceCopy(surface(source), surface(destination), config));
+        return rasterizer->AccelerateSurfaceCopy(surface(source), surface(destination), config);
     }
 
     /// Clears a depth target over the storage buffer. Its size is in samples.
@@ -877,26 +901,70 @@ TEST_CASE("Transform feedback over split pages doesn't keep a dispatch from an i
     CHECK(Count(f.Read(Other), std::bit_cast<u32>(9.0f)) == ImageWords);
 }
 
+/// Has the GPU take an image from a software write under it, and checks what a dispatch finds.
+/// Returns whether the back of the split handed that write to the render thread.
+static bool CheckRefreshedImage(Fixture& f) {
+    // The same page as block linear memory: copies to it are done in software
+    constexpr GPUVAddr Tiled = GpuBase + 0x100000;
+    f.memory->Map(Tiled, DeviceBase + (Storage - GpuBase), 0x1000, Tegra::PTEKind::GENERIC_16BX2,
+                  false);
+    std::vector<u32> refreshed;
+    std::vector<u32> stored;
+    bool blitted = true;
+    bool posts = false;
+    auto& split = VideoCommon::GpuSplit::Get();
+    split.Run([&] {
+        posts = VideoCommon::GpuSplit::InvalidatesOnBack() &&
+                split.Posts(VideoCommon::GpuSplit::PostedOp::Invalidation);
+        f.Write(Copies, 5);
+        blitted &= f.TryBlit(Copies, Storage);
+        f.Dispatch(); // The buffer and the image hold the same words
+        // Command lists read back only the buffers. The back of the split keeps the write below
+        // to itself only if they have nothing left to read back there.
+        f.rasterizer->FlushRegion(DeviceBase + (Storage - GpuBase), ImageBytes,
+                                  VideoCommon::CacheType::BufferCache);
+        f.Write(Other, 20);
+        f.Copy(Other, Tiled);
+        f.memory->FlushCaching(); // As the engines do before their work
+        blitted &= f.TryBlit(Storage, Copies);
+        refreshed = f.Read(Copies);
+        f.Dispatch();
+        stored = f.Read(Storage);
+    });
+    REQUIRE(blitted);
+    CHECK(Count(refreshed, 20) == ImageWords);
+    CHECK(Count(stored, 21) == ImageWords);
+    return posts;
+}
+
 TEST_CASE("A dispatch takes what an image was refreshed with if the buffers weren't told",
           "[video_core][vulkan][compute_storage_images]") {
     const ScopedSkipInvalidation skip{GENERATE(false, true)};
     CAPTURE(Settings::values.skip_cpu_inner_invalidation.GetValue());
     const auto fixture = std::make_unique<Fixture>();
-    auto& f = *fixture;
-    // The same page as block linear memory: copies to it are done in software
-    constexpr GPUVAddr Tiled = GpuBase + 0x100000;
-    f.memory->Map(Tiled, DeviceBase + (Storage - GpuBase), 0x1000, Tegra::PTEKind::GENERIC_16BX2,
-                  false);
-    f.Write(Copies, 5);
-    f.Blit(Copies, Storage);
-    f.Dispatch(); // The buffer and the image hold the same words
-    f.Write(Other, 20);
-    f.Copy(Other, Tiled);
-    f.memory->FlushCaching(); // As the engines do before their work
-    f.Blit(Storage, Copies);
-    CHECK(Count(f.Read(Copies), 20) == ImageWords);
-    f.Dispatch();
-    CHECK(Count(f.Read(Storage), 21) == ImageWords);
+    CHECK_FALSE(CheckRefreshedImage(*fixture));
+}
+
+TEST_CASE("A dispatch takes what the render thread refreshed an image with",
+          "[video_core][vulkan][compute_storage_images][gpu_split][render_follower]") {
+    const ScopedSkipInvalidation skip{GENERATE(false, true)};
+    CAPTURE(Settings::values.skip_cpu_inner_invalidation.GetValue());
+    const ScopedRenderThread render_thread;
+    const auto fixture = std::make_unique<Fixture>();
+    if (!fixture->scheduler.RenderRecordersEnabled()) {
+        SKIP("The render thread is off in the environment or for this driver");
+    }
+    // The split only runs for Switch 2 games. Set before, it had the channel read the programs
+    // here as that console's.
+    Tegra::g_nx2_ampere.store(true);
+    auto& split = VideoCommon::GpuSplit::Get();
+    split.MaybeStart(fixture->system);
+    SCOPE_EXIT {
+        split.Stop();
+    };
+    if (!split.Active() || !CheckRefreshedImage(*fixture)) {
+        SKIP("The split, or its posting of these writes, is off in the environment");
+    }
 }
 
 TEST_CASE("A Switch 2 clear of a colour target to zero reaches the buffers under it",

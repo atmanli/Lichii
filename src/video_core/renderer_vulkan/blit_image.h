@@ -164,6 +164,13 @@ public:
                        std::span<const VideoCommon::ImageCopy> copies, bool copy_stencil,
                        bool msaa_to_non_msaa);
 
+    /// Copies the stencil of a depth-stencil image bit by bit, for devices whose shaders can't
+    /// write it (no VK_EXT_shader_stencil_export).
+    void CopyMSAAStencil(RenderPassCache& render_pass_cache, VkImage dst_image,
+                         VideoCore::Surface::PixelFormat dst_format, VkImage src_image,
+                         VideoCore::Surface::PixelFormat src_format, u32 num_samples,
+                         std::span<const VideoCommon::ImageCopy> copies, bool msaa_to_non_msaa);
+
 private:
     struct MSAACopyAspectInfo {
         VkImageAspectFlags src_view_aspect;
@@ -179,6 +186,9 @@ private:
         VkPipelineStageFlags post_src_stages;
         VkPipelineStageFlags post_dst_stages;
     };
+
+    [[nodiscard]] static MSAACopyAspectInfo DepthAspectInfo(VkImageAspectFlags src_view_aspect,
+                                                            VkImageAspectFlags attachment_aspect);
 
     void BlitImpl(const Framebuffer* dst_framebuffer, const ImageView& src_image_view,
                   const Region2D& dst_region, const Region2D& src_region, VkPipeline pipeline,
@@ -211,6 +221,7 @@ private:
 
     [[nodiscard]] VkPipeline FindOrEmplaceMSAACopyDepthPipeline(const MSAACopyPipelineKey& key,
                                                                 bool copy_stencil);
+    [[nodiscard]] VkPipeline FindOrEmplaceMSAACopyStencilPipeline(const MSAACopyPipelineKey& key);
     [[nodiscard]] VkPipeline FindOrEmplaceBlitColorMSAAPipeline(const BlitMSAAPipelineKey& key);
     [[nodiscard]] VkPipeline FindOrEmplaceBlitDepthStencilMSAAPipeline(
         const BlitMSAAPipelineKey& key, bool blit_stencil);
@@ -277,11 +288,13 @@ private:
     vk::ShaderModule convert_msaa_to_non_msaa_uint_frag;
     vk::ShaderModule convert_msaa_to_non_msaa_depth_frag;
     vk::ShaderModule convert_msaa_to_non_msaa_depth_stencil_frag;
+    vk::ShaderModule convert_msaa_to_non_msaa_stencil_frag;
     vk::ShaderModule convert_non_msaa_to_msaa_frag;
     vk::ShaderModule convert_non_msaa_to_msaa_sint_frag;
     vk::ShaderModule convert_non_msaa_to_msaa_uint_frag;
     vk::ShaderModule convert_non_msaa_to_msaa_depth_frag;
     vk::ShaderModule convert_non_msaa_to_msaa_depth_stencil_frag;
+    vk::ShaderModule convert_non_msaa_to_msaa_stencil_frag;
     vk::Sampler linear_sampler;
     vk::Sampler nearest_sampler;
 
@@ -303,6 +316,8 @@ private:
     std::vector<vk::Pipeline> msaa_copy_depth_pipelines;
     std::vector<MSAACopyPipelineKey> msaa_copy_depth_stencil_keys;
     std::vector<vk::Pipeline> msaa_copy_depth_stencil_pipelines;
+    std::vector<MSAACopyPipelineKey> msaa_copy_stencil_keys;
+    std::vector<vk::Pipeline> msaa_copy_stencil_pipelines;
     std::vector<BlitMSAAPipelineKey> blit_msaa_color_keys;
     std::vector<vk::Pipeline> blit_msaa_color_pipelines;
     std::vector<VkRenderPass> blit_depth_keys;

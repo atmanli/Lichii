@@ -464,6 +464,14 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
            tr("Required by some games.\nThis setting only exists for Intel "
               "proprietary drivers and may crash if enabled.\nCompute pipelines are always enabled "
               "on all other drivers."));
+    INSERT(Settings, shader_float16_mode, tr("Shader float16 math:"),
+           tr("Controls whether Vulkan guest shaders use native 16-bit floating-point "
+              "arithmetic.\nAuto disables guest float16 on GPUs with known driver bugs (NVIDIA "
+              "Ampere+, AMD, Intel Windows) and also disables host float16 on AMD and Intel "
+              "Windows.\nOn bypasses driver workarounds, keeping hardware float16 enabled for "
+              "guest and host shaders.\nOff forces FP32 emulation for guest shaders while keeping "
+              "host float16 enabled on unaffected drivers.\nThe EDEN_NX2_ALLOW_FLOAT16 environment "
+              "variable (1/0) overrides this setting."));
     INSERT(
         Settings, use_reactive_flushing, tr("Enable Reactive Flushing"),
         tr("Uses reactive flushing instead of predictive flushing, allowing more accurate memory "
@@ -792,6 +800,12 @@ std::unique_ptr<ComboboxTranslationMap> ComboboxEnumeration(QObject* parent) {
                               PAIR(HdrMode, Off, tr("Off")),
                               PAIR(HdrMode, Auto, tr("Auto")),
                               PAIR(HdrMode, On, tr("On")),
+                          }});
+    translations->insert({Settings::EnumMetadata<Settings::ShaderFloat16Mode>::Index(),
+                          {
+                              PAIR(ShaderFloat16Mode, Auto, tr("Auto")),
+                              PAIR(ShaderFloat16Mode, On, tr("On")),
+                              PAIR(ShaderFloat16Mode, Off, tr("Off")),
                           }});
     translations->insert({Settings::EnumMetadata<Settings::HdrSwapchain>::Index(),
                           {

@@ -85,7 +85,7 @@ public:
 
     /// Windows: commits the section pages behind [physical_offset, physical_offset + length), 64
     /// KiB at a time and once each. A committed page can't be decommitted again. Elsewhere, and
-    /// when the section was committed whole (EDEN_BACKING_COMMIT_ALL=1), it does nothing. False
+    /// when the section was committed whole (no fault handler for it), it does nothing. False
     /// for a range that ends past the backing, and when Windows is out of commit.
     [[nodiscard]] bool CommitBacking(size_t physical_offset, size_t length);
 

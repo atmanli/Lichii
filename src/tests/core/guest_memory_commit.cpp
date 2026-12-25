@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <thread>
@@ -39,12 +38,6 @@ constexpr size_t Virtual = 0x400000;
 #ifdef _WIN32
 constexpr auto ReadWrite = Common::MemoryPermission::ReadWrite;
 
-/// The section reserves its pages unless EDEN_BACKING_COMMIT_ALL=1 brings SEC_COMMIT back.
-bool ReservesSection() {
-    const char* const value = std::getenv("EDEN_BACKING_COMMIT_ALL");
-    return value == nullptr || value[0] != '1';
-}
-
 MEMORY_BASIC_INFORMATION Query(const void* address) {
     MEMORY_BASIC_INFORMATION info{};
     REQUIRE(VirtualQuery(address, &info, sizeof(info)) == sizeof(info));
@@ -65,7 +58,7 @@ TEST_CASE("CommitBacking refuses ranges that end past guest memory", "[host_memo
     CHECK_FALSE(memory.CommitBacking(~size_t{0} - 0xfff, 0x1000));
     CHECK(memory.CommittedBytes() == committed);
 #ifdef _WIN32
-    if (ReservesSection() && memory.VirtualBasePointer() != nullptr) {
+    if (memory.VirtualBasePointer() != nullptr) {
         CHECK(committed == Backing);
     }
 #endif
@@ -91,7 +84,7 @@ TEST_CASE("Windows guest memory is committed as it is handed out or mapped",
     Common::HostMemory memory{Backing, Virtual};
     u8* const backing = memory.BackingBasePointer();
     REQUIRE(backing != nullptr);
-    if (memory.VirtualBasePointer() == nullptr || !ReservesSection()) {
+    if (memory.VirtualBasePointer() == nullptr) {
         SKIP("no fastmem arena, or the section is committed whole");
     }
     CHECK(Query(backing).State == MEM_RESERVE);
@@ -121,9 +114,6 @@ TEST_CASE("Windows guest memory is committed as it is handed out or mapped",
 
 TEST_CASE("Windows guest memory the fault handler can't track is committed whole",
           "[host_memory_commit]") {
-    if (!ReservesSection()) {
-        SKIP("the section is committed whole");
-    }
     // The fault handler tracks 16 sections: past them a reserved one would fault with no handler.
     constexpr size_t Count = 17;
     std::vector<std::unique_ptr<Common::HostMemory>> memories;
@@ -159,9 +149,6 @@ TEST_CASE("Windows guest memory the fault handler can't track is committed whole
 
 TEST_CASE("Windows guest memory is committed whole when the fault handler can't be installed",
           "[host_memory_commit]") {
-    if (!ReservesSection()) {
-        SKIP("the section is committed whole");
-    }
     {
         Common::HostMemoryTestAccess access{false};
         access.AllowFastmem();
@@ -200,9 +187,6 @@ TEST_CASE("Windows guest memory is committed whole when the fault handler can't 
 
 TEST_CASE("The fault handler commits a section's pages while other sections come and go",
           "[host_memory_commit]") {
-    if (!ReservesSection()) {
-        SKIP("the section is committed whole");
-    }
     Common::HostMemory memory{Backing, Virtual};
     u8* const backing = memory.BackingBasePointer();
     REQUIRE(backing != nullptr);
@@ -287,9 +271,6 @@ bool WriteByte(volatile u8* address, u8 value) {
 
 TEST_CASE("A section's teardown waits for a fault handler that accepted it",
           "[host_memory_commit]") {
-    if (!ReservesSection()) {
-        SKIP("the section is committed whole");
-    }
     auto memory = std::make_unique<Common::HostMemory>(Backing, Virtual);
     u8* const backing = memory->BackingBasePointer();
     REQUIRE(backing != nullptr);
@@ -501,7 +482,7 @@ TEST_CASE("Guest memory counts as still to be committed until it is committed or
         REQUIRE(memory.BackingBasePointer() != nullptr);
         const u64 reserved = Common::HostMemory::UncommittedGuestBytes() - before;
 #ifdef _WIN32
-        if (ReservesSection() && memory.VirtualBasePointer() != nullptr) {
+        if (memory.VirtualBasePointer() != nullptr) {
             CHECK(reserved == Backing);
             CHECK(memory.UncommittedBytes(0x1000, 0x20000) == 0x20000);
         }
@@ -524,9 +505,6 @@ TEST_CASE("Guest memory counts as still to be committed until it is committed or
 #ifdef _WIN32
 TEST_CASE("Textures leave room for the guest memory still to be committed",
           "[host_memory_commit]") {
-    if (!ReservesSection()) {
-        SKIP("the section is committed whole");
-    }
     const std::optional<u64> room = Common::GetProcessCommitRoom();
     REQUIRE(room.has_value());
     // More than Windows has left, with 1 GiB for what other programs give back meanwhile.
@@ -576,7 +554,7 @@ TEST_CASE("The kernel reports a refused commit of its own memory instead of star
     // Whether pages of the section are still only reserved: only then can the committed bytes
     // show that nothing touched a refused page.
     const size_t committed_before = CommittedBytes(buffer);
-    const bool reserved = ReservesSection() && committed_before < buffer.BackingSize();
+    const bool reserved = committed_before < buffer.BackingSize();
 #endif
 
     SECTION("Every commit refused") {

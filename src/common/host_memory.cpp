@@ -463,18 +463,13 @@ public:
 
         // Allocate backing file map. SEC_COMMIT charged all of it (14 GiB) to the commit limit up
         // front, though games use a part: SEC_RESERVE charges nothing here, and HostMemory commits
-        // the pages the kernel hands out. EDEN_BACKING_COMMIT_ALL=1 brings SEC_COMMIT back.
+        // the pages the kernel hands out.
         // With SEC_COMMIT, when the free commit is only just above its size the call fails with
         // ERROR_NO_SYSTEM_RESOURCES without growing a system-managed page file. The emulator then
         // runs the whole session without fastmem (Ocarina of Time: 20-25% fewer fps). A private
         // commit of the same size does grow the page file, so make one, release it and try again.
-        const char* const commit_all = std::getenv("EDEN_BACKING_COMMIT_ALL");
-        reserve_only = commit_all == nullptr || commit_all[0] != '1';
         if (!MapArena()) {
             return false;
-        }
-        if (!reserve_only) {
-            return true;
         }
         // Without the fault handler, or in a section it doesn't track (it tracks MaxRanges), a host
         // access to a page nothing committed would be an unhandled access violation: commit the
@@ -592,7 +587,7 @@ public:
         }
     }
 
-    bool reserve_only{};
+    bool reserve_only{true};
     CommitStats* stats{&g_untracked_stats};
     u64 reported_faults{}; ///< Faults in the last summary line
 

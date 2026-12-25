@@ -56,6 +56,7 @@ public:
     static Value EmptyNZCVImmediateMarker();
 
     bool IsIdentity() const noexcept;
+    Value ResolveIdentity() const noexcept;
     bool IsEmpty() const noexcept;
     bool IsImmediate() const noexcept;
     Type GetType() const noexcept;
@@ -120,8 +121,6 @@ public:
     }
 
 private:
-    Value ResolveIdentity() const noexcept;
-
     Type type;
     union {
         Inst* inst;  // type == Type::Opaque

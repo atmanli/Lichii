@@ -23,13 +23,17 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "common/common_types.h"
+#include "dynarmic/frontend/A32/a32_location_descriptor.h"
 #include "dynarmic/frontend/A32/a32_types.h"
+#include "dynarmic/frontend/A32/translate/a32_translate.h"
 #include "dynarmic/interface/A32/a32.h"
 #include "dynarmic/interface/A64/a64.h"
 #include "dynarmic/ir/acc_type.h"
+#include "dynarmic/ir/basic_block.h"
 #include "dynarmic/ir/cond.h"
 #include "dynarmic/ir/microinstruction.h"
 #include "dynarmic/ir/opcodes.h"
+#include "dynarmic/ir/opt_passes.h"
 #include "dynarmic/ir/type.h"
 #include "dynarmic/ir/value.h"
 #include "dynarmic/tests/A32/testenv.h"
@@ -155,6 +159,92 @@ TEST_CASE("IR: values are read through identity chains of any length", "[ir][ide
         CheckChains(Value{u64{1}}, true, [](const Value& v) { return v.IsImmediate(); });
         CheckChains(Value{&inst}, false, [](const Value& v) { return v.IsImmediate(); });
     }
+}
+
+TEST_CASE("IR: an instruction is replaced with the end of an identity chain", "[ir][identity_chain_depth]") {
+    IR::Inst first{IR::Opcode::A64GetX};
+    IR::Inst second{IR::Opcode::A64GetX};
+    IR::Inst third{IR::Opcode::A64GetX};
+
+    SECTION("an instruction") {
+        second.ReplaceUsesWith(IR::Value{&first});
+        third.ReplaceUsesWith(IR::Value{&second});
+        CHECK(third.GetArg(0).GetInst() == &first);
+        CHECK(first.UseCount() == 2);
+        CHECK(second.UseCount() == 0);
+    }
+    SECTION("an immediate") {
+        second.ReplaceUsesWith(IR::Value{u64{7}});
+        third.ReplaceUsesWith(IR::Value{&second});
+        CHECK_FALSE(third.GetArg(0).IsIdentity());
+        CHECK(third.GetArg(0).GetU64() == 7);
+        CHECK(second.UseCount() == 0);
+    }
+}
+
+TEST_CASE("A32: reads of the carry leave no identity chain to the passes that fold", "[arm][A32][identity_chain_depth]") {
+    // Asked about the literal load while memory reads are folded, after the reads of the carry have
+    // been replaced.
+    struct Env final : ArmTestEnv {
+        const IR::Block* block{};
+        size_t asked{};
+        size_t chained{};
+
+        bool IsReadOnlyMemory(u32) override {
+            ++asked;
+            for (const auto& inst : block->instructions)
+                if (inst.GetOpcode() == IR::Opcode::Identity && inst.GetArg(0).IsIdentity())
+                    ++chained;
+            return false;
+        }
+    } env;
+    env.code_mem.push_back(0xE59F1000);  // LDR R1, [PC]
+    SECTION("the carry of the caller") {}
+    SECTION("a constant carry") {
+        env.code_mem.push_back(0xE3B00102);  // MOVS R0, #0x80000000: sets the carry
+    }
+    for (size_t i = 0; i < 8; ++i)
+        env.code_mem.push_back(0xE0833001);  // ADD R3, R3, R1: the shifter reads the carry
+    env.PadCodeMem();
+
+    const A32::LocationDescriptor location{0, A32::PSR{0x000001D0}, A32::FPSCR{}};
+    A32::UserConfig config{};
+    config.callbacks = &env;
+    config.optimizations &= ~OptimizationFlag::DisableVerification;  // Checks the use counts
+    IR::Block block{location};
+    env.block = &block;
+    A32::Translate(block, location, &env, {.arch_version = config.arch_version});
+    Optimization::Optimize(block, config, {});
+
+    CHECK(env.asked == 1);
+    CHECK(env.chained == 0);
+}
+
+TEST_CASE("Thumb: additions fold when a branch compares their result with zero", "[thumb][A32][identity_chain_depth]") {
+    // The comparison is a pseudo-operation. On the sum itself, and not on the read of the register,
+    // it would keep constant propagation from folding the sum.
+    ArmTestEnv env;
+    env.code_mem.push_back(0x0010F201);  // ADDW R0, R1, #16
+    env.code_mem.push_back(0x0020F200);  // ADDW R0, R0, #32
+    env.code_mem.push_back(0xE7FEB108);  // CBZ R0, +2; B .
+
+    const A32::LocationDescriptor location{0, A32::PSR{0x000001F0}, A32::FPSCR{}};
+    A32::UserConfig config{};
+    config.callbacks = &env;
+    config.optimizations &= ~OptimizationFlag::DisableVerification;
+    IR::Block block{location};
+    A32::Translate(block, location, &env, {.arch_version = config.arch_version});
+    Optimization::Optimize(block, config, {});
+
+    size_t sums = 0;
+    for (const auto& inst : block.instructions) {
+        if (inst.GetOpcode() == IR::Opcode::Add32) {
+            ++sums;
+            REQUIRE(inst.GetArg(1).IsImmediate());
+            CHECK(inst.GetArg(1).GetU32() == 48);
+        }
+    }
+    CHECK(sums == 1);
 }
 
 TEST_CASE("A64: a long block of register copies compiles on a small stack", "[a64][identity_chain_depth]") {

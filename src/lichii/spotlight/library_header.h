@@ -29,13 +29,23 @@ public:
 signals:
     void SortChanged(Lichii::LibrarySort sort);
 
+protected:
+    void changeEvent(QEvent* event) override;
+
 private:
+    void RetranslateUI();
+
     QLabel* heading;
     QLabel* count;
     QAbstractButton* sort;
     QAbstractButton* size_button;
     QWidget* view_buttons;
     QActionGroup* sort_choices;
+    QMenu* sort_menu = nullptr;
+    QMenu* artwork_size_menu = nullptr;
+    QLabel* sort_heading_label = nullptr;
+    int game_count = 0;
+    QString current_column_name;
     BigPictureFormFactor form_factor = BigPictureFormFactor::Desktop;
     qreal tv_scale = 1.0;
 };

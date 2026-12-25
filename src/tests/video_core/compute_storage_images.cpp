@@ -96,7 +96,7 @@ constexpr std::array<u64, 12> AddOne{
 };
 
 /// A vertex program: adds one to the word its vertex's index names in the storage buffer, and
-/// outputs (9, 9, 9, 9) as the position.
+/// outputs 9 as the x of the first generic output.
 constexpr std::array<u64, 26> AddOnePerVertex{
     0x0000000000000461ULL, 0, 0, 0, 0, 0, 0, 0, 0, 0, // The header
     0x001f8000fc0007e0ULL,                                       // sched
@@ -110,7 +110,7 @@ constexpr std::array<u64, 26> AddOnePerVertex{
     0x001f8000fc0007e0ULL,                                       // sched
     0xeedc200000070003ULL,                                       // STG.E [R0], R3
     0x010411000007f004ULL,                                       // MOV32I R4, 9.0
-    0xeff07f800707ff04ULL,                                       // AST.B32 a[position.x], R4
+    0xeff07f800807ff04ULL,                                       // AST.B32 a[generic 0.x], R4
     0x001f8000fc0007e0ULL,                                       // sched
     0xe30000000007000fULL,                                       // EXIT
     0xe2400fffff87000fULL,                                       // BRA itself, the program's end
@@ -836,7 +836,12 @@ TEST_CASE("A GPU write over split pages doesn't keep a dispatch from an image's 
     }
     f.Dispatch(Neighbour);
     CHECK(Count(f.Read(Neighbour), 7) == ImageWords);
+    // It went on past the first page instead of to the second one's place. Where storage buffers
+    // bind sparse memory, only the DMA copy does.
     CHECK(f.Read(Other)[0] == written);
+    if (written == 9) {
+        CHECK(f.Read(Other + 0x1000)[0] == 9);
+    }
 }
 
 TEST_CASE("Transform feedback over split pages doesn't keep a dispatch from an image's contents",
@@ -862,9 +867,9 @@ TEST_CASE("Transform feedback over split pages doesn't keep a dispatch from an i
     target.address_high = static_cast<u32>(Split >> 32);
     target.address_low = static_cast<u32>(Split);
     target.size = 2 * ImageBytes;
-    regs.transform_feedback.controls[0].varying_count = 1; // The position's x
+    regs.transform_feedback.controls[0].varying_count = 1; // The first generic output's x
     regs.transform_feedback.controls[0].stride = sizeof(u32);
-    regs.stream_out_layout[0][0].attribute0.Assign(0x70 / sizeof(u32));
+    regs.stream_out_layout[0][0].attribute0.Assign(0x80 / sizeof(u32));
     f.Draw(Storage, 2 * ImageWords);
     regs.transform_feedback_enabled = 0;
     f.Dispatch(Neighbour);

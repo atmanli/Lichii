@@ -4545,10 +4545,6 @@ void Image::UploadMemory(VkBuffer buffer, VkDeviceSize offset,
             return;
     }
 
-    // TODO: Move this to another API
-    if (ENABLE_MSAA_RESOLVE_CONSUME && runtime != nullptr) {
-        runtime->InvalidateResolveShadow(Handle());
-    }
     const bool msaa_upload_is_depth = (aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
     const bool wants_msaa_upload = info.num_samples > 1
         && ((aspect_mask & VK_IMAGE_ASPECT_COLOR_BIT) != 0 || msaa_upload_is_depth);
@@ -4560,6 +4556,15 @@ void Image::UploadMemory(VkBuffer buffer, VkDeviceSize offset,
         if (msaa_scratch == VK_NULL_HANDLE) {
             throw std::bad_alloc{};
         }
+    }
+    SCOPE_EXIT {
+        if (msaa_scratch != VK_NULL_HANDLE) {
+            runtime->ReleaseMsaaScratchImage(msaa_scratch);
+        }
+    };
+    // TODO: Move this to another API
+    if (ENABLE_MSAA_RESOLVE_CONSUME && runtime != nullptr) {
+        runtime->InvalidateResolveShadow(Handle());
     }
 
     const bool is_rescaled = True(flags & ImageFlagBits::Rescaled);
@@ -4617,7 +4622,6 @@ void Image::UploadMemory(VkBuffer buffer, VkDeviceSize offset,
                                                 {image_copies.data(), image_copies.size()}, false);
         }
         initialized = true;
-        runtime->ReleaseMsaaScratchImage(temp_vk_image);
 
         if (is_rescaled) {
             ScaleUp();

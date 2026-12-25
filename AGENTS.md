@@ -93,8 +93,17 @@ Users report game bugs with Lichii logs (`eden_log.txt`, `eden_log.txt.old`). Ea
 | 0400CA902660C000 | Devil May Cry 5 |
 | 0400A58024718000 | Resident Evil Requiem |
 | 04008C6024BB4000 | The Elder Scrolls V: Skyrim Anniversary Edition |
+| 0400341027E14000 | Stellar Blade Complete Edition |
+| 0400C76024710000 | PRAGMATA |
+| 04000470212CE000 | Kunitsu-Gami: Path of the Goddess |
+| 040094B02455C000 | MOUSE: P.I. For Hire |
+| 0100000000010000 | Super Mario Odyssey (Switch 1) |
+| 010049900F546000 | Super Mario 3D All-Stars (Switch 1) |
+| 010049900F546002 | Super Mario Sunshine in Super Mario 3D All-Stars (Switch 1) |
+| 0100A00019DE0000 | Hades II |
 | 0100000000001000 | HOME Menu |
 | 0100000000001009 | Mii editor applet |
+| 01008EC006BE2000 | Art of Balance (Switch 1) |
 
 Add ids here when a report identifies a new game.
 
@@ -118,7 +127,7 @@ $PY -I C:/lx/src/tools/nx2/debug_mcp.py --server 127.0.0.1:6545 --call '{"method
 $PY -I C:/lx/src/tools/nx2/debug_mcp.py --server 127.0.0.1:6545 --call '{"method":"screenshot"}' --out C:/Users/Zortos/.capy/work/lichii-debug/shot.png
 ```
 
-Methods: `status`, `frame_times` (`seconds`, `refresh_hz`), `screenshot`, `log_tail` (`after`, `contains`), `log_filter`, `capture_frame` (a frame dump, taken now; `sampled`, `index`), `capture_image`, `capture_bundle` (the Report a Bug zip, see `docs/nx2/bug-bundle.md`), `reject_shaders` (`EDEN_NX2_REJECT_HASH` at runtime; `"reject": false` restores), `trace_record` (a GPU trace; `seconds`, `presents`, `path`), `trace_stop`, `trace_status`, `render_follower` (`on`: post draws to GPURender or not, live), `host_timing` (`stats`), `sample` (host thread profiler, Windows only), `read_memory`, `search_memory` and `read_gpu_memory` (read only), `input` and `input_sequence` (buttons and sticks; only when the owner has put the controller down), `speed_limit` (`on`; `--call` only). Without `--call` the script is a stdio MCP server. See `docs/nx2/debug-mcp.md` for parameters.
+Methods: `status`, `frame_times` (`seconds`, `refresh_hz`), `frame_history` (the exact time of each present; `first_present`, `last_present`, `session`), `screenshot`, `log_tail` (`after`, `contains`), `log_filter`, `capture_frame` (a frame dump, taken now; `sampled`, `index`), `capture_image`, `capture_bundle` (the Report a Bug zip, see `docs/nx2/bug-bundle.md`), `reject_shaders` (`EDEN_NX2_REJECT_HASH` at runtime; `"reject": false` restores), `trace_record` (a GPU trace; `seconds`, `presents`, `path`), `trace_stop`, `trace_status`, `render_follower` (`on`: post draws to GPURender or not, live), `host_timing` (`stats`), `sample` (host thread profiler, Windows only), `read_memory`, `search_memory` and `read_gpu_memory` (read only), `input`, `input_sequence` and `input_replay` (buttons and sticks, by frames or, for `input_replay`, by seconds; only when the owner has put the controller down), `speed_limit` (`on`; `--call` only). Without `--call` the script is a stdio MCP server. See `docs/nx2/debug-mcp.md` for parameters.
 
 - Try a live experiment (screenshot, `reject_shaders` A/B, `capture_frame`, `log_tail`) before asking the owner for a new build or shortcut.
 - Use full 16-hex-digit hashes; shorter ones are refused.

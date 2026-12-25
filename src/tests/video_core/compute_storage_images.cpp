@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -75,6 +76,7 @@ constexpr GPUVAddr Copies = GpuBase + 0x10000; ///< Where the blits put the imag
 constexpr GPUVAddr Other = GpuBase + 0x18000;  ///< Another storage buffer or image
 constexpr GPUVAddr Program = GpuBase + 0x20000;
 constexpr GPUVAddr Constants = GpuBase + 0x30000;
+constexpr GPUVAddr VertexProgram = Program + 0x1030; ///< Its code is aligned, not its header
 constexpr u32 StoragePointer = 0x310; ///< In constant buffer 0, where NVN keeps them
 
 /// Adds one to the word its workgroup's X names in the storage buffer.
@@ -91,6 +93,28 @@ constexpr std::array<u64, 12> AddOne{
     0xeedc200000070003ULL,                                       // STG.E [R0], R3
     0xe30000000007000fULL,                                       // EXIT
     0xe2400fffff87000fULL,                                       // BRA itself, the program's end
+};
+
+/// A vertex program: adds one to the word its vertex's index names in the storage buffer, and
+/// outputs (9, 9, 9, 9) as the position.
+constexpr std::array<u64, 26> AddOnePerVertex{
+    0x0000000000000461ULL, 0, 0, 0, 0, 0, 0, 0, 0, 0, // The header
+    0x001f8000fc0007e0ULL,                                       // sched
+    0xefd87f802fc7ff02ULL,                                       // ALD.B32 R2, a[vertex index]
+    0x3848000000270202ULL,                                       // SHL R2, R2, 2
+    0x4c10800000070200ULL | (u64{StoragePointer / 4} << 20),     // IADD R0.CC, R2, c[0][pointer]
+    0x001f8000fc0007e0ULL,                                       // sched
+    0x4c1008000007ff01ULL | (u64{StoragePointer / 4 + 1} << 20), // IADD.X R1, RZ, c[0][pointer + 4]
+    0xeed4200000070003ULL,                                       // LDG.E R3, [R0]
+    0x1c00000000170303ULL,                                       // IADD32I R3, R3, 1
+    0x001f8000fc0007e0ULL,                                       // sched
+    0xeedc200000070003ULL,                                       // STG.E [R0], R3
+    0x010411000007f004ULL,                                       // MOV32I R4, 9.0
+    0xeff07f800707ff04ULL,                                       // AST.B32 a[position.x], R4
+    0x001f8000fc0007e0ULL,                                       // sched
+    0xe30000000007000fULL,                                       // EXIT
+    0xe2400fffff87000fULL,                                       // BRA itself, the program's end
+    0,
 };
 
 /// Puts back what a pipeline cache tells the whole process about its device's dynamic state.
@@ -118,6 +142,19 @@ struct ScopedResolution {
     }
 
     const Settings::ResolutionSetup previous = Settings::values.resolution_setup.GetValue();
+};
+
+/// Has the pipeline caches made while it lives build at once: a draw is skipped until its pipeline
+/// is there.
+struct ScopedSynchronousPipelines {
+    ScopedSynchronousPipelines() {
+        Settings::values.use_asynchronous_shaders.SetValue(false);
+    }
+    ~ScopedSynchronousPipelines() {
+        Settings::values.use_asynchronous_shaders.SetValue(previous);
+    }
+
+    const bool previous = Settings::values.use_asynchronous_shaders.GetValue();
 };
 
 /// Watches the commands a device records: Vulkan takes no dispatch inside a render pass.
@@ -176,6 +213,7 @@ private:
 struct Fixture {
     ScopedDynamicState dynamic_state;
     ScopedResolution resolution;
+    ScopedSynchronousPipelines synchronous_pipelines;
     VideoCore::Tests::VulkanTestDevice vulkan;
     CommandWatch watch{*vulkan.device};
     ScopedSystemTestContext context;
@@ -224,6 +262,7 @@ struct Fixture {
         rasterizer->BindChannel(channel);
 
         std::memcpy(Bytes(Program), AddOne.data(), sizeof(AddOne));
+        std::memcpy(Bytes(VertexProgram), AddOnePerVertex.data(), sizeof(AddOnePerVertex));
     }
 
     ~Fixture() {
@@ -316,11 +355,35 @@ struct Fixture {
         rasterizer->Clear(1);
     }
 
-    /// Runs AddOne over a storage buffer of `words` words.
-    void Dispatch(GPUVAddr address = Storage, u32 words = ImageWords) {
+    void SetStorage(GPUVAddr address, u32 words) {
         const std::array<u32, 4> pointer{static_cast<u32>(address), static_cast<u32>(address >> 32),
                                          static_cast<u32>(words * sizeof(u32)), 0};
         memory->WriteBlock(Constants + StoragePointer, pointer.data(), sizeof(pointer));
+    }
+
+    /// Draws a point for each of `words` words of a storage buffer, with AddOnePerVertex and
+    /// without a rasterizer.
+    void Draw(GPUVAddr address, u32 words) {
+        SetStorage(address, words);
+        auto& maxwell = channel.payload->maxwell_3d;
+        auto& regs = maxwell.regs;
+        regs.program_region.address_high = static_cast<u32>(Program >> 32);
+        regs.program_region.address_low = static_cast<u32>(Program);
+        using Regs = Tegra::Engines::Maxwell3D::Regs;
+        auto& program = regs.pipelines[static_cast<size_t>(Regs::ShaderType::VertexB)];
+        program.enable.Assign(1);
+        program.program.Assign(Regs::ShaderType::VertexB);
+        program.offset = static_cast<u32>(VertexProgram - Program);
+        regs.rasterize_enable = 0;
+        maxwell.state.shader_stages[0].const_buffers[0] = {
+            .address = Constants, .size = 0x1000, .enabled = true};
+        maxwell.dirty.flags.set();
+        maxwell.draw_manager.DrawArray(maxwell, Regs::PrimitiveTopology::Points, 0, words, 0, 1);
+    }
+
+    /// Runs AddOne over a storage buffer of `words` words.
+    void Dispatch(GPUVAddr address = Storage, u32 words = ImageWords) {
+        SetStorage(address, words);
         auto& compute = channel.payload->kepler_compute;
         compute.regs.code_loc.address_high = static_cast<u32>(Program >> 32);
         compute.regs.code_loc.address_low = static_cast<u32>(Program);
@@ -359,12 +422,27 @@ struct Fixture {
         LaunchDma(0);
     }
 
+    /// Copies a block linear image to lines `pitch` bytes apart.
+    void CopyToLines(GPUVAddr source, GPUVAddr destination, u32 pitch) {
+        SetDma(0x400, static_cast<u32>(source >> 32));
+        SetDma(0x404, static_cast<u32>(source));
+        SetDma(0x408, static_cast<u32>(destination >> 32));
+        SetDma(0x40c, static_cast<u32>(destination));
+        SetDma(0x414, pitch);
+        SetDma(0x418, ImagePitch);
+        SetDma(0x728, 0); // Blocks of one GOB
+        SetDma(0x72c, ImagePitch);
+        SetDma(0x730, ImageHeight);
+        SetDma(0x734, 1);
+        LaunchDma((1U << 8) | (1U << 9), ImageHeight); // To pitch, more than one line
+    }
+
     void SetDma(u32 byte_offset, u32 word) {
         channel.payload->maxwell_dma.CallMethod(system, byte_offset / 4, word, true);
     }
 
-    void LaunchDma(u32 flags) {
-        SetDma(0x41c, 1); // One line
+    void LaunchDma(u32 flags, u32 lines = 1) {
+        SetDma(0x41c, lines);
         SetDma(MaxwellDMA::LaunchDmaMethod * 4,
                static_cast<u32>(MaxwellDMA::LaunchDMA::DataTransferType::NON_PIPELINED) | flags);
     }
@@ -689,6 +767,75 @@ TEST_CASE("A DMA copy over split pages doesn't keep a dispatch from an image's c
         f.Dispatch(Storage + ImageBytes);
         CHECK(Count(f.Read(Storage + ImageBytes), 5) == ImageWords);
     }
+}
+
+TEST_CASE("A GPU write over split pages doesn't keep a dispatch from an image's contents",
+          "[video_core][vulkan][compute_storage_images]") {
+    const auto fixture = std::make_unique<Fixture>();
+    auto& f = *fixture;
+    // Two pages that follow each other to the GPU, with another between them in device memory. The
+    // image starts inside the page between them.
+    constexpr GPUVAddr Split = GpuBase + 0x100000;
+    constexpr GPUVAddr Neighbour = Other + 0x1800;
+    constexpr DAddr First = DeviceBase + (Other - GpuBase);
+    f.memory->Map(Split, First, 0x1000, Tegra::PTEKind::PITCH, false);
+    f.memory->Map(Split + 0x1000, First + 0x4000, 0x1000, Tegra::PTEKind::PITCH, false);
+    f.Write(Copies, 5);
+    f.Blit(Copies, Neighbour);
+    f.Dispatch(Neighbour); // The buffer and the image hold the same words
+    u32 written = 1;       // In place of zeros
+    SECTION("by a dispatch") {
+        f.Dispatch(Split, 2 * ImageWords);
+    }
+    SECTION("by a draw") {
+        f.Draw(Split, 2 * ImageWords);
+    }
+    SECTION("by a DMA copy from an image") {
+        written = 9;
+        f.layout = Fermi2D::MemoryLayout::BlockLinear;
+        f.Write(Copies, 9);
+        for (int copy = 0; copy < 2; ++copy) {
+            // The first one goes through guest memory, and leaves the image as if only read
+            f.Blit(Copies, Storage);
+            f.CopyToLines(Storage, Split, 2 * ImagePitch);
+        }
+    }
+    f.Dispatch(Neighbour);
+    CHECK(Count(f.Read(Neighbour), 7) == ImageWords);
+    CHECK(f.Read(Other)[0] == written);
+}
+
+TEST_CASE("Transform feedback over split pages doesn't keep a dispatch from an image's contents",
+          "[video_core][vulkan][compute_storage_images]") {
+    const auto fixture = std::make_unique<Fixture>();
+    auto& f = *fixture;
+    if (!f.vulkan.device->IsExtTransformFeedbackSupported()) {
+        SKIP("The device has no VK_EXT_transform_feedback");
+    }
+    // As in the case above
+    constexpr GPUVAddr Split = GpuBase + 0x100000;
+    constexpr GPUVAddr Neighbour = Other + 0x1800;
+    constexpr DAddr First = DeviceBase + (Other - GpuBase);
+    f.memory->Map(Split, First, 0x1000, Tegra::PTEKind::PITCH, false);
+    f.memory->Map(Split + 0x1000, First + 0x4000, 0x1000, Tegra::PTEKind::PITCH, false);
+    f.Write(Copies, 5);
+    f.Blit(Copies, Neighbour);
+    f.Dispatch(Neighbour); // The buffer and the image hold the same words
+    auto& regs = f.channel.payload->maxwell_3d.regs;
+    regs.transform_feedback_enabled = 1;
+    auto& target = regs.transform_feedback.buffers[0];
+    target.enable = 1;
+    target.address_high = static_cast<u32>(Split >> 32);
+    target.address_low = static_cast<u32>(Split);
+    target.size = 2 * ImageBytes;
+    regs.transform_feedback.controls[0].varying_count = 1; // The position's x
+    regs.transform_feedback.controls[0].stride = sizeof(u32);
+    regs.stream_out_layout[0][0].attribute0.Assign(0x70 / sizeof(u32));
+    f.Draw(Storage, 2 * ImageWords);
+    regs.transform_feedback_enabled = 0;
+    f.Dispatch(Neighbour);
+    CHECK(Count(f.Read(Neighbour), 7) == ImageWords);
+    CHECK(Count(f.Read(Other), std::bit_cast<u32>(9.0f)) == ImageWords);
 }
 
 TEST_CASE("A Switch 2 clear of a colour target to zero reaches the buffers under it",

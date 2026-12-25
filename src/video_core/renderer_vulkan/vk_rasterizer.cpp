@@ -3710,6 +3710,8 @@ struct RasterizerVulkan::UnlentDispatch {
     std::optional<u32> publish_collision_index;
     boost::container::small_vector<VideoCommon::Nx2UnlentListCopy<VkBuffer>, 4> list_copies;
     ComputeStorageWrites written_storage_buffers;
+    /// BufferCache::TakeStrayWrites
+    boost::container::small_vector<std::pair<DAddr, size_t>, 1> stray_writes;
     std::optional<VideoCommon::Nx2UnlentReadDownload<VkBuffer, StagingBufferRef>> early_download;
     u64 position{};
 
@@ -3898,6 +3900,9 @@ bool RasterizerVulkan::TryUnlendDispatch() {
                     pipeline->ConfigureBack(*kepler_compute, *gpu_memory, buffer_cache,
                                             dispatch.half, UnlendCapture());
                     CollectComputeStorageWrites(dispatch.written_storage_buffers);
+                    buffer_cache.TakeStrayWrites([&dispatch](DAddr device_addr, size_t size) {
+                        dispatch.stray_writes.emplace_back(device_addr, size);
+                    });
                     if (indirect_address) {
                         const auto [buffer, offset] =
                             VideoCommon::ObtainIndirectBuffer(buffer_cache, *indirect_address);
@@ -3959,12 +3964,15 @@ void RasterizerVulkan::PlayUnlentDispatch(UnlentDispatch& dispatch) {
     };
     Profile::Scope profile_scope{Profile::Zone::Compute};
     FlushWork(true);
+    std::scoped_lock lock{texture_cache.mutex};
+    for (const auto& [device_addr, size] : dispatch.stray_writes) {
+        texture_cache.ForgetBufferContents(device_addr, size);
+    }
     auto& slots = buffer_cache_runtime.Nx2Slots();
     if (dispatch.list_slot && !slots.Held(*dispatch.list_slot)) {
         split.NoteUnlentSlotUnheld();
         return;
     }
-    std::scoped_lock lock{texture_cache.mutex};
     texture_cache_runtime.EndDepthFeedback();
     ComputePipeline* const pipeline = dispatch.pipeline;
     const bool direct = !dispatch.indirect && !dispatch.list_slot;
@@ -4143,6 +4151,9 @@ void RasterizerVulkan::DispatchCompute() {
     }
     ComputeStorageWrites written_storage_buffers;
     CollectComputeStorageWrites(written_storage_buffers);
+    buffer_cache.TakeStrayWrites([this](DAddr device_addr, size_t size) {
+        texture_cache.ForgetBufferContents(device_addr, size);
+    });
     SCOPE_EXIT {
         if (!frame_dump.Capturing()) {
             return;

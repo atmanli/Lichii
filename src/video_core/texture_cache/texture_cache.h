@@ -3543,6 +3543,11 @@ void TextureCache<P>::NoteBufferReplaced(GPUVAddr gpu_addr, size_t size) {
 }
 
 template <class P>
+void TextureCache<P>::ForgetBufferContents(DAddr device_addr, size_t size) {
+    ForEachImageInRegion(device_addr, size, [](ImageId, Image& image) { image.buffer_tick = 0; });
+}
+
+template <class P>
 bool TextureCache<P>::PrepareComputeStorageWrite(BufferType dst_buffer, u64 dst_offset,
                                                  DAddr device_addr, GPUVAddr gpu_addr,
                                                  u32 write_size, bool exact_size) {

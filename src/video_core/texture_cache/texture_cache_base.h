@@ -590,6 +590,10 @@ public:
     /// take from guest memory: a dispatch needs nothing from the images it covers.
     void NoteBufferReplaced(GPUVAddr gpu_addr, size_t size);
 
+    /// After [device_addr, +size) in the buffers may have lost what the images there hold: the
+    /// next dispatch over one takes it from the image again.
+    void ForgetBufferContents(DAddr device_addr, size_t size);
+
     /// Copies the cached images covered by a compute shader's storage-buffer write range that the
     /// GPU wrote since the buffer last had their contents into the GPU buffer before the dispatch,
     /// preserving untouched pixels on partial or sparse writes. Returns true if a copy to the

@@ -695,6 +695,10 @@ public:
     template <typename Func>
     void ForEachWrittenComputeStorageBuffer(Func&& func) const;
 
+    /// Calls func(device_addr, size) for each range of stray_writes, and empties it.
+    template <typename Func>
+    void TakeStrayWrites(Func&& func);
+
     void UnbindComputeTextureBuffers();
 
     void BindComputeTextureBuffer(size_t tbo_index, GPUVAddr gpu_addr, u32 size, PixelFormat format,
@@ -1115,6 +1119,10 @@ private:
     void UpdateComputeTextureBuffers();
 
     void MarkWrittenBuffer(BufferId buffer_id, DAddr device_addr, u32 size, bool needs_sync = false);
+
+    /// Notes the part of a GPU write that may miss its pages: it goes to one span of device memory
+    /// from device_addr, whether or not the pages at gpu_addr are together there.
+    void NoteStrayWrite(GPUVAddr gpu_addr, DAddr device_addr, u32 size);
 
     /// Counts a GPU write to the command list pages in the range (invalidating their copies) and,
     /// while collecting, asks for new copies.
@@ -1758,6 +1766,9 @@ private:
     Common::RangeSet<DAddr> cpu_read_ranges;
     std::atomic<bool> download_cpu_read_ranges{};
     Common::RangeSet<DAddr> gpu_modified_ranges;
+    /// Where buffers may have lost bytes to GPU writes meant for other pages (NoteStrayWrite),
+    /// since a dispatch last took them (TakeStrayWrites).
+    Common::RangeSet<DAddr> stray_writes;
     std::deque<Common::RangeSet<DAddr>> committed_gpu_modified_ranges;
 
     // Async Buffers

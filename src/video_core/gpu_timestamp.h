@@ -24,6 +24,18 @@ namespace Tegra {
     }
 }
 
+/// Maxwell's GPU ticks under a clock setting.
+[[nodiscard]] constexpr u64 ScaleGpuTicks(u64 ticks, Settings::GpuClock clock) {
+    switch (clock) {
+    case Settings::GpuClock::Boost:
+        return ticks / 256;
+    case Settings::GpuClock::Overclock:
+        return ticks / 512;
+    default:
+        return ticks;
+    }
+}
+
 /// Switch 2 titles that keep the pre-nanosecond timestamps (GPU ticks divided by the clock setting,
 /// the non-ampere path below). Mario Kart World sizes its dynamic resolution from GPU timestamps:
 /// with nanoseconds the emulator's GPU latency reads as a nearly full frame budget, the resolution
@@ -88,15 +100,7 @@ template <typename Timing>
         }
         return present_ns + (now - present_ns) / AmpereClockDivisor(anchor.Clock());
     }
-    const u64 ticks = timing.GetGPUTicks();
-    switch (clock) {
-    case Settings::GpuClock::Boost:
-        return ticks / 256;
-    case Settings::GpuClock::Overclock:
-        return ticks / 512;
-    default:
-        return ticks;
-    }
+    return ScaleGpuTicks(timing.GetGPUTicks(), clock);
 }
 
 /// Nanoseconds that run slower by the clock divisor and never catch up with CPU time, so every span
@@ -111,9 +115,9 @@ template <typename Timing>
 /// the first change.
 class ContinuousGpuClock {
 public:
-    /// `read(clock)` is the timestamp under that setting now, counted from time zero.
-    template <typename ReadAt>
-    [[nodiscard]] u64 Read(Settings::GpuClock clock, ReadAt&& read) {
+    /// `now()` samples the unscaled time, `scale(time, clock)` is the timestamp it gives.
+    template <typename Now, typename Scale>
+    [[nodiscard]] u64 Read(Settings::GpuClock clock, Now&& now, Scale&& scale) {
         while (true) {
             u64 seen = state.load();
             if ((seen & Changing) != 0) {
@@ -122,7 +126,7 @@ public:
             }
             const u64 latched = seen & ClockMask;
             if (latched == static_cast<u64>(clock)) {
-                const u64 stamp = read(clock) + Offset(seen);
+                const u64 stamp = scale(now(), clock) + Offset(seen);
                 if (state.load() == seen) {
                     return stamp;
                 }
@@ -133,8 +137,9 @@ public:
             }
             u64 offset = 0;
             if (latched != Unset) {
-                const u64 next = read(clock);
-                offset = Offset(seen) + read(static_cast<Settings::GpuClock>(latched)) - next;
+                const u64 time = now();
+                offset = Offset(seen) + scale(time, static_cast<Settings::GpuClock>(latched)) -
+                         scale(time, clock);
             }
             state.store(offset << OffsetShift | static_cast<u64>(clock));
         }

@@ -351,15 +351,18 @@ struct GPU::Impl {
         const bool nx2 = g_nx2_ampere.load(std::memory_order_relaxed);
         const auto kind = nx2 ? TitleTimestamps() : AmpereTimestamps::Ticks;
         const auto clock = Settings::values.gpu_clock.GetValue();
-        const auto anchor = ampere_anchor.load(std::memory_order_relaxed);
         if (kind == AmpereTimestamps::Calibrated) {
-            return ReadGpuTimestamp(system.CoreTiming(), true, clock, anchor);
+            return ReadGpuTimestamp(system.CoreTiming(), true, clock,
+                                    ampere_anchor.load(std::memory_order_relaxed));
         }
-        return continuous_clock.Read(clock, [&](Settings::GpuClock at) {
-            return kind == AmpereTimestamps::Durations
-                       ? ReadGpuDurationTimestamp(system.CoreTiming(), at)
-                       : ReadGpuTimestamp(system.CoreTiming(), false, at, anchor);
-        });
+        if (kind == AmpereTimestamps::Durations) {
+            return continuous_clock.Read(
+                clock,
+                [&] { return static_cast<u64>(system.CoreTiming().GetGlobalTimeNs().count()); },
+                [](u64 ns, Settings::GpuClock at) { return ns / AmpereClockDivisor(at); });
+        }
+        return continuous_clock.Read(
+            clock, [&] { return system.CoreTiming().GetGPUTicks(); }, ScaleGpuTicks);
     }
 
     /// The running title's timestamps (AmpereTimestampsFor). Known once the application process

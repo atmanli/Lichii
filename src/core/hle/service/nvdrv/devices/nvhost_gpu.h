@@ -56,6 +56,7 @@ public:
 
     void OnOpen(NvCore::SessionId session_id, DeviceFD fd) override;
     void OnClose(DeviceFD fd) override;
+    void OnSessionClose(NvCore::SessionId session_id) override;
 
     Kernel::KEvent* QueryEvent(u32 event_id) override;
 
@@ -201,6 +202,9 @@ private:
     void LogGPFIFOSubmit(DeviceFD fd, Ioctl command, unsigned int ioctl_version,
                          std::span<const u8> input, size_t inline_size,
                          std::span<const u8> output, NvResult result) const;
+    /// Has the GPU thread stop the channel, in order, and then free its syncpoint.
+    void ReleaseChannel();
+
     NvResult SubmitGPFIFOImpl(IoctlSubmitGpfifo& params, Tegra::CommandList&& entries);
 
     Core::Memory::Memory& GetSessionMemory(DeviceFD fd);
@@ -222,6 +226,7 @@ private:
     std::shared_ptr<Tegra::Control::ChannelState> channel_state;
     ::Common::unordered_map<DeviceFD, NvCore::SessionId> sessions;
     u32 channel_syncpoint;
+    bool channel_released{}; ///< The GPU thread frees channel_syncpoint (ReleaseChannel)
     std::mutex channel_mutex;
 
     // Events

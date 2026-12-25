@@ -23,10 +23,11 @@ Session::~Session() = default;
 
 struct ContainerImpl {
     explicit ContainerImpl(Container& core, Tegra::Host1x::Host1x& host1x_)
-        : host1x{host1x_}, file{core, host1x_}, manager{host1x_}, device_file_data{} {}
+        : host1x{host1x_}, file{core, host1x_},
+          manager{std::make_shared<SyncpointManager>(host1x_)}, device_file_data{} {}
     Tegra::Host1x::Host1x& host1x;
     NvMap file;
-    SyncpointManager manager;
+    std::shared_ptr<SyncpointManager> manager;
     Container::Host1xDeviceFileData device_file_data;
     std::deque<Session> sessions;
     size_t new_ids{};
@@ -139,6 +140,12 @@ void Container::CloseSession(SessionId session_id) {
     impl->id_pool.emplace_front(session_id.id);
 }
 
+bool Container::IsLastReference(SessionId session_id) const {
+    std::scoped_lock lk(impl->session_guard);
+    const auto& session = impl->sessions[session_id.id];
+    return session.is_active && session.ref_count == 1;
+}
+
 Session* Container::GetSession(SessionId session_id) {
     std::atomic_thread_fence(std::memory_order_acquire);
     return &impl->sessions[session_id.id];
@@ -161,10 +168,14 @@ const Container::Host1xDeviceFileData& Container::Host1xDeviceFile() const {
 }
 
 SyncpointManager& Container::GetSyncpointManager() {
-    return impl->manager;
+    return *impl->manager;
 }
 
 const SyncpointManager& Container::GetSyncpointManager() const {
+    return *impl->manager;
+}
+
+std::shared_ptr<SyncpointManager> Container::ShareSyncpointManager() const {
     return impl->manager;
 }
 

@@ -219,6 +219,9 @@ public:
         return puller.HasPendingAcquire() || pending_list_tick.has_value();
     }
     [[nodiscard]] bool CanResumeAcquire();
+    /// GPU thread: drops the acquire or copy the channel is suspended on and every list queued.
+    /// Nothing may be pushed after it.
+    void Abandon();
     /// Suspended on the GPU's copy of a command list.
     [[nodiscard]] bool WaitsForListCopy() const {
         return pending_list_tick.has_value();

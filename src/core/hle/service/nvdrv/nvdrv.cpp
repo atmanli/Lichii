@@ -311,6 +311,15 @@ NvResult Module::Close(DeviceFD fd) {
     return NvResult::Success;
 }
 
+void Module::CloseSession(NvCore::SessionId session_id) {
+    if (container.IsLastReference(session_id)) {
+        for (const auto& [fd, device] : open_files) {
+            device->OnSessionClose(session_id);
+        }
+    }
+    container.CloseSession(session_id);
+}
+
 NvResult Module::QueryEvent(DeviceFD fd, u32 event_id, Kernel::KEvent*& event) {
     if (fd < 0) {
         LOG_ERROR(Service_NVDRV, "Invalid DeviceFD={}!", fd);

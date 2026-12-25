@@ -7,7 +7,7 @@
 #include <memory>
 #include <vector>
 
-#include "common/assert.h"
+#include "common/logging.h"
 #include "core/core.h"
 #include "video_core/control/channel_state.h"
 #include "video_core/control/scheduler.h"
@@ -40,7 +40,10 @@ void Scheduler::Push(GPU& gpu, s32 channel, CommandList&& entries) {
     {
         std::unique_lock lk(scheduling_guard);
         auto it = channels.find(channel);
-        ASSERT(it != channels.end());
+        if (it == channels.end()) {
+            LOG_ERROR(HW_GPU, "Command list for channel {}, which is closed", channel);
+            return;
+        }
         channel_state = it->second;
     }
     BindChannel(gpu, channel_state->bind_id);
@@ -100,6 +103,34 @@ void Scheduler::DeclareChannel(std::shared_ptr<ChannelState> new_channel) {
     s32 channel = new_channel->bind_id;
     std::unique_lock lk(scheduling_guard);
     channels.emplace(channel, new_channel);
+}
+
+void Scheduler::ReleaseChannel(GPU& gpu, s32 channel) {
+    std::shared_ptr<ChannelState> state;
+    {
+        std::unique_lock lk(scheduling_guard);
+        const auto it = channels.find(channel);
+        if (it == channels.end()) {
+            return;
+        }
+        state = std::move(it->second);
+        channels.erase(it);
+    }
+    if (!state->payload || !state->payload->dma_pusher.HasPendingAcquire()) {
+        return;
+    }
+    // A release sent before the close may still be on its way to the semaphore.
+    if (auto& split = VideoCommon::GpuSplit::Get(); split.Active()) {
+        split.Drain();
+    }
+    ResumePending(gpu);
+    if (state->payload->dma_pusher.HasPendingAcquire()) {
+        LOG_INFO(HW_GPU, "Channel {} closed while suspended: its remaining work is dropped",
+                 channel);
+        state->payload->dma_pusher.Abandon();
+    }
+    std::erase(pending_channels, state);
+    any_pending.store(!pending_channels.empty(), std::memory_order_release);
 }
 
 } // namespace Tegra::Control

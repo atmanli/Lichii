@@ -73,7 +73,7 @@ void ChannelState::Init(Core::System& system, u64 program_id_) {
     program_id = program_id_;
     payload.emplace(system, *memory_manager, *this);
     BindNvkDefaultSubchannels(*payload);
-    if (g_nx2_ampere) {
+    if (UsesAmpere()) {
         // Switch 2 command streams use Ampere classes with Turing+ (MME64) macros, and its
         // block-linear surfaces the console's GOB swizzle.
         memory_manager->EnableNativeTiling();
@@ -88,6 +88,17 @@ void ChannelState::Init(Core::System& system, u64 program_id_) {
         payload->kepler_compute.SetNativeDataRam(&payload->maxwell_3d.GetNativeDataRam());
     }
     initialized = true;
+}
+
+void ChannelState::BindAddressSpace(std::shared_ptr<MemoryManager> address_space) {
+    memory_manager = address_space.get();
+    if (address_space) {
+        address_spaces.push_back(std::move(address_space));
+    }
+}
+
+bool ChannelState::UsesAmpere() const {
+    return g_nx2_ampere.load(std::memory_order_relaxed) && !maxwell_process;
 }
 
 void ChannelState::BindRasterizer(VideoCore::RasterizerInterface* rasterizer) {

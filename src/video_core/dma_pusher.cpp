@@ -367,6 +367,17 @@ bool DmaPusher::CanResumeAcquire() {
     return puller.CanResumeAcquire(*this);
 }
 
+void DmaPusher::Abandon() {
+    // Jobs of the snapshot copier point into dma_pushbuffer.
+    WaitForSnapshotCopies();
+    dma_pushbuffer.clear();
+    dma_pushbuffer_subindex = 0;
+    command_resume_offset = 0;
+    parked_methods.clear();
+    pending_list_tick.reset();
+    puller.AbandonAcquire(*this);
+}
+
 void DmaPusher::DispatchCalls() {
     // The sub-index is kept: a channel suspended on a semaphore resumes inside its command list.
     dma_state.is_last_call = true;

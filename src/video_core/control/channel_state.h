@@ -6,6 +6,8 @@
 #pragma once
 
 #include <memory>
+#include <optional>
+#include <vector>
 
 #include "common/common_types.h"
 #include "video_core/engines/fermi_2d.h"
@@ -36,7 +38,14 @@ struct ChannelState {
 
     void Init(Core::System& system, u64 program_id);
 
+    /// Whether the channel's command streams are Switch 2's.
+    bool UsesAmpere() const;
+
     void BindRasterizer(VideoCore::RasterizerInterface* rasterizer);
+
+    /// Binds a GPU address space. The channel keeps it, as its command lists can run after the
+    /// guest closed it, until GPU::ReleaseChannel.
+    void BindAddressSpace(std::shared_ptr<MemoryManager> address_space);
 
     struct Payload {
         explicit Payload(Core::System& system, MemoryManager& memory_manager, ChannelState& channel_state);
@@ -57,9 +66,14 @@ struct ChannelState {
     };
     std::optional<Payload> payload;
     MemoryManager* memory_manager = nullptr;
+    /// What BindAddressSpace bound: the engines keep the one they were made with.
+    std::vector<std::shared_ptr<MemoryManager>> address_spaces;
 
     s32 bind_id = -1;
     u64 program_id = 0;
+    /// The channel is a Switch 1 program's (a library applet over a Switch 2 application): Maxwell
+    /// classes, macros and tiling, whatever the application uses.
+    bool maxwell_process = false;
     bool initialized = false;
 };
 

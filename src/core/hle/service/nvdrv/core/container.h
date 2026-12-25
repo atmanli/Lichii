@@ -62,6 +62,9 @@ public:
     SessionId OpenSession(Kernel::KProcess* process);
     void CloseSession(SessionId id);
 
+    /// Whether the next CloseSession of the session ends it.
+    [[nodiscard]] bool IsLastReference(SessionId id) const;
+
     Session* GetSession(SessionId id);
 
     NvMap& GetNvMapFile();
@@ -71,6 +74,9 @@ public:
     SyncpointManager& GetSyncpointManager();
 
     const SyncpointManager& GetSyncpointManager() const;
+
+    /// For GPU-thread work that ends with a syncpoint and may run once the container is gone.
+    [[nodiscard]] std::shared_ptr<SyncpointManager> ShareSyncpointManager() const;
 
     struct Host1xDeviceFileData {
         std::mutex syncpts_mutex; ///< Channels are opened and destroyed on any server thread

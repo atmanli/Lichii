@@ -28,6 +28,7 @@
 #include "tests/core/system_test_context.h"
 #include "tests/video_core/null_rasterizer.h"
 #include "video_core/control/channel_state.h"
+#include "video_core/dirty_flags.h"
 #include "video_core/engines/sw_blitter/blitter.h"
 #include "video_core/gpu.h"
 #include "video_core/nx2.h"
@@ -201,8 +202,11 @@ struct TestRuntime {
         REQUIRE(image_copies.has_value());
         image_copies->insert(image_copies->end(), copies.begin(), copies.end());
     }
+    bool allow_msaa_copies{};
     void CopyImageMSAA(auto&, auto&, auto) {
-        FAIL("Unexpected multisampled image copy");
+        if (!allow_msaa_copies) {
+            FAIL("Unexpected multisampled image copy");
+        }
     }
     bool ShouldReinterpret(auto&, auto&) {
         return false;
@@ -682,6 +686,16 @@ struct TextureCacheTestAccess {
     template <class C>
     static auto& Regs(C& cache) {
         return cache.maxwell3d->regs;
+    }
+    /// The samples of the bound color target 0 and depth target, 0 for one that isn't bound.
+    template <class C>
+    static std::pair<u32, u32> BoundSamples(C& cache) {
+        const auto samples = [&](ImageViewId id) {
+            return id ? cache.slot_images[cache.slot_image_views[id].image_id].info.num_samples
+                      : 0u;
+        };
+        return {samples(cache.render_targets.color_buffer_ids[0]),
+                samples(cache.render_targets.depth_buffer_id)};
     }
     /// Binds these targets as they are (no lookup from the registers), then runs a clear's
     /// UpdateRenderTargets.
@@ -1927,6 +1941,56 @@ TEST_CASE("A clear drops only the uploads of the bound targets it writes whole",
               all_channels(0);
               regs.clear_surface.layer.Assign(1);
           }) == std::vector<GPUVAddr>{color0_addr, color1_addr, depth_addr});
+}
+
+// One register holds the sample count of the color and depth targets. A color target bound before
+// it changed kept its old count, next to a depth target with the new one (Hades II).
+TEST_CASE("Bound render targets follow the guest's sample count",
+          "[video_core][texture_cache][render_targets]") {
+    using Tegra::Engines::Maxwell3D;
+    using Tegra::Texture::MsaaMode;
+    using Samples = std::pair<u32, u32>;
+    constexpr GPUVAddr color_addr = 0x100000;
+    constexpr GPUVAddr depth_addr = 0x108000;
+    Fixture f;
+    auto& cache = *f.cache;
+    f.runtime.allow_cpu_uploads = true;
+    f.runtime.allow_msaa_copies = true;
+    auto& maxwell3d = f.state.payload->maxwell_3d;
+    VideoCommon::Dirty::SetupDirtyFlags(maxwell3d.dirty.tables);
+    const auto write = [&](u32 method, u32 value) {
+        maxwell3d.CallMethod(f.system, method, value, true);
+    };
+
+    auto& regs = maxwell3d.regs;
+    regs.rt_control.count.Assign(1);
+    regs.rt[0].address_low = static_cast<u32>(color_addr);
+    regs.rt[0].width = 64;
+    regs.rt[0].height = 64;
+    regs.rt[0].depth.Assign(1);
+    regs.rt[0].format = Tegra::RenderTargetFormat::A8B8G8R8_UNORM;
+    regs.zeta_enable = 0;
+    regs.zeta.address_low = static_cast<u32>(depth_addr);
+    regs.zeta.format = Tegra::DepthFormat::Z32_FLOAT;
+    regs.zeta_size.width = 64;
+    regs.zeta_size.height = 64;
+    regs.zeta_size.depth.Assign(1);
+    regs.surface_clip.width.Assign(32);
+    regs.surface_clip.height.Assign(32);
+    regs.anti_alias_samples_mode = MsaaMode::Msaa1x1;
+    maxwell3d.dirty.flags.set();
+    cache.UpdateRenderTargets(false);
+    REQUIRE(Access::BoundSamples(cache) == Samples{1, 0});
+
+    write(MAXWELL3D_REG_INDEX(anti_alias_samples_mode), static_cast<u32>(MsaaMode::Msaa2x2));
+    write(MAXWELL3D_REG_INDEX(zeta_enable), 1);
+    cache.UpdateRenderTargets(false);
+    CHECK(Access::BoundSamples(cache) == Samples{4, 4});
+
+    // Alone, as between two draws into the same targets.
+    write(MAXWELL3D_REG_INDEX(anti_alias_samples_mode), static_cast<u32>(MsaaMode::Msaa1x1));
+    cache.UpdateRenderTargets(false);
+    CHECK(Access::BoundSamples(cache) == Samples{1, 1});
 }
 
 TEST_CASE("A clear refreshes a target bound at a slot it does not name and a 3D target",

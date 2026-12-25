@@ -406,6 +406,7 @@ struct TestImage : VideoCommon::ImageBase {
             return false;
         }
         flags |= VideoCommon::ImageFlagBits::Rescaled;
+        ++scale_ups;
         return true;
     }
     bool ScaleDown(bool = false) {
@@ -413,6 +414,7 @@ struct TestImage : VideoCommon::ImageBase {
             return false;
         }
         flags &= ~VideoCommon::ImageFlagBits::Rescaled;
+        ++scale_downs;
         return true;
     }
     bool CanPackDepthStencil() const noexcept {
@@ -435,6 +437,8 @@ struct TestImage : VideoCommon::ImageBase {
     u32 refused_layer_binds{};
     std::vector<u32> memory_refused_layers;
     bool can_pack_depth_stencil = true;
+    u32 scale_ups{};
+    u32 scale_downs{};
 };
 
 struct TestImageView : VideoCommon::ImageViewBase {
@@ -822,13 +826,14 @@ struct TextureCacheTestAccess {
     static bool CanRescale(C& cache, ImageId id) {
         return cache.ImageCanRescale(cache.slot_images[id]);
     }
-    /// Makes the two images aliases of each other over their whole extent.
+    /// Makes the two images aliases of each other over their whole extent, as a join does.
     template <class C>
     static void Alias(C& cache, ImageId left, ImageId right) {
         ImageCopy copy{};
         copy.extent = cache.slot_images[left].info.size;
         cache.slot_images[left].aliased_images.push_back({.copies = {copy}, .id = right});
         cache.slot_images[right].aliased_images.push_back({.copies = {copy}, .id = left});
+        cache.RefuseScaleOfAliases();
     }
     template <class C>
     static void MarkWritten(C& cache, ImageId id) {
@@ -5504,6 +5509,214 @@ TEST_CASE("Aliases stay at one scale when the scaled copy of one gets no memory"
     }
 }
 
+TEST_CASE("A chain of aliases stays at one scale when the scaled copy at its end gets no memory",
+          "[video_core][texture_cache][rescaling]") {
+    const DoubleResolution scaling;
+    Fixture f;
+    auto& cache = *f.cache;
+    f.runtime.allow_cpu_uploads = true;
+    f.runtime.image_copies.emplace();
+    const auto first = Access::Insert(cache, MakeScalableInfo(), 0x100000, 0x10000);
+    const auto middle = Access::Insert(cache, MakeScalableInfo(), 0x104000, 0x14000);
+    const auto last = Access::Insert(cache, MakeScalableInfo(), 0x108000, 0x18000);
+    for (const auto id : {first, middle, last}) {
+        Access::PrepareRead(cache, id);
+    }
+    Access::Alias(cache, first, middle);
+    Access::Alias(cache, middle, last);
+    REQUIRE(Access::CanRescale(cache, first));
+    f.runtime.refuses_scaled_copy = [&](const VideoCommon::ImageBase& base) {
+        return &base == &Access::Image(cache, last);
+    };
+    REQUIRE(Access::ScaleUp(cache, first));
+    REQUIRE(Access::ScaleUp(cache, middle));
+    // The middle one takes the contents of the last, or the other way around
+    const bool last_is_read = GENERATE(false, true);
+    CAPTURE(last_is_read);
+    for (u32 frame = 1; frame <= 4; ++frame) {
+        CAPTURE(frame);
+        Access::MarkWritten(cache, last_is_read ? middle : last);
+        Access::PrepareRead(cache, last_is_read ? last : middle);
+        CHECK_FALSE(IsScaled(Access::Image(cache, middle)));
+        Access::MarkWritten(cache, middle);
+        Access::PrepareRead(cache, first);
+        for (const auto id : {first, middle, last}) {
+            CHECK_FALSE(IsScaled(Access::Image(cache, id)));
+            CHECK_FALSE(Access::CanRescale(cache, id));
+        }
+        CHECK(f.runtime.refused_scaled_copies == 1);
+    }
+    for (const auto id : {first, middle}) {
+        CHECK(Access::Image(cache, id).scale_ups == 1);
+        CHECK(Access::Image(cache, id).scale_downs == 1);
+    }
+}
+
+TEST_CASE("Aliases can scale again once every image that was refused is gone",
+          "[video_core][texture_cache][rescaling]") {
+    const DoubleResolution scaling;
+    Fixture f;
+    auto& cache = *f.cache;
+    f.runtime.allow_cpu_uploads = true;
+    f.runtime.image_copies.emplace();
+    const auto first = Access::Insert(cache, MakeScalableInfo(), 0x100000, 0x10000);
+    const auto middle = Access::Insert(cache, MakeScalableInfo(), 0x104000, 0x14000);
+    const auto refused = Access::Insert(cache, MakeScalableInfo(), 0x108000, 0x18000);
+    const auto also_refused = Access::Insert(cache, MakeScalableInfo(), 0x10c000, 0x1c000);
+    for (const auto id : {first, middle, refused, also_refused}) {
+        Access::PrepareRead(cache, id);
+    }
+    f.runtime.refuses_scaled_copy = [&](const VideoCommon::ImageBase& base) {
+        return base.gpu_addr >= 0x108000;
+    };
+    REQUIRE_FALSE(Access::ScaleUp(cache, refused));
+    REQUIRE_FALSE(Access::ScaleUp(cache, also_refused));
+    Access::Alias(cache, first, middle);
+    // Both cache that they can scale
+    REQUIRE(Access::CanRescale(cache, first));
+    REQUIRE(Access::CanRescale(cache, middle));
+    Access::Alias(cache, middle, refused);
+    Access::Alias(cache, middle, also_refused);
+    CHECK_FALSE(Access::CanRescale(cache, first));
+    Access::Delete(cache, refused);
+    CHECK_FALSE(Access::CanRescale(cache, first));
+    CHECK_FALSE(Access::CanRescale(cache, middle));
+    Access::Delete(cache, also_refused);
+    REQUIRE(Access::ScaleUp(cache, first));
+    Access::MarkWritten(cache, middle);
+    Access::PrepareRead(cache, first);
+    CHECK(IsScaled(Access::Image(cache, first)));
+    CHECK(IsScaled(Access::Image(cache, middle)));
+}
+
+TEST_CASE("Images that a refusal reached only through a deleted one can scale again",
+          "[video_core][texture_cache][rescaling]") {
+    const DoubleResolution scaling;
+    Fixture f;
+    auto& cache = *f.cache;
+    f.runtime.allow_cpu_uploads = true;
+    f.runtime.image_copies.emplace();
+    const auto kept = Access::Insert(cache, MakeScalableInfo(), 0x100000, 0x10000);
+    const auto refused = Access::Insert(cache, MakeScalableInfo(), 0x104000, 0x14000);
+    const auto bridge = Access::Insert(cache, MakeScalableInfo(), 0x108000, 0x18000);
+    const auto freed = Access::Insert(cache, MakeScalableInfo(), 0x10c000, 0x1c000);
+    const auto also_freed = Access::Insert(cache, MakeScalableInfo(), 0x110000, 0x20000);
+    for (const auto id : {kept, refused, bridge, freed, also_freed}) {
+        Access::PrepareRead(cache, id);
+    }
+    const bool bridge_refused = GENERATE(false, true);
+    const bool ring = GENERATE(false, true);
+    CAPTURE(bridge_refused, ring);
+    f.runtime.refuses_scaled_copy = [&](const VideoCommon::ImageBase& base) {
+        return base.gpu_addr == 0x104000 || (bridge_refused && base.gpu_addr == 0x108000);
+    };
+    if (bridge_refused) {
+        REQUIRE_FALSE(Access::ScaleUp(cache, bridge));
+        REQUIRE_FALSE(Access::ScaleUp(cache, refused));
+    }
+    Access::Alias(cache, kept, refused);
+    Access::Alias(cache, refused, bridge);
+    Access::Alias(cache, bridge, freed);
+    Access::Alias(cache, freed, also_freed);
+    if (ring) {
+        Access::Alias(cache, also_freed, bridge);
+    }
+    if (!bridge_refused) {
+        REQUIRE_FALSE(Access::ScaleUp(cache, refused));
+    }
+    for (const auto id : {kept, refused, bridge, freed, also_freed}) {
+        REQUIRE(Access::Image(cache, id).RefusesScale());
+        CHECK_FALSE(Access::CanRescale(cache, id));
+    }
+    Access::Delete(cache, bridge);
+    CHECK(Access::Image(cache, kept).RefusesScale());
+    CHECK_FALSE(Access::CanRescale(cache, kept));
+    CHECK_FALSE(Access::CanRescale(cache, refused));
+    CHECK(Access::CanRescale(cache, freed));
+    CHECK(Access::CanRescale(cache, also_freed));
+    CHECK(Access::ScaleUp(cache, freed));
+}
+
+TEST_CASE("An image joined only to images that refuse to scale refuses too",
+          "[video_core][texture_cache][rescaling]") {
+    const DoubleResolution scaling;
+    Fixture f;
+    auto& cache = *f.cache;
+    f.runtime.allow_cpu_uploads = true;
+    f.runtime.image_copies.emplace();
+    auto info = MakeScalableInfo();
+    info.layer_stride = VideoCommon::CalculateLayerStride(info);
+    info.maybe_unaligned_layer_stride = VideoCommon::CalculateLayerSize(info);
+    f.runtime.refuses_scaled_copy = [](const VideoCommon::ImageBase&) { return true; };
+    for (u32 i = 0; i < 2; ++i) {
+        const u32 offset = i * info.layer_stride;
+        const auto layer = Access::Insert(cache, info, 0x100000 + offset, 0x10000 + offset);
+        Access::RegisterAllocation(cache, layer);
+        Access::WriteGpu(cache, layer, {});
+        REQUIRE_FALSE(Access::ScaleUp(cache, layer));
+    }
+    // As below: it becomes an alias of both layers
+    info.size = {60, 60, 1};
+    info.resources.layers = 2;
+    const auto joined = Access::Join(cache, info, 0x100000, 0x10000);
+    REQUIRE(Access::Image(cache, joined).aliased_images.size() == 2);
+    CHECK(Access::Image(cache, joined).RefusesScale());
+}
+
+TEST_CASE("Images joined to one that was refused before go back to their own size once",
+          "[video_core][texture_cache][rescaling]") {
+    const DoubleResolution scaling;
+    Fixture f;
+    auto& cache = *f.cache;
+    f.runtime.allow_cpu_uploads = true;
+    f.runtime.image_copies.emplace();
+    auto info = MakeScalableInfo();
+    info.layer_stride = VideoCommon::CalculateLayerStride(info);
+    info.maybe_unaligned_layer_stride = VideoCommon::CalculateLayerSize(info);
+    const u32 stride = info.layer_stride;
+    const auto refused = Access::Insert(cache, info, 0x100000, 0x10000);
+    const auto layer = Access::Insert(cache, info, 0x100000 + stride, 0x10000 + stride);
+    const auto last = Access::Insert(cache, info, 0x140000, 0x50000);
+    const auto apart = Access::Insert(cache, info, 0x180000, 0x90000);
+    for (const auto id : {refused, layer, last, apart}) {
+        Access::RegisterAllocation(cache, id);
+        Access::WriteGpu(cache, id, {});
+    }
+    f.runtime.refuses_scaled_copy = [&](const VideoCommon::ImageBase& base) {
+        return &base == &Access::Image(cache, refused);
+    };
+    REQUIRE_FALSE(Access::ScaleUp(cache, refused));
+    Access::Alias(cache, layer, last);
+    for (const auto id : {layer, last, apart}) {
+        REQUIRE(Access::ScaleUp(cache, id));
+    }
+    // A smaller image over the two layers can't take their place: it becomes an alias of both
+    info.size = {60, 60, 1};
+    info.resources.layers = 2;
+    const auto joined = Access::Join(cache, info, 0x100000, 0x10000);
+    REQUIRE(Access::Image(cache, joined).aliased_images.size() == 2);
+    const bool reads_layer_first = GENERATE(true, false);
+    CAPTURE(reads_layer_first);
+    for (u32 frame = 1; frame <= 4; ++frame) {
+        CAPTURE(frame);
+        Access::MarkWritten(cache, layer);
+        Access::PrepareRead(cache, reads_layer_first ? last : joined);
+        Access::PrepareRead(cache, reads_layer_first ? joined : last);
+        for (const auto id : {refused, layer, last, joined}) {
+            CHECK_FALSE(IsScaled(Access::Image(cache, id)));
+            CHECK_FALSE(Access::CanRescale(cache, id));
+        }
+        CHECK(f.runtime.refused_scaled_copies == 1);
+    }
+    for (const auto id : {layer, last}) {
+        CHECK(Access::Image(cache, id).scale_ups == 1);
+        CHECK(Access::Image(cache, id).scale_downs == 1);
+    }
+    CHECK(Access::Image(cache, joined).scale_ups == 0);
+    CHECK(IsScaled(Access::Image(cache, apart)));
+    CHECK(Access::CanRescale(cache, apart));
+}
+
 TEST_CASE("Aliases that get memory for their scaled copies are copied at the larger size",
           "[video_core][texture_cache][rescaling]") {
     const DoubleResolution scaling;
@@ -5615,13 +5828,18 @@ TEST_CASE("Render targets stay at one scale when a target's alias gets no memory
         return &base == &Access::Image(cache, alias);
     };
     Access::PrepareRead(cache, alias);
-    // It was refused before it became an alias, or is when the target takes over its contents.
-    const bool refused_before = GENERATE(true, false);
-    CAPTURE(refused_before);
-    if (refused_before) {
+    // It was refused before it became an alias, or since, or is when the target takes over its
+    // contents.
+    enum class Refused { BeforeAlias, AsAlias, AtTheDraw };
+    const auto refused = GENERATE(Refused::BeforeAlias, Refused::AsAlias, Refused::AtTheDraw);
+    CAPTURE(refused);
+    if (refused == Refused::BeforeAlias) {
         REQUIRE_FALSE(Access::ScaleUp(cache, alias));
     }
     Access::Alias(cache, color, alias);
+    if (refused == Refused::AsAlias) {
+        REQUIRE_FALSE(Access::ScaleUp(cache, alias));
+    }
     const bool looked_up = GENERATE(true, false);
     CAPTURE(looked_up);
     for (u32 draw = 1; draw <= 3; ++draw) {

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
 #include <optional>
 #include <array>
 #include <cstdlib>
@@ -540,6 +541,15 @@ struct System::Impl {
         VideoCore::CreateGPU(gpu_core, emu_window, system, application_program_id);
         if (!gpu_core)
             return SystemResultStatus::ErrorVideoCore;
+
+        // The kernel allocates the game's main thread stack later, on another thread, where a
+        // refusal would leave the game loading forever. The rest is for the services' own start.
+        // Pages an earlier game committed need no more room.
+        constexpr size_t StartRoom = size_t{256} << 20;
+        const auto& buffer = device_memory->buffer;
+        if (!buffer.HasCommitRoom((std::min<size_t>)(StartRoom, buffer.BackingSize() - buffer.CommittedBytes()))) {
+            return SystemResultStatus::ErrorMemoryAllocation;
+        }
 
         audio_core.emplace(system);
 

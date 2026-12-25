@@ -68,6 +68,7 @@ add_executable(tests
     core/window_system.cpp
     core/applet_system_data.cpp
     core/native_home_bootstrap.cpp
+    core/guest_memory_commit.cpp
     core/kernel_core_threads.cpp
     core/kernel_finish_termination.cpp
     core/kernel_starved_worker.cpp
@@ -88,6 +89,7 @@ add_executable(tests
     core/nvmap_device_share.cpp
     core/nx2_closed_session_mappings.cpp
     core/nx2_queued_release_teardown.cpp
+    core/switch2_metadata.h
     core/nx2_fence_action.cpp
     core/nx2_frame_interval.cpp
     core/ldn_lan_protocol.cpp
@@ -159,7 +161,7 @@ add_executable(tests
     core/nx2_web_applet.cpp
     core/swkbd_config_140010.cpp
     core/system_test_context.cpp
-    core/switch2_metadata.h
+    core/kernel_start_commits.h
     core/system_test_context.h
     video_core/ampere_branch_modifiers.cpp
     video_core/ampere_capture_end.cpp
@@ -276,6 +278,7 @@ add_executable(tests
     video_core/command_fetch_order.cpp
     video_core/gpu_busy_sample.cpp
     video_core/gpu_trace.cpp
+    video_core/gpu_trace_replay.cpp
     video_core/nx2_render_follower.cpp
     video_core/nx2_lend_stats.cpp
     video_core/buffer_arena.cpp
@@ -404,6 +407,7 @@ add_executable(tests
     common/game_presets.cpp
     common/host_memory.cpp
     common/host_memory_failure.cpp
+    common/committed_guest_memory.h
     common/host_memory_test_access.h
     core/host_memory_failure.cpp
     common/input_device_callback.cpp

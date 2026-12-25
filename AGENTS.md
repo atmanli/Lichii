@@ -107,13 +107,13 @@ Users report game bugs with Lichii logs (`eden_log.txt`, `eden_log.txt.old`). Ea
 | 010049900F546000 | Super Mario 3D All-Stars (Switch 1) |
 | 010049900F546002 | Super Mario Sunshine in Super Mario 3D All-Stars (Switch 1) |
 | 0100A00019DE0000 | Hades II |
-| 0100000000001000 | HOME Menu |
-| 0100000000001009 | Mii editor applet |
-| 01008EC006BE2000 | Art of Balance (Switch 1) |
 | 0100D2F00D5C0000 | Nintendo Switch Sports (Switch 1) |
 | 01005AC025FDC000 | 70s-style Robot Anime Geppy-X (Switch 1) |
 | 0400DCD01F306000 | Mina the Hollower - Nintendo Switch 2 Edition |
 | 01002C9022770000 | Trails in the Sky 1st Chapter (Switch 1) |
+| 0100000000001000 | HOME Menu |
+| 0100000000001009 | Mii editor applet |
+| 01008EC006BE2000 | Art of Balance (Switch 1) |
 | 01001AE005166000 | Worms W.M.D (Switch 1) |
 
 Add ids here when a report identifies a new game.

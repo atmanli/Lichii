@@ -90,6 +90,7 @@ add_executable(tests
     core/nvmap_device_share.cpp
     core/nx2_closed_session_mappings.cpp
     core/nx2_queued_release_teardown.cpp
+    core/switch2_metadata.h
     core/nx2_fence_action.cpp
     core/nx2_frame_interval.cpp
     core/ldn_lan_protocol.cpp

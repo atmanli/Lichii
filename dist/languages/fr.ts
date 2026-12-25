@@ -1103,6 +1103,16 @@ Ce logiciel ne doit pas être utilisé pour jouer à des jeux que vous n&apos;av
         <translation>Votre processeur, la quantité de mémoire, la carte graphique, le pilote et le type de système</translation>
     </message>
     <message>
+        <location filename="../../src/lichii/automatic_reports_dialog.cpp" line="161"/>
+        <source>How much PC and graphics memory was used and left, and how much more was refused</source>
+        <translation>La mémoire du PC et de la carte graphique utilisée et restante, et la quantité supplémentaire refusée</translation>
+    </message>
+    <message>
+        <location filename="../../src/lichii/automatic_reports_dialog.cpp" line="163"/>
+        <source>If graphics can’t start: the error’s name and the number of graphics cards</source>
+        <translation>Si l&apos;affichage ne peut pas démarrer : le nom de l&apos;erreur et le nombre de cartes graphiques</translation>
+    </message>
+    <message>
         <location filename="../../src/lichii/automatic_reports_dialog.cpp" line="177"/>
         <source>Never included</source>
         <translation>Jamais inclus</translation>

@@ -12,6 +12,7 @@
 #include <nlohmann/json.hpp>
 
 #include "common/common_types.h"
+#include "common/memory_numbers.h"
 
 /// The small report of a crash, a lost graphics device, a lack of memory or a game that did not
 /// start (docs/nx2/automatic-reports.md). It is built from the fields below and nothing else, and
@@ -55,9 +56,19 @@ std::string SessionContext(const SessionFacts& facts);
 /// The report of a crash record, or nothing when it has no usable one.
 std::optional<AutomaticReport> ReadCrashRecord(std::string_view record);
 
+/// What is known about why a game did not start.
+struct LaunchNumbers {
+    /// When memory was last refused
+    std::optional<Common::MemoryNumbers::Numbers> memory;
+    /// The name of a VkResult, when the graphics driver could not start
+    std::string_view vulkan_error;
+    std::optional<u32> graphics_cards;
+};
+
 /// The report of a game that did not start. The reason is video_core, memory, system_files,
 /// shared_font or unknown.
-AutomaticReport LaunchFailure(const SessionFacts& facts, std::string_view reason);
+AutomaticReport LaunchFailure(const SessionFacts& facts, std::string_view reason,
+                              const LaunchNumbers& numbers = {});
 
 /// The crash records in a folder, newest first.
 std::vector<std::filesystem::path> CrashRecords(const std::filesystem::path& directory);

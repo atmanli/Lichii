@@ -20,6 +20,7 @@
 #include "common/literals.h"
 #include "common/logging.h"
 #include "common/memory_detect.h"
+#include "common/memory_numbers.h"
 #include "common/nextendo.h"
 #include "common/nextendo_game_catalog.h"
 #include "common/nx2_activity.h"
@@ -457,6 +458,13 @@ struct System::Impl {
         debugger.emplace(system, port);
     }
 
+    /// The memory numbers for the report, when nothing says which request was refused.
+    static void NoteMemoryFailure() {
+        if (!Common::MemoryNumbers::LastRefusal()) {
+            Common::MemoryNumbers::NoteRefused({});
+        }
+    }
+
     SystemResultStatus InitializeKernel(System& system) {
         LOG_DEBUG(Core, "initialized OK");
 
@@ -488,6 +496,7 @@ struct System::Impl {
         ReinitializeIfNecessary(system);
         if (!device_memory) {
             LOG_CRITICAL(Core, "Not enough host memory to start the guest kernel");
+            NoteMemoryFailure();
             return SystemResultStatus::ErrorMemoryAllocation;
         }
         Kernel::Nx2ThreadStats::ReadSwitch();
@@ -498,6 +507,7 @@ struct System::Impl {
         Service::FileSystem::ReadTraceScope::ReadSwitch();
         if (const auto result = kernel.Initialize(); result.IsFailure()) {
             LOG_CRITICAL(Core, "Failed to initialize guest kernel: {:#x}", result.raw);
+            NoteMemoryFailure();
             return SystemResultStatus::ErrorMemoryAllocation;
         }
         return SystemResultStatus::Success;

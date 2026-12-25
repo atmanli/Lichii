@@ -24,6 +24,7 @@
 #include "lichii/sent_reports.h"
 #include "lichii/spotlight/big_picture.h"
 #include "video_core/renderer_base.h"
+#include "video_core/video_core.h"
 
 using BugReports::Update;
 using Core::Nx2Debug::BugBundle;
@@ -385,6 +386,7 @@ void BugReporter::SetGame(u64 program_id, std::string title, std::string version
 void BugReporter::ClearGame() {
     SetGame(0, {}, {});
     facts.in_game = false;
+    Common::MemoryNumbers::ForgetRefused();
     if (fixed_waits) {
         ticker.start();
     }
@@ -416,9 +418,16 @@ void BugReporter::ReportCrashes() {
 
 void BugReporter::ReportLaunchFailure(std::string_view reason) {
     if (automatic) {
-        pending.push_back({BugReports::LaunchFailure(facts, reason), {}});
+        const auto& start = VideoCore::g_start_failure;
+        pending.push_back(
+            {BugReports::LaunchFailure(facts, reason,
+                                       {.memory = Common::MemoryNumbers::LastRefusal(),
+                                        .vulkan_error = start.vulkan_error,
+                                        .graphics_cards = start.graphics_cards}),
+             {}});
         ShowNext();
     }
+    Common::MemoryNumbers::ForgetRefused();
 }
 
 void BugReporter::ShowNext() {

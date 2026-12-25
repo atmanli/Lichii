@@ -157,7 +157,11 @@ AutomaticReportsQuestion::AutomaticReportsQuestion(QWidget* window)
              {u"game-controller", tr("The game and version")},
              {u"sliders-horizontal", tr("The Lichii settings that affect games")},
              {u"graphics-card",
-              tr("Your processor, memory size, graphics card, driver and system type")}}) {
+              tr("Your processor, memory size, graphics card, driver and system type")},
+             {u"memory", tr("How much PC and graphics memory was used and left, and how much more "
+                            "was refused")},
+             {u"info", tr("If graphics can’t start: the error’s name and the number of graphics "
+                          "cards")}}) {
         auto* const row = new QHBoxLayout;
         row->setSpacing(px(10));
         auto* const picture = new QLabel;

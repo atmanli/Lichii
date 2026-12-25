@@ -32,6 +32,11 @@
       "body": "Lichii asks once whether it may send a small anonymized report when a game crashes or doesn't start. It is off until you say yes. You can change your answer in Settings under Diagnostics."
     },
     {
+      "icon": "cpu",
+      "title": "Automatic reports now have memory numbers",
+      "body": "If you turned them on, automatic reports now also say how much memory your PC and graphics card have and how much was in use, the size of a request for more memory that was refused, and which error stopped graphics from starting. They still have no names, files or accounts. You can turn them off in Settings under Diagnostics."
+    },
+    {
       "icon": "clock",
       "title": "See what happened to your reports",
       "body": "Settings → Diagnostics → Bug reports shows whether a problem you reported is being worked on or should be fixed, and in which version. You can also delete your reports there."

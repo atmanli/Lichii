@@ -17,6 +17,17 @@ A missing key and a bad game file are not reported. Freezes are only measured fo
 
 Only published builds report (`BugReports::CanReportAutomatically`): the addresses of another build can't be read.
 
+### Memory and graphics numbers
+
+A report has these when they are known (`Common::MemoryNumbers`):
+
+- **PC memory, RAM and page file together:** the limit, what is left, and what Lichii uses, with the game's memory. On macOS it is only RAM, because macOS makes swap as it needs it.
+- **Graphics memory:** what is used and what Lichii may use, as the renderer last read them from the driver. Not known without `VK_EXT_memory_budget`.
+- **The refused request:** its size, and whether it was PC or graphics memory. On an integrated graphics chip it counts as PC memory. The size of an ordinary `new` or `malloc` that failed isn't known.
+- **Graphics that don't start:** the name of the `VkResult` and the number of graphics cards.
+
+A crash reads them while it writes its record. A failed start gives its memory back before it is reported, so `NoteRefused` keeps the numbers of the moment of the refusal. When Windows refuses the game's own memory, the size stays for a later crash in the same game.
+
 ## How it goes
 
 1. `Common::CrashRecord` keeps one line about the session in memory: the report without its failure.
@@ -34,7 +45,7 @@ The same failure in the same build and game is sent once a day. Deleting its rep
 
 - Never add a field or a setting that holds text a player, a folder or another program could have written. Names of modules, threads and Linux systems come from fixed lists. Anything else becomes `other`.
 - There is no ID of the player or the install. Each report has a new random key, and a date without a time.
-- Memory is rounded to the sizes PCs are sold with.
+- The PC's memory size is rounded to the sizes PCs are sold with, the limit with the page file to 1 GiB and the available graphics memory to 128 MiB. These can stay the same on a PC, so exact ones would tell its reports from others.
 - A new field also needs [bug-report-privacy.md](bug-report-privacy.md), the question in `src/lichii/automatic_reports_dialog.cpp` and `tools/bug-reports-server/automatic.go`.
 
 The `[privacy]` tests put a fake name in every setting that holds text and in every fact about the PC, and fail if it is in a report.

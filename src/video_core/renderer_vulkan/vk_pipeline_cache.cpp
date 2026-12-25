@@ -2161,8 +2161,8 @@ void PipelineCache::LoadPipelinesV2(u64 title_id,
     std::vector<ComputePrebuildEntry> deferred_compute;
     const auto make_compute_prebuild = [&records](const ComputePipelineCacheKey& key,
                                                   const std::vector<size_t>& indices,
-                                                  bool older_used, u8 age) {
-        ComputePrebuildEntry entry{.key = key, .older_used = older_used, .age = age};
+                                                  bool is_older_used, u8 age) {
+        ComputePrebuildEntry entry{.key = key, .older_used = is_older_used, .age = age};
         entry.records.reserve(indices.size());
         for (const size_t index : indices) {
             const CacheV2::LogRecord& record = *records[index];
@@ -4224,6 +4224,13 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
 
         Shader::IR::Program& program{programs[index]};
         const size_t stage_index{index - 1};
+        if (!VideoCommon::FitsGraphicsTextureBufferLimit(program.info)) {
+            LOG_WARNING(Render_Vulkan,
+                        "Skipping graphics pipeline {:016x}: stage {} exceeds {} texture and "
+                        "image buffer bindings",
+                        hash, stage_index, VideoCommon::NUM_TEXTURE_BUFFERS);
+            return nullptr;
+        }
         infos[stage_index] = &program.info;
         if (t_dropped_unmapped_pointer_word != nullptr &&
             program.info.binds_unmapped_pointer_word) {

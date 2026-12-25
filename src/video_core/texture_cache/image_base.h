@@ -177,7 +177,8 @@ struct ImageBase {
     /// image has no newer modification_tick, the buffer's bytes are the same or newer: writes that
     /// only reach the buffer don't tell the image.
     u64 buffer_tick = 0;
-    /// frame_tick + 1 of the first frame a render pass other than a clear wrote it, or 0.
+    /// frame_tick + 1 of the first frame a render pass other than a clear wrote it since the guest
+    /// last did, or 0.
     u64 first_written_frame = 0;
     bool xenoblade_gob_view = false;
     /// The GPU wrote this image (MarkModification). Unlike GpuModified, a flush back to guest

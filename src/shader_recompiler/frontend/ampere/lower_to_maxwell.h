@@ -91,7 +91,7 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
         uses_uniform_bank |= op == 0x987 ||
             ((op == 0x387 || op == 0x983) && instruction.Bits(91, 1));
         uses_uniform_bank |= op == 0x3c4 || op == 0x2bd || op == 0x896 || op == 0xf60 || op == 0xc11 || op == 0xd08 || op == 0xc0c || op == 0x986 || op == 0x9a8 || op == 0xc12 || op == 0xc17 || op == 0xe24 || op == 0xc24 || op == 0xd00 || op == 0xd09 || op == 0x9c3 || op == 0xc45 || op == 0x2a4 || op == 0x891 || op == 0x890 || op == 0x290 || op == 0x28c || op == 0x88c || op == 0x287 || op == 0x887 || op == 0x958 || op == 0xab9 || op == 0xabb || op == 0x899 || op == 0xc20 || op == 0xe21 || op == 0xe23 || op == 0xc02 ||
-                             op == 0x886 || op == 0x3c2 || op == 0xc82 || op == 0x882 || op == 0x292 || op == 0x892 || op == 0x291 || op == 0x981 || (op == 0x980 && instruction.Bits(91, 1)) || op == 0xc13 || op == 0xc10 || op == 0xc23 || op == 0x526 || op == 0x2be || op == 0x8a4 || op == 0xd05 || (op == 0x984 && instruction.Bits(91, 1)) || (op == 0x988 && instruction.Bits(91, 1)) || op == 0x89c || op == 0x883 || op == 0x2a5 || op == 0xd06 || op == 0xf63 || op == 0xf66 || op == 0xf69 || op == 0xc0b || op == 0x8a5 || op == 0x299 || op == 0x89a || op == 0xc09 || op == 0xc07 || op == 0xc08 || (op == 0x81c && instruction.Bits(67, 1)) || op == 0xc0a ||
+                             op == 0x886 || op == 0x3c2 || op == 0xc82 || op == 0x882 || op == 0x292 || op == 0x892 || op == 0x291 || op == 0x981 || (op == 0x980 && instruction.Bits(91, 1)) || op == 0xc13 || op == 0xc10 || op == 0xc23 || op == 0x526 || op == 0x2be || op == 0x8a4 || op == 0xd05 || (op == 0x984 && instruction.Bits(91, 1)) || (op == 0x988 && instruction.Bits(91, 1)) || op == 0x89c || op == 0x883 || op == 0x2a5 || op == 0xd06 || op == 0xf63 || op == 0xf66 || op == 0xf69 || op == 0xf9b || op == 0xc0b || op == 0x8a5 || op == 0x299 || op == 0x89a || op == 0xc09 || op == 0xc07 || op == 0xc08 || (op == 0x81c && instruction.Bits(67, 1)) || op == 0xc0a ||
                              (op == 0x83b && instruction.Bits(91, 1)) ||
                              (((op & 0xe00) == 0xa00 || (op & 0xe00) == 0x600) && instruction.Bits(91, 1));
     }
@@ -627,6 +627,18 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
             emit(0x5ca8000000000000ULL | predicate | target | (u64{2} << 8) |
                  (u64{source.swizzle == 1 ? 2U : 1U} << 10) | (u64{source.reg} << 20) |
                  (u64{high} << 41) | (u64{source.negate} << 45) | (u64{source.absolute} << 49));
+        };
+        // Stores half2 texture results from F32 values in R250..: the first two in one register, the
+        // rest in the other. An odd last value pairs with RZ.
+        const auto store_halves = [&](u32 count, u32 first, u32 second) {
+            for (u32 i = 0; i * 2 < count; ++i) {
+                emit(0x5ca8000000000000ULL | predicate | 246 | (u64{1} << 8) | (u64{2} << 10) |
+                     (u64{250 + i * 2} << 20));
+                emit(0x5ca8000000000000ULL | predicate | 247 | (u64{1} << 8) | (u64{2} << 10) |
+                     (u64{i * 2 + 1 < count ? 251 + i * 2 : 255U} << 20));
+                emit(0x5c18000000000000ULL | predicate | (i == 0 ? first : second) |
+                     (u64{247} << 8) | (u64{246} << 20) | (u64{16} << 39));
+            }
         };
         const auto xmad = [&](u32 target, u32 a, u32 b, u32 c, bool a_high,
                               bool b_high, u32 mode, bool immediate) {
@@ -1647,10 +1659,16 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
             const u32 logical = insn.words[2] == 0x4000 ? 1U : insn.words[2] == 0x8000 ? 2U : bitwise_and ? 3U : 0U;
             if (target == ~0U || target == 255 || insn.words[1] ||
                 (insn.words[2] != 0xc000 && !maximum && !minimum && !logical) ||
-                (signed_order && !maximum && !minimum) || native_predicate != 7)
+                (signed_order && !maximum && !minimum))
                 return fail(index, "native warp sum mode");
-            emit(0x50d8000000070000ULL | 250 | (u64{7} << 39) | (u64{7} << 45) | (u64{1} << 48));
-            mov_imm(target, minimum || bitwise_and ? ~0U : 0U);
+            // With a guard (Monster Hunter Stories 3, Pragmata: @!P0 REDUX.MIN), only the lanes whose
+            // predicate holds are reduced, so the ballot takes it. The uniform result goes to every
+            // lane; when no lane's predicate holds, the instruction didn't run and the old one stays.
+            const bool guarded = native_predicate != 7;
+            const u32 total = guarded ? 253U : target;
+            emit(0x50d8000000070000ULL | 250 | (u64{native_predicate & 7} << 39) |
+                 (u64{native_predicate >> 3} << 42) | (u64{7} << 45) | (u64{1} << 48));
+            emit(0x010000000007f000ULL | total | (u64{minimum || bitwise_and ? ~0U : 0U} << 20));
             for (u32 lane = 0; lane < 32; ++lane) {
                 emit(0xef10000000070000ULL | 251 | (u64{source} << 8) | (u64{lane} << 20) |
                     (u64{1} << 28) | (u64{1} << 29) | (u64{31} << 34) | (u64{7} << 48));
@@ -1664,19 +1682,23 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
                 emit(0x5c40000000070000ULL | 251 | (u64{251} << 8) | (u64{252} << 20) | (u64{7} << 48) |
                      (u64{minimum || bitwise_and} << 40) | (u64{minimum || bitwise_and} << 41));
                 if (minimum) {
-                    emit(0x5c20000000070000ULL | target | (u64{target} << 8) | (u64{251} << 20) | (u64{7} << 39));
+                    emit(0x5c20000000070000ULL | total | (u64{total} << 8) | (u64{251} << 20) | (u64{7} << 39));
                 } else if (maximum) {
-                    emit(0x5c20000000070000ULL | target | (u64{target} << 8) | (u64{251} << 20) | (u64{15} << 39));
+                    emit(0x5c20000000070000ULL | total | (u64{total} << 8) | (u64{251} << 20) | (u64{15} << 39));
                 } else if (logical) {
-                    emit(0x5c40000000070000ULL | target | (u64{target} << 8) | (u64{251} << 20) |
+                    emit(0x5c40000000070000ULL | total | (u64{total} << 8) | (u64{251} << 20) |
                         (u64{bitwise_and ? 0U : logical} << 41) | (u64{7} << 48));
                 } else {
-                    emit(0x5c10000000070000ULL | target | (u64{target} << 8) | (u64{251} << 20));
+                    emit(0x5c10000000070000ULL | total | (u64{total} << 8) | (u64{251} << 20));
                 }
             }
             if (signed_order)
-                emit(0x0400000000070000ULL | target | (u64{target} << 8) |
+                emit(0x0400000000070000ULL | total | (u64{total} << 8) |
                      (u64{0x80000000U} << 20) | (u64{2} << 53));
+            // ICMP.NE: the total where the ballot isn't zero, else the register's old value.
+            if (guarded)
+                emit(0x5b40000000070000ULL | target | (u64{total} << 8) | (u64{target} << 20) |
+                     (u64{250} << 39) | (u64{5} << 49));
             break;
         }
         case 0xf8c: { // ATOMS.POPC.INC.32 with no returned value: one increment per active lane.
@@ -1848,6 +1870,28 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
             emit(0xeb20000000000000ULL | predicate | data | (u64{coordinate} << 8) |
                 (u64{mask} << 20) | (u64{dimension} << 33) |
                 (bindless ? u64{250} << 39 : (u64{offset} << 36) | (u64{1} << 51)));
+            if (strong) emit(0xef98000000000000ULL | predicate | (u64{1} << 8));
+            break;
+        }
+        case 0xf9b: { // SUST.P with the handle in a uniform register (bits 40-45, bit 91).
+            // Maxwell SUST with the handle register at 39 (Stellar Blade, Lies of P).
+            const u32 handle = uniform_register(insn.Bits(40, 6));
+            const u32 data = insn.Bits(32, 8), coordinate = insn.Bits(24, 8);
+            const u32 dimension = insn.Bits(61, 3), mask = insn.Bits(72, 4);
+            const u32 mode = insn.words[2] & ~0x08000f00U;
+            const u32 coordinates = dimension >= 4 ? 3U : (dimension == 3 || dimension == 2) ? 2U : 1U;
+            // Bits 77-80 are the memory order, as for 0xb9b: strong stores are fenced.
+            const u32 order = insn.Bits(77, 4);
+            const bool strong = mode == 0x0010a000 ||
+                                ((mode & ~0x1e000U) == 0x00100000 && (order == 7 || order == 10));
+            if (handle == ~0U || handle >= 246 || insn.Bits(46, 15) || !insn.Bits(91, 1) ||
+                insn.Bits(16, 8) || !mask || (mode != 0x00100000 && !strong) || dimension > 5 ||
+                coordinate + coordinates > high_uniform_base ||
+                data + static_cast<u32>(std::popcount(mask)) > high_uniform_base)
+                return fail(index, "native uniform-handle surface store mode");
+            if (strong) emit(0xef98000000000000ULL | predicate | (u64{1} << 8)); // MEMBAR.GL
+            emit(0xeb20000000000000ULL | predicate | data | (u64{coordinate} << 8) |
+                (u64{mask} << 20) | (u64{dimension} << 33) | (u64{handle} << 39));
             if (strong) emit(0xef98000000000000ULL | predicate | (u64{1} << 8));
             break;
         }
@@ -2542,7 +2586,8 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
             const bool half_short_trunc = opcode == 0x305 && mode == 0x0010e800;
             const bool half =
                 signed_half || half_floor || half_short_trunc || (opcode == 0x305 && (mode & ~0x100U) == 0x0010f000);
-            const bool small = (mode & ~0xc000U) == 0x00212800;
+            // U16 with any rounding (bits 78-79), with or without FTZ (bit 80).
+            const bool small = (mode & ~0x1c000U) == 0x00202800;
             const bool short_trunc =
                 opcode == 0x305 && ((mode & ~0x100U) == 0x0021e800 || half_short_trunc);
             // Bit 62: |Rs| on the register form, and |c[..]| on the constant-buffer form; bit 63
@@ -2816,15 +2861,18 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
             const u32 count = coordinates + 1 + (level ? 1 : 0), in_a = (count + 1) / 2;
             const u32 components = static_cast<u32>(std::popcount(mask));
             const bool split = second_dest != 255;
+            const bool half = insn.Bits(79, 1) != 0; // .F16: half2 results, as for 0xb66
+            const u32 first_count = half ? 1U : split ? (std::min)(components, 2U) : components;
             // Every value and result register stays below the uniform registers (R216 and up, or
             // the UR28+ block below them), not just the base registers the shadow check sees.
             const u32 limit = uses_uniform_bank ? high_uniform_base : 246U;
             if (coordinates == 0 || count > 4 || !insn.Bits(59, 1) || !insn.Bits(60, 1) || insn.Bits(40, 19) ||
-                insn.Bits(76, 5) || insn.Bits(81, 3) != 7 || (insn.Bits(87, 3) != 1 && !level) || insn.Bits(91, 1) ||
-                mask == 0 || source_a == 255 || source_a + in_a > limit || source_b == 255 ||
+                (insn.Bits(76, 5) & ~8U) || insn.Bits(81, 3) != 7 || (insn.Bits(87, 3) != 1 && !level) || insn.Bits(91, 1) ||
+                (half && !split && components > 2) || mask == 0 || source_a == 255 || source_a + in_a > limit || source_b == 255 ||
                 source_b + (count - in_a) > limit ||
-                (uses_uniform_bank && dest != 255 && dest + (split ? (std::min)(components, 2U) : components) > limit) ||
-                (uses_uniform_bank && split && components > 2 && second_dest + components - 2 > limit))
+                (uses_uniform_bank && dest != 255 && dest + first_count > limit) ||
+                (uses_uniform_bank && split && components > 2 &&
+                 second_dest + (half ? 1U : components - 2) > limit))
                 return fail(index, "native bindless texel fetch mode");
             const auto value = [&](u32 i) { return i < in_a ? source_a + i : source_b + (i - in_a); };
             const auto copy = [&](u32 target, u32 source) {
@@ -2836,6 +2884,10 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
             emit(0xdd00000000000000ULL | predicate | 250 | (u64{250} << 8) | (u64{246} << 20) |
                  (u64{maxwell_type[dimension]} << 28) | (u64{mask} << 31) | (u64{insn.Bits(90, 1)} << 49) |
                  (u64{7} << 51) | (u64{level} << 55));
+            if (half) {
+                store_halves(components, dest, second_dest);
+                break;
+            }
             for (u32 i = 0; i < components; ++i) {
                 u32 target = 255;
                 if (!split || i < 2) target = dest == 255 ? 255U : static_cast<u32>(dest) + i;
@@ -2844,40 +2896,54 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
             }
             break;
         }
-        case 0xf66: { // TLD.SCR.LZ with the handle in a uniform register (bit 91).
+        case 0xf66: { // TLD.SCR.LZ or .LL with the handle in a uniform register (bit 91).
             // Maxwell TLD.B with the coordinates in R250.. (as 0xb66's second-buffer form: x | y,
             // layer, x | y or x, y | z over Ra and Rb) and the handle in Rb.
             // Bit 78 is the multisample flag (Mesa NAK encodes TLD's is_ms there below SM120): the
             // 2D coordinates are then x, y in Ra, Ra+1 and the sample index alone is Rb (the handle
             // is the uniform register), as Maxwell TLD.B.MS takes the sample after the handle.
+            // With .LL the level follows the coordinates, split over Ra and Rb as for 0xb66 (2D: x, y
+            // in Ra, Ra+1, the level in Rb; 2D array: layer, x | y, level); TLD.B.LL takes it after
+            // the handle. Bit 79 (.F16) stores half2 results, also as for 0xb66.
             const u32 handle = uniform_register(insn.Bits(40, 6));
             const u32 mask = insn.Bits(72, 4), second_dest = insn.Bits(64, 8);
             const u32 source_a = insn.Bits(24, 8), source_b = insn.Bits(32, 8);
             const u32 dimension = insn.Bits(61, 3);
             const bool array = dimension == 5, volume = dimension == 2;
             const bool multisample = insn.Bits(78, 1) != 0;
+            const bool level = insn.Bits(87, 3) == 3, half = insn.Bits(79, 1) != 0;
             const bool split = second_dest != 255;
             const u32 components = static_cast<u32>(std::popcount(mask));
+            const u32 coordinates = dimension == 0 ? 1U : (array || volume) ? 3U : 2U;
+            const u32 count = coordinates + (level || multisample ? 1U : 0U), in_a = (count + 1) / 2;
+            const u32 first_count = half ? 1U : split ? (std::min)(components, 2U) : components;
             if (handle == ~0U || handle >= 246 || insn.Bits(46, 13) || !insn.Bits(91, 1) ||
-                !insn.Bits(60, 1) || insn.Bits(59, 1) || (insn.Bits(76, 5) & ~4U) ||
-                (multisample && (dimension != 1 || source_b >= high_uniform_base)) ||
-                insn.Bits(81, 3) != 7 ||
-                insn.Bits(87, 3) != 1 || (dimension != 0 && dimension != 1 && !array && !volume) ||
-                mask == 0 || ((array || volume || multisample) && source_a + 1 >= high_uniform_base) ||
-                (dest != 255 && dest + (split ? (std::min)(components, 2U) : components) > high_uniform_base) ||
-                (split && components > 2 && second_dest + components - 2 > high_uniform_base))
+                !insn.Bits(60, 1) || insn.Bits(59, 1) || (insn.Bits(76, 5) & ~0xcU) ||
+                (multisample && (dimension != 1 || level || half || source_b >= high_uniform_base)) ||
+                (level && (volume || source_b + (count - in_a) > high_uniform_base)) ||
+                insn.Bits(81, 3) != 7 || (insn.Bits(87, 3) != 1 && !level) ||
+                (dimension != 0 && dimension != 1 && !array && !volume) ||
+                (half && !split && components > 2) ||
+                mask == 0 || (in_a == 2 && source_a + 1 >= high_uniform_base) ||
+                (dest != 255 && dest + first_count > high_uniform_base) ||
+                (split && components > 2 &&
+                 second_dest + (half ? 1U : components - 2) > high_uniform_base))
                 return fail(index, "native bindless texel fetch mode");
+            const auto value = [&](u32 i) { return i < in_a ? source_a + i : source_b + (i - in_a); };
             const auto copy = [&](u32 target, u32 source) {
                 emit(0x5c98000000000000ULL | predicate | target | (u64{15} << 39) | (u64{source} << 20));
             };
-            copy(250, source_a);
-            if (array || volume || multisample) copy(251, source_a + 1);
-            if (multisample) copy(247, source_b);
-            else if (dimension != 0) copy(array || volume ? 252 : 251, source_b);
+            for (u32 i = 0; i < coordinates; ++i) copy(250 + i, value(i));
+            if (count > coordinates) copy(247, value(coordinates));
             copy(246, handle);
             emit(0xdd00000000000000ULL | predicate | 250 | (u64{250} << 8) | (u64{246} << 20) |
                  (u64{array ? 3U : volume ? 4U : dimension == 0 ? 0U : 2U} << 28) | (u64{mask} << 31) |
-                 (u64{insn.Bits(90, 1)} << 49) | (u64{multisample} << 50) | (u64{7} << 51));
+                 (u64{insn.Bits(90, 1)} << 49) | (u64{multisample} << 50) | (u64{7} << 51) |
+                 (u64{level} << 55));
+            if (half) {
+                store_halves(components, dest, second_dest);
+                break;
+            }
             for (u32 i = 0; i < components; ++i) {
                 const u32 target = !split || i < 2 ? (dest == 255 ? 255U : static_cast<u32>(dest) + i)
                                                    : second_dest + (i - 2);
@@ -3193,16 +3259,7 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
                  (u64{per_tap ? 2U : offsets ? 1U : 0U} << 54) | (u64{insn.Bits(87, 2)} << 56));
             }
             if (half) {
-                // The gather writes its taps packed from R250; an odd last tap pairs with RZ.
-                const u32 taps = static_cast<u32>(std::popcount(mask));
-                for (u32 i = 0; i * 2 < taps; ++i) {
-                    emit(0x5ca8000000000000ULL | predicate | 246 | (u64{1} << 8) | (u64{2} << 10) |
-                         (u64{250 + i * 2} << 20));
-                    emit(0x5ca8000000000000ULL | predicate | 247 | (u64{1} << 8) | (u64{2} << 10) |
-                         (u64{i * 2 + 1 < taps ? 251 + i * 2 : 255U} << 20));
-                    emit(0x5c18000000000000ULL | predicate | (i == 0 ? dest : second_dest) |
-                         (u64{247} << 8) | (u64{246} << 20) | (u64{16} << 39));
-                }
+                store_halves(static_cast<u32>(std::popcount(mask)), dest, second_dest);
                 break;
             }
             const u32 components = static_cast<u32>(std::popcount(mask));

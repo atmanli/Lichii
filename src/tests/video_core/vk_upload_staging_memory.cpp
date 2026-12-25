@@ -90,6 +90,24 @@ struct UploadMemoryTestAccess {
         cache.frame_tick += 1000;
         cache.RunGarbageCollector(true, false);
     }
+    static void Track(Vulkan::TextureCache& cache, ImageId id) {
+        cache.TrackImage(cache.slot_images[id], id);
+    }
+    /// Whether a guest read of all of the range asks for the images there.
+    static bool ReadsTrap(Vulkan::TextureCache& cache, DAddr addr, u64 size) {
+        const bool missing = cache.read_trapped_ranges.Arm(addr, size);
+        if (missing) {
+            cache.read_trapped_ranges.Subtract(addr, size);
+        }
+        return !missing;
+    }
+    /// As a fence's download of the image.
+    static void QueueDownload(Vulkan::TextureCache& cache, ImageId id) {
+        cache.uncommitted_downloads.push_back({true, 0, id});
+    }
+    static bool Unmap(Vulkan::TextureCache& cache, GPUVAddr gpu_addr, size_t size) {
+        return cache.TryUnmapGPUMemory(cache.current_address_space, gpu_addr, size, true);
+    }
     static bool Contains(const Vulkan::TextureCache& cache, ImageId id) {
         return cache.slot_images.contains(id);
     }
@@ -656,6 +674,83 @@ struct DrawnMultisampled {
     VideoCommon::ImageId id{};
 };
 
+// DMA copies between a drawn image and the bytes after it.
+struct DmaToDrawn {
+    using Drawn = DrawnMultisampled;
+    static constexpr u32 Word = 0x55667788;
+
+    explicit DmaToDrawn(Drawn& drawn_)
+        : drawn{drawn_}, guest_queue{*drawn.h.device, 0x10000}, pass_queue{*drawn.h.device, 0x1000},
+          runtime{*drawn.h.device, *drawn.h.allocator, *drawn.h.scheduler, *drawn.h.staging,
+                  guest_queue,     pass_queue,         *drawn.h.descriptors},
+          buffers{std::make_unique<Vulkan::BufferCache>(drawn.guest.device, runtime)},
+          dma{*buffers, *drawn.guest.cache, *drawn.h.scheduler} {
+        const std::vector<u32> words(Drawn::GuestBytes / sizeof(u32), Word);
+        drawn.guest.device.WriteBlockUnsafe(GuestTextures::CpuAddr + Drawn::GuestBytes,
+                                            words.data(), Drawn::GuestBytes);
+        buffers->CreateChannel(drawn.guest.state);
+        buffers->BindToChannel(0);
+    }
+
+    /// A square of `size` texels, to `origin` in both directions.
+    bool CopyIn(u32 origin, u32 size) {
+        return dma.BufferToImage({.length_x = size, .length_y = size}, Buffer(size), Image(origin));
+    }
+    bool CopyOut() {
+        return dma.ImageToBuffer({.length_x = Drawn::Size, .length_y = Drawn::Size}, Image(0),
+                                 Buffer(Drawn::Size));
+    }
+
+    static Tegra::DMA::ImageOperand Image(u32 origin) {
+        Tegra::DMA::ImageOperand operand{.bytes_per_pixel = 4,
+                                         .params = {.block_size = {},
+                                                    .width = Drawn::Size,
+                                                    .height = Drawn::Size,
+                                                    .depth = 1,
+                                                    .layer = 0,
+                                                    .origin = {}},
+                                         .address = GuestTextures::GpuAddr};
+        operand.params.block_size.height.Assign(4);
+        operand.params.origin.x.Assign(origin);
+        operand.params.origin.y.Assign(origin);
+        return operand;
+    }
+    static Tegra::DMA::BufferOperand Buffer(u32 size) {
+        return {.pitch = size * 4,
+                .width = size,
+                .height = size,
+                .address = GuestTextures::GpuAddr + Drawn::GuestBytes};
+    }
+
+    Drawn& drawn;
+    Vulkan::GuestDescriptorQueue guest_queue;
+    Vulkan::ComputePassDescriptorQueue pass_queue;
+    Vulkan::BufferCacheRuntime runtime;
+    std::unique_ptr<Vulkan::BufferCache> buffers;
+    Vulkan::AccelerateDMA dma;
+};
+
+// The errors logged while it is there.
+struct ErrorLines {
+    ErrorLines() {
+        Tests::InitializeTestLog();
+        Common::Log::SetGlobalFilter(Common::Log::Filter{Common::Log::Level::Error});
+        Common::Log::SetRingCapacity(0);
+        Common::Log::SetRingCapacity(256);
+    }
+    ~ErrorLines() {
+        Common::Log::SetRingCapacity(0);
+        Common::Log::Filter filter;
+        filter.ParseFilterString(Settings::values.log_filter.GetValue());
+        Common::Log::SetGlobalFilter(filter);
+    }
+    static auto Count(std::string_view text) {
+        return std::ranges::count_if(Common::Log::ReadRing(0), [text](const auto& line) {
+            return line.text.find(text) != std::string::npos;
+        });
+    }
+};
+
 } // Anonymous namespace
 
 TEST_CASE("An upload buffer without memory is logged, but not at every try",
@@ -1054,22 +1149,118 @@ TEST_CASE("The collector keeps a multisampled image it has no memory to copy out
     }
 }
 
-TEST_CASE("A guest read of a multisampled image without memory to copy it out is an error",
+TEST_CASE("A guest read of a multisampled image without memory to copy it out is tried again",
+          "[video_core][vulkan][msaa_scratch]") {
+    using Drawn = DrawnMultisampled;
+    using VideoCommon::ImageFlagBits;
+    const auto format =
+        GENERATE(Drawn::PixelFormat::A8B8G8R8_UNORM, Drawn::PixelFormat::D32_FLOAT);
+    CAPTURE(format);
+    const auto drawn = std::make_unique<Drawn>(format, false);
+    auto& cache = *drawn->guest.cache;
+    const auto read = [&cache] { cache.DownloadMemory(GuestTextures::CpuAddr, Drawn::GuestBytes); };
+    const auto traps = [&cache] {
+        return Drawn::Access::ReadsTrap(cache, GuestTextures::CpuAddr, Drawn::GuestBytes);
+    };
+    SECTION("without memory") {
+        drawn->Image().flags &= ~ImageFlagBits::GpuModified;
+        Drawn::Access::Track(cache, drawn->id);
+        Drawn::Access::MarkDrawn(cache, drawn->id);
+        REQUIRE(traps());
+        const ErrorLines lines;
+        drawn->RefuseScratch();
+        for (u32 i = 0; i < 3; ++i) {
+            refusals = 0;
+            REQUIRE_NOTHROW(read());
+            CHECK(refusals != 0);
+        }
+        CHECK(lines.Count("multisampled image") == 1);
+        CHECK(drawn->GuestHolds(Drawn::OldWord));
+        CHECK(True(drawn->Image().flags & ImageFlagBits::GpuModified));
+
+        // The guest's reads leave the image alone for a while.
+        cache.TickFrame();
+        CHECK_FALSE(traps());
+        for (u32 frame = 0; frame < 60; ++frame) {
+            cache.TickFrame();
+        }
+        CHECK(traps());
+        no_msaa_scratch = false;
+        read();
+        CHECK_FALSE(traps());
+    }
+    SECTION("with memory") {
+        read();
+    }
+    CHECK(False(drawn->Image().flags & ImageFlagBits::GpuModified));
+    CHECK(drawn->GuestHolds(drawn->word));
+}
+
+TEST_CASE("A multisampled image read late doesn't land over one drawn after it",
+          "[video_core][vulkan][msaa_scratch]") {
+    using Drawn = DrawnMultisampled;
+    const auto drawn = std::make_unique<Drawn>(Drawn::PixelFormat::A8B8G8R8_UNORM, false);
+    auto& h = drawn->h;
+    auto& cache = *drawn->guest.cache;
+    VideoCommon::ImageInfo info = drawn->Image().info;
+    info.num_samples = 1;
+    const auto newer =
+        Drawn::Access::Insert(cache, info, GuestTextures::GpuAddr, GuestTextures::CpuAddr);
+    Drawn::Access::RegisterAllocation(cache, newer);
+    auto& image = Drawn::Access::Get(cache, newer);
+    h.runtime->TransitionImageLayout(image);
+    h.scheduler->RequestOutsideRenderPassOperationContext();
+    h.scheduler->Record([handle = image.Handle()](Vulkan::vk::CommandBuffer cmdbuf) {
+        cmdbuf.ClearColorImage(handle, VK_IMAGE_LAYOUT_GENERAL,
+                               VkClearColorValue{.float32 = {0.0f, 1.0f, 0.0f, 1.0f}},
+                               VkImageSubresourceRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1});
+    });
+    Drawn::Access::MarkDrawn(cache, newer);
+    constexpr u32 NewerWord = 0xFF00FF00;
+
+    drawn->RefuseScratch();
+    REQUIRE_NOTHROW(cache.DownloadMemory(GuestTextures::CpuAddr, Drawn::GuestBytes));
+    CHECK(refusals != 0);
+    CHECK(drawn->GuestHolds(NewerWord));
+    no_msaa_scratch = false;
+    cache.DownloadMemory(GuestTextures::CpuAddr, Drawn::GuestBytes);
+    CHECK(drawn->GuestHolds(NewerWord));
+}
+
+TEST_CASE("A fence's download of a multisampled image without memory leaves guest memory",
           "[video_core][vulkan][msaa_scratch]") {
     using Drawn = DrawnMultisampled;
     const auto drawn = std::make_unique<Drawn>(Drawn::PixelFormat::A8B8G8R8_UNORM, false);
     auto& cache = *drawn->guest.cache;
-    SECTION("without memory") {
-        drawn->RefuseScratch();
-        CHECK_THROWS_AS(cache.DownloadMemory(GuestTextures::CpuAddr, Drawn::GuestBytes),
-                        Vulkan::vk::Exception);
-        CHECK(refusals != 0);
-        CHECK(drawn->GuestHolds(Drawn::OldWord));
-    }
-    SECTION("with memory") {
-        cache.DownloadMemory(GuestTextures::CpuAddr, Drawn::GuestBytes);
-        CHECK(drawn->GuestHolds(drawn->word));
-    }
+    const auto flush = [&] {
+        Drawn::Access::QueueDownload(cache, drawn->id);
+        cache.CommitAsyncFlushes();
+        drawn->h.scheduler->Finish();
+        cache.PopAsyncFlushes();
+    };
+    drawn->RefuseScratch();
+    REQUIRE_NOTHROW(flush());
+    CHECK(refusals != 0);
+    CHECK(drawn->GuestHolds(Drawn::OldWord));
+    CHECK(True(drawn->Image().flags & VideoCommon::ImageFlagBits::GpuModified));
+    no_msaa_scratch = false;
+    flush();
+    CHECK(drawn->GuestHolds(drawn->word));
+}
+
+TEST_CASE("Remapping part of a multisampled image without memory leaves guest memory",
+          "[video_core][vulkan][msaa_scratch]") {
+    using Drawn = DrawnMultisampled;
+    const auto drawn = std::make_unique<Drawn>(Drawn::PixelFormat::A8B8G8R8_UNORM, false);
+    auto& cache = *drawn->guest.cache;
+    const bool refused = GENERATE(true, false);
+    CAPTURE(refused);
+    refusals = 0;
+    no_msaa_scratch = refused;
+    REQUIRE_NOTHROW(Drawn::Access::Unmap(cache, GuestTextures::GpuAddr, Drawn::GuestBytes / 2));
+    CHECK((refusals != 0) == refused);
+    CHECK(drawn->GuestHolds(refused ? Drawn::OldWord : drawn->word));
+    CHECK(False(drawn->Image().flags & VideoCommon::ImageFlagBits::GpuModified));
 }
 
 TEST_CASE("A multisampled upload without memory to copy it in is tried again",
@@ -1110,52 +1301,89 @@ TEST_CASE("A DMA copy into a multisampled image without memory is left to the en
           "[video_core][vulkan][msaa_scratch]") {
     using Drawn = DrawnMultisampled;
     const auto drawn = std::make_unique<Drawn>(Drawn::PixelFormat::A8B8G8R8_UNORM, false);
-    auto& h = drawn->h;
-    auto& guest = drawn->guest;
-    constexpr u32 NewWord = 0x55667788;
-    const std::vector<u32> words(Drawn::GuestBytes / sizeof(u32), NewWord);
-    guest.device.WriteBlockUnsafe(GuestTextures::CpuAddr + Drawn::GuestBytes, words.data(),
-                                  Drawn::GuestBytes);
-
-    Vulkan::GuestDescriptorQueue guest_queue{*h.device, 0x10000};
-    Vulkan::ComputePassDescriptorQueue pass_queue{*h.device, 0x1000};
-    Vulkan::BufferCacheRuntime runtime{*h.device,   *h.allocator, *h.scheduler,  *h.staging,
-                                       guest_queue, pass_queue,   *h.descriptors};
-    const auto buffers = std::make_unique<Vulkan::BufferCache>(guest.device, runtime);
-    buffers->CreateChannel(guest.state);
-    buffers->BindToChannel(0);
-    Vulkan::AccelerateDMA dma{*buffers, *guest.cache, *h.scheduler};
-    Tegra::DMA::ImageOperand to{.bytes_per_pixel = 4,
-                                .params = {.block_size = {},
-                                           .width = Drawn::Size,
-                                           .height = Drawn::Size,
-                                           .depth = 1,
-                                           .layer = 0,
-                                           .origin = {}},
-                                .address = GuestTextures::GpuAddr};
-    to.params.block_size.height.Assign(4);
-    const Tegra::DMA::BufferOperand from{.pitch = Drawn::Size * 4,
-                                         .width = Drawn::Size,
-                                         .height = Drawn::Size,
-                                         .address = GuestTextures::GpuAddr + Drawn::GuestBytes};
-    const Tegra::DMA::ImageCopy size{.length_x = Drawn::Size, .length_y = Drawn::Size};
+    auto& cache = *drawn->guest.cache;
+    DmaToDrawn dma{*drawn};
 
     drawn->RefuseScratch();
     bool copied = true;
-    REQUIRE_NOTHROW(copied = dma.BufferToImage(size, from, to));
+    REQUIRE_NOTHROW(copied = dma.CopyIn(0, Drawn::Size));
     CHECK(refusals != 0);
     CHECK_FALSE(copied);
 
     // The image still holds what was drawn.
     no_msaa_scratch = false;
-    guest.cache->DownloadMemory(GuestTextures::CpuAddr, Drawn::GuestBytes);
+    cache.DownloadMemory(GuestTextures::CpuAddr, Drawn::GuestBytes);
     CHECK(drawn->GuestHolds(drawn->word));
 
-    Drawn::Access::MarkDrawn(*guest.cache, drawn->id);
-    CHECK(dma.BufferToImage(size, from, to));
-    guest.cache->DownloadMemory(GuestTextures::CpuAddr, Drawn::GuestBytes);
-    CHECK(drawn->GuestHolds(NewWord));
-    h.scheduler->Finish();
+    Drawn::Access::MarkDrawn(cache, drawn->id);
+    CHECK(dma.CopyIn(0, Drawn::Size));
+    cache.DownloadMemory(GuestTextures::CpuAddr, Drawn::GuestBytes);
+    CHECK(drawn->GuestHolds(DmaToDrawn::Word));
+    drawn->h.scheduler->Finish();
+}
+
+TEST_CASE("A DMA copy into part of a multisampled image without memory is skipped",
+          "[video_core][vulkan][msaa_scratch]") {
+    using Drawn = DrawnMultisampled;
+    using VideoCommon::ImageFlagBits;
+    const auto drawn = std::make_unique<Drawn>(Drawn::PixelFormat::A8B8G8R8_UNORM, false);
+    auto& cache = *drawn->guest.cache;
+    DmaToDrawn dma{*drawn};
+    const u32 origin = GENERATE(0U, Drawn::Size / 2);
+    CAPTURE(origin);
+
+    SECTION("the image holds what was drawn") {
+        const ErrorLines lines;
+        drawn->RefuseScratch();
+        bool copied = false;
+        REQUIRE_NOTHROW(copied = dma.CopyIn(origin, Drawn::Size / 2));
+        CHECK(refusals != 0);
+        // Or the engine would write guest memory over what was drawn around the copy.
+        CHECK(copied);
+        CHECK(lines.Count("multisampled image") == 1);
+        CHECK(drawn->GuestHolds(Drawn::OldWord));
+        CHECK(False(drawn->Image().flags & ImageFlagBits::CpuModified));
+
+        no_msaa_scratch = false;
+        cache.DownloadMemory(GuestTextures::CpuAddr, Drawn::GuestBytes);
+        CHECK(drawn->GuestHolds(drawn->word));
+    }
+    SECTION("guest memory is newer") {
+        drawn->Image().flags |= ImageFlagBits::CpuModified;
+        drawn->RefuseScratch();
+        bool copied = true;
+        REQUIRE_NOTHROW(copied = dma.CopyIn(origin, Drawn::Size / 2));
+        CHECK(refusals != 0);
+        CHECK_FALSE(copied);
+        CHECK(True(drawn->Image().flags & ImageFlagBits::CpuModified));
+    }
+    drawn->h.scheduler->Finish();
+}
+
+TEST_CASE("A DMA copy out of a multisampled image without memory writes nothing",
+          "[video_core][vulkan][msaa_scratch]") {
+    using Drawn = DrawnMultisampled;
+    const auto drawn = std::make_unique<Drawn>(Drawn::PixelFormat::A8B8G8R8_UNORM, false);
+    auto& cache = *drawn->guest.cache;
+    DmaToDrawn dma{*drawn};
+    drawn->Image().info.dma_downloaded = true;
+
+    drawn->RefuseScratch();
+    REQUIRE_NOTHROW(dma.CopyOut());
+    CHECK(refusals != 0);
+    CHECK_FALSE(cache.HasUncommittedFlushes());
+    CHECK(True(drawn->Image().flags & VideoCommon::ImageFlagBits::GpuModified));
+
+    no_msaa_scratch = false;
+    CHECK(dma.CopyOut());
+    REQUIRE(cache.HasUncommittedFlushes());
+    cache.CommitAsyncFlushes();
+    drawn->h.scheduler->Finish();
+    cache.PopAsyncFlushes();
+    std::vector<u32> words(Drawn::GuestBytes / sizeof(u32));
+    drawn->guest.device.ReadBlockUnsafe(GuestTextures::CpuAddr + Drawn::GuestBytes, words.data(),
+                                        Drawn::GuestBytes);
+    CHECK(std::ranges::all_of(words, [&](u32 texel) { return texel == drawn->word; }));
 }
 
 TEST_CASE("ETC2 and EAC images hold decoded texels on a device that can't sample them",

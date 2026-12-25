@@ -92,8 +92,9 @@ public:
     /// Bytes of the range that CommitBacking has yet to commit. 0 where it does nothing.
     [[nodiscard]] size_t UncommittedBytes(size_t physical_offset, size_t length) const noexcept;
 
-    /// Whether Windows can commit this many bytes and leave some for the emulator itself. A commit
-    /// can't be undone: one refused halfway would leave the process with nothing. True elsewhere.
+    /// Whether Windows can commit this many bytes more (at most what isn't committed yet) and leave
+    /// some for the emulator itself. A commit can't be undone: one refused halfway would leave the
+    /// process with nothing. True elsewhere.
     [[nodiscard]] bool HasCommitRoom(size_t bytes) const;
 
     /// Guest memory in this process that is reserved and not committed yet (Windows).

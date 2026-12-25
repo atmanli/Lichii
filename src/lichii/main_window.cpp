@@ -3614,6 +3614,7 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
     }
     QElapsedTimer load_timer;
     load_timer.start();
+    refused_guest_memory = Common::HostMemory::RefusedCommits();
     if (!LoadROM(filename, params)) {
         bug_reporter->ClearGame();
         LOG_ERROR(Frontend, "Core load failed: elapsed_ms={}", load_timer.elapsed());
@@ -3779,7 +3780,6 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
     frame_gen_generating = false;
     frame_gen_fps = 0.0;
     frame_gen_fps_timer.invalidate();
-    refused_guest_memory = Common::HostMemory::RefusedCommits();
     refresh_action->setDisabled(true);
     online_speed_was_locked = false;
     SetFPSSuffix();

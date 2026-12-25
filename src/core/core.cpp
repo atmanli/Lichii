@@ -487,6 +487,13 @@ struct System::Impl {
         if (!gpu_core)
             return SystemResultStatus::ErrorVideoCore;
 
+        // The kernel allocates the game's main thread stack later, on another thread, where a
+        // refusal would leave the game loading forever. The rest is for the services' own start.
+        constexpr size_t StartRoom = size_t{256} << 20;
+        if (!device_memory->buffer.HasCommitRoom(StartRoom)) {
+            return SystemResultStatus::ErrorMemoryAllocation;
+        }
+
         audio_core.emplace(system);
 
         service_manager = std::make_shared<Service::SM::ServiceManager>(kernel);

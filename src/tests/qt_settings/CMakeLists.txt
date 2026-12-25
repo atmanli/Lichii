@@ -9,6 +9,7 @@ add_executable(qt_settings_tests
     ../../lichii/bug_report_privacy_dialog.cpp
     ../../lichii/hotkeys.cpp
     ../../lichii/configuration/configuration_shared.cpp
+    ../../lichii/configuration/configure_audio.cpp
     ../../lichii/configuration/shared_widget.cpp
     ../../lichii/game/artwork_image.cpp
     ../../lichii/game/search_field.cpp

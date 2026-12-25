@@ -1,8 +1,12 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <thread>
+#include <vector>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -218,4 +222,69 @@ TEST_CASE("Kirby and the Forgotten Land's Switch 2 edition gets duration timesta
         CHECK(told >= scaled);
         CHECK(told <= scaled + 1);
     }
+}
+
+TEST_CASE("Changing GPU Clocks during play never moves a title's timestamps back",
+          "[video_core][gpu_timestamp]") {
+    using enum Settings::GpuClock;
+    constexpr u64 StepNs = 1'000'000;
+    for (const u64 program_id : {0x0400965017338001ULL, 0x04004D300C5AE001ULL, // Jamboree, Kirby
+                                 0x0400C3F00006E000ULL}) {                     // Mario Kart World
+        CAPTURE(program_id);
+        const auto kind = Tegra::AmpereTimestampsFor(program_id);
+        REQUIRE(kind != Tegra::AmpereTimestamps::Calibrated);
+        u64 now = 293'036'000'000'000;
+        const auto plain = [&](Settings::GpuClock clock) {
+            return kind == Tegra::AmpereTimestamps::Durations
+                       ? Tegra::ReadGpuDurationTimestamp(At(now), clock)
+                       : Tegra::ReadGpuTimestamp(At(now), false, clock, {});
+        };
+        Tegra::ContinuousGpuClock timestamps;
+        u64 previous = timestamps.Read(Normal, plain);
+        CHECK(previous == plain(Normal));
+        for (const auto clock : {Normal, Boost, Overclock, Normal, Overclock, Boost, Normal}) {
+            CAPTURE(clock);
+            const u64 changed = timestamps.Read(clock, plain);
+            CHECK(changed == previous);
+            const u64 before = plain(clock);
+            now += StepNs;
+            previous = timestamps.Read(clock, plain);
+            CHECK(previous - changed == plain(clock) - before);
+        }
+        timestamps.Reset();
+        CHECK(timestamps.Read(Boost, plain) == plain(Boost));
+    }
+}
+
+TEST_CASE("Threads never see a timestamp go back while GPU Clocks changes",
+          "[video_core][gpu_timestamp]") {
+    Tegra::ContinuousGpuClock timestamps;
+    std::atomic<Settings::GpuClock> setting{Settings::GpuClock::Normal};
+    std::atomic<u64> newest{0};
+    std::atomic<u64> backwards{0};
+    std::atomic<u64> now{293'036'000'000'000};
+    std::atomic<bool> stop{false};
+    const auto read = [&](Settings::GpuClock clock) {
+        return Tegra::ReadGpuDurationTimestamp(At(now.fetch_add(64)), clock);
+    };
+    std::vector<std::thread> readers;
+    for (int i = 0; i < 3; ++i) {
+        readers.emplace_back([&] {
+            while (!stop) {
+                const u64 seen = newest.load();
+                const u64 stamp = timestamps.Read(setting.load(), read);
+                backwards += stamp < seen;
+                u64 top = newest.load();
+                while (top < stamp && !newest.compare_exchange_weak(top, stamp)) {
+                }
+            }
+        });
+    }
+    for (int i = 0; i < 20'000; ++i) {
+        setting = Clocks[static_cast<size_t>(i) % Clocks.size()];
+        std::this_thread::yield();
+    }
+    stop = true;
+    std::ranges::for_each(readers, &std::thread::join);
+    CHECK(backwards == 0);
 }

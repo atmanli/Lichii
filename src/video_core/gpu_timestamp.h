@@ -3,6 +3,9 @@
 
 #pragma once
 
+#include <atomic>
+#include <thread>
+
 #include "common/common_types.h"
 #include "common/game_presets.h"
 #include "common/settings_enums.h"
@@ -102,5 +105,57 @@ template <typename Timing>
 [[nodiscard]] u64 ReadGpuDurationTimestamp(const Timing& timing, Settings::GpuClock clock) {
     return static_cast<u64>(timing.GetGlobalTimeNs().count()) / AmpereClockDivisor(clock);
 }
+
+/// Keeps scaled timestamps from stepping when GPU Clocks changes while a title runs: the time so
+/// far keeps its scale, and only the time after the change gets the new one. Nothing is added until
+/// the first change.
+class ContinuousGpuClock {
+public:
+    /// `read(clock)` is the timestamp under that setting now, counted from time zero.
+    template <typename ReadAt>
+    [[nodiscard]] u64 Read(Settings::GpuClock clock, ReadAt&& read) {
+        while (true) {
+            u64 seen = state.load();
+            if ((seen & Changing) != 0) {
+                std::this_thread::yield();
+                continue;
+            }
+            const u64 latched = seen & ClockMask;
+            if (latched == static_cast<u64>(clock)) {
+                const u64 stamp = read(clock) + Offset(seen);
+                if (state.load() == seen) {
+                    return stamp;
+                }
+                continue;
+            }
+            if (!state.compare_exchange_strong(seen, seen | Changing)) {
+                continue;
+            }
+            u64 offset = 0;
+            if (latched != Unset) {
+                const u64 next = read(clock);
+                offset = Offset(seen) + read(static_cast<Settings::GpuClock>(latched)) - next;
+            }
+            state.store(offset << OffsetShift | static_cast<u64>(clock));
+        }
+    }
+
+    /// A new title starts from time zero again.
+    void Reset() {
+        state.store(Unset);
+    }
+
+private:
+    static constexpr u64 ClockMask = 3;
+    static constexpr u64 Unset = 3;
+    static constexpr u64 Changing = 4;
+    static constexpr u64 OffsetShift = 3;
+
+    [[nodiscard]] static constexpr u64 Offset(u64 bits) {
+        return static_cast<u64>(static_cast<s64>(bits) >> OffsetShift);
+    }
+
+    std::atomic<u64> state{Unset};
+};
 
 } // namespace Tegra

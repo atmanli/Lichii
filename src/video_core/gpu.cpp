@@ -351,11 +351,15 @@ struct GPU::Impl {
         const bool nx2 = g_nx2_ampere.load(std::memory_order_relaxed);
         const auto kind = nx2 ? TitleTimestamps() : AmpereTimestamps::Ticks;
         const auto clock = Settings::values.gpu_clock.GetValue();
-        if (kind == AmpereTimestamps::Durations) {
-            return ReadGpuDurationTimestamp(system.CoreTiming(), clock);
+        const auto anchor = ampere_anchor.load(std::memory_order_relaxed);
+        if (kind == AmpereTimestamps::Calibrated) {
+            return ReadGpuTimestamp(system.CoreTiming(), true, clock, anchor);
         }
-        return ReadGpuTimestamp(system.CoreTiming(), kind != AmpereTimestamps::Ticks, clock,
-                                ampere_anchor.load(std::memory_order_relaxed));
+        return continuous_clock.Read(clock, [&](Settings::GpuClock at) {
+            return kind == AmpereTimestamps::Durations
+                       ? ReadGpuDurationTimestamp(system.CoreTiming(), at)
+                       : ReadGpuTimestamp(system.CoreTiming(), false, at, anchor);
+        });
     }
 
     /// The running title's timestamps (AmpereTimestampsFor). Known once the application process
@@ -378,6 +382,7 @@ struct GPU::Impl {
 
     void NotifyApplicationChanged(u64 program_id) {
         title_timestamps.store(AmpereTimestampsFor(program_id), std::memory_order_relaxed);
+        continuous_clock.Reset();
     }
 
     void RendererFrameEndNotify() {
@@ -697,6 +702,7 @@ struct GPU::Impl {
     std::atomic<u64> requested_sync_fence{}; ///< last_sync_fence, for TickWork without the mutex
     std::atomic<AmpereAnchor> ampere_anchor{};
     mutable std::atomic<AmpereTimestamps> title_timestamps{AmpereTimestamps::Unknown};
+    mutable ContinuousGpuClock continuous_clock;
     u64 last_sync_fence{};
 
     VideoCommon::PendingMaps pending_maps;

@@ -579,12 +579,18 @@ bool BugReporter::MayShowNews() const {
 }
 
 bool BugReporter::NoticeWaits() const {
-    return automatic && !knows_numbers && !numbers_notice &&
-           !(card->IsNotice() && card->isVisible());
+    return automatic && !knows_numbers && !numbers_notice;
 }
 
 void BugReporter::PresentNotice() {
-    if (!NoticeWaits() || !MayShowNews()) {
+    if (!NoticeWaits()) {
+        return;
+    }
+    if (card->IsNotice() && Spotlight::IsBigPictureActive()) {
+        // The player opened Big Picture, where a controller can't reach the card.
+        card->hide();
+    }
+    if (!MayShowNews()) {
         return;
     }
     if (!Spotlight::IsBigPictureActive()) {

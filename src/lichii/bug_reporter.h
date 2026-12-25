@@ -142,7 +142,7 @@ private:
     void DeleteAutomaticReport(AutomaticReportView* view, const QString& id);
     bool MayShowNews() const;
     void PresentFixed();
-    /// Whether the player still has to be told about the memory and graphics numbers.
+    /// Whether the player hasn't read about the memory and graphics numbers yet. The card may show it.
     bool NoticeWaits() const;
     void PresentNotice();
     void NoticeRead();

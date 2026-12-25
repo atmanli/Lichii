@@ -22,6 +22,7 @@
 
 #include "common/alignment.h"
 #include "common/logging.h"
+#include "common/memory_numbers.h"
 #include "common/page_table.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
@@ -646,6 +647,11 @@ TEST_CASE("A staging buffer the device has no memory for is nothing, or an excep
     CHECK_FALSE(h->staging->TryRequest(Size, usage, deferred));
     CHECK(refusals != 0);
     CHECK_THROWS_AS(h->staging->Request(Size, usage, deferred), Vulkan::vk::Exception);
+    // An automatic report has the size of the buffer that was refused, a power of two.
+    const auto refusal = Common::MemoryNumbers::LastRefusal();
+    REQUIRE(refusal);
+    CHECK(refusal->refused_pc.value_or(0) + refusal->refused_graphics.value_or(0) == 32 << 20);
+    Common::MemoryNumbers::ForgetRefused();
     no_memory = false;
     auto buffer = h->staging->TryRequest(Size, usage, deferred);
     REQUIRE(buffer);

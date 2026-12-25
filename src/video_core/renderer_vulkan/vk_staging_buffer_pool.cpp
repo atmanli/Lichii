@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <initializer_list>
 #include <utility>
 #include <vector>
@@ -171,7 +172,9 @@ StagingBufferRef StagingBufferPool::Request(size_t size, MemoryUsage usage, bool
     LOG_CRITICAL(Render_Vulkan, "No memory for a {} byte staging buffer (usage {})", size,
                  static_cast<u32>(usage));
     constexpr VkResult result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
-    throw vk::Exception(result, memory_allocator.RefusedRequest(result, size, usage));
+    // The buffer that was asked for is larger, see CreateStagingBuffer and TryRequest's limit.
+    const u64 asked = u64{size} >= (u64{1} << 32) ? u64{size} : std::bit_ceil(u64{size});
+    throw vk::Exception(result, memory_allocator.RefusedRequest(result, asked, usage));
 }
 
 void StagingBufferPool::FreeDeferred(StagingBufferRef& ref) noexcept {

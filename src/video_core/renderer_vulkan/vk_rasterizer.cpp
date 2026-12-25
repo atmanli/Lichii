@@ -7097,6 +7097,12 @@ AccelerateDMA::AccelerateDMA(BufferCache& buffer_cache_, TextureCache& texture_c
                              Scheduler& scheduler_)
     : buffer_cache{buffer_cache_}, texture_cache{texture_cache_}, scheduler{scheduler_} {}
 
+void AccelerateDMA::ApplyStrayWrites() {
+    buffer_cache.TakeStrayWrites([this](DAddr device_addr, size_t size) {
+        texture_cache.ForgetBufferContents(device_addr, size);
+    });
+}
+
 bool AccelerateDMA::BufferClear(GPUVAddr src_address, u64 amount, u32 value) {
     RENDER_LEND_RESULT(BufferClear(src_address, amount, value))
     // The host fills whole words only, and a buffer's size is a 32-bit count of bytes
@@ -7111,6 +7117,7 @@ bool AccelerateDMA::BufferClear(GPUVAddr src_address, u64 amount, u32 value) {
         }
         buffer_cache.Nx2CollectListCopies(false);
     }
+    ApplyStrayWrites();
     // The buffers have the words now, or take them from the caller's guest write.
     texture_cache.NoteBufferReplaced(src_address, amount * sizeof(u32));
     return fills;
@@ -7130,6 +7137,7 @@ bool AccelerateDMA::BufferCopy(GPUVAddr src_address, GPUVAddr dest_address, u64 
     // (pitch linear data textures such as Kirby Air Riders' vertex lighting) would keep their old
     // contents, and stale pages would skip the upload of images made there later.
     if (copied) {
+        ApplyStrayWrites();
         texture_cache.WriteDmaCopy(src_address, dest_address, amount, gpu_written);
     }
     return copied;

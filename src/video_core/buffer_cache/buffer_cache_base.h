@@ -1768,8 +1768,8 @@ private:
     std::atomic<bool> download_cpu_read_ranges{};
     Common::RangeSet<DAddr> gpu_modified_ranges;
     /// Where buffers may have lost bytes to GPU writes meant for other pages (NoteStrayWrite),
-    /// since a dispatch last took them (TakeStrayWrites). Only dispatches empty it, but it merges
-    /// ranges that touch, so writing to the same pages again doesn't make it grow.
+    /// since a dispatch, DMA fill or DMA copy last took them (TakeStrayWrites). Only those empty
+    /// it, but it merges ranges that touch: writing to the same pages again doesn't make it grow.
     Common::RangeSet<DAddr> stray_writes;
     std::deque<Common::RangeSet<DAddr>> committed_gpu_modified_ranges;
 

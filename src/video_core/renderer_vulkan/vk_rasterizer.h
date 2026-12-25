@@ -90,6 +90,10 @@ private:
                             const Tegra::DMA::BufferOperand& src,
                             const Tegra::DMA::ImageOperand& dst);
 
+    /// Has the images forget what stray writes may have taken from the buffers. For before a fill
+    /// or a copy is noted: a later dispatch that took them would have the images forget that too.
+    void ApplyStrayWrites();
+
     BufferCache& buffer_cache;
     TextureCache& texture_cache;
     Scheduler& scheduler;
@@ -709,6 +713,8 @@ private:
     /// EDEN_NX2_RENDER_POST_INVAL posts GPURender's half (the caches in rest); otherwise the
     /// writes are stamped for GPURender's uploads. With gpu_written (EDEN_NX2_RENDER_GATHER_E), a
     /// range on GPU-written buffer data stays when the buffer cache uploads it into its buffer.
+    /// With skips_buffers the buffers aren't told of these writes (skip_cpu_inner_invalidation),
+    /// so where GPURender's half reaches the images, they forget what the buffers had of them.
     template <typename Size>
     bool BackTakesInvalidation(std::span<const std::pair<DAddr, Size>> ranges,
                                VideoCommon::GpuSplit::InvalSite site, VideoCommon::CacheType rest,

@@ -1594,7 +1594,8 @@ bool TextureCacheRuntime::IsOutOfMemory(const std::exception_ptr& error) {
     } catch (const std::bad_alloc&) {
         return true;
     } catch (const vk::Exception& exception) {
-        return exception.GetResult() == VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        return exception.GetResult() == VK_ERROR_OUT_OF_DEVICE_MEMORY ||
+               exception.GetResult() == VK_ERROR_OUT_OF_HOST_MEMORY;
     } catch (...) {
         return false;
     }

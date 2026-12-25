@@ -112,7 +112,7 @@ public:
 
     StagingBufferRef UploadStagingBuffer(size_t size, bool deferred = false);
 
-    /// Whether an upload threw for want of host memory, or of device memory for a staging buffer.
+    /// Whether an upload threw for want of host or device memory.
     static bool IsOutOfMemory(const std::exception_ptr& error);
 
     StagingBufferRef DownloadStagingBuffer(size_t size, bool deferred = false);

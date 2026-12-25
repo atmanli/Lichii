@@ -379,9 +379,9 @@ void BugReporter::SetGame(u64 program_id, std::string title, std::string version
     if (card->IsNotice()) {
         card->hide();
     }
-    if (notice) {
-        notice->disconnect(this);
-        notice->close();
+    if (numbers_notice) {
+        numbers_notice->disconnect(this);
+        numbers_notice->close();
     }
     facts.program_id = program_id;
     facts.game_title = std::move(title);
@@ -579,7 +579,8 @@ bool BugReporter::MayShowNews() const {
 }
 
 bool BugReporter::NoticeWaits() const {
-    return automatic && !knows_numbers && !notice && !(card->IsNotice() && card->isVisible());
+    return automatic && !knows_numbers && !numbers_notice &&
+           !(card->IsNotice() && card->isVisible());
 }
 
 void BugReporter::PresentNotice() {
@@ -591,11 +592,11 @@ void BugReporter::PresentNotice() {
         card->ShowNotice();
         return;
     }
-    notice = new AutomaticReportsNotice(window);
-    connect(notice, &AutomaticReportsNotice::Read, this, &BugReporter::NoticeRead);
-    connect(notice, &AutomaticReportsNotice::SettingsRequested, this,
+    numbers_notice = new AutomaticReportsNotice(window);
+    connect(numbers_notice, &AutomaticReportsNotice::Read, this, &BugReporter::NoticeRead);
+    connect(numbers_notice, &AutomaticReportsNotice::SettingsRequested, this,
             &BugReporter::SeeReportsRequested, Qt::QueuedConnection);
-    notice->ShowWithControllerFocus();
+    numbers_notice->ShowWithControllerFocus();
 }
 
 void BugReporter::NoticeRead() {

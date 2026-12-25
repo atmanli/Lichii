@@ -174,7 +174,7 @@ private:
 
     bool automatic{};
     bool knows_numbers{};
-    QPointer<AutomaticReportsNotice> notice;
+    QPointer<AutomaticReportsNotice> numbers_notice;
     BugReports::SessionFacts facts;
     std::deque<Pending> pending;
     std::shared_ptr<Shown> shown;

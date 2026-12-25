@@ -486,8 +486,10 @@ void BugBundle::Capture(const std::atomic<bool>& stop) {
     json game = {{"title", ""}, {"version", ""}, {"mods", json::array()}, {"mod_files", nullptr}};
     take("host threads", host_part, host_threads);
     take("guest threads", guest_part, guest_threads);
-    // The player may have asked during a stall that was still being looked at.
-    stalls = StallsReport(now_ns);
+    // The player may have asked during a stall: its next frame can come as late as the capture.
+    SCOPE_EXIT {
+        stalls = StallsReport(now_ns);
+    };
     take("GPU memory", gpu_memory_part, memory["gpu"]);
     take("game, update, DLC and mods", game_part, game);
     mods = std::move(game["mods"]);

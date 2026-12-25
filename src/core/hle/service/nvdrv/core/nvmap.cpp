@@ -183,7 +183,7 @@ DAddr NvMap::PinHandle(NvMap::Handle::Id handle, bool low_area_pin) {
     }
 
     std::scoped_lock lock(handle_description->mutex);
-    if (!handle_description->registration) [[unlikely]] {
+    if (!handle_description->registration) {
         LOG_ERROR(Service_NVDRV, "Handle {} can't be mapped before it is allocated", handle);
         return 0;
     }

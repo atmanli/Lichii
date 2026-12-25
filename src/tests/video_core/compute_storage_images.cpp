@@ -350,12 +350,12 @@ struct Fixture {
     }
 
     /// Copies one buffer to another as the copy engine does, in one line.
-    void Copy(GPUVAddr source, GPUVAddr destination) {
+    void Copy(GPUVAddr source, GPUVAddr destination, u32 size = ImageBytes) {
         SetDma(0x400, static_cast<u32>(source >> 32));
         SetDma(0x404, static_cast<u32>(source));
         SetDma(0x408, static_cast<u32>(destination >> 32));
         SetDma(0x40c, static_cast<u32>(destination));
-        SetDma(0x418, ImageBytes);
+        SetDma(0x418, size);
         LaunchDma(0);
     }
 
@@ -646,6 +646,49 @@ TEST_CASE("A DMA fill that leaves the address space doesn't reach the buffers ei
     f.Fill(3, Last, ImageWords + 1);
     f.Dispatch(Other);
     CHECK(Count(f.Read(Other), 7) == ImageWords);
+}
+
+TEST_CASE("A DMA copy over split pages doesn't keep a dispatch from an image's contents",
+          "[video_core][vulkan][compute_storage_images]") {
+    const auto fixture = std::make_unique<Fixture>();
+    auto& f = *fixture;
+    // Two pages that follow each other to the GPU, with another between them in device memory
+    constexpr GPUVAddr Split = GpuBase + 0x100000;
+    constexpr DAddr First = DeviceBase + (Other - GpuBase);
+    f.memory->Map(Split, First, 0x1000, Tegra::PTEKind::PITCH, false);
+    f.memory->Map(Split + 0x1000, First + 0x4000, 0x1000, Tegra::PTEKind::PITCH, false);
+    SECTION("to them, and the image starts inside the page between them") {
+        constexpr GPUVAddr Neighbour = Other + 0x1800;
+        f.Write(Copies, 5);
+        f.Blit(Copies, Neighbour);
+        f.Dispatch(Neighbour); // The buffer and the image hold the same words
+        f.Write(Storage, 3);
+        f.Write(Storage + ImageBytes, 8);
+        f.Copy(Storage, Split, 2 * ImageBytes);
+        f.Dispatch(Neighbour);
+        CHECK(Count(f.Read(Neighbour), 7) == ImageWords);
+    }
+    SECTION("from them, and the image has the copy's words already") {
+        // Words that only the GPU has: 4 in the copy's pages, and 1 between them
+        f.Write(Other, 3);
+        f.Write(Other + 0x4000, 3);
+        for (const GPUVAddr page : {Other, Other + 0x1000, Other + 0x4000}) {
+            f.Dispatch(page);
+        }
+        f.Write(Copies, 4);
+        f.Blit(Copies, Storage + ImageBytes);
+        // Whether the buffer has the image's words before the copy too
+        const bool dispatched = GENERATE(false, true);
+        CAPTURE(dispatched);
+        if (dispatched) {
+            f.Write(Copies, 3);
+            f.Blit(Copies, Storage + ImageBytes);
+            f.Dispatch(Storage + ImageBytes);
+        }
+        f.Copy(Split, Storage, 2 * ImageBytes);
+        f.Dispatch(Storage + ImageBytes);
+        CHECK(Count(f.Read(Storage + ImageBytes), 5) == ImageWords);
+    }
 }
 
 TEST_CASE("A Switch 2 clear of a colour target to zero reaches the buffers under it",

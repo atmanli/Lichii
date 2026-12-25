@@ -3495,6 +3495,10 @@ void TextureCache<P>::WriteDmaCopy(GPUVAddr src_addr, GPUVAddr dest_addr, size_t
     if (held < dest_end) {
         ClearStale(held, dest_end - held);
     }
+    // DMACopy copies one span from the first page of each side: over split pages the buffers get
+    // bytes that aren't the copy's, or get them where the copy doesn't reach.
+    const bool one_span = gpu_memory->IsContinuousRange(src_addr, size) &&
+                          gpu_memory->IsContinuousRange(dest_addr, size);
     ForEachImageInRegion(*dest, size, [&](ImageId image_id, Image& image) {
         // An upload would take bytes guest memory doesn't hold.
         const bool takes_unheld = std::ranges::any_of(unheld, [&image](const auto& range) {
@@ -3505,10 +3509,12 @@ void TextureCache<P>::WriteDmaCopy(GPUVAddr src_addr, GPUVAddr dest_addr, size_t
                                         (image.cpu_addr < *dest || image.cpu_addr_end > dest_end);
         if (!takes_unheld && !keeps_gpu_contents) {
             MarkImageWritten(image_id, image, *dest, size);
+        } else if (!one_span) {
+            // The buffer lost what it had of the image: the next dispatch takes it from there again
+            image.buffer_tick = 0;
         }
     });
-    // DMACopy writes one span from the first page: over a split range that isn't the images' bytes.
-    if (gpu_memory->IsContinuousRange(dest_addr, size)) {
+    if (one_span) {
         NoteBufferReplaced(dest_addr, size);
     }
 }

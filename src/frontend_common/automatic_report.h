@@ -65,6 +65,10 @@ struct LaunchNumbers {
     std::optional<u32> graphics_cards;
 };
 
+/// What may be sent of a report. Players who said yes before reports had memory and graphics numbers
+/// agreed to a list without them, so these are left out until the player was told.
+AutomaticReport Sendable(AutomaticReport report, bool knows_numbers);
+
 /// The report of a game that did not start. The reason is video_core, memory, system_files,
 /// shared_font or unknown.
 AutomaticReport LaunchFailure(const SessionFacts& facts, std::string_view reason,

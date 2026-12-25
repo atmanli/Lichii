@@ -511,6 +511,14 @@ std::optional<AutomaticReport> ReadCrashRecord(std::string_view record) {
     return report;
 }
 
+AutomaticReport Sendable(AutomaticReport report, bool knows_numbers) {
+    if (!knows_numbers) {
+        report.body.erase("memory");
+        report.body.erase("graphics_start");
+    }
+    return report;
+}
+
 AutomaticReport LaunchFailure(const SessionFacts& facts, std::string_view reason,
                               const LaunchNumbers& numbers) {
     AutomaticReport report{.title = facts.game_title, .body = Report(facts)};

@@ -79,6 +79,10 @@ TEST_CASE("Vulkan buffers: TryCreateBuffer returns a null buffer when no heap ca
     REQUIRE(refusal);
     CHECK((test.device->IsIntegrated() ? refusal->refused_pc : refusal->refused_graphics) ==
           too_large.size);
+    using enum Common::MemoryNumbers::Refused::Memory;
+    CHECK(allocator
+              .RefusedRequest(VK_ERROR_OUT_OF_HOST_MEMORY, 1, Vulkan::MemoryUsage::DeviceLocal)
+              .memory == (test.device->IsIntegrated() ? Pc : Unknown));
     CHECK(refusal->graphics_available.has_value() == test.device->CanReportMemoryUsage());
     Common::MemoryNumbers::ForgetRefused();
 

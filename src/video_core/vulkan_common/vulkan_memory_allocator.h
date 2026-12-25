@@ -177,7 +177,7 @@ void NoteImageFreed(VmaAllocator allocator, VmaAllocation allocation) noexcept;
         MemoryCommit Commit(const VkMemoryRequirements &requirements, MemoryUsage usage);
 
         /// What an error about a refused request says of it. Reads the graphics memory again first.
-        [[nodiscard]] Common::MemoryNumbers::Refused RefusedRequest(u64 bytes,
+        [[nodiscard]] Common::MemoryNumbers::Refused RefusedRequest(VkResult result, u64 bytes,
                                                                     MemoryUsage usage) const;
 
         /// Commits memory required by the buffer and binds it (for buffers created outside VMA).

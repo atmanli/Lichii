@@ -170,7 +170,8 @@ StagingBufferRef StagingBufferPool::Request(size_t size, MemoryUsage usage, bool
     }
     LOG_CRITICAL(Render_Vulkan, "No memory for a {} byte staging buffer (usage {})", size,
                  static_cast<u32>(usage));
-    throw vk::Exception(VK_ERROR_OUT_OF_DEVICE_MEMORY, memory_allocator.RefusedRequest(size, usage));
+    constexpr VkResult result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    throw vk::Exception(result, memory_allocator.RefusedRequest(result, size, usage));
 }
 
 void StagingBufferPool::FreeDeferred(StagingBufferRef& ref) noexcept {

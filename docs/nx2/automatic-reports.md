@@ -15,6 +15,8 @@ A lost device has the code `queries_missing` when no driver call returned the lo
 
 A missing key and a bad game file are not reported. Freezes are only measured for now: see [Freezes](#freezes).
 
+Players who said yes before reports had these see a notice once, `AutomaticReportsNotice` or the same text on the card. It waits while a game runs. Until they close it, `BugReports::Sendable` leaves the numbers out (`automatic_reports_numbers_told`).
+
 Only published builds report (`BugReports::CanReportAutomatically`): the addresses of another build can't be read.
 
 ### Memory and graphics numbers

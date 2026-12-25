@@ -6441,12 +6441,12 @@ TextureBufferBinding BufferCache<P>::GetTextureBufferBinding(GPUVAddr gpu_addr, 
         texture_ranges[static_cast<size_t>(((gpu_addr >> 8) * 0x9E3779B97F4A7C15ULL) >> 54)];
     std::optional<DAddr> device_addr;
     if (memo.memory == gpu_memory && memo.map_serial == map_serial && memo.gpu_addr == gpu_addr &&
-        size <= memo.size) [[likely]] {
+        size <= memo.size) {
         device_addr = memo.device_addr;
     } else {
         device_addr = gpu_memory->GpuToCpuAddress(gpu_addr);
         const u32 mapped = static_cast<u32>(gpu_memory->MaxContinuousRange(gpu_addr, size));
-        if (device_addr && mapped == size) [[likely]] {
+        if (device_addr && mapped == size) {
             memo = {{gpu_memory, map_serial, gpu_addr, size}, *device_addr};
         } else {
             // Sparse pools leave holes in the range and map its pages from anywhere in device
@@ -6467,7 +6467,8 @@ TextureBufferBinding BufferCache<P>::GetTextureBufferBinding(GPUVAddr gpu_addr, 
         binding.device_addr = 0;
         binding.size = 0;
         binding.buffer_id = NULL_BUFFER_ID;
-        binding.format = PixelFormat::Invalid;
+        // The later pieces of a split range still have texels.
+        binding.format = binding.split_size != 0 ? format : PixelFormat::Invalid;
     } else {
         binding.device_addr = *device_addr;
         binding.size = size;
@@ -6483,7 +6484,7 @@ void BufferCache<P>::ResolveSplitTextureBuffer(TextureBufferBinding& binding,
     binding.segment_first = 0;
     binding.segment_count = 0;
     if constexpr (requires { runtime.PushMultiRangeHole(u32{}); }) {
-        if (binding.split_size == 0) [[likely]] {
+        if (binding.split_size == 0) {
             return;
         }
         const u64 block = runtime.MultiRangeBlockSize();
@@ -6519,7 +6520,7 @@ template <class P>
 bool BufferCache<P>::BindSplitTextureBuffer(const TextureBufferBinding& binding, bool is_image,
                                             std::span<const MultiRangeSegment> pool) {
     if constexpr (requires { runtime.PushMultiRangeHole(u32{}); }) {
-        if (binding.segment_count == 0) [[likely]] {
+        if (binding.segment_count == 0) {
             return false;
         }
         const auto segments = pool.subspan(binding.segment_first, binding.segment_count);

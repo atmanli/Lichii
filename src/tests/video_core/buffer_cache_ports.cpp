@@ -265,8 +265,9 @@ using MultiRangeCache = VideoCommon::BufferCache<MultiRangePolicy>;
 /// return zero, as robust buffer access does.
 struct TexelRuntime : Runtime {
     void BindTextureBuffer(Buffer& buffer, u32 offset, u32 size,
-                           VideoCore::Surface::PixelFormat) {
+                           VideoCore::Surface::PixelFormat format_) {
         ++plain_binds;
+        format = format_;
         texels.clear();
         if (buffer.SizeBytes() > offset) {
             const size_t bytes = (std::min<size_t>)(size, buffer.SizeBytes() - offset);
@@ -275,8 +276,8 @@ struct TexelRuntime : Runtime {
         }
     }
     void BindImageBuffer(Buffer& buffer, u32 offset, u32 size,
-                         VideoCore::Surface::PixelFormat format) {
-        BindTextureBuffer(buffer, offset, size, format);
+                         VideoCore::Surface::PixelFormat format_) {
+        BindTextureBuffer(buffer, offset, size, format_);
     }
     bool PrefersSparseSources() const noexcept {
         return false;
@@ -298,9 +299,10 @@ struct TexelRuntime : Runtime {
     bool BindMultiRangeStorageBuffer(u64, bool) {
         return true;
     }
-    bool BindMultiRangeTextureBuffer(u64, u32 offset, u32 size, VideoCore::Surface::PixelFormat,
-                                     bool) {
+    bool BindMultiRangeTextureBuffer(u64, u32 offset, u32 size,
+                                     VideoCore::Surface::PixelFormat format_, bool) {
         ++joined_binds;
+        format = format_;
         REQUIRE(u64{offset} + size <= joined.size());
         texels.assign(joined.begin() + offset, joined.begin() + offset + size);
         return true;
@@ -315,6 +317,7 @@ struct TexelRuntime : Runtime {
 
     u32 block_size{1};
     u32 plain_binds{}, joined_binds{};
+    VideoCore::Surface::PixelFormat format{};
     std::vector<u8> joined, texels;
 };
 
@@ -1029,6 +1032,9 @@ TEST_CASE("A texture buffer reads zero from unmapped pages and keeps the mapped 
     for (u32 index = 0; index < pages.size(); ++index) {
         CAPTURE(compute, pages, index);
         CHECK(f.runtime.Read(index * TexelFixture::Page) == pages[index]);
+        if (pages[index] != 0) {
+            CHECK(f.runtime.format == VideoCore::Surface::PixelFormat::R32_UINT);
+        }
     }
 }
 

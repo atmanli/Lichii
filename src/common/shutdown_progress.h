@@ -22,4 +22,14 @@ inline void NoteShutdownProgress() noexcept {
     return shutdown_progress.load(std::memory_order_relaxed);
 }
 
+inline std::atomic<bool> process_exiting{false};
+
+inline void SetProcessExiting(bool exiting) noexcept {
+    process_exiting.store(exiting, std::memory_order_relaxed);
+}
+
+[[nodiscard]] inline bool IsProcessExiting() noexcept {
+    return process_exiting.load(std::memory_order_relaxed);
+}
+
 } // namespace Common

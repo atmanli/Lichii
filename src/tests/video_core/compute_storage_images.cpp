@@ -144,6 +144,18 @@ struct ScopedResolution {
     const Settings::ResolutionSetup previous = Settings::values.resolution_setup.GetValue();
 };
 
+/// Whether the GPU's own writes skip the buffer cache, while it lives
+struct ScopedSkipInvalidation {
+    explicit ScopedSkipInvalidation(bool skip) {
+        Settings::values.skip_cpu_inner_invalidation.SetValue(skip);
+    }
+    ~ScopedSkipInvalidation() {
+        Settings::values.skip_cpu_inner_invalidation.SetValue(previous);
+    }
+
+    const bool previous = Settings::values.skip_cpu_inner_invalidation.GetValue();
+};
+
 /// Has the pipeline caches made while it lives build at once: a draw is skipped until its pipeline
 /// is there.
 struct ScopedSynchronousPipelines {
@@ -836,6 +848,28 @@ TEST_CASE("Transform feedback over split pages doesn't keep a dispatch from an i
     f.Dispatch(Neighbour);
     CHECK(Count(f.Read(Neighbour), 7) == ImageWords);
     CHECK(Count(f.Read(Other), std::bit_cast<u32>(9.0f)) == ImageWords);
+}
+
+TEST_CASE("A dispatch takes what an image was refreshed with if the buffers weren't told",
+          "[video_core][vulkan][compute_storage_images]") {
+    const ScopedSkipInvalidation skip{GENERATE(false, true)};
+    CAPTURE(Settings::values.skip_cpu_inner_invalidation.GetValue());
+    const auto fixture = std::make_unique<Fixture>();
+    auto& f = *fixture;
+    // The same page as block linear memory: copies to it are done in software
+    constexpr GPUVAddr Tiled = GpuBase + 0x100000;
+    f.memory->Map(Tiled, DeviceBase + (Storage - GpuBase), 0x1000, Tegra::PTEKind::GENERIC_16BX2,
+                  false);
+    f.Write(Copies, 5);
+    f.Blit(Copies, Storage);
+    f.Dispatch(); // The buffer and the image hold the same words
+    f.Write(Other, 20);
+    f.Copy(Other, Tiled);
+    f.memory->FlushCaching(); // As the engines do before their work
+    f.Blit(Storage, Copies);
+    CHECK(Count(f.Read(Copies), 20) == ImageWords);
+    f.Dispatch();
+    CHECK(Count(f.Read(Storage), 21) == ImageWords);
 }
 
 TEST_CASE("A Switch 2 clear of a colour target to zero reaches the buffers under it",

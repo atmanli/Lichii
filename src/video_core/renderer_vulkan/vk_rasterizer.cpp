@@ -5435,16 +5435,19 @@ void RasterizerVulkan::InvalidateCachedWrites(
                             (texture_hit || any(query_cache.page_filter) ||
                              any(pipeline_cache.page_filter));
     }
+    const bool skips_buffers = allow_skip && Settings::SkipCpuInnerInvalidation();
     // Even with skip_cpu_inner_invalidation: engines writing images in software (DMA pitch to
     // block linear copies of decoded video frames) reach the texture cache only through here.
     if (texture_hit) {
         std::scoped_lock lock{texture_cache.mutex};
         for (const auto& [addr, size] : sequences) {
             texture_cache.WriteMemory(addr, size);
+            if (skips_buffers) {
+                texture_cache.ForgetBufferContents(addr, size);
+            }
         }
     }
-    if (allow_skip && Settings::values.skip_cpu_inner_invalidation.GetValue() &&
-        !Settings::values.keep_cpu_inner_invalidation) {
+    if (skips_buffers) {
         return;
     }
     // Constant buffer data only streamed uniform buffers read needs no buffer cache work: those

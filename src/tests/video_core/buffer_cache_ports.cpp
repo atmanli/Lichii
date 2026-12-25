@@ -3634,6 +3634,30 @@ TEST_CASE("Index buffer size estimates follow the limit address", "[buffer_ports
     CHECK(engine.EstimateIndexBufferSize() == 0x800);
 }
 
+TEST_CASE("Every indexed draw marks the index buffer", "[buffer_ports]") {
+    using Tegra::Engines::Maxwell3D;
+    IndexFixture f{true};
+    auto& engine = f.Engine();
+    auto& flags = engine.dirty.flags;
+    engine.BindRasterizer(&f.rasterizer);
+    // Straight to the draw manager, so the write of the count doesn't set the mark that a register
+    // write does: the marks seen here are those the draws set
+    engine.draw_manager.ProcessMethodCall(engine, MAXWELL3D_REG_INDEX(index_buffer.count), 60);
+    // A small draw between the count and the draw that uses it, which binds its own four indices
+    engine.draw_manager.ProcessMethodCall(engine, MAXWELL3D_REG_INDEX(index_buffer16_first),
+                                          4U << 16);
+    REQUIRE(flags[VideoCommon::Dirty::IndexBuffer]);
+    Access::UpdateIndex(*f.cache);
+    REQUIRE(Access::Channel(*f.cache, 0).index_buffer.size == 4 * 2);
+    REQUIRE_FALSE(flags[VideoCommon::Dirty::IndexBuffer]);
+
+    engine.draw_manager.ProcessMethodCall(engine, MAXWELL3D_REG_INDEX(draw.begin), 0);
+    engine.draw_manager.ProcessMethodCall(engine, MAXWELL3D_REG_INDEX(draw.end), 0);
+    CHECK(flags[VideoCommon::Dirty::IndexBuffer]);
+    Access::UpdateIndex(*f.cache);
+    CHECK(Access::Channel(*f.cache, 0).index_buffer.size == IndexFixture::DrawSize);
+}
+
 TEST_CASE("8-bit indices widened on the host are all there", "[buffer_ports]") {
     IndexFixture f{true};
     f.runtime.widens_uint8 = true;

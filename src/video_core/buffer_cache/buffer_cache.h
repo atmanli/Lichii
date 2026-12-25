@@ -2083,6 +2083,10 @@ bool BufferCache<P>::DMAClear(GPUVAddr dst_address, u64 amount, u32 value) {
         return false;
     }
     const size_t size = static_cast<size_t>(amount) * sizeof(u32);
+    // Guest memory isn't written at all by a range that leaves the address space
+    if (size != 0 && !gpu_memory->IsWithinGPUAddressRange(dst_address + size - 1)) {
+        return false;
+    }
     // GPU pages that follow each other can be apart in device memory: each run is cleared on its
     // own, as the guest memory write is.
     auto device_runs = gpu_memory->GetSubmappedDeviceRange(dst_address, size);

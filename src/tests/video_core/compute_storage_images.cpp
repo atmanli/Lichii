@@ -628,6 +628,26 @@ TEST_CASE("A DMA fill that leaves the address space doesn't replace the images i
     CHECK(Count(f.Read(Other), 6) == ImageWords);
 }
 
+TEST_CASE("A DMA fill that leaves the address space doesn't reach the buffers either",
+          "[video_core][vulkan][compute_storage_images]") {
+    const auto fixture = std::make_unique<Fixture>();
+    auto& f = *fixture;
+    // The last page of the address space
+    constexpr GPUVAddr Last = (1ULL << 32) - 0x1000;
+    f.memory->Map(Last, DeviceBase + (Other - GpuBase), 0x1000, Tegra::PTEKind::PITCH, false);
+    f.Write(Other, 5);
+    const bool image = GENERATE(false, true);
+    CAPTURE(image);
+    if (image) {
+        f.Write(Copies, 5);
+        f.Blit(Copies, Other);
+    }
+    f.Dispatch(Other); // The buffer and the image hold the same words
+    f.Fill(3, Last, ImageWords + 1);
+    f.Dispatch(Other);
+    CHECK(Count(f.Read(Other), 7) == ImageWords);
+}
+
 TEST_CASE("A Switch 2 clear of a colour target to zero reaches the buffers under it",
           "[video_core][vulkan][compute_storage_images]") {
     const auto fixture = std::make_unique<Fixture>();

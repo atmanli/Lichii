@@ -107,6 +107,8 @@ public:
     /// Write the value to the register identified by method.
     virtual bool BufferCopy(GPUVAddr src_address, GPUVAddr dest_address, u64 amount) = 0;
 
+    /// Fills `amount` words of the buffers. The caller writes guest memory after it. Returns false
+    /// if the host can't fill them: that write has to tell the buffers.
     virtual bool BufferClear(GPUVAddr src_address, u64 amount, u32 value) = 0;
 
     virtual bool ImageToBuffer(const DMA::ImageCopy& copy_info, const DMA::ImageOperand& src,

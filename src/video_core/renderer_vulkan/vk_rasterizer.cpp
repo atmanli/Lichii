@@ -3378,9 +3378,15 @@ void RasterizerVulkan::ZeroBuffersUnderClear() {
     // As a DMA clear (MaxwellDMA::Launch): the buffers over the range, then guest memory, so a
     // buffer made or synced there later reads the zeros too.
     if (const auto zero = std::exchange(pending_zero_clear, std::nullopt)) {
-        accelerate_dma.BufferClear(zero->first, zero->second / sizeof(u32), 0);
+        const bool filled =
+            accelerate_dma.BufferClear(zero->first, zero->second / sizeof(u32), 0);
         zero_clear_bytes.resize(zero->second);
-        gpu_memory->WriteBlockUnsafe(zero->first, zero_clear_bytes.data(), zero->second);
+        if (filled) {
+            gpu_memory->WriteBlockUnsafe(zero->first, zero_clear_bytes.data(), zero->second);
+        } else {
+            gpu_memory->WriteBlock(zero->first, zero_clear_bytes.data(), zero->second,
+                                   VideoCommon::CacheType::BufferCache);
+        }
     }
 }
 
@@ -3613,7 +3619,8 @@ void RasterizerVulkan::ClearFramebuffer(Maxwell& regs, u32 layer_count,
             Tegra::g_nx2_ampere.load(std::memory_order_relaxed)) {
             const VideoCommon::ImageInfo info(rt, regs.anti_alias_samples_mode);
             const u64 size = VideoCommon::CalculateGuestSizeInBytes(info);
-            // DMAClear and WriteBlockUnsafe translate the range as one span of device memory.
+            // Only targets in one span of device memory. That is just cautious: the fill and the
+            // guest write take split ones too.
             if (VideoCommon::GuestBytesArePixels(info) &&
                 gpu_memory->IsContinuousRange(rt.Address(), size)) {
                 pending_zero_clear.emplace(rt.Address(), size);
@@ -3711,6 +3718,9 @@ bool RasterizerVulkan::PrepareComputeStorageWrites(const ComputeStorageWrites& w
             recorded = true;
         }
     }
+    // An image that takes a depth alias's contents does it in a render pass, and no copy to the
+    // buffer may follow to end it.
+    scheduler.RequestOutsideRenderPassOperationContext();
     return recorded;
 }
 
@@ -7170,14 +7180,21 @@ AccelerateDMA::AccelerateDMA(BufferCache& buffer_cache_, TextureCache& texture_c
 
 bool AccelerateDMA::BufferClear(GPUVAddr src_address, u64 amount, u32 value) {
     RENDER_LEND_RESULT(BufferClear(src_address, amount, value))
-    std::scoped_lock lock{buffer_cache.mutex};
-    buffer_cache.Nx2CollectListCopies(true);
-    const bool cleared = buffer_cache.DMAClear(src_address, amount, value);
-    if (buffer_cache.Nx2CopyListPages(scheduler.CurrentTick())) {
-        scheduler.Flush();
+    // The host fills whole words only, and a buffer's size is a 32-bit count of bytes
+    const bool fills = src_address % sizeof(u32) == 0 &&
+                       amount <= (std::numeric_limits<u32>::max)() / sizeof(u32);
+    std::scoped_lock lock{buffer_cache.mutex, texture_cache.mutex};
+    if (fills) {
+        buffer_cache.Nx2CollectListCopies(true);
+        buffer_cache.DMAClear(src_address, amount, value);
+        if (buffer_cache.Nx2CopyListPages(scheduler.CurrentTick())) {
+            scheduler.Flush();
+        }
+        buffer_cache.Nx2CollectListCopies(false);
     }
-    buffer_cache.Nx2CollectListCopies(false);
-    return cleared;
+    // The buffers have the words now, or take them from the caller's guest write.
+    texture_cache.NoteBufferReplaced(src_address, amount * sizeof(u32));
+    return fills;
 }
 
 bool AccelerateDMA::BufferCopy(GPUVAddr src_address, GPUVAddr dest_address, u64 amount) {

@@ -1,0 +1,694 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <vector>
+
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
+
+#include "common/page_table.h"
+#include "common/scope_exit.h"
+#include "common/settings.h"
+#include "core/core.h"
+#include "core/device_memory.h"
+#include "core/frontend/emu_window.h"
+#include "core/frontend/graphics_context.h"
+#include "core/hle/kernel/k_process.h"
+#include "core/hle/kernel/kernel.h"
+#include "core/memory.h"
+#include "tests/core/system_test_context.h"
+#include "video_core/control/channel_state.h"
+#include "video_core/engines/fermi_2d.h"
+#include "video_core/engines/kepler_compute.h"
+#include "video_core/engines/maxwell_dma.h"
+#include "video_core/gpu.h"
+#include "video_core/host1x/gpu_device_memory_manager.h"
+#include "video_core/memory_manager.h"
+#include "video_core/nx2.h"
+#include "video_core/nx2_fast_draw.h"
+#include "video_core/pte_kind.h"
+#include "video_core/texture_cache/samples_helper.h"
+
+// Last: Vulkan's headers bring X11's macros, which break enumerators in the headers above
+#include "tests/video_core/vulkan_test_device.h"
+#include "video_core/renderer_vulkan/vk_rasterizer.h"
+#include "video_core/renderer_vulkan/vk_scheduler.h"
+#include "video_core/renderer_vulkan/vk_state_tracker.h"
+#include "video_core/vulkan_common/vulkan_memory_allocator.h"
+
+namespace {
+
+using Tegra::Engines::Fermi2D;
+using Tegra::Engines::MaxwellDMA;
+
+class HeadlessContext final : public Core::Frontend::GraphicsContext {};
+
+class HeadlessWindow final : public Core::Frontend::EmuWindow {
+public:
+    std::unique_ptr<Core::Frontend::GraphicsContext> CreateSharedContext() const override {
+        return std::make_unique<HeadlessContext>();
+    }
+    bool IsShown() const override {
+        return false;
+    }
+};
+
+constexpr u32 ImageWidth = 64;
+constexpr u32 ImageHeight = 16;
+constexpr u32 ImagePitch = ImageWidth * sizeof(u32);
+constexpr u32 ImageWords = ImageWidth * ImageHeight;
+constexpr u32 ImageBytes = ImageWords * sizeof(u32);
+
+constexpr DAddr DeviceBase = 0x10000;
+constexpr u32 MappedSize = 0x40000;
+constexpr GPUVAddr GpuBase = 0x100000;
+constexpr GPUVAddr Storage = GpuBase;          ///< The storage buffer and the image over it
+constexpr GPUVAddr Copies = GpuBase + 0x10000; ///< Where the blits put the image
+constexpr GPUVAddr Other = GpuBase + 0x18000;  ///< Another storage buffer or image
+constexpr GPUVAddr Program = GpuBase + 0x20000;
+constexpr GPUVAddr Constants = GpuBase + 0x30000;
+constexpr u32 StoragePointer = 0x310; ///< In constant buffer 0, where NVN keeps them
+
+/// Adds one to the word its workgroup's X names in the storage buffer.
+constexpr std::array<u64, 12> AddOne{
+    0x001f8000fc0007e0ULL,                                       // sched
+    0xf0c8000002570002ULL,                                       // S2R R2, SR_CTAID.X
+    0x3848000000270202ULL,                                       // SHL R2, R2, 2
+    0x4c10800000070200ULL | (u64{StoragePointer / 4} << 20),     // IADD R0.CC, R2, c[0][pointer]
+    0x001f8000fc0007e0ULL,                                       // sched
+    0x4c1008000007ff01ULL | (u64{StoragePointer / 4 + 1} << 20), // IADD.X R1, RZ, c[0][pointer + 4]
+    0xeed4200000070003ULL,                                       // LDG.E R3, [R0]
+    0x1c00000000170303ULL,                                       // IADD32I R3, R3, 1
+    0x001f8000fc0007e0ULL,                                       // sched
+    0xeedc200000070003ULL,                                       // STG.E [R0], R3
+    0xe30000000007000fULL,                                       // EXIT
+    0xe2400fffff87000fULL,                                       // BRA itself, the program's end
+};
+
+/// Puts back what a pipeline cache tells the whole process about its device's dynamic state.
+struct ScopedDynamicState {
+    ~ScopedDynamicState() {
+        VideoCommon::Nx2FastDraw::g_dynamic_vertex_input = vertex_input;
+        VideoCommon::Nx2FastDraw::g_dynamic_vertex_streams = vertex_streams;
+        VideoCommon::Nx2FastDraw::g_dynamic_state_mask = state_mask;
+    }
+
+    const bool vertex_input = VideoCommon::Nx2FastDraw::g_dynamic_vertex_input;
+    const bool vertex_streams = VideoCommon::Nx2FastDraw::g_dynamic_vertex_streams;
+    const u8 state_mask = VideoCommon::Nx2FastDraw::g_dynamic_state_mask;
+};
+
+/// The resolution scale for the caches made while it lives.
+struct ScopedResolution {
+    explicit ScopedResolution(Settings::ResolutionSetup setup) {
+        Settings::values.resolution_setup.SetValue(setup);
+        Settings::values.UpdateRescalingInfo(0);
+    }
+    ~ScopedResolution() {
+        Settings::values.resolution_setup.SetValue(previous);
+        Settings::values.UpdateRescalingInfo(0);
+    }
+
+    const Settings::ResolutionSetup previous = Settings::values.resolution_setup.GetValue();
+};
+
+/// Watches the commands a device records: Vulkan takes no dispatch inside a render pass.
+class CommandWatch {
+public:
+    explicit CommandWatch(Vulkan::Device& device)
+        : dispatch{const_cast<Vulkan::vk::DeviceDispatch&>(device.GetDispatchLoader())} {
+        original = dispatch;
+        in_pass.clear();
+        pass_widths.clear();
+        dispatches = 0;
+        dispatches_in_pass = 0;
+        dispatch.vkCmdBeginRenderPass = [](VkCommandBuffer cmdbuf,
+                                           const VkRenderPassBeginInfo* begin,
+                                           VkSubpassContents contents) {
+            {
+                std::scoped_lock lock{mutex};
+                in_pass[cmdbuf] = true;
+                pass_widths.push_back(begin->renderArea.extent.width);
+            }
+            original.vkCmdBeginRenderPass(cmdbuf, begin, contents);
+        };
+        dispatch.vkCmdEndRenderPass = [](VkCommandBuffer cmdbuf) {
+            {
+                std::scoped_lock lock{mutex};
+                in_pass[cmdbuf] = false;
+            }
+            original.vkCmdEndRenderPass(cmdbuf);
+        };
+        dispatch.vkCmdDispatch = [](VkCommandBuffer cmdbuf, u32 x, u32 y, u32 z) {
+            {
+                std::scoped_lock lock{mutex};
+                ++dispatches;
+                dispatches_in_pass += in_pass[cmdbuf] ? 1 : 0;
+            }
+            original.vkCmdDispatch(cmdbuf, x, y, z);
+        };
+    }
+    ~CommandWatch() {
+        dispatch = original;
+    }
+
+    static inline std::mutex mutex;
+    static inline std::map<VkCommandBuffer, bool> in_pass;
+    static inline std::vector<u32> pass_widths;
+    static inline u32 dispatches{};
+    static inline u32 dispatches_in_pass{};
+
+private:
+    static inline Vulkan::vk::DeviceDispatch original;
+    Vulkan::vk::DeviceDispatch& dispatch;
+};
+
+/// The whole Vulkan rasterizer over guest memory of its own, without a window's surface.
+/// Keep it on the heap: the buffer cache's page table alone is larger than Windows' stack.
+struct Fixture {
+    ScopedDynamicState dynamic_state;
+    ScopedResolution resolution;
+    VideoCore::Tests::VulkanTestDevice vulkan;
+    CommandWatch watch{*vulkan.device};
+    ScopedSystemTestContext context;
+    Core::System system;
+    Core::DeviceMemory physical;
+    Tegra::MaxwellDeviceMemoryManager device_memory{physical};
+    Tegra::GPU gpu{system, false, false};
+    HeadlessWindow window;
+    Vulkan::MemoryAllocator allocator{*vulkan.device};
+    Vulkan::StateTracker tracker;
+    Vulkan::Scheduler scheduler{*vulkan.device, tracker};
+    std::optional<Vulkan::RasterizerVulkan> rasterizer;
+    std::unique_ptr<Kernel::KProcess> process;
+    Core::Asid asid{};
+    std::shared_ptr<Tegra::MemoryManager> memory;
+    Tegra::Control::ChannelState channel{0};
+    u8* bytes{};
+    Fermi2D::MemoryLayout layout = Fermi2D::MemoryLayout::Pitch; ///< Of the images blits make
+    Tegra::RenderTargetFormat format = Tegra::RenderTargetFormat::A8B8G8R8_UNORM; ///< Of them too
+
+    explicit Fixture(Settings::ResolutionSetup setup = Settings::ResolutionSetup::Res1X)
+        : resolution{setup} {
+        system.Initialize();
+        process = std::make_unique<Kernel::KProcess>(system.Kernel());
+        auto& table = process->GetPageTable().GetImpl();
+        table.Resize(24, 12);
+        bytes = physical.GetPointerFromRaw<u8>(DeviceBase);
+        std::memset(bytes, 0, MappedSize);
+        for (u64 page = 0; page < MappedSize / 0x1000; ++page) {
+            table.entries.GetAndFault((DeviceBase >> 12) + page)
+                .Store(false, Common::PageType::Memory, 1,
+                       reinterpret_cast<uintptr_t>(bytes) - DeviceBase);
+        }
+        process->GetMemory().SetCurrentPageTable(*process);
+        asid = device_memory.RegisterProcess(&process->GetMemory());
+        rasterizer.emplace(window, gpu, device_memory, *vulkan.device, allocator, tracker,
+                           scheduler);
+        device_memory.BindInterface(&*rasterizer);
+        device_memory.Map(DeviceBase, DeviceBase, MappedSize, asid);
+        memory = std::make_shared<Tegra::MemoryManager>(system, device_memory, 32, 1ULL << 31, 16);
+        channel.memory_manager = memory.get();
+        channel.Init(system, 0);
+        channel.BindRasterizer(&*rasterizer);
+        memory->Map(GpuBase, DeviceBase, MappedSize, Tegra::PTEKind::PITCH, true);
+        rasterizer->InitializeChannel(channel);
+        rasterizer->BindChannel(channel);
+
+        std::memcpy(Bytes(Program), AddOne.data(), sizeof(AddOne));
+    }
+
+    ~Fixture() {
+        scheduler.Finish();
+        rasterizer->ReleaseChannel(channel.bind_id);
+        rasterizer.reset();
+        device_memory.UnregisterProcess(asid);
+        system.Kernel().UnregisterKernelObject(process.get());
+    }
+
+    u8* Bytes(GPUVAddr address) {
+        return bytes + (address - GpuBase);
+    }
+
+    /// Copies one image to another with the 2D engine, which makes the images there are none of.
+    void Blit(GPUVAddr source, GPUVAddr destination) {
+        const auto surface = [this](GPUVAddr address) {
+            Fermi2D::Surface result{};
+            result.format = format;
+            result.linear = layout;
+            result.depth = 1;
+            result.pitch = ImagePitch;
+            result.width = ImageWidth;
+            result.height = ImageHeight;
+            result.addr_upper = static_cast<u32>(address >> 32);
+            result.addr_lower = static_cast<u32>(address);
+            return result;
+        };
+        const Fermi2D::Config config{
+            .operation = Fermi2D::Operation::SrcCopy,
+            .filter = Fermi2D::Filter::Point,
+            .must_accelerate = true,
+            .dst_x0 = 0,
+            .dst_y0 = 0,
+            .dst_x1 = static_cast<s32>(ImageWidth),
+            .dst_y1 = static_cast<s32>(ImageHeight),
+            .src_x0 = 0,
+            .src_y0 = 0,
+            .src_x1 = static_cast<s32>(ImageWidth),
+            .src_y1 = static_cast<s32>(ImageHeight),
+        };
+        REQUIRE(rasterizer->AccelerateSurfaceCopy(surface(source), surface(destination), config));
+    }
+
+    /// Clears a depth target over the storage buffer. Its size is in samples.
+    void ClearDepth(float depth, u32 width = ImageWidth, u32 height = ImageHeight,
+                    Tegra::Texture::MsaaMode mode = Tegra::Texture::MsaaMode::Msaa1x1) {
+        const auto [samples_x, samples_y] = VideoCommon::SamplesLog2(VideoCommon::NumSamples(mode));
+        auto& regs = channel.payload->maxwell_3d.regs;
+        regs.zeta.address_high = static_cast<u32>(Storage >> 32);
+        regs.zeta.address_low = static_cast<u32>(Storage);
+        regs.zeta.format = Tegra::DepthFormat::Z32_FLOAT;
+        regs.zeta.array_pitch = ImageBytes / sizeof(u32);
+        regs.zeta_size.width = width;
+        regs.zeta_size.height = height;
+        regs.zeta_size.depth.Assign(1);
+        regs.zeta_enable = 1;
+        regs.anti_alias_samples_mode = mode;
+        regs.surface_clip.width.Assign(width >> samples_x);
+        regs.surface_clip.height.Assign(height >> samples_y);
+        regs.clear_depth = depth;
+        regs.clear_surface.raw = 0;
+        regs.clear_surface.Z.Assign(1);
+        channel.payload->maxwell_3d.dirty.flags.set();
+        rasterizer->Clear(1);
+    }
+
+    /// Clears a colour target to zero.
+    void ClearColour(GPUVAddr address) {
+        auto& regs = channel.payload->maxwell_3d.regs;
+        auto& target = regs.rt[0];
+        target.address_high = static_cast<u32>(address >> 32);
+        target.address_low = static_cast<u32>(address);
+        target.width = ImageWidth;
+        target.height = ImageHeight;
+        target.format = Tegra::RenderTargetFormat::A8B8G8R8_UNORM;
+        target.tile_mode.block_height.Assign(1); // Two GOBs: the whole image
+        target.depth.Assign(1);
+        target.array_pitch = ImageBytes / sizeof(u32);
+        regs.rt_control.count.Assign(1);
+        regs.surface_clip.width.Assign(ImageWidth);
+        regs.surface_clip.height.Assign(ImageHeight);
+        regs.clear_color = {};
+        regs.clear_surface.raw = 0;
+        regs.clear_surface.R.Assign(1);
+        regs.clear_surface.G.Assign(1);
+        regs.clear_surface.B.Assign(1);
+        regs.clear_surface.A.Assign(1);
+        channel.payload->maxwell_3d.dirty.flags.set();
+        rasterizer->Clear(1);
+    }
+
+    /// Runs AddOne over a storage buffer of `words` words.
+    void Dispatch(GPUVAddr address = Storage, u32 words = ImageWords) {
+        const std::array<u32, 4> pointer{static_cast<u32>(address), static_cast<u32>(address >> 32),
+                                         static_cast<u32>(words * sizeof(u32)), 0};
+        memory->WriteBlock(Constants + StoragePointer, pointer.data(), sizeof(pointer));
+        auto& compute = channel.payload->kepler_compute;
+        compute.regs.code_loc.address_high = static_cast<u32>(Program >> 32);
+        compute.regs.code_loc.address_low = static_cast<u32>(Program);
+        auto& launch = compute.launch_description;
+        launch.program_start = 0;
+        launch.grid_dim_x.Assign(words);
+        launch.grid_dim_y.Assign(1);
+        launch.grid_dim_z.Assign(1);
+        launch.block_dim_x.Assign(1);
+        launch.block_dim_y.Assign(1);
+        launch.block_dim_z.Assign(1);
+        launch.const_buffer_enable_mask.Assign(1);
+        launch.const_buffer_config[0].address_low = static_cast<u32>(Constants);
+        launch.const_buffer_config[0].address_high.Assign(static_cast<u32>(Constants >> 32));
+        launch.const_buffer_config[0].size.Assign(0x1000);
+        rasterizer->DispatchCompute();
+    }
+
+    /// Fills a buffer as the copy engine does for a remapped constant.
+    void Fill(u32 value, GPUVAddr address = Storage, u32 words = ImageWords) {
+        SetDma(0x408, static_cast<u32>(address >> 32));
+        SetDma(0x40c, static_cast<u32>(address));
+        SetDma(0x418, words);
+        SetDma(0x700, value);
+        SetDma(0x708, 4U | (3U << 16)); // X is constant A, four bytes
+        LaunchDma(1U << 10);            // Remap
+    }
+
+    /// Copies one buffer to another as the copy engine does, in one line.
+    void Copy(GPUVAddr source, GPUVAddr destination) {
+        SetDma(0x400, static_cast<u32>(source >> 32));
+        SetDma(0x404, static_cast<u32>(source));
+        SetDma(0x408, static_cast<u32>(destination >> 32));
+        SetDma(0x40c, static_cast<u32>(destination));
+        SetDma(0x418, ImageBytes);
+        LaunchDma(0);
+    }
+
+    void SetDma(u32 byte_offset, u32 word) {
+        channel.payload->maxwell_dma.CallMethod(system, byte_offset / 4, word, true);
+    }
+
+    void LaunchDma(u32 flags) {
+        SetDma(0x41c, 1); // One line
+        SetDma(MaxwellDMA::LaunchDmaMethod * 4,
+               static_cast<u32>(MaxwellDMA::LaunchDMA::DataTransferType::NON_PIPELINED) | flags);
+    }
+
+    /// Writes a buffer from the CPU.
+    void Write(GPUVAddr address, u32 value) {
+        const std::vector<u32> words(ImageWords, value);
+        memory->WriteBlock(address, words.data(), ImageBytes);
+    }
+
+    /// What the CPU reads at a GPU address once the GPU is done.
+    std::vector<u32> Read(GPUVAddr address) {
+        rasterizer->FlushRegion(DeviceBase + (address - GpuBase), ImageBytes,
+                                VideoCommon::CacheType::All);
+        std::vector<u32> words(ImageWords);
+        std::memcpy(words.data(), Bytes(address), ImageBytes);
+        return words;
+    }
+};
+
+size_t Count(const std::vector<u32>& words, u32 value) {
+    UNSCOPED_INFO("The first and last words are " << words.front() << " and " << words.back());
+    return static_cast<size_t>(std::ranges::count(words, value));
+}
+
+} // Anonymous namespace
+
+TEST_CASE("A dispatch adds to what a DMA fill left in its buffer, not to the image over it",
+          "[video_core][vulkan][compute_storage_images]") {
+    const auto fixture = std::make_unique<Fixture>();
+    auto& f = *fixture;
+    f.layout = GENERATE(Fermi2D::MemoryLayout::Pitch, Fermi2D::MemoryLayout::BlockLinear);
+    f.Blit(Storage, Copies);
+    SECTION("the image holds the last dispatch's words") {
+        f.Dispatch();
+        f.Blit(Storage, Copies);
+        CHECK(Count(f.Read(Copies), 1) == ImageWords);
+    }
+    SECTION("the image was written after the last dispatch") {
+        f.Dispatch();
+        f.Write(Other, 5);
+        f.Blit(Other, Storage);
+    }
+    SECTION("the image was written and there is no buffer yet") {
+        f.Write(Other, 5);
+        f.Blit(Other, Storage);
+    }
+    f.Fill(0);
+    f.Dispatch();
+    CHECK(Count(f.Read(Storage), 1) == ImageWords);
+    f.Blit(Storage, Copies);
+    CHECK(Count(f.Read(Copies), 1) == ImageWords);
+}
+
+TEST_CASE("A dispatch adds to what a DMA copy left in its buffer, not to the image over it",
+          "[video_core][vulkan][compute_storage_images]") {
+    const auto fixture = std::make_unique<Fixture>();
+    auto& f = *fixture;
+    f.Blit(Copies, Storage);
+    // Guest memory doesn't have the words this writes, so the copy leaves the image as it is.
+    f.Dispatch(Other);
+    f.Dispatch(Other);
+    f.Copy(Other, Storage);
+    f.Dispatch();
+    CHECK(Count(f.Read(Storage), 3) == ImageWords);
+}
+
+TEST_CASE("A dispatch adds to what one over part of the image left in its buffer",
+          "[video_core][vulkan][compute_storage_images]") {
+    const auto fixture = std::make_unique<Fixture>();
+    auto& f = *fixture;
+    f.Blit(Storage, Copies);
+    f.Dispatch();
+    f.Dispatch(Storage, ImageWords / 2);
+    f.Dispatch();
+    const std::vector<u32> words = f.Read(Storage);
+    CHECK(std::ranges::count(std::span{words}.first(ImageWords / 2), 3U) == ImageWords / 2);
+    CHECK(std::ranges::count(std::span{words}.last(ImageWords / 2), 2U) == ImageWords / 2);
+}
+
+TEST_CASE("A dispatch adds to what the GPU wrote to the image over its buffer",
+          "[video_core][vulkan][compute_storage_images]") {
+    const auto fixture = std::make_unique<Fixture>();
+    auto& f = *fixture;
+    f.Write(Other, 5);
+    for (u32 frame = 0; frame < 2; ++frame) {
+        CAPTURE(frame);
+        // A clear by compute, then a write to the image, then a dispatch that needs both.
+        f.Dispatch();
+        f.Blit(Other, Storage);
+        f.Dispatch();
+        CHECK(Count(f.Read(Storage), 6) == ImageWords);
+        f.Blit(Storage, Copies);
+        CHECK(Count(f.Read(Copies), 6) == ImageWords);
+    }
+}
+
+TEST_CASE("A DMA fill says nothing about an image its pages don't reach",
+          "[video_core][vulkan][compute_storage_images]") {
+    const auto fixture = std::make_unique<Fixture>();
+    auto& f = *fixture;
+    // Two pages: the one before the image, and one that isn't the image's
+    constexpr GPUVAddr Split = GpuBase + 0x100000;
+    f.memory->Map(Split, DeviceBase + (Other - GpuBase), 0x1000, Tegra::PTEKind::PITCH, false);
+    f.memory->Map(Split + 0x1000, DeviceBase + (Other - GpuBase) + 0x4000, 0x1000,
+                  Tegra::PTEKind::PITCH, false);
+    f.Write(Copies, 5);
+    f.Blit(Copies, Other + 0x1000);
+    f.Fill(0, Split, 2 * ImageWords);
+    f.Dispatch(Other + 0x1000);
+    CHECK(Count(f.Read(Other + 0x1000), 6) == ImageWords);
+}
+
+TEST_CASE("A DMA fill over split pages leaves the bytes between them alone",
+          "[video_core][vulkan][compute_storage_images]") {
+    const auto fixture = std::make_unique<Fixture>();
+    auto& f = *fixture;
+    // Two pages, with the image's between them in device memory
+    constexpr GPUVAddr Split = GpuBase + 0x100000;
+    constexpr GPUVAddr Image = Other + ImageBytes;
+    f.memory->Map(Split, DeviceBase + (Other - GpuBase), 0x1000, Tegra::PTEKind::PITCH, false);
+    f.memory->Map(Split + 0x1000, DeviceBase + (Other - GpuBase) + 0x4000, 0x1000,
+                  Tegra::PTEKind::PITCH, false);
+    f.Write(Copies, 5);
+    f.Blit(Copies, Image);
+    // The buffer has the image's words from here on, so a later dispatch doesn't copy them
+    f.Dispatch(Image);
+    f.Dispatch(Other);
+    f.Dispatch(Other + 0x4000);
+    f.Fill(3, Split, 2 * ImageWords);
+    f.Dispatch(Image);
+    CHECK(Count(f.Read(Image), 7) == ImageWords);
+    // Both pages of the fill reach their buffers
+    f.Dispatch(Other);
+    f.Dispatch(Other + 0x4000);
+    CHECK(Count(f.Read(Other), 4) == ImageWords);
+    CHECK(Count(f.Read(Other + 0x4000), 4) == ImageWords);
+}
+
+TEST_CASE("A dispatch adds to what a DMA fill over split pages left, not to the images over them",
+          "[video_core][vulkan][compute_storage_images]") {
+    const auto fixture = std::make_unique<Fixture>();
+    auto& f = *fixture;
+    // Two pages next to each other in device memory, and one further on
+    constexpr GPUVAddr Split = GpuBase + 0x100000;
+    GPUVAddr image = Other;
+    SECTION("an image on one of the pages") {
+        f.memory->Map(Split, DeviceBase + (Other - GpuBase), 0x1000, Tegra::PTEKind::PITCH, false);
+        f.memory->Map(Split + 0x1000, DeviceBase + (Other - GpuBase) + 0x4000, 0x1000,
+                      Tegra::PTEKind::PITCH, false);
+    }
+    SECTION("an image over the end of the fill and its start") {
+        image = Other + 0x800;
+        f.memory->Map(Split, DeviceBase + (Other - GpuBase) + 0x1000, 0x1000,
+                      Tegra::PTEKind::PITCH, false);
+        f.memory->Map(Split + 0x1000, DeviceBase + (Other - GpuBase), 0x1000,
+                      Tegra::PTEKind::PITCH, false);
+    }
+    f.Write(Copies, 5);
+    f.Blit(Copies, image);
+    f.Fill(3, Split, 2 * ImageWords);
+    f.Dispatch(image);
+    CHECK(Count(f.Read(image), 4) == ImageWords);
+}
+
+TEST_CASE("A DMA fill skips the pages without memory",
+          "[video_core][vulkan][compute_storage_images]") {
+    const auto fixture = std::make_unique<Fixture>();
+    auto& f = *fixture;
+    // Three pages, the middle one unmapped or reserved
+    constexpr GPUVAddr Split = GpuBase + 0x100000;
+    if (GENERATE(false, true)) {
+        f.memory->MapSparse(Split, 0x3000, false);
+    }
+    f.memory->Map(Split, DeviceBase + (Other - GpuBase), 0x1000, Tegra::PTEKind::PITCH, false);
+    f.memory->Map(Split + 0x2000, DeviceBase + (Other - GpuBase) + 0x4000, 0x1000,
+                  Tegra::PTEKind::PITCH, false);
+    for (u32 page = 0; page < 6; ++page) {
+        f.Dispatch(Other + page * 0x1000);
+    }
+    f.Fill(3, Split, 3 * ImageWords);
+    for (u32 page = 0; page < 6; ++page) {
+        f.Dispatch(Other + page * 0x1000);
+        CAPTURE(page);
+        CHECK(Count(f.Read(Other + page * 0x1000), page % 4 == 0 ? 4 : 2) == ImageWords);
+    }
+}
+
+TEST_CASE("A DMA fill that starts inside a word reaches the buffers",
+          "[video_core][vulkan][compute_storage_images]") {
+    const auto fixture = std::make_unique<Fixture>();
+    auto& f = *fixture;
+    constexpr GPUVAddr Split = GpuBase + 0x100000;
+    f.memory->Map(Split, DeviceBase + (Other - GpuBase), 0x1000, Tegra::PTEKind::PITCH, false);
+    f.memory->Map(Split + 0x1000, DeviceBase + (Other - GpuBase) + 0x4000, 0x1000,
+                  Tegra::PTEKind::PITCH, false);
+    f.Dispatch(Other);
+    f.Dispatch(Other + 0x4000);
+    // Two bytes of the first word on one page, the other six on the next
+    f.Fill(0x04030201, Split + 0xffe, 2);
+    f.Dispatch(Other);
+    f.Dispatch(Other + 0x4000);
+    const std::vector<u32> first = f.Read(Other);
+    CHECK(first.back() == 0x02010001 + 1);
+    CHECK(Count(first, 2) == ImageWords - 1);
+    const std::vector<u32> second = f.Read(Other + 0x4000);
+    CHECK(second[0] == 0x02010403 + 1);
+    CHECK(second[1] == 0x00000403 + 1);
+    CHECK(Count(second, 2) == ImageWords - 2);
+}
+
+TEST_CASE("A DMA fill over split pages starts and ends inside them",
+          "[video_core][vulkan][compute_storage_images]") {
+    const auto fixture = std::make_unique<Fixture>();
+    auto& f = *fixture;
+    constexpr GPUVAddr Split = GpuBase + 0x100000;
+    f.memory->Map(Split, DeviceBase + (Other - GpuBase), 0x1000, Tegra::PTEKind::PITCH, false);
+    f.memory->Map(Split + 0x1000, DeviceBase + (Other - GpuBase) + 0x4000, 0x1000,
+                  Tegra::PTEKind::PITCH, false);
+    f.Dispatch(Other);
+    f.Dispatch(Other + 0x4000);
+    f.Fill(3, Split + 0x800, ImageWords);
+    f.Dispatch(Other);
+    f.Dispatch(Other + 0x4000);
+    const std::vector<u32> first = f.Read(Other);
+    CHECK(std::count(first.begin(), first.begin() + 0x200, 2u) == 0x200);
+    CHECK(std::count(first.begin() + 0x200, first.end(), 4u) == ImageWords - 0x200);
+    const std::vector<u32> second = f.Read(Other + 0x4000);
+    CHECK(std::count(second.begin(), second.begin() + 0x200, 4u) == 0x200);
+    CHECK(std::count(second.begin() + 0x200, second.end(), 2u) == ImageWords - 0x200);
+}
+
+TEST_CASE("A dispatch adds to what a DMA fill that starts inside a word left, not to the image",
+          "[video_core][vulkan][compute_storage_images]") {
+    const auto fixture = std::make_unique<Fixture>();
+    auto& f = *fixture;
+    if (GENERATE(false, true)) {
+        f.Dispatch(Other); // Makes the buffer
+    }
+    f.Write(Copies, 5);
+    f.Blit(Copies, Other);
+    f.Fill(0x04030201, Other - 2, ImageWords + 1);
+    f.Dispatch(Other);
+    CHECK(Count(f.Read(Other), 0x02010403 + 1) == ImageWords);
+}
+
+TEST_CASE("A DMA fill that leaves the address space doesn't replace the images it would reach",
+          "[video_core][vulkan][compute_storage_images]") {
+    const auto fixture = std::make_unique<Fixture>();
+    auto& f = *fixture;
+    // The last page of the address space, and the one before it
+    constexpr GPUVAddr Last = (1ULL << 32) - 0x1000;
+    f.memory->Map(Last - 0x1000, DeviceBase + (Other - GpuBase) - 0x1000, 0x2000,
+                  Tegra::PTEKind::PITCH, false);
+    f.Dispatch(Other); // Makes the buffer
+    f.Write(Copies, 5);
+    f.Blit(Copies, Other);
+    // It starts inside a word, so the host can't do it, and ends two bytes past the last page
+    f.Fill(3, Last - 2, ImageWords + 1);
+    f.Dispatch(Other);
+    CHECK(Count(f.Read(Other), 6) == ImageWords);
+}
+
+TEST_CASE("A Switch 2 clear of a colour target to zero reaches the buffers under it",
+          "[video_core][vulkan][compute_storage_images]") {
+    const auto fixture = std::make_unique<Fixture>();
+    auto& f = *fixture;
+    // The host can't fill from inside a word: the guest write tells the buffers then
+    const u32 offset = GENERATE(0u, 2u);
+    f.Dispatch(Other);
+    {
+        // Only for the clear: a Switch 2 dispatch takes another kind of program
+        const bool ampere = Tegra::g_nx2_ampere.exchange(true);
+        SCOPE_EXIT {
+            Tegra::g_nx2_ampere = ampere;
+            Tegra::Nx2ClearGpuWrittenPages();
+        };
+        Tegra::Nx2MarkGpuWritten(DeviceBase + (Other - GpuBase), ImageBytes); // As the dispatch
+        f.ClearColour(Other + offset);
+    }
+    f.Dispatch(Other);
+    const std::vector<u32> words = f.Read(Other);
+    CAPTURE(offset);
+    CHECK(words[0] == (offset == 0 ? 1 : 2));
+    CHECK(Count(words, 1) == (offset == 0 ? ImageWords : ImageWords - 1));
+}
+
+TEST_CASE("A dispatch over an image that takes a depth target's contents isn't in a render pass",
+          "[video_core][vulkan][compute_storage_images]") {
+    const auto fixture = std::make_unique<Fixture>();
+    auto& f = *fixture;
+    f.layout = Fermi2D::MemoryLayout::BlockLinear;
+    f.format = Tegra::RenderTargetFormat::R32_FLOAT;
+    f.Blit(Other, Storage);
+    SECTION("a DMA fill replaced both") {
+        f.ClearDepth(1.0f);
+        f.Fill(0);
+        f.Dispatch();
+        CHECK(Count(f.Read(Storage), 1) == ImageWords);
+    }
+    SECTION("the last dispatch wrote the colour image") {
+        f.ClearDepth(1.0f);
+        f.Dispatch();
+        f.Dispatch();
+        CHECK(Count(f.Read(Storage), 0x3f800002) == ImageWords);
+    }
+    f.scheduler.Finish();
+    CHECK(f.watch.dispatches != 0);
+    CHECK(f.watch.dispatches_in_pass == 0);
+}
+
+TEST_CASE("A dispatch leaves a target it can't take scaled",
+          "[video_core][vulkan][compute_storage_images]") {
+    const auto fixture = std::make_unique<Fixture>(Settings::ResolutionSetup::Res2X);
+    auto& f = *fixture;
+    // Multisampled images aren't copied to buffers. Scaling this one down would draw it.
+    f.ClearDepth(1.0f, 32, 32, Tegra::Texture::MsaaMode::Msaa2x2);
+    f.scheduler.Finish();
+    const std::vector<u32> cleared = f.watch.pass_widths;
+    REQUIRE_FALSE(cleared.empty());
+    REQUIRE(cleared.back() == 32); // 16 pixels at 2x
+    f.Dispatch();
+    f.scheduler.Finish();
+    CHECK(f.watch.pass_widths == cleared);
+    CHECK(f.watch.dispatches != 0);
+    CHECK(f.watch.dispatches_in_pass == 0);
+}

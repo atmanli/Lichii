@@ -306,6 +306,9 @@ void Maxwell3D::DrawManager::DrawEnd(Maxwell3D& maxwell3d, u32 instance_count, b
         draw_state.inline_index_draw_indexes.clear();
         // The next draw.begin may leave the mode as it is, and its draw need not be an inline one
         draw_state.draw_mode = DrawMode::General;
+        // Nor is any index count written since the last draw.end of the general kind for that draw,
+        // whether before this draw.begin or after it
+        draw_state.draw_indexed = false;
         break;
     }
 }

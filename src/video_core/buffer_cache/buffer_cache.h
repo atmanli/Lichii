@@ -4746,9 +4746,20 @@ template <class P>
 void BufferCache<P>::UpdateTransformFeedbackBuffer(u32 index) {
     const auto& binding = maxwell3d->regs.transform_feedback.buffers[index];
     const GPUVAddr gpu_addr = binding.Address() + binding.start_offset;
-    const u32 size = binding.size;
     const std::optional<DAddr> device_addr = gpu_memory->GpuToCpuAddress(gpu_addr);
-    if (binding.enable == 0 || size == 0 || !device_addr) {
+    u32 size = 0;
+    if (binding.enable != 0 && device_addr) {
+        // The size is declared signed and a negative one gives no usable extent: take at most what
+        // a written storage buffer without a size takes. 128 MiB is the smallest
+        // maxTransformFeedbackBufferSize the Vulkan specification allows.
+        const u32 wanted = static_cast<u32>(
+            binding.size < 0 ? 8_MiB : (std::min<u64>)(static_cast<u32>(binding.size), 128_MiB));
+        // A binding is one device range from its first page: stop where the mapping does, or where
+        // it stops being contiguous in device memory. Past that lies unrelated device memory, which
+        // every draw would mark GPU-modified.
+        size = static_cast<u32>(gpu_memory->MaxContinuousRange(gpu_addr, wanted));
+    }
+    if (size == 0) {
         channel_state->transform_feedback_buffers[index] = NULL_BINDING;
         return;
     }

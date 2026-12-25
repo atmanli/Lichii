@@ -9,6 +9,7 @@
 #include <deque>
 #include <exception>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -447,6 +448,41 @@ struct UnlentPolicy : Policy {
 
 using UnlentCache = VideoCommon::BufferCache<UnlentPolicy>;
 
+/// A buffer of any size without the memory for it. For tests of the range a binding covers: a
+/// wrong one can be gigabytes, and must fail a check instead of running the host out of memory.
+struct UnbackedBuffer : VideoCommon::BufferBase {
+    UnbackedBuffer(Runtime&, VideoCommon::NullBufferParams params) : BufferBase{params} {}
+    UnbackedBuffer(Runtime&, DAddr address, u32 size, bool) : BufferBase{address, size} {}
+
+    void MarkUsage(u64 offset, u64 size) {
+        REQUIRE(offset + size <= SizeBytes());
+    }
+    std::span<u8> Mapped() {
+        return {};
+    }
+    u64 LastUsageTick() const {
+        return 0;
+    }
+};
+
+struct UnbackedRuntime : Runtime {
+    void ClearBuffer(UnbackedBuffer&, u32, size_t, u32) {}
+    void CopyBuffer(UnbackedBuffer&, UnbackedBuffer&, std::span<const VideoCommon::BufferCopy>,
+                    bool) {}
+    /// To or from a staging buffer: these tests make neither uploads nor downloads.
+    template <typename Dst, typename Src>
+    void CopyBuffer(Dst&&, Src&&, std::span<const VideoCommon::BufferCopy>, bool, bool = false) {
+        FAIL("The buffer has no memory to copy");
+    }
+};
+
+struct UnbackedPolicy : Policy {
+    using Runtime = ::UnbackedRuntime;
+    using Buffer = ::UnbackedBuffer;
+};
+
+using UnbackedCache = VideoCommon::BufferCache<UnbackedPolicy>;
+
 } // namespace
 
 namespace VideoCommon {
@@ -494,7 +530,7 @@ struct BufferCacheTestAccess {
         return id;
     }
     template <class C>
-    static Buffer& Get(C& cache, BufferId id) {
+    static auto& Get(C& cache, BufferId id) {
         return cache.slot_buffers[id];
     }
     /// Add without the upload: guest memory not yet read into the buffer.
@@ -653,7 +689,8 @@ struct BufferCacheTestAccess {
     static const auto& ReadChecks(Cache& cache) {
         return cache.read_check;
     }
-    static BufferCacheChannelInfo& Channel(Cache& cache, s32 bind_id) {
+    template <class C>
+    static BufferCacheChannelInfo& Channel(C& cache, s32 bind_id) {
         return cache.channel_storage[cache.channel_map.find(bind_id)->second];
     }
     static void Delete(Cache& cache, BufferId id) {
@@ -673,6 +710,9 @@ struct BufferCacheTestAccess {
     }
     static void UpdateUniforms(Cache& cache, size_t stage) {
         cache.UpdateUniformBuffers(stage);
+    }
+    static void UpdateTransformFeedback(UnbackedCache& cache, u32 index) {
+        cache.UpdateTransformFeedbackBuffer(index);
     }
     /// A graphics storage binding of [gpu_addr, gpu_addr + size), split into device ranges.
     static Binding ResolveSegments(MultiRangeCache& cache, Tegra::MemoryManager& memory,
@@ -3663,6 +3703,154 @@ TEST_CASE("Deleting a buffer clears its id from every channel's bindings", "[buf
     REQUIRE(resolved != VideoCommon::NULL_BUFFER_ID);
     REQUIRE(resolved != id);
     REQUIRE(Access::Get(*f.cache, resolved).IsInBounds(0x10800, 0x100));
+}
+
+namespace {
+
+/// Transform feedback buffer 0 of a channel with a 40-bit GPU address space, as guests have. The
+/// GPU maps 64 KiB at Base, and the binding starts 0x800 bytes in.
+struct TransformFeedbackFixture : BasicFixture<UnbackedRuntime, UnbackedCache> {
+    static constexpr GPUVAddr Base = 0x4'0010'0000;
+    static constexpr u32 Mapped = 0x10000;
+    static constexpr u32 Offset = 0x800;
+
+    TransformFeedbackFixture() {
+        wide.BindRasterizer(&rasterizer);
+        Map(Base, 0x10000, Mapped);
+        state.memory_manager = &wide;
+        state.payload.emplace(system, wide, state);
+        cache->CreateChannel(state);
+        cache->BindToChannel(0);
+    }
+    ~TransformFeedbackFixture() {
+        cache.reset();
+    }
+    void Map(GPUVAddr gpu_addr, DAddr device_addr, u64 size) {
+        wide.Map(gpu_addr, device_addr, size, Tegra::PTEKind::PITCH, true);
+    }
+    VideoCommon::Binding BindFeedback(s32 size, GPUVAddr base = Base, u32 enable = 1,
+                                      s32 start_offset = Offset) {
+        auto& channel = Access::Channel(*cache, 0);
+        auto& buffer = channel.maxwell3d.regs.transform_feedback.buffers[0];
+        buffer.enable = enable;
+        buffer.address_high = static_cast<u32>(base >> 32);
+        buffer.address_low = static_cast<u32>(base);
+        buffer.start_offset = start_offset;
+        buffer.size = size;
+        Access::UpdateTransformFeedback(*cache, 0);
+        const auto binding = channel.transform_feedback_buffers[0];
+        if (binding.buffer_id != VideoCommon::NULL_BUFFER_ID) {
+            CHECK(Access::Get(*cache, binding.buffer_id)
+                      .IsInBounds(binding.device_addr, binding.size));
+        }
+        return binding;
+    }
+
+    Tegra::MemoryManager wide{system, device, 40, 1ULL << 34, 16};
+    Tegra::Control::ChannelState state{0};
+};
+
+bool IsNull(const VideoCommon::Binding& binding) {
+    return binding.buffer_id == VideoCommon::NULL_BUFFER_ID && binding.size == 0;
+}
+
+} // namespace
+
+TEST_CASE("Transform feedback bindings stop where the mapping does", "[buffer_ports]") {
+    TransformFeedbackFixture f;
+    constexpr u32 Rest = f.Mapped - f.Offset;
+
+    const auto inside = f.BindFeedback(0x100);
+    REQUIRE(inside.device_addr == 0x10800);
+    REQUIRE(inside.size == 0x100);
+    REQUIRE(f.BindFeedback(Rest).size == Rest);
+
+    // Past the mapping: just past it, below 64 MiB, at 64 MiB, the largest size, and negative.
+    for (const s32 size : {s32{Rest + 1}, 0x3FFFFFF, 0x4000000, (std::numeric_limits<s32>::max)(),
+                           -1, -0x100, -0x1000000, (std::numeric_limits<s32>::min)()}) {
+        CAPTURE(size);
+        const auto binding = f.BindFeedback(size);
+        CHECK(binding.buffer_id != VideoCommon::NULL_BUFFER_ID);
+        CHECK(binding.device_addr == 0x10800);
+        CHECK(binding.size == Rest);
+    }
+}
+
+TEST_CASE("Transform feedback bindings stop where the device range does", "[buffer_ports]") {
+    TransformFeedbackFixture f;
+    constexpr u32 Wanted = 0x18000;
+
+    // The next GPU page lies elsewhere in device memory.
+    f.Map(f.Base + f.Mapped, 0x30000, 0x10000);
+    CHECK(f.BindFeedback(Wanted).size == f.Mapped - f.Offset);
+    CHECK(f.BindFeedback(-0x100).size == f.Mapped - f.Offset);
+
+    // It follows in device memory too.
+    f.Map(f.Base + f.Mapped, 0x20000, 0x10000);
+    CHECK(f.BindFeedback(Wanted).size == Wanted);
+    CHECK(f.BindFeedback(-0x100).size == 2 * f.Mapped - f.Offset);
+}
+
+TEST_CASE("Transform feedback bindings start at their signed offset", "[buffer_ports]") {
+    TransformFeedbackFixture f;
+    constexpr s32 End = s32{f.Mapped};
+
+    const auto last = f.BindFeedback(0x1000, f.Base, 1, End - 0x100);
+    CHECK(last.device_addr == 0x1FF00);
+    CHECK(last.size == 0x100);
+    CHECK(IsNull(f.BindFeedback(0x1000, f.Base, 1, End)));
+    CHECK(IsNull(f.BindFeedback(0x1000, f.Base, 1, End + 0x100)));
+
+    // Back into the mapping from past its end, and out of it from its start.
+    const auto back = f.BindFeedback(0x1000, f.Base + f.Mapped, 1, -0x100);
+    CHECK(back.device_addr == 0x1FF00);
+    CHECK(back.size == 0x100);
+    CHECK(IsNull(f.BindFeedback(0x1000, f.Base, 1, -0x100)));
+}
+
+TEST_CASE("Transform feedback bindings in a large mapping are capped", "[buffer_ports]") {
+    TransformFeedbackFixture f;
+    constexpr GPUVAddr Large = 0x5'0000'0000;
+    f.Map(Large, 0x1000000, 0xC000000);
+
+    // A negative size takes 8 MiB, a positive one what it asks for up to 128 MiB.
+    CHECK(f.BindFeedback(-0x100, Large).size == 0x800000);
+    CHECK(f.BindFeedback(0x1000000, Large).size == 0x1000000);
+    CHECK(f.BindFeedback(0x8000000, Large).size == 0x8000000);
+    CHECK(f.BindFeedback(0x8000001, Large).size == 0x8000000);
+    CHECK(f.BindFeedback((std::numeric_limits<s32>::max)(), Large).size == 0x8000000);
+    CHECK(f.BindFeedback((std::numeric_limits<s32>::min)(), Large).size == 0x800000);
+
+    // A mapping of exactly the 8 MiB that a negative size takes.
+    constexpr GPUVAddr Exact = 0x6'0000'0000;
+    f.Map(Exact, 0xE000000, 0x800000);
+    CHECK(f.BindFeedback(-1, Exact, 1, 0).size == 0x800000);
+}
+
+TEST_CASE("Transform feedback without mapped bytes binds nothing", "[buffer_ports]") {
+    TransformFeedbackFixture f;
+    CHECK(IsNull(f.BindFeedback(0x100, f.Base, 0)));
+    CHECK(IsNull(f.BindFeedback(0)));
+    // Disabling a bound buffer unbinds it, and so does a zero size.
+    CHECK(f.BindFeedback(0x100).size == 0x100);
+    CHECK(IsNull(f.BindFeedback(0x100, f.Base, 0)));
+    CHECK(f.BindFeedback(0x100).size == 0x100);
+    CHECK(IsNull(f.BindFeedback(0)));
+    // The start isn't mapped, the page after it is.
+    CHECK(IsNull(f.BindFeedback(0x20000, f.Base - 0x10000)));
+    CHECK(IsNull(f.BindFeedback(-0x100, f.Base - 0x10000)));
+}
+
+TEST_CASE("A transform feedback range that leaves the GPU address space binds nothing",
+          "[buffer_ports]") {
+    TransformFeedbackFixture f;
+    // The start is mapped. MaxContinuousRange answers zero for a range that leaves the space.
+    constexpr GPUVAddr Last = (1ULL << 40) - 0x10000;
+    f.Map(Last, 0x20000, 0x10000);
+    CHECK(f.BindFeedback(0x100, Last).size == 0x100);
+    CHECK(f.BindFeedback(0x10000 - s32{f.Offset}, Last).size == 0x10000 - f.Offset);
+    CHECK(IsNull(f.BindFeedback(0x10001 - s32{f.Offset}, Last)));
+    CHECK(IsNull(f.BindFeedback(-0x100, Last)));
 }
 
 TEST_CASE("The inline index buffer is unregistered when it is deleted or outgrown",

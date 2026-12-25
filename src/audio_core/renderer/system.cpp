@@ -454,6 +454,10 @@ Result System::Update(std::span<const u8> input, std::span<u8> performance, std:
     std::scoped_lock l{lock};
 
     const auto start_time{core.CoreTiming().GetGlobalTimeNs().count()};
+    // InfoUpdater writes its header into output and reads its header from input.
+    if (input.size() < 0x40 || output.size() < 0x40) {
+        return Service::Audio::ResultInvalidUpdateInfo;
+    }
     std::memset(output.data(), 0, output.size());
 
     InfoUpdater info_updater(input, output, process_handle, behavior);

@@ -10,6 +10,7 @@
 #include <charconv>
 #include <numeric>
 #include <cstdlib>
+#include <exception>
 #include <limits>
 #include <map>
 #include <new>
@@ -5620,7 +5621,10 @@ void TextureCache<P>::RefreshSparseLayers(Image& image, ImageId image_id) {
             if (!refused.empty()) {
                 mark_refused(bound, false);
             }
-        } catch (const std::bad_alloc&) {
+        } catch (...) {
+            if (!runtime.IsOutOfMemory(std::current_exception())) {
+                throw;
+            }
             NoteHostOutOfMemory("upload", image);
             // Sampled as it is until it is uploaded again.
             runtime.TransitionImageLayout(image);

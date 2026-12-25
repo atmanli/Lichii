@@ -1588,6 +1588,18 @@ StagingBufferRef TextureCacheRuntime::UploadStagingBuffer(size_t size, bool defe
     return staging_buffer_pool.Request(size, MemoryUsage::Upload, deferred);
 }
 
+bool TextureCacheRuntime::IsOutOfMemory(const std::exception_ptr& error) {
+    try {
+        std::rethrow_exception(error);
+    } catch (const std::bad_alloc&) {
+        return true;
+    } catch (const vk::Exception& exception) {
+        return exception.GetResult() == VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    } catch (...) {
+        return false;
+    }
+}
+
 StagingBufferRef TextureCacheRuntime::DownloadStagingBuffer(size_t size, bool deferred) {
     return staging_buffer_pool.Request(size, MemoryUsage::Download, deferred);
 }

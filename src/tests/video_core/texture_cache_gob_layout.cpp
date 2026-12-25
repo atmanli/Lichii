@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <functional>
 #include <latch>
 #include <limits>
@@ -121,6 +122,18 @@ struct TestRuntime {
         }
         staging.clear();
         freed_staging_tick = CurrentTick();
+    }
+    struct OutOfDeviceMemory : std::exception {};
+    static bool IsOutOfMemory(const std::exception_ptr& error) {
+        try {
+            std::rethrow_exception(error);
+        } catch (const std::bad_alloc&) {
+            return true;
+        } catch (const OutOfDeviceMemory&) {
+            return true;
+        } catch (...) {
+            return false;
+        }
     }
     TestAsyncBuffer UploadStagingBuffer(size_t size, bool deferred = false) {
         // Only the uploads' own tests stage at once, and the ones that allow CPU uploads.
@@ -1433,6 +1446,10 @@ TEST_CASE("A sparse layer retry whose upload fails is tried again",
     const auto upload = f.runtime.inspect_upload;
     SECTION("without host memory") {
         f.runtime.inspect_upload = [](auto...) { throw std::bad_alloc{}; };
+        CHECK_NOTHROW(Access::PrepareRead(*f.cache, f.id));
+    }
+    SECTION("without device memory for its staging buffer") {
+        f.runtime.inspect_upload = [](auto...) { throw TestRuntime::OutOfDeviceMemory{}; };
         CHECK_NOTHROW(Access::PrepareRead(*f.cache, f.id));
     }
     SECTION("for another reason") {

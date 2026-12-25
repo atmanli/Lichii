@@ -7,6 +7,7 @@
 
 #include <chrono>
 #include <deque>
+#include <exception>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -110,6 +111,9 @@ public:
     void Finish();
 
     StagingBufferRef UploadStagingBuffer(size_t size, bool deferred = false);
+
+    /// Whether an upload threw for want of host memory, or of device memory for a staging buffer.
+    static bool IsOutOfMemory(const std::exception_ptr& error);
 
     StagingBufferRef DownloadStagingBuffer(size_t size, bool deferred = false);
 

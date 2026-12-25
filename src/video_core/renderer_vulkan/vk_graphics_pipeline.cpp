@@ -4322,7 +4322,8 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass, Common::ThreadWork
         .pNext = nullptr,
         .lineRasterizationMode = line.mode,
         .stippledLineEnable = line.stipple ? VK_TRUE : VK_FALSE,
-        .lineStippleFactor = key.state.line_stipple_factor,
+        .lineStippleFactor =
+            FixedPipelineState::UnpackLineStippleFactor(key.state.line_stipple_factor),
         .lineStipplePattern = static_cast<uint16_t>(key.state.line_stipple_pattern),
     };
     VkPipelineRasterizationConservativeStateCreateInfoEXT conservative_raster{

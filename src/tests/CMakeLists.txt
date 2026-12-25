@@ -159,6 +159,7 @@ add_executable(tests
     core/nx2_web_applet.cpp
     core/swkbd_config_140010.cpp
     core/system_test_context.cpp
+    core/switch2_metadata.h
     core/system_test_context.h
     video_core/ampere_branch_modifiers.cpp
     video_core/ampere_capture_end.cpp

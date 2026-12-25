@@ -114,6 +114,7 @@ Users report game bugs with Lichii logs (`eden_log.txt`, `eden_log.txt.old`). Ea
 | 01005AC025FDC000 | 70s-style Robot Anime Geppy-X (Switch 1) |
 | 0400DCD01F306000 | Mina the Hollower - Nintendo Switch 2 Edition |
 | 01002C9022770000 | Trails in the Sky 1st Chapter (Switch 1) |
+| 01001AE005166000 | Worms W.M.D (Switch 1) |
 
 Add ids here when a report identifies a new game.
 

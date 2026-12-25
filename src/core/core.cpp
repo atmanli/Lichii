@@ -460,6 +460,16 @@ struct System::Impl {
     SystemResultStatus InitializeKernel(System& system) {
         LOG_DEBUG(Core, "initialized OK");
 
+        if (kernel_stayed_up) {
+            if (!kernel.FinishShutdown()) {
+                LOG_CRITICAL(Core, "The last game's kernel is still in use");
+                return SystemResultStatus::ErrorKernelBusy;
+            }
+            kernel_stayed_up = false;
+            device_memory.reset();
+            guest_memory_released = true;
+        }
+
         // ShutdownMainProcess releases it after a Switch 2 game; create it before the check below
         // so an empty slot alone does not rerun the full Initialize.
         if (guest_memory_released) {
@@ -857,7 +867,7 @@ struct System::Impl {
             general_channel_event.reset();
             general_channel_context.reset();
         }
-        kernel.Shutdown();
+        kernel_stayed_up = !kernel.Shutdown();
         stop_event = {};
         Network::RestartSocketOperations();
 
@@ -872,7 +882,7 @@ struct System::Impl {
         // The guest RAM section keeps every page the game touched until it is destroyed (up to
         // 12 GiB), and the next Load reuses it. Switch 2 only: Switch 1 keeps its behaviour.
         // InitializeKernel creates it again, sized for the next game.
-        if (Settings::CurrentProgramIsSwitch2()) {
+        if (Settings::CurrentProgramIsSwitch2() && !kernel_stayed_up) {
             device_memory.reset();
             guest_memory_released = true;
         }
@@ -936,6 +946,7 @@ struct System::Impl {
     std::optional<Tegra::Host1x::Host1x> host1x_core;
     std::optional<Core::DeviceMemory> device_memory;
     bool guest_memory_released{};
+    bool kernel_stayed_up{};
 #ifdef HAS_HYPERVISOR
     bool allow_hypervisor_for_load{true};
 #endif
@@ -993,7 +1004,12 @@ System::System() : System{Service::Account::ProfileStorage::Shared} {}
 System::System(Service::Account::ProfileStorage profile_storage)
     : impl{std::make_unique<Impl>(*this, profile_storage)} {}
 
-System::~System() = default;
+System::~System() {
+    if (!impl->kernel.FinishShutdown()) {
+        // Leaked on purpose: a thread that never finished still uses it, and joining it hangs.
+        static_cast<void>(impl.release());
+    }
+}
 
 CpuManager& System::GetCpuManager() {
     return impl->cpu_manager;

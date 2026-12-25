@@ -110,8 +110,12 @@ public:
     /// system memory allocation fails.
     Result Initialize();
 
-    /// Clears all resources in use by the kernel instance.
-    void Shutdown();
+    /// Clears all resources in use by the kernel instance. If a thread that exited doesn't finish
+    /// within 5 seconds, it returns false and clears nothing, as that thread still uses it all.
+    bool Shutdown();
+
+    /// Shuts down now if the last Shutdown returned false. Returns false if it still can't.
+    bool FinishShutdown();
 
     /// Close all active services in use by the kernel instance.
     void CloseServices();

@@ -6503,6 +6503,7 @@ void RasterizerVulkan::TickFrameRender() {
     buffer_cache_runtime.TickFrameRender();
     frame_dump.TickFrame();
     ++render_trace_frame;
+    mesh_buffers.TickFrame(render_trace_frame);
     render_trace_draws = 0;
     render_trace_clears = 0;
     if (Common::DkbFrameTrace::Enabled()) {

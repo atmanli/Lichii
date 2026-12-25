@@ -3197,6 +3197,11 @@ bool MainWindow::LoadROM(const QString& filename, Service::AM::FrontendAppletPar
                    "check that your system has enough available memory and paging-file space, "
                    "then try again."));
             break;
+        case Core::SystemResultStatus::ErrorKernelBusy:
+            QMessageBox::critical(this, tr("Restart Lichii to start a game"),
+                                  tr("The last game didn't close completely. Restart Lichii, then "
+                                     "start the game again."));
+            break;
         case Core::SystemResultStatus::ErrorGetLoader:
             LOG_CRITICAL(Frontend, "Failed to obtain loader for {}!", filename.toStdString());
             QMessageBox::critical(this, tr("Error while loading ROM!"),

@@ -180,6 +180,7 @@ enum class SystemResultStatus : u32 {
     ErrorUnknown,        ///< Any other error
     ErrorLoader,         ///< The base for loader errors (too many to repeat)
     ErrorMemoryAllocation = 0x10007, ///< Outside ErrorLoader plus the u16 loader result range
+    ErrorKernelBusy = 0x10008, ///< A thread of the last game never finished; needs a restart
 };
 
 /// Whether UnstallApplication resumes the guest after a stall: not while it is paused (the

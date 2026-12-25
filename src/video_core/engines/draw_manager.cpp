@@ -304,6 +304,8 @@ void Maxwell3D::DrawManager::DrawEnd(Maxwell3D& maxwell3d, u32 instance_count, b
         maxwell3d.dirty.flags[VideoCommon::Dirty::IndexBuffer] = true;
         ProcessDraw(maxwell3d, true, instance_count);
         draw_state.inline_index_draw_indexes.clear();
+        // The next draw.begin may leave the mode as it is, and its draw need not be an inline one
+        draw_state.draw_mode = DrawMode::General;
         break;
     }
 }

@@ -524,6 +524,66 @@ TEST_CASE("Inline index draws start at their first inline index",
     CHECK(engine.regs.index_buffer.first == 5);
 }
 
+TEST_CASE("A draw after one with inline indices is drawn", "[video_core][maxwell_fast_method]") {
+    // The draw manager leaves its mode as it is for a draw.begin with instance id Unchanged
+    Fixture f;
+    InvalidationRecorder recorder;
+    const bool fast = GENERATE(false, true);
+    const bool bulk = GENERATE(false, true);
+    const bool instanced = GENERATE(false, true);
+    CAPTURE(fast, bulk, instanced);
+    Maxwell3D& engine = fast ? f.fast : f.slow;
+    engine.BindRasterizer(&recorder);
+    const auto call = [&](u32 method, u32 argument) {
+        engine.CallMethod(f.system, method, argument, true);
+    };
+    using Draws = std::vector<std::pair<bool, u32>>;
+    constexpr u32 triangles = 4;
+    constexpr u32 subsequent = 1U << 26;
+    constexpr u32 unchanged = 2U << 26;
+    const auto& state = engine.draw_manager.draw_state;
+    call(DrawBegin, (instanced ? subsequent : 0) | triangles);
+    if (bulk) {
+        const std::array<u32, 2> indices{0x03020100, 0x07060504};
+        engine.CallMultiMethod(f.system, MAXWELL3D_REG_INDEX(inline_index_4x8.index0),
+                               indices.data(), 2, 2);
+    } else {
+        call(MAXWELL3D_REG_INDEX(inline_index_4x8.index0), 0x03020100);
+    }
+    call(DrawEnd, 0);
+    REQUIRE(recorder.draws == Draws{{true, 1}});
+    REQUIRE(state.index_buffer.count == (bulk ? 8 : 4));
+    SECTION("from a vertex array") {
+        call(DrawBegin, unchanged | triangles);
+        call(MAXWELL3D_REG_INDEX(vertex_buffer.first), 0);
+        call(MAXWELL3D_REG_INDEX(vertex_buffer.count), 3);
+        call(DrawEnd, 0);
+        CHECK(recorder.draws == Draws{{true, 1}, {false, 1}});
+        CHECK(state.vertex_buffer.count == 3);
+    }
+    SECTION("from an index buffer in memory") {
+        call(DrawBegin, unchanged | triangles);
+        call(MAXWELL3D_REG_INDEX(index_buffer.first), 0);
+        call(MAXWELL3D_REG_INDEX(index_buffer.count), 60);
+        call(DrawEnd, 0);
+        CHECK(recorder.draws == Draws{{true, 1}, {true, 1}});
+        CHECK(state.index_buffer.count == 60);
+        // The count is used up: a draw from a vertex array after this one isn't indexed
+        call(DrawBegin, triangles);
+        call(MAXWELL3D_REG_INDEX(vertex_buffer.first), 0);
+        call(MAXWELL3D_REG_INDEX(vertex_buffer.count), 3);
+        call(DrawEnd, 0);
+        CHECK(recorder.draws == Draws{{true, 1}, {true, 1}, {false, 1}});
+    }
+    SECTION("from inline indices again") {
+        call(DrawBegin, unchanged | triangles);
+        call(MAXWELL3D_REG_INDEX(inline_index_2x16.even), 0x00010000);
+        call(DrawEnd, 0);
+        CHECK(recorder.draws == Draws{{true, 1}, {true, 1}});
+        CHECK(state.index_buffer.count == 2);
+    }
+}
+
 TEST_CASE("An instanced vertex array draw is not drawn again by the next draw",
           "[video_core][maxwell_fast_method]") {
     // vertex_array_instance_first and _subsequent each draw at once, one instance of the array.

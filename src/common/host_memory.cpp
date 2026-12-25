@@ -1908,12 +1908,8 @@ bool HostMemory::HasCommitRoom(size_t bytes) const {
     if (bytes == 0 || !impl || !impl->reserve_only) {
         return true;
     }
-    const u64 committed = CommittedBytes();
-    if (committed >= backing_size) {
-        return true;
-    }
     constexpr size_t EmulatorReserve = size_t{128} << 20;
-    const size_t wanted = (std::min<size_t>)(bytes, backing_size - committed) + EmulatorReserve;
+    const size_t wanted = bytes + EmulatorReserve;
     const std::optional<u64> room = GetProcessCommitRoom();
     if (!room || *room >= wanted) {
         return true;
@@ -1926,7 +1922,7 @@ bool HostMemory::HasCommitRoom(size_t bytes) const {
     LOG_CRITICAL(HW_Memory,
                  "Windows has no room to commit {} MiB of guest memory: {} MiB of commit left, {} "
                  "MiB of guest memory committed. Close other programs or make the page file larger",
-                 bytes >> 20, *room >> 20, committed >> 20);
+                 bytes >> 20, *room >> 20, CommittedBytes() >> 20);
     g_refused_commits.fetch_add(1, std::memory_order_relaxed);
     return false;
 #else

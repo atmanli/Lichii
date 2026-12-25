@@ -780,6 +780,10 @@ private:
     /// A deferred staging buffer to download an image into. Nothing when there is no memory for
     /// one, nor for the next 60 frames.
     std::optional<DownloadMap> TryDownloadStagingBuffer(size_t size);
+    /// Records the image's download into a buffer from TryDownloadStagingBuffer. False, with the
+    /// buffer given back, when there is no memory for what the download needs besides it.
+    [[nodiscard]] bool TryDownloadInto(Image& image, DownloadMap& map,
+                                       std::span<const BufferImageCopy> copies);
 
     /// Upload data from guest to an image
     template <typename StagingBuffer>

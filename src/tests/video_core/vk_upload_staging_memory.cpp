@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cstring>
 #include <memory>
 #include <new>
@@ -68,6 +69,26 @@ struct UploadMemoryTestAccess {
     }
     static u64 Uploads(const Vulkan::TextureCache& cache) {
         return cache.images_uploaded;
+    }
+    /// As when the cache makes it. The cache only deletes images it knows this way.
+    static void RegisterAllocation(Vulkan::TextureCache& cache, ImageId id) {
+        const auto alloc = cache.slot_image_allocs.insert();
+        cache.slot_image_allocs[alloc].images.push_back(id);
+        cache.image_allocs_table.emplace(cache.slot_images[id].gpu_addr, alloc);
+    }
+    /// As after a draw to all of it.
+    static void MarkDrawn(Vulkan::TextureCache& cache, ImageId id) {
+        Vulkan::Image& image = cache.slot_images[id];
+        image.flags &= ~ImageFlagBits::CpuModified;
+        cache.MarkModification(image);
+    }
+    /// One collector run as if device memory had run out, past the eviction age of every image.
+    static void Collect(Vulkan::TextureCache& cache) {
+        cache.frame_tick += 1000;
+        cache.RunGarbageCollector(true, false);
+    }
+    static bool Contains(const Vulkan::TextureCache& cache, ImageId id) {
+        return cache.slot_images.contains(id);
     }
     static u64 ImageBytes(Vulkan::TextureCache& cache, ImageId id) {
         return cache.ImageMemoryBytes(cache.slot_images[id]);
@@ -435,6 +456,91 @@ struct GuestTextures {
     Tegra::Control::ChannelState state{0};
 };
 
+// Images at twice the guest's size.
+struct TwiceTheSize {
+    explicit TwiceTheSize(bool on) {
+        if (on) {
+            Settings::values.resolution_info = {.up_scale = 2, .up_factor = 2.0f,
+                                                .down_factor = 0.5f, .active = true};
+        }
+    }
+    ~TwiceTheSize() {
+        Settings::values.resolution_info = info;
+    }
+    const Settings::ResolutionScalingInfo info = Settings::values.resolution_info;
+};
+
+// A depth and stencil image the GPU cleared, in a texture cache. Made on the heap, as Harness.
+struct DrawnDepthStencil {
+    static constexpr u32 Size = 256;
+    using PixelFormat = VideoCore::Surface::PixelFormat;
+
+    DrawnDepthStencil(PixelFormat format, bool scaled)
+        : texel{format == PixelFormat::D32_FLOAT_S8_UINT
+                    ? std::vector<u32>{std::bit_cast<u32>(1.0f), 0x5A}
+                    : std::vector<u32>{format == PixelFormat::S8_UINT_D24_UNORM ? 0xFFFFFF5A
+                                                                                : 0x5AFFFFFF}},
+          guest_bytes{size_t{Size} * Size * texel.size() * sizeof(u32)}, scale{scaled} {
+        VideoCommon::ImageInfo info;
+        info.format = format;
+        info.type = VideoCommon::ImageType::e2D;
+        info.size = {Size, Size, 1};
+        info.block = {0, 4, 0};
+        info.layer_stride = VideoCommon::CalculateLayerStride(info);
+        info.maybe_unaligned_layer_stride = VideoCommon::CalculateLayerSize(info);
+        REQUIRE(VideoCommon::CalculateGuestSizeInBytes(info) == guest_bytes);
+        id = Access::Insert(*guest.cache, info, GuestTextures::GpuAddr, GuestTextures::CpuAddr);
+        Access::RegisterAllocation(*guest.cache, id);
+        auto& image = Image();
+        REQUIRE(image.CanPackDepthStencil() == (format != PixelFormat::D32_FLOAT_S8_UINT));
+        h.runtime->TransitionImageLayout(image);
+        if (scaled) {
+            REQUIRE(image.ScaleUp());
+        }
+        h.scheduler->RequestOutsideRenderPassOperationContext();
+        h.scheduler->Record([handle = image.Handle()](Vulkan::vk::CommandBuffer cmdbuf) {
+            cmdbuf.ClearDepthStencilImage(
+                handle, VK_IMAGE_LAYOUT_GENERAL, {.depth = 1.0f, .stencil = 0x5A},
+                VkImageSubresourceRange{VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0,
+                                        1, 0, 1});
+        });
+        Access::MarkDrawn(*guest.cache, id);
+        h.scheduler->Finish();
+    }
+
+    /// Room for the bytes the guest gets, and none for the larger helper they are made in.
+    void RefuseHelper() {
+        h.staging->ReleaseMemory();
+        refusals = 0;
+        largest_buffer = guest_bytes;
+    }
+    Vulkan::Image& Image() {
+        return Access::Get(*guest.cache, id);
+    }
+    bool Cached() const {
+        return Access::Contains(*guest.cache, id);
+    }
+    bool GuestHolds(const std::vector<u32>& expected) {
+        std::vector<u32> words(guest_bytes / sizeof(u32));
+        guest.device.ReadBlockUnsafe(GuestTextures::CpuAddr, words.data(), guest_bytes);
+        for (size_t i = 0; i < words.size(); ++i) {
+            if (words[i] != expected[i % expected.size()]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    using Access = VideoCommon::UploadMemoryTestAccess;
+    /// The words of a texel as the guest has them.
+    const std::vector<u32> texel;
+    const size_t guest_bytes;
+    const TwiceTheSize scale;
+    Harness h;
+    GuestTextures guest{h, std::vector<u8>(guest_bytes)};
+    VideoCommon::ImageId id{};
+};
+
 } // Anonymous namespace
 
 TEST_CASE("An upload buffer without memory is logged, but not at every try",
@@ -741,6 +847,69 @@ TEST_CASE("An ASTC upload without memory leaves an earlier one's decode image al
 
     array->Upload(second, VK_WHOLE_SIZE);
     CHECK(array->Download(second) == expected);
+}
+
+TEST_CASE("The collector keeps a depth and stencil image it has no memory to pack",
+          "[video_core][vulkan][collector_writeback]") {
+    using Access = VideoCommon::UploadMemoryTestAccess;
+    using VideoCore::Surface::PixelFormat;
+    const auto format = GENERATE(PixelFormat::S8_UINT_D24_UNORM, PixelFormat::D24_UNORM_S8_UINT);
+    const bool scaled = GENERATE(false, true);
+    CAPTURE(format, scaled);
+    const auto drawn = std::make_unique<DrawnDepthStencil>(format, scaled);
+    auto& cache = *drawn->guest.cache;
+
+    drawn->RefuseHelper();
+    REQUIRE_NOTHROW(Access::Collect(cache));
+    CHECK(refusals != 0);
+    REQUIRE(drawn->Cached());
+    CHECK(True(drawn->Image().flags & VideoCommon::ImageFlagBits::GpuModified));
+    CHECK(drawn->Image().IsRescaled() == scaled);
+    CHECK(drawn->GuestHolds({0}));
+
+    largest_buffer = VK_WHOLE_SIZE;
+    Access::Collect(cache);
+    CHECK_FALSE(drawn->Cached());
+    CHECK(drawn->GuestHolds(drawn->texel));
+    // Both buffers went back to the pool.
+    drawn->h.scheduler->Finish();
+    drawn->h.staging->ReleaseMemory();
+    CHECK(drawn->h.staging->CachedBytes(Vulkan::MemoryUsage::DeviceLocal) == 0);
+    CHECK(drawn->h.staging->CachedBytes(Vulkan::MemoryUsage::Download) == 0);
+}
+
+TEST_CASE("The collector writes a D32S8 image back without memory for its scratch",
+          "[video_core][vulkan][collector_writeback]") {
+    using Access = VideoCommon::UploadMemoryTestAccess;
+    const bool scaled = GENERATE(false, true);
+    CAPTURE(scaled);
+    const auto drawn = std::make_unique<DrawnDepthStencil>(
+        VideoCore::Surface::PixelFormat::D32_FLOAT_S8_UINT, scaled);
+    drawn->RefuseHelper();
+    REQUIRE_NOTHROW(Access::Collect(*drawn->guest.cache));
+    CHECK(refusals != 0);
+    CHECK_FALSE(drawn->Cached());
+    CHECK(drawn->GuestHolds(drawn->texel));
+}
+
+TEST_CASE("A guest read of a depth and stencil image without memory to pack it is an error",
+          "[video_core][vulkan][collector_writeback]") {
+    const auto drawn = std::make_unique<DrawnDepthStencil>(
+        VideoCore::Surface::PixelFormat::D24_UNORM_S8_UINT, false);
+    auto& cache = *drawn->guest.cache;
+    SECTION("without memory") {
+        drawn->RefuseHelper();
+        // Not a quiet return: the reader would take the old bytes for the image's.
+        CHECK_THROWS_AS(
+            cache.DownloadMemory(GuestTextures::CpuAddr, drawn->guest_bytes),
+            Vulkan::vk::Exception);
+        CHECK(refusals != 0);
+        CHECK(drawn->GuestHolds({0}));
+    }
+    SECTION("with memory") {
+        cache.DownloadMemory(GuestTextures::CpuAddr, drawn->guest_bytes);
+        CHECK(drawn->GuestHolds(drawn->texel));
+    }
 }
 
 TEST_CASE("ETC2 and EAC images hold decoded texels on a device that can't sample them",

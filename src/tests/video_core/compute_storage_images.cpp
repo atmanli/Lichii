@@ -429,6 +429,11 @@ struct Fixture {
     /// Runs AddOne over a storage buffer of `words` words.
     void Dispatch(GPUVAddr address = Storage, u32 words = ImageWords) {
         SetStorage(address, words);
+        LaunchCompute(words);
+    }
+
+    /// Dispatches over what SetStorage set.
+    void LaunchCompute(u32 words = ImageWords) {
         auto& compute = channel.payload->kepler_compute;
         compute.regs.code_loc.address_high = static_cast<u32>(Program >> 32);
         compute.regs.code_loc.address_low = static_cast<u32>(Program);
@@ -501,7 +506,7 @@ struct Fixture {
         bool blitted = true;
         Write(Lines + 0x2000, 9);
         for (int copy = 0; copy < 2; ++copy) {
-            // The first one goes through guest memory, and leaves the image as if only read
+            // The first one may go through guest memory, and leaves the image as if only read
             blitted &= TryBlit(Lines + 0x2000, Lines);
             CopyToLines(Lines, SplitPages, 2 * ImagePitch);
         }
@@ -509,14 +514,14 @@ struct Fixture {
         return blitted;
     }
 
-    /// Whether a draw to the split pages went on past the first one. Says so if it didn't: what
-    /// follows a draw then passes whatever becomes of stray writes.
-    bool DrawStrays() {
-        const bool strays = Read(Other + 0x1000)[0] != 0;
-        if (!strays) {
-            WARN("Storage buffers bind sparse memory here: a draw over split pages doesn't stray");
-        }
-        return strays;
+    /// Whether a draw wrote to the first of the split pages, as it does on every driver, and
+    /// whether it went on past it.
+    struct SplitDraw {
+        bool drew;
+        bool strayed;
+    };
+    SplitDraw ReadSplitDraw() {
+        return {Read(Other)[0] != 0, Read(Other + 0x1000)[0] != 0};
     }
 
     void SetDma(u32 byte_offset, u32 word) {
@@ -920,6 +925,16 @@ TEST_CASE("A GPU write over split pages doesn't keep a dispatch from an image's 
     }
 }
 
+/// Whether the draws to the split pages strayed. Says so if they didn't: what follows them then
+/// passes whatever becomes of stray writes.
+static bool DrawsStray(const Fixture::SplitDraw& draw) {
+    REQUIRE(draw.drew);
+    if (!draw.strayed) {
+        WARN("Storage buffers bind sparse memory here: a draw over split pages doesn't stray");
+    }
+    return draw.strayed;
+}
+
 TEST_CASE("A dispatch adds to what a DMA fill or copy left after a GPU write over split pages",
           "[video_core][vulkan][compute_storage_images]") {
     const SplitWrite write = GENERATE(SplitWrite::Draw, SplitWrite::ImageCopy);
@@ -962,7 +977,7 @@ TEST_CASE("A dispatch adds to what a DMA fill or copy left after a GPU write ove
     }
     f.Dispatch(Between);
     const std::vector<u32> words = f.Read(Between);
-    const bool strays = write != SplitWrite::Draw || f.DrawStrays();
+    const bool strays = write != SplitWrite::Draw || DrawsStray(f.ReadSplitDraw());
     if (!fill_is_last && strays) {
         // The buffer may have lost the fill, which the image never got: its old words are left
         expected = 7;
@@ -1084,12 +1099,13 @@ static bool DispatchRecorded(Fixture& f, GPUVAddr address) {
         std::binary_semaphore done{0};
         bool timed_out{};
     };
+    f.SetStorage(address, ImageWords); // Can wait for the render thread too
     const auto hold = std::make_shared<Hold>();
     VideoCommon::GpuSplit::Get().PostOp(VideoCommon::GpuSplit::PostedOp::IdleHook, [hold] {
         hold->timed_out = !hold->go.try_acquire_for(std::chrono::seconds{10});
         hold->done.release();
     });
-    f.Dispatch(address);
+    f.LaunchCompute();
     hold->go.release();
     hold->done.acquire();
     return !hold->timed_out;
@@ -1169,10 +1185,9 @@ TEST_CASE("A dispatch recorded for the render thread adds to what a DMA fill or 
     CHECK(recorded);
     bool strays = true;
     if (write == SplitWrite::Draw) {
-        split.Run([&] { strays = f.Read(Other + 0x1000)[0] != 0; });
-        if (!strays) {
-            WARN("Storage buffers bind sparse memory here: a draw over split pages doesn't stray");
-        }
+        Fixture::SplitDraw draw{};
+        split.Run([&] { draw = f.ReadSplitDraw(); });
+        strays = DrawsStray(draw);
     }
     // The buffer may have lost a fill before the write: the image's old words are left
     CHECK(Count(words, order == Order::FillWrite && strays ? 7 : 4) == ImageWords);

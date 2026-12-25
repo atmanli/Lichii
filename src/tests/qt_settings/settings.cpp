@@ -42,17 +42,25 @@
 #include "lichii/bug_report_dialog.h"
 #include "lichii/bug_report_privacy_dialog.h"
 #include "lichii/hotkeys.h"
+#include "lichii/multiplayer/host_room.h"
+#include "lichii/multiplayer/state.h"
 #include "lichii/util/controller_navigation.h"
 #include "lichii/configuration/shared_widget.h"
 #include "lichii/spotlight/big_picture.h"
 #include "lichii/spotlight/fullscreen_hint.h"
 #include "lichii/spotlight/quick_settings.h"
 #include "lichii/spotlight/settings_page.h"
+#include "network/network.h"
 #include "qt_common/config/qt_config.h"
 #include "qt_common/config/uisettings.h"
+#include "qt_common/game_list/game_list_p.h"
 #include "tests/qt_text_contrast.h"
 #include "lichii/spotlight/theme.h"
 #include "lichii/updater/update_dialog.h"
+
+bool MultiplayerState::OnCloseRoom() {
+    return true;
+}
 
 namespace {
 
@@ -334,6 +342,59 @@ private slots:
         QCOMPARE(status->text(), QStringLiteral("Changed · Global: Unlimited"));
         Settings::SetConfiguringGlobal(true);
         values.use_speed_limit.SetValue(limited);
+    }
+
+    void HostRoomUsesShownPort_data() {
+        QTest::addColumn<int>("saved");
+        QTest::addColumn<QString>("typed");
+        QTest::addColumn<int>("hosted");
+        QTest::newRow("restored custom") << 26001 << QString{} << 26001;
+        QTest::newRow("restored default") << 24872 << QString{} << 24872;
+        QTest::newRow("restored zero") << 0 << QString{} << 24872;
+        QTest::newRow("typed custom") << 24872 << QStringLiteral("26002") << 26002;
+        QTest::newRow("typed zero") << 26001 << QStringLiteral("0") << 24872;
+    }
+
+    void HostRoomUsesShownPort() {
+        QFETCH(int, saved);
+        QFETCH(QString, typed);
+        QFETCH(int, hosted);
+
+        QVERIFY(Network::Init());
+        SCOPE_EXIT {
+            Network::Shutdown();
+        };
+        auto& values = UISettings::values;
+        values.multiplayer_room_port = static_cast<u16>(saved);
+        values.multiplayer_room_nickname = std::string{"Player"};
+        values.multiplayer_room_name = std::string{"Port test"};
+        values.multiplayer_host_type = u8{1};
+
+        QStandardItemModel library;
+        auto* game = new QStandardItem;
+        game->setData(QVariant::fromValue(GameListItemType::Game), GameListItem::TypeRole);
+        game->setData(QStringLiteral("Game"), GameListItemPath::TitleRole);
+        game->setData(QVariant::fromValue(qulonglong{1}), GameListItemPath::ProgramIdRole);
+        library.appendRow(game);
+
+        Core::System system;
+        QWidget parent;
+        HostRoomWindow window(&parent, &library, nullptr, system);
+        auto* port = window.findChild<QLineEdit*>(QStringLiteral("port"));
+        auto* host = window.findChild<QPushButton*>(QStringLiteral("host"));
+        QVERIFY(port && host);
+        QCOMPARE(port->text(), QString::number(saved));
+        if (!typed.isEmpty()) {
+            port->clear();
+            QTest::keyClicks(port, typed);
+        }
+        host->click();
+
+        const auto member = Network::GetRoomMember().lock();
+        QVERIFY(member);
+        QTRY_VERIFY(member->IsConnected());
+        QCOMPARE(int{Network::GetRoom().lock()->GetRoomInformation().port}, hosted);
+        QCOMPARE(int{values.multiplayer_room_port.GetValue()}, hosted);
     }
 
     void AliasDestinations() {

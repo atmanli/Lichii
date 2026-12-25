@@ -4,12 +4,16 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <deque>
+#include <initializer_list>
 #include <memory>
+#include <numeric>
 #include <span>
 #include <utility>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "core/device_memory.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
@@ -33,6 +37,10 @@ namespace VideoCommon {
 struct FramebufferTestAccess {
     static void SetDriver(Vulkan::Device& device, VkDriverId driver) {
         device.properties.driver.driverID = driver;
+    }
+
+    static void DisableStencilExport(Vulkan::Device& device) {
+        device.extensions.shader_stencil_export = false;
     }
 
     static void Bind(Vulkan::TextureCache& cache, Vulkan::Image& color, Vulkan::Image& depth) {
@@ -495,4 +503,139 @@ TEST_CASE("A masked colour clear leaves the bound depth buffer alone",
     std::memcpy(&depth_value, download.mapped_span.data(), sizeof(depth_value));
     CHECK(depth_value == 1.0f);
     CHECK(ReadTargets(h, {&color})[0] == Texel{255, 0, 0, 0});
+}
+
+namespace {
+constexpr u32 COPY_SIZE = 16;
+
+VideoCommon::ImageCopy WholeCopy(const Vulkan::Image& dst) {
+    const auto [x, y] = VideoCommon::SamplesLog2(dst.info.num_samples);
+    return {.extent = {COPY_SIZE >> x, COPY_SIZE >> y, 1}};
+}
+
+// Writes values 0 to 255 to the texels of a single-sampled image, sends them through multisampled
+// images with these sample counts, and returns what a single-sampled image gets back.
+std::vector<u32> CopyThroughSamples(ClearHarness& h, PixelFormat format, VkImageAspectFlags aspect,
+                                    std::initializer_list<u32> sample_counts) {
+    const VkDeviceSize texel_size = aspect == VK_IMAGE_ASPECT_STENCIL_BIT ? 1 : 4;
+    const VkDeviceSize size = COPY_SIZE * COPY_SIZE * texel_size;
+    std::deque<Vulkan::Image> images;
+    const auto add = [&](u32 samples) -> Vulkan::Image& {
+        auto info = TargetInfo();
+        info.format = format;
+        info.size = {COPY_SIZE, COPY_SIZE, 1};
+        info.num_samples = samples;
+        auto& image =
+            images.emplace_back(h.runtime, info, 0x100000 + images.size() * 0x10000, 0);
+        REQUIRE_FALSE(image.OutOfMemory());
+        h.runtime.TransitionImageLayout(image);
+        return image;
+    };
+    const VkBufferImageCopy copy{
+        .bufferOffset = 0,
+        .bufferRowLength = 0,
+        .bufferImageHeight = 0,
+        .imageSubresource = {aspect, 0, 0, 1},
+        .imageOffset = {0, 0, 0},
+        .imageExtent = {COPY_SIZE, COPY_SIZE, 1},
+    };
+    static constexpr VkMemoryBarrier BARRIER{
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .pNext = nullptr,
+        .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+    };
+    const auto upload = h.staging.Request(size, Vulkan::MemoryUsage::Upload);
+    for (u32 i = 0; i < COPY_SIZE * COPY_SIZE; ++i) {
+        const f32 depth = static_cast<f32>(i) / 256.0f;
+        if (aspect == VK_IMAGE_ASPECT_STENCIL_BIT) {
+            upload.mapped_span[i] = static_cast<u8>(i);
+        } else if (aspect == VK_IMAGE_ASPECT_DEPTH_BIT) {
+            std::memcpy(&upload.mapped_span[i * 4], &depth, sizeof(depth));
+        } else {
+            std::memcpy(&upload.mapped_span[i * 4], &i, sizeof(i));
+        }
+    }
+    Vulkan::Image* src = &add(1);
+    h.scheduler.RequestOutsideRenderPassOperationContext();
+    h.scheduler.Record([upload, copy, image = src->Handle()](Vulkan::vk::CommandBuffer cmdbuf) {
+        VkBufferImageCopy region = copy;
+        region.bufferOffset = upload.offset;
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                               VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, BARRIER);
+        cmdbuf.CopyBufferToImage(upload.buffer, image, VK_IMAGE_LAYOUT_GENERAL, region);
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                               VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, BARRIER);
+    });
+    const auto step = [&](u32 samples) {
+        Vulkan::Image& dst = add(samples);
+        const auto whole = WholeCopy(dst);
+        h.runtime.CopyImageMSAA(dst, *src, std::span{&whole, 1});
+        src = &dst;
+    };
+    for (const u32 samples : sample_counts) {
+        step(samples);
+    }
+    step(1);
+
+    const auto download = h.staging.Request(size, Vulkan::MemoryUsage::Download);
+    h.scheduler.RequestOutsideRenderPassOperationContext();
+    h.scheduler.Record([download, copy, image = src->Handle()](Vulkan::vk::CommandBuffer cmdbuf) {
+        VkBufferImageCopy region = copy;
+        region.bufferOffset = download.offset;
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                               VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, BARRIER);
+        cmdbuf.CopyImageToBuffer(image, VK_IMAGE_LAYOUT_GENERAL, download.buffer, region);
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0,
+                               BARRIER);
+    });
+    h.scheduler.Finish();
+    std::vector<u32> values(COPY_SIZE * COPY_SIZE);
+    for (u32 i = 0; i < values.size(); ++i) {
+        f32 depth{};
+        if (aspect == VK_IMAGE_ASPECT_STENCIL_BIT) {
+            values[i] = download.mapped_span[i];
+        } else if (aspect == VK_IMAGE_ASPECT_DEPTH_BIT) {
+            std::memcpy(&depth, &download.mapped_span[i * 4], sizeof(depth));
+            values[i] = static_cast<u32>(depth * 256.0f);
+        } else {
+            std::memcpy(&values[i], &download.mapped_span[i * 4], sizeof(u32));
+        }
+    }
+    return values;
+}
+
+std::vector<u32> EachValue() {
+    std::vector<u32> values(COPY_SIZE * COPY_SIZE);
+    std::iota(values.begin(), values.end(), 0u);
+    return values;
+}
+} // namespace
+
+// The guest can change a bound target from 4x to 2x. Software drivers have 4x alone, which goes
+// the same way: any two multisampled images do.
+TEST_CASE("A copy between multisampled images keeps every sample",
+          "[video_core][vulkan][texture_cache]") {
+    ClearHarness h;
+    CHECK(CopyThroughSamples(h, PixelFormat::A8B8G8R8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, {4, 4}) ==
+          EachValue());
+    CHECK(CopyThroughSamples(h, PixelFormat::R32_UINT, VK_IMAGE_ASPECT_COLOR_BIT, {4, 4}) ==
+          EachValue());
+    CHECK(CopyThroughSamples(h, PixelFormat::D32_FLOAT, VK_IMAGE_ASPECT_DEPTH_BIT, {4, 4}) ==
+          EachValue());
+}
+
+TEST_CASE("A copy to another sample count keeps the stencil without shader stencil export",
+          "[video_core][vulkan][texture_cache]") {
+    using Access = VideoCommon::FramebufferTestAccess;
+    ClearHarness h;
+    const bool exports = GENERATE(true, false);
+    CAPTURE(exports);
+    if (!exports) {
+        Access::DisableStencilExport(*h.test.device);
+    }
+    constexpr auto format = PixelFormat::D32_FLOAT_S8_UINT;
+    CHECK(CopyThroughSamples(h, format, VK_IMAGE_ASPECT_STENCIL_BIT, {4}) == EachValue());
+    CHECK(CopyThroughSamples(h, format, VK_IMAGE_ASPECT_STENCIL_BIT, {4, 4}) == EachValue());
+    CHECK(CopyThroughSamples(h, format, VK_IMAGE_ASPECT_DEPTH_BIT, {4}) == EachValue());
 }

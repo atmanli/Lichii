@@ -94,6 +94,39 @@ TEST_CASE("A mod is copied into the game's mod folder", "[mod_manager]") {
     CHECK(dirs.Leftovers() == 0);
 }
 
+TEST_CASE("A mod is installed under the name it is given", "[mod_manager]") {
+    ModTestDirs dirs;
+    ModTestDirs::Write(dirs.source / "romfs/a.txt", "new");
+
+    REQUIRE(FrontendCommon::InstallMod(dirs.source, ProgramId, "Better Mod") ==
+            FrontendCommon::Success);
+    CHECK(ModTestDirs::Read(dirs.title / "Better Mod/romfs/a.txt") == "new");
+    CHECK(ModTestDirs::Read(dirs.source / "romfs/a.txt") == "new");
+    CHECK_FALSE(fs::exists(dirs.installed));
+
+    CHECK(FrontendCommon::InstallMod(dirs.source, ProgramId, "../Mod") == FrontendCommon::Failed);
+    CHECK_FALSE(fs::exists(dirs.load / "Mod"));
+}
+
+TEST_CASE("A mod's name names one folder in the folder it goes in", "[mod_manager]") {
+    for (const char* const name : {"Cool Mod", ".hidden", "Mod v1.2"}) {
+        CAPTURE(name);
+        CHECK(FrontendCommon::IsModName(name));
+    }
+    for (const char* const name : {"", ".", "..", "a/b", "a\\b", "/"}) {
+        CAPTURE(name);
+        CHECK_FALSE(FrontendCommon::IsModName(name));
+    }
+    for (const char* const name : {"D:", "...", "Mod.", "Mod "}) {
+        CAPTURE(name);
+#ifdef _WIN32
+        CHECK_FALSE(FrontendCommon::IsModName(name));
+#else
+        CHECK(FrontendCommon::IsModName(name));
+#endif
+    }
+}
+
 TEST_CASE("An installed mod is replaced as a whole or not at all", "[mod_manager]") {
     ModTestDirs dirs;
     ModTestDirs::Write(dirs.installed / "romfs/a.txt", "old");

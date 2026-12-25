@@ -44,17 +44,34 @@ std::vector<std::filesystem::path> GetModFolder(const std::string& root) {
     return paths;
 }
 
-ModInstallResult InstallMod(const fs::path& path, const u64 program_id) {
-    const fs::path name = path.filename();
-    if (name.empty() || name == "." || name == "..") {
-        LOG_ERROR(Frontend, "Mod install failed: {} does not name a mod's folder",
-                  Common::FS::PathToUTF8String(path));
+bool IsModName(std::string_view name) {
+    if (name.empty() || name == "." || name == ".." ||
+        name.find_first_of("/\\") != std::string_view::npos) {
+        return false;
+    }
+#ifdef _WIN32
+    // A folder joined with "D:" is replaced by drive D's current folder, and Windows drops the
+    // periods and spaces a name ends with.
+    if (name.find(':') != std::string_view::npos || name.back() == '.' || name.back() == ' ') {
+        return false;
+    }
+#endif
+    return true;
+}
+
+ModInstallResult InstallMod(const fs::path& path, const u64 program_id, std::string name) {
+    if (name.empty()) {
+        name = Common::FS::PathToUTF8String(path.filename());
+    }
+    if (!IsModName(name)) {
+        LOG_ERROR(Frontend, "Mod install failed: \"{}\" cannot be the name of a mod's folder",
+                  name);
         return Failed;
     }
 
     const fs::path title_dir = Common::FS::GetEdenPath(Common::FS::EdenPath::LoadDir) /
                                fmt::format("{:016X}", program_id);
-    const fs::path mod_dir = title_dir / name;
+    const fs::path mod_dir = title_dir / Common::FS::ToU8String(name);
     fs::path staging;
     std::error_code ec;
 

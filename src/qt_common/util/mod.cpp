@@ -18,7 +18,8 @@ QString tr(const char* text) {
     return QCoreApplication::translate("QtCommon::Mod", text);
 }
 } // namespace
-static QStringList GetModFoldersImpl(const QString& root, const QString& fallbackName) {
+static QStringList GetModFoldersImpl(const QString& root, const QString& fallbackName,
+                                     QString& install_name) {
     namespace fs = std::filesystem;
 
     const auto std_root = root.toStdString();
@@ -53,11 +54,23 @@ static QStringList GetModFoldersImpl(const QString& root, const QString& fallbac
         else
             default_name = root.split(QLatin1Char('/')).last();
 
-        QString name = QtCommon::Frontend::GetTextInput(
-            tr("Mod Name"), tr("What should this mod be called?"), default_name);
+        const QString name =
+            QtCommon::Frontend::GetTextInput(tr("Mod Name"), tr("What should this mod be called?"),
+                                             default_name)
+                .trimmed();
 
         if (name.isEmpty())
             return {};
+
+        // The name becomes the name of a folder, here and where the mod is installed.
+        if (!FrontendCommon::IsModName(name.toStdString())) {
+            QtCommon::Frontend::Critical(
+                tr("Mod Name"),
+                tr("A mod's name becomes the name of its folder, so it cannot be . or .., contain "
+                   "/ or \\, or, on Windows, contain : or end with a period."));
+            return {};
+        }
+        install_name = name;
 
         // if std_path is empty, frontend_common could not determine mod type and/or name.
         // so we have to prompt the user and set up the structure ourselves
@@ -112,14 +125,6 @@ static QStringList GetModFoldersImpl(const QString& root, const QString& fallbac
                 fs::copy(entry.path(), target,
                          fs::copy_options::recursive | fs::copy_options::overwrite_existing);
             }
-        } else {
-            // Rename the existing mod folder.
-            const auto new_path = std_path.parent_path() / name.toStdString();
-            if (new_path != std_path) {
-                fs::remove_all(new_path);
-                fs::rename(std_path, new_path);
-            }
-            std_path = new_path;
         }
 
         return {QString::fromStdString(std_path.string())};
@@ -128,9 +133,9 @@ static QStringList GetModFoldersImpl(const QString& root, const QString& fallbac
 
 // The folder scan copies and renames on disk, and any failure there threw the exception out
 // of a Qt slot. Report it like the other mod install failures instead.
-QStringList GetModFolders(const QString& root, const QString& fallbackName) {
+QStringList GetModFolders(const QString& root, const QString& fallbackName, QString& install_name) {
     try {
-        return GetModFoldersImpl(root, fallbackName);
+        return GetModFoldersImpl(root, fallbackName, install_name);
     } catch (const std::filesystem::filesystem_error& exception) {
         QtCommon::Frontend::Critical(tr("Mod Install Failed"),
                                      tr("Could not read the mod folder.\n%1")

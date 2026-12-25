@@ -311,7 +311,13 @@ std::optional<NvMap::FreeInfo> NvMap::FreeHandle(Handle::Id handle, bool interna
         } else {
             if (holder) {
                 auto& held = handle_description->session_dupes;
-                if (const auto it = held.find(holder->id); it != held.end() && --it->second <= 0) {
+                const auto it = held.find(holder->id);
+                if (it == held.end()) {
+                    LOG_WARNING(Service_NVDRV, "Session {} frees handle {}, which it does not hold",
+                                holder->id, handle);
+                    return std::nullopt;
+                }
+                if (--it->second <= 0) {
                     held.erase(it);
                 }
             }

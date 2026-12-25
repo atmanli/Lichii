@@ -90,7 +90,11 @@ NvResult nvmap::IocCreate(IocCreateParams& params, DeviceFD fd) {
         return result;
     }
     handle_description->orig_size = params.size; // Orig size is the unaligned size
-    handle_description->session_dupes[sessions[fd].id] = handle_description->dupes;
+    {
+        // Another session closing looks through every handle's references.
+        std::scoped_lock lock{handle_description->mutex};
+        handle_description->session_dupes[sessions[fd].id] = handle_description->dupes;
+    }
     params.handle = handle_description->id;
     LOG_DEBUG(Service_NVDRV, "handle: {}, size: {:#x}", handle_description->id, params.size);
 

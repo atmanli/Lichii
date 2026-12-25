@@ -209,6 +209,18 @@ TEST_CASE("NVMap shares guest pages until the last handle owner releases them",
             check_shares(1);
             release(id);
         }
+        SECTION("the importer frees more references than it holds") {
+            nvmap::IocFreeParams free{};
+            free.handle = id;
+            REQUIRE(device.IocFree(free, importer_fd) == NvResult::Success);
+            REQUIRE(device.IocFree(free, importer_fd) == NvResult::Success);
+            CHECK(file.GetHandle(id)->dupes == 1);
+            REQUIRE(device.IocFree(free, importer_fd) == NvResult::Success);
+            REQUIRE(file.GetHandle(id));
+            CHECK(file.GetHandle(id)->dupes == 1);
+            check_shares(1);
+            release(id);
+        }
         SECTION("the importer frees one reference and closes") {
             nvmap::IocFreeParams free{};
             free.handle = id;

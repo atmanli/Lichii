@@ -164,7 +164,7 @@ public:
     /**
      * @brief Tries to free a handle and remove a single dupe
      * @param holder The guest session that gives its reference back, if any
-     * @note Returns the prior state of the handle if it exists.
+     * @note Returns the prior state of the handle, if it exists and the holder has a reference.
      */
     std::optional<FreeInfo> FreeHandle(Handle::Id handle, bool internal_session,
                                        std::optional<NvCore::SessionId> holder = std::nullopt);

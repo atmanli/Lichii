@@ -753,7 +753,8 @@ public:
                      nullptr);
 
     /// Fills `amount` words with `value` in the buffers over them. `dst_address` must be a multiple
-    /// of four. Returns false if there are none, or the words are too many for the host.
+    /// of four. Returns false if there are none, the words are too many for the host, or the range
+    /// leaves the GPU's address space, which guest memory writes refuse too.
     bool DMAClear(GPUVAddr dst_address, u64 amount, u32 value);
 
     /// Switch 2 GPU-written command lists (nx2.h, g_nx2_command_list_pages). While collecting (a

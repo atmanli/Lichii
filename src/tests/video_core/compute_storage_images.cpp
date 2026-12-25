@@ -733,9 +733,31 @@ TEST_CASE("A DMA fill that leaves the address space doesn't reach the buffers ei
         f.Blit(Copies, Other);
     }
     f.Dispatch(Other); // The buffer and the image hold the same words
-    f.Fill(3, Last, ImageWords + 1);
+    SECTION("by one word") {
+        f.Fill(3, Last, ImageWords + 1);
+        f.Dispatch(Other);
+        CHECK(Count(f.Read(Other), 7) == ImageWords);
+    }
+    SECTION("but not one that ends with it") {
+        f.Fill(3, Last, ImageWords);
+        f.Dispatch(Other);
+        CHECK(Count(f.Read(Other), 4) == ImageWords);
+    }
+}
+
+TEST_CASE("A dispatch adds to what a DMA copy left in part of an image's buffer",
+          "[video_core][vulkan][compute_storage_images]") {
+    const auto fixture = std::make_unique<Fixture>();
+    auto& f = *fixture;
+    f.Write(Copies, 5);
+    f.Blit(Copies, Other);
+    f.Dispatch(Other); // The buffer and the image hold the same words
+    f.Write(Storage, 3);
+    f.Copy(Storage, Other, ImageBytes / 2);
     f.Dispatch(Other);
-    CHECK(Count(f.Read(Other), 7) == ImageWords);
+    const std::vector<u32> words = f.Read(Other);
+    CHECK(Count(words, 4) == ImageWords / 2);
+    CHECK(Count(words, 7) == ImageWords / 2);
 }
 
 TEST_CASE("A DMA copy over split pages doesn't keep a dispatch from an image's contents",

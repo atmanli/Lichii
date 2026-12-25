@@ -7,6 +7,7 @@
 #pragma once
 
 #include <utility>
+#include <QBrush>
 #include <QIcon>
 #include <QPixmap>
 #include <QStandardItem>
@@ -81,6 +82,32 @@ public:
         return data(DescriptionRole)
                    .toString()
                    .localeAwareCompare(other.data(DescriptionRole).toString()) < 0;
+    }
+};
+
+class LobbyItemModCompatibility : public LobbyItem {
+public:
+    static const int SummaryRole = Qt::UserRole + 1;
+    static const int CompatibleRole = Qt::UserRole + 2;
+
+    LobbyItemModCompatibility() = default;
+    explicit LobbyItemModCompatibility(QString summary, bool compatible, QString tooltip = {}) {
+        setData(std::move(summary), SummaryRole);
+        setData(compatible, CompatibleRole);
+        if (!tooltip.isEmpty()) {
+            setToolTip(tooltip);
+        }
+    }
+
+    QVariant data(int role) const override {
+        if (role == Qt::DisplayRole) {
+            return data(SummaryRole).toString();
+        }
+        if (role == Qt::ForegroundRole) {
+            return QBrush(data(CompatibleRole).toBool() ? QColor(46, 157, 91)
+                                                        : QColor(224, 145, 42));
+        }
+        return LobbyItem::data(role);
     }
 };
 

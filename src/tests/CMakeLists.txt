@@ -6,6 +6,7 @@
 add_executable(tests
     common/addon_config.cpp
     common/atomic_ref.cpp
+    common/cpu_features.cpp
     common/thread_worker.cpp
     lichii/vibration_strengths.cpp
     lichii/vulkan_device_selection.cpp
@@ -53,6 +54,7 @@ add_executable(tests
     core/mii_model.cpp
     core/address_space.cpp
     core/nx2_streamplay.cpp
+    core/steady_clock_base_time.cpp
     core/nx2_gpu_only_regions.cpp
     core/nx2_decoder_image_pool.cpp
     core/nx2_hdr_notifications.cpp
@@ -77,6 +79,7 @@ add_executable(tests
     core/nx2_present_queue.cpp
     core/nx2_syncpoint_allocator.cpp
     core/nvdrv_syncpoint_complete.cpp
+    core/nvhost_ctrl_escalated_wait.cpp
     core/nvmap_device_share.cpp
     core/nx2_closed_session_mappings.cpp
     core/nx2_fence_action.cpp
@@ -98,6 +101,7 @@ add_executable(tests
     audio_core/nx2_input_service.cpp
     audio_core/audio_in.cpp
     audio_core/sysmix_sink.cpp
+    audio_core/renderer_stalled_stream.cpp
     audio_core/sysmix_test_context.h
     video_core/ampere_starfox_test10.cpp
     video_core/ampere_yoshi_title.cpp
@@ -247,6 +251,7 @@ add_executable(tests
     video_core/mesh_vertex_input.cpp
     video_core/multi_range_refresh.cpp
     video_core/command_fetch_order.cpp
+    video_core/gpu_busy_sample.cpp
     video_core/gpu_trace.cpp
     video_core/nx2_render_follower.cpp
     video_core/buffer_arena.cpp

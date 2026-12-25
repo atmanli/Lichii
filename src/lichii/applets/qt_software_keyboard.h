@@ -69,6 +69,9 @@ protected:
     /// We override the keyPressEvent for inputting text into the inline software keyboard.
     void keyPressEvent(QKeyEvent* event) override;
 
+    /// Watches what the system IME is composing in the inline software keyboard's text field.
+    bool eventFilter(QObject* watched, QEvent* event) override;
+
 private:
     enum class Direction {
         Left,
@@ -144,6 +147,18 @@ private:
      */
     void InlineTextInsertString(std::u16string_view string);
 
+    /// Shows the text field in the inline software keyboard, so the system IME can compose in it.
+    void SetupInlineTextField();
+
+    /// Puts current_text and cursor_position into that text field without telling the game.
+    void ShowInlineText();
+
+    /// Updates the character count below that text field.
+    void ShowInlineTextLength();
+
+    /// Puts the syllable or word the system IME is still composing into the text.
+    void CommitComposition();
+
     /// Setup the mouse hover workaround for "focusing" buttons. This should only be called once.
     void SetupMouseHover();
 
@@ -196,12 +211,18 @@ private:
     // True if it is the inline software keyboard.
     bool is_inline;
 
+    // True if the inline software keyboard takes its text from line_edit_osk and the system IME.
+    bool inline_ime;
+
     // Common software keyboard initialize parameters.
     Core::Frontend::KeyboardInitializeParameters initialize_parameters;
 
-    // Used only by the inline software keyboard since the QLineEdit or QTextEdit is hidden.
+    // Used only by the inline software keyboard. With inline_ime these follow line_edit_osk,
+    // otherwise the QLineEdit or QTextEdit is hidden.
     std::u16string current_text;
     s32 cursor_position{0};
+    // Length of what the system IME is composing, which isn't in current_text yet.
+    std::size_t composing_length{0};
 
     static constexpr std::size_t NUM_ROWS_NORMAL = 5;
     static constexpr std::size_t NUM_COLUMNS_NORMAL = 12;

@@ -380,6 +380,41 @@ private slots:
         QCOMPARE(values.sink_id.GetValue(true), Settings::AudioEngine::Sdl3);
     }
 
+    void SystemImeKeyboardOption() {
+        auto& values = Settings::values;
+        const auto keyboard_mode = values.swkbd_applet_mode.GetValue();
+        const auto controller_mode = values.controller_applet_mode.GetValue();
+        SCOPE_EXIT {
+            values.swkbd_applet_mode.SetValue(keyboard_mode);
+            values.controller_applet_mode.SetValue(controller_mode);
+        };
+        values.swkbd_applet_mode.SetValue(Settings::AppletMode::SystemIme);
+        values.controller_applet_mode.SetValue(Settings::AppletMode::Disabled);
+
+        QWidget parent;
+        ConfigurationShared::Builder builder(&parent, false);
+        std::vector<std::function<void(bool)>> apply;
+        const auto* keyboard = builder.BuildWidget(&values.swkbd_applet_mode, apply)->combobox;
+        const auto* controller =
+            builder.BuildWidget(&values.controller_applet_mode, apply)->combobox;
+        const auto* web = builder.BuildWidget(&values.web_applet_mode, apply)->combobox;
+        const auto ime = static_cast<u32>(Settings::AppletMode::SystemIme);
+        const auto disabled = static_cast<u32>(Settings::AppletMode::Disabled);
+
+        // Only the software keyboard has the option, and each list shows the mode that is set.
+        QCOMPARE(keyboard->currentData().toUInt(), ime);
+        QCOMPARE(keyboard->findData(disabled), -1);
+        QCOMPARE(controller->currentData().toUInt(), disabled);
+        QCOMPARE(controller->findData(ime), -1);
+        QCOMPARE(web->findData(ime), -1);
+
+        for (const auto& func : apply) {
+            func(false);
+        }
+        QCOMPARE(values.swkbd_applet_mode.GetValue(), Settings::AppletMode::SystemIme);
+        QCOMPARE(values.controller_applet_mode.GetValue(), Settings::AppletMode::Disabled);
+    }
+
     void UnlimitedSpeedInheritance() {
         auto& values = Settings::values;
         const auto limited = values.use_speed_limit.GetValue(true);

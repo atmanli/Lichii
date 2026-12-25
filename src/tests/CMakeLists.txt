@@ -607,6 +607,7 @@ if (TARGET dynarmic::dynarmic)
     target_sources(tests PRIVATE core/host_cpu_features.cpp core/jit_block_links.cpp
         core/jit_codegen_options.cpp
         core/jit_recip_estimate.cpp
+        core/jit_vector_fp_arith.cpp
         core/jit_fp_memory.cpp
         core/jit_fp_to_fixed.cpp
         core/jit_ordered_loads.cpp core/jit_round_int.cpp core/jit_scalar_ops.cpp

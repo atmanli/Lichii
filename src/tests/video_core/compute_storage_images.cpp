@@ -4,11 +4,13 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cstring>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <semaphore>
 #include <span>
 #include <utility>
 #include <vector>
@@ -1071,6 +1073,109 @@ TEST_CASE("A dispatch takes what the render thread refreshed an image with",
     if (!split.Active() || !CheckRefreshedImage(*fixture)) {
         SKIP("The split, or its posting of these writes, is off in the environment");
     }
+}
+
+/// Runs a dispatch with the render thread held back. Returns whether it was only recorded: one
+/// that is handed over whole waits for that thread, which goes on by itself after a while. The
+/// time is long for busy machines: a dispatch that is recorded never waits for it.
+static bool DispatchRecorded(Fixture& f, GPUVAddr address) {
+    struct Hold {
+        std::binary_semaphore go{0};
+        std::binary_semaphore done{0};
+        bool timed_out{};
+    };
+    const auto hold = std::make_shared<Hold>();
+    VideoCommon::GpuSplit::Get().PostOp(VideoCommon::GpuSplit::PostedOp::IdleHook, [hold] {
+        hold->timed_out = !hold->go.try_acquire_for(std::chrono::seconds{10});
+        hold->done.release();
+    });
+    f.Dispatch(address);
+    hold->go.release();
+    hold->done.acquire();
+    return !hold->timed_out;
+}
+
+TEST_CASE("A dispatch recorded for the render thread adds to what a DMA fill or copy left",
+          "[video_core][vulkan][compute_storage_images][gpu_split][render_follower]") {
+    // A dispatch takes the stray writes when the back of the split records it, and the render
+    // thread tells the images when it plays it. The last one here is recorded before it plays.
+    enum class Order {
+        WriteFill,
+        WriteCopy,
+        /// Another dispatch takes the write: the fill has to wait until that one was played
+        WriteDispatchFill,
+        /// The last dispatch takes the write
+        FillWrite,
+    };
+    const Order order =
+        GENERATE(Order::WriteFill, Order::WriteCopy, Order::WriteDispatchFill, Order::FillWrite);
+    const SplitWrite write = GENERATE(SplitWrite::Draw, SplitWrite::ImageCopy);
+    CAPTURE(static_cast<int>(order), static_cast<int>(write));
+    const ScopedRenderThread render_thread;
+    const auto fixture = std::make_unique<Fixture>();
+    auto& f = *fixture;
+    if (!f.scheduler.RenderRecordersEnabled()) {
+        SKIP("The render thread is off in the environment or for this driver");
+    }
+    // As in the case above
+    Tegra::g_nx2_ampere.store(true);
+    auto& split = VideoCommon::GpuSplit::Get();
+    split.MaybeStart(f.system);
+    SCOPE_EXIT {
+        split.Stop();
+    };
+    if (!split.Active()) {
+        SKIP("The split is off in the environment");
+    }
+    f.MapSplit();
+    bool records = false;
+    bool written = true;
+    bool recorded = true;
+    std::vector<u32> words;
+    split.Run([&] {
+        records = split.CanPostRenderCallback() && VideoCommon::GpuSplit::UnlendsDispatch();
+        if (!records) {
+            return;
+        }
+        f.Write(Copies, 5);
+        written &= f.TryBlit(Copies, Between);
+        f.Dispatch(Between); // The buffer and the image hold the same words
+        // Dispatches are handed over whole until their pipeline, which a worker builds, is there
+        split.LendRender([&] { f.scheduler.Finish(); });
+        if (order == Order::WriteCopy) {
+            // Guest memory doesn't have the words, so the copy leaves the image as it is
+            f.Write(Storage, 2);
+            f.Dispatch(Storage);
+        }
+        if (order == Order::FillWrite) {
+            f.Fill(3, Between);
+        }
+        written &= f.TryWriteSplit(write);
+        if (order == Order::WriteDispatchFill) {
+            recorded &= DispatchRecorded(f, Storage);
+        }
+        if (order == Order::WriteCopy) {
+            f.Copy(Storage, Between);
+        } else if (order != Order::FillWrite) {
+            f.Fill(3, Between);
+        }
+        recorded &= DispatchRecorded(f, Between);
+        words = f.Read(Between);
+    });
+    if (!records) {
+        SKIP("Dispatches aren't recorded for the render thread in this environment");
+    }
+    REQUIRE(written);
+    CHECK(recorded);
+    bool strays = true;
+    if (write == SplitWrite::Draw) {
+        split.Run([&] { strays = f.Read(Other + 0x1000)[0] != 0; });
+        if (!strays) {
+            WARN("Storage buffers bind sparse memory here: a draw over split pages doesn't stray");
+        }
+    }
+    // The buffer may have lost a fill before the write: the image's old words are left
+    CHECK(Count(words, order == Order::FillWrite && strays ? 7 : 4) == ImageWords);
 }
 
 TEST_CASE("A Switch 2 clear of a colour target to zero reaches the buffers under it",

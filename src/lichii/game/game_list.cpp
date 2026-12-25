@@ -374,9 +374,28 @@ void GameList::ApplySort() {
     const auto* header = tree_view->header();
     const int column = header->sortIndicatorSection();
     library_model->SortLibrary(std::max(0, column), header->sortIndicatorOrder(), column < 0);
-    emit LibrarySortChanged(
-        column < 0 ? QString{} : library_model->headerData(column, Qt::Horizontal).toString());
+    EmitLibrarySortChanged();
     UpdateLibrary();
+}
+
+void GameList::EmitLibrarySortChanged() {
+    if (!tree_view || !library_model) {
+        return;
+    }
+    const int column = tree_view->header()->sortIndicatorSection();
+    std::optional<Lichii::LibrarySort> sort;
+    if (column < 0) {
+        sort = Lichii::LibrarySort::Recent;
+    } else if (column == GameListModel::COLUMN_NAME) {
+        sort = Lichii::LibrarySort::Name;
+    } else if (column == GameListModel::COLUMN_PLAY_TIME) {
+        sort = Lichii::LibrarySort::PlayTime;
+    } else if (column == GameListModel::COLUMN_SIZE) {
+        sort = Lichii::LibrarySort::Size;
+    }
+    emit LibrarySortChanged(
+        sort,
+        column < 0 ? QString{} : library_model->headerData(column, Qt::Horizontal).toString());
 }
 
 void GameList::RefreshLibraryOrder() {
@@ -1430,6 +1449,7 @@ void GameList::changeEvent(QEvent* event) {
 
 void GameList::RetranslateUI() {
     item_model->RetranslateUI();
+    EmitLibrarySortChanged();
 }
 
 void GameList::SetupScrollAnimation() {

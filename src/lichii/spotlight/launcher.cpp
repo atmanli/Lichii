@@ -4,6 +4,7 @@
 #include <algorithm>
 
 #include <QApplication>
+#include <QCoreApplication>
 #include <QFileInfo>
 #include <QAbstractButton>
 #include <QFrame>
@@ -134,6 +135,8 @@ protected:
 } // namespace
 
 class BigPictureMenuOverlay final : public QWidget {
+    Q_DECLARE_TR_FUNCTIONS(Spotlight::BigPictureMenuOverlay)
+
 public:
     struct Callbacks {
         std::function<void(Lichii::LibraryPlatform)> set_platform;
@@ -188,14 +191,16 @@ public:
         body->setAutoFillBackground(false);
         body_layout = new QVBoxLayout(body);
 
-        const auto add_section_label = [this, body](const QString& text) {
-            auto* label = new QLabel(text, body);
+        const auto add_section_label = [this, body](std::function<QString()> text_fn) {
+            auto* label = new QLabel(text_fn(), body);
             SetTextColor(label, Color::TextMuted());
             body_layout->addWidget(label);
             section_labels.append(label);
+            retranslate_callbacks.push_back(
+                [label, fn = std::move(text_fn)] { label->setText(fn()); });
         };
 
-        add_section_label(tr("Console"));
+        add_section_label([] { return tr("Console"); });
         platform_control = new SegmentedControl(
             {tr("All"), tr("Switch 2"), tr("Switch 1")}, SegmentedControl::Kind::Accent, 36, body);
         platform_control->setObjectName(QStringLiteral("spotlightBigPicturePlatform"));
@@ -209,7 +214,7 @@ public:
         });
         body_layout->addWidget(platform_control);
 
-        add_section_label(tr("Sort By"));
+        add_section_label([] { return tr("Sort By"); });
         sort_control = new SegmentedControl(
             {tr("Recent"), tr("Name"), tr("Play Time"), tr("Size")}, SegmentedControl::Kind::Accent,
             36, body);
@@ -228,11 +233,11 @@ public:
         });
         body_layout->addWidget(sort_control);
 
-        add_section_label(tr("Library"));
-        const auto add_row = [body, this](const QString& label, const QString& icon,
+        add_section_label([] { return tr("Library"); });
+        const auto add_row = [body, this](std::function<QString()> label_fn, const QString& icon,
                                           const QString& obj_name, bool primary,
                                           std::function<void()> on_click) {
-            auto* row = new OverlayActionRow(label, icon, primary, body);
+            auto* row = new OverlayActionRow(label_fn(), icon, primary, body);
             row->setObjectName(obj_name);
             connect(row, &QAbstractButton::clicked, this, [fn = std::move(on_click)] {
                 if (fn) {
@@ -241,10 +246,12 @@ public:
             });
             body_layout->addWidget(row);
             rows.append(row);
+            retranslate_callbacks.push_back(
+                [row, fn = std::move(label_fn)] { row->setText(fn()); });
             return row;
         };
 
-        auto* search_row = add_row(tr("Search Library"), QStringLiteral("magnifying-glass"),
+        auto* search_row = add_row([] { return tr("Search Library"); }, QStringLiteral("magnifying-glass"),
                                    QStringLiteral("spotlightBigPictureSearchAction"), false, [this] {
                                        Close();
                                        if (callbacks.open_search) {
@@ -253,7 +260,7 @@ public:
                                    });
         first_focus_widget = search_row;
 
-        add_row(tr("Add Game Folder…"), QStringLiteral("folder-open"),
+        add_row([] { return tr("Add Game Folder…"); }, QStringLiteral("folder-open"),
                 QStringLiteral("spotlightBigPictureAddFolder"), false, [this] {
                     Close();
                     if (callbacks.add_folder) {
@@ -262,7 +269,7 @@ public:
                 });
 
         if (actions.load_file != nullptr) {
-            add_row(tr("Load File…"), QStringLiteral("file"),
+            add_row([] { return tr("Load File…"); }, QStringLiteral("file"),
                     QStringLiteral("spotlightBigPictureLoadFile"), false,
                     [this, act = actions.load_file] {
                         Close();
@@ -270,7 +277,7 @@ public:
                     });
         }
         if (actions.load_folder != nullptr) {
-            add_row(tr("Load Folder…"), QStringLiteral("folder"),
+            add_row([] { return tr("Load Folder…"); }, QStringLiteral("folder"),
                     QStringLiteral("spotlightBigPictureLoadFolder"), false,
                     [this, act = actions.load_folder] {
                         Close();
@@ -278,14 +285,14 @@ public:
                     });
         }
         if (actions.install != nullptr) {
-            add_row(tr("Install Files to NAND…"), QStringLiteral("download-simple"),
+            add_row([] { return tr("Install Files to NAND…"); }, QStringLiteral("download-simple"),
                     QStringLiteral("spotlightBigPictureInstall"), false,
                     [this, act = actions.install] {
                         Close();
                         act->trigger();
                     });
         }
-        add_row(tr("Rescan Library"), QStringLiteral("arrow-clockwise"),
+        add_row([] { return tr("Rescan Library"); }, QStringLiteral("arrow-clockwise"),
                 QStringLiteral("spotlightBigPictureRescan"), false, [this] {
                     Close();
                     if (callbacks.rescan) {
@@ -293,13 +300,13 @@ public:
                     }
                 });
 
-        add_section_label(tr("System"));
-        const auto add_menu_row = [&](const QString& label, const QString& icon,
+        add_section_label([] { return tr("System"); });
+        const auto add_menu_row = [&](std::function<QString()> label_fn, const QString& icon,
                                       const QString& obj_name, QMenu* menu) {
             if (menu == nullptr) {
                 return;
             }
-            auto* row = add_row(label, icon, obj_name, false, {});
+            auto* row = add_row(std::move(label_fn), icon, obj_name, false, {});
             connect(row, &QAbstractButton::clicked, this, [row, menu] {
                 menu->popup(row->mapToGlobal(QPoint(0, row->height() + 4)));
                 for (QAction* act : menu->actions()) {
@@ -312,24 +319,24 @@ public:
             });
         };
 
-        add_menu_row(tr("Multiplayer"), QStringLiteral("users"),
+        add_menu_row([] { return tr("Multiplayer"); }, QStringLiteral("users"),
                      QStringLiteral("spotlightBigPictureMultiplayer"), actions.multiplayer);
 
         if (actions.settings != nullptr) {
-            add_row(tr("Settings"), QStringLiteral("gear-six"),
+            add_row([] { return tr("Settings"); }, QStringLiteral("gear-six"),
                     QStringLiteral("spotlightBigPictureSettings"), false,
                     [this, act = actions.settings] {
                         Close();
                         act->trigger();
                     });
         }
-        add_menu_row(tr("Tools"), QStringLiteral("wrench"),
+        add_menu_row([] { return tr("Tools"); }, QStringLiteral("wrench"),
                      QStringLiteral("spotlightBigPictureTools"), actions.tools);
-        add_menu_row(tr("Help"), QStringLiteral("question"),
+        add_menu_row([] { return tr("Help"); }, QStringLiteral("question"),
                      QStringLiteral("spotlightBigPictureHelp"), actions.help);
 
         body_layout->addSpacing(4);
-        add_row(tr("Exit Big Picture Mode"), QStringLiteral("desktop"),
+        add_row([] { return tr("Exit Big Picture Mode"); }, QStringLiteral("desktop"),
                 QStringLiteral("spotlightBigPictureExit"), true, [this] {
                     Close();
                     if (callbacks.exit_big_picture) {
@@ -349,6 +356,31 @@ public:
         });
         panel_layout->addWidget(cue_bar);
         ApplyScale();
+    }
+
+    void RetranslateUI() {
+        if (title != nullptr) {
+            title->setText(tr("Lichii"));
+        }
+        if (subtitle != nullptr) {
+            subtitle->setText(tr("Big Picture Menu"));
+        }
+        if (platform_control != nullptr) {
+            platform_control->SetOptions({tr("All"), tr("Switch 2"), tr("Switch 1")});
+        }
+        if (sort_control != nullptr) {
+            sort_control->SetOptions({tr("Recent"), tr("Name"), tr("Play Time"), tr("Size")});
+        }
+        for (const auto& cb : retranslate_callbacks) {
+            cb();
+        }
+        if (cue_bar != nullptr) {
+            cue_bar->SetCues({
+                {ControllerGlyph::Dpad, tr("Navigate")},
+                {ControllerGlyph::A, tr("Select")},
+                {ControllerGlyph::B, tr("Close")},
+            });
+        }
     }
 
     void Open(Lichii::LibraryPlatform current_platform, Lichii::LibrarySort current_sort,
@@ -480,6 +512,15 @@ private:
         cue_bar->SetScale(0.72 * scale);
     }
 
+protected:
+    void changeEvent(QEvent* event) override {
+        if (event->type() == QEvent::LanguageChange) {
+            RetranslateUI();
+        }
+        QWidget::changeEvent(event);
+    }
+
+private:
     Callbacks callbacks;
     /// The in-game menu's: 1 on a phone or a tablet.
     qreal scale = 1.0;
@@ -493,6 +534,7 @@ private:
     QVBoxLayout* body_layout = nullptr;
     QList<QLabel*> section_labels;
     QList<OverlayActionRow*> rows;
+    std::vector<std::function<void()>> retranslate_callbacks;
     QScrollArea* scroll = nullptr;
     SegmentedControl* platform_control = nullptr;
     SegmentedControl* sort_control = nullptr;
@@ -534,11 +576,18 @@ Launcher::Launcher(QMainWindow* window, GameList* games_, GameListPlaceholder* p
     QPixmapCache::setCacheLimit(std::max(QPixmapCache::cacheLimit(), 64 * 1024));
     auto* add = new Menu(this);
     add->setTitle(tr("Add or load games"));
-    add->addAction(Icon(u"folder-open", Color::MenuInk, 16), tr("Add game folder…"), games,
-                   &GameList::AddDirectory);
-    const auto mirror = [add](QAction* source, QStringView icon, const QString& label) {
-        auto* entry = add->addAction(Icon(icon, Color::MenuInk, 16), label);
-        const auto sync = [entry, source, label] {
+    auto* add_folder_action =
+        add->addAction(Icon(u"folder-open", Color::MenuInk, 16), tr("Add game folder…"), games,
+                       &GameList::AddDirectory);
+    retranslate_callbacks.push_back([add, add_folder_action] {
+        add->setTitle(tr("Add or load games"));
+        add_folder_action->setText(tr("Add game folder…"));
+    });
+    const auto mirror = [this, add](QAction* source, QStringView icon,
+                                    std::function<QString()> label_fn) {
+        auto* entry = add->addAction(Icon(icon, Color::MenuInk, 16), label_fn());
+        const auto sync = [entry, source, label_fn = std::move(label_fn)] {
+            const QString label = label_fn();
             const QString keys = source->shortcut().toString(QKeySequence::NativeText);
             entry->setText(keys.isEmpty() ? label : label + QLatin1Char('\t') + keys);
             entry->setEnabled(source->isEnabled());
@@ -547,16 +596,20 @@ Launcher::Launcher(QMainWindow* window, GameList* games_, GameListPlaceholder* p
         sync();
         connect(source, &QAction::changed, entry, sync);
         connect(entry, &QAction::triggered, source, &QAction::trigger);
+        retranslate_callbacks.push_back(sync);
     };
-    mirror(actions.load_file, u"file", tr("Load file…"));
-    mirror(actions.load_folder, u"folder", tr("Load folder…"));
-    mirror(actions.install, u"download-simple", tr("Install files to NAND…"));
+    mirror(actions.load_file, u"file", [] { return tr("Load file…"); });
+    mirror(actions.load_folder, u"folder", [] { return tr("Load folder…"); });
+    mirror(actions.install, u"download-simple", [] { return tr("Install files to NAND…"); });
     add->addSeparator();
-    add->addAction(Icon(u"arrow-clockwise", Color::MenuInk, 16), tr("Rescan library"), this,
-                   &Launcher::RescanRequested);
+    auto* rescan_action =
+        add->addAction(Icon(u"arrow-clockwise", Color::MenuInk, 16), tr("Rescan library"), this,
+                       &Launcher::RescanRequested);
+    retranslate_callbacks.push_back([rescan_action] { rescan_action->setText(tr("Rescan library")); });
 
     auto* more = new Menu(this);
     more->setTitle(tr("Tools & help"));
+    retranslate_callbacks.push_back([more] { more->setTitle(tr("Tools & help")); });
     more->AddSharedMenu(actions.tools, Icon(u"wrench", Color::MenuInk, 16));
     more->AddSharedMenu(actions.help, Icon(u"question", Color::MenuInk, 16));
     if constexpr (HiddenMenuBar) {
@@ -1400,8 +1453,29 @@ QImage Launcher::RenderBackdrop(const BackdropScene& scene) {
     return Dither(composite);
 }
 
+void Launcher::RetranslateUI() {
+    if (pin_menu != nullptr) {
+        pin_menu->setText(tr("Show menu bar\tAlt"));
+    }
+    if (bp_exit_action != nullptr) {
+        bp_exit_action->setText(tr("Exit Big Picture Mode"));
+    }
+    if (bp_menu_trigger != nullptr) {
+        bp_menu_trigger->setToolTip(tr("Big Picture Menu"));
+        bp_menu_trigger->setAccessibleName(tr("Big Picture Menu"));
+    }
+    if (bp_search_input != nullptr) {
+        bp_search_input->setPlaceholderText(tr("Search games…"));
+    }
+    for (const auto& cb : retranslate_callbacks) {
+        cb();
+    }
+}
+
 void Launcher::changeEvent(QEvent* event) {
-    if (event->type() == QEvent::StyleChange) {
+    if (event->type() == QEvent::LanguageChange) {
+        RetranslateUI();
+    } else if (event->type() == QEvent::StyleChange) {
         fade.stop();
         backdrop_scene = ++scene;
         backdrop = {};

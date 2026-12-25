@@ -33,6 +33,7 @@
 #include "common/settings.h"
 #include "common/settings_enums.h"
 #include "video_core/nx2_stutter_trace.h"
+#include "video_core/renderer_vulkan/line_rasterization.h"
 #include "video_core/vulkan_common/graphics_pipeline_library_policy.h"
 #include "video_core/vulkan_common/integrated_vram_cap.h"
 #include "video_core/vulkan_common/nsight_aftermath_tracker.h"
@@ -145,7 +146,7 @@ constexpr std::array B10G11R11_UFLOAT_PACK32{
 
 } // namespace Alternatives
 
-// VK_ENABLE_BETA_EXTENSIONS is not defined, so vulkan_core.h leaves this value out.
+// VK_KHR_portability_subset was removed from Vulkan-Headers, so the enum value is local.
 constexpr auto PORTABILITY_SUBSET_FEATURES_STYPE = static_cast<VkStructureType>(1000163000);
 
 template <typename T>
@@ -1607,8 +1608,8 @@ bool Device::GetSuitability(bool requires_swapchain) {
     FOR_EACH_VK_EXTENSION(EXTENSION);
 
     // The spec requires enabling VK_KHR_portability_subset on devices that expose it.
-    if (supported_extensions.contains(VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME)) {
-        loaded_extensions.insert(VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME);
+    if (supported_extensions.contains(PORTABILITY_SUBSET_EXTENSION_NAME)) {
+        loaded_extensions.insert(PORTABILITY_SUBSET_EXTENSION_NAME);
     }
 
     extensions.depth_stencil_resolve =
@@ -1808,7 +1809,7 @@ bool Device::GetSuitability(bool requires_swapchain) {
     }
 
     // The features the driver reports are enabled through the same chain at device creation.
-    if (loaded_extensions.contains(VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME)) {
+    if (loaded_extensions.contains(PORTABILITY_SUBSET_EXTENSION_NAME)) {
         portability_subset_features.sType = PORTABILITY_SUBSET_FEATURES_STYPE;
         SetNext(next, portability_subset_features);
     }
@@ -2128,7 +2129,14 @@ void Device::RemoveUnsuitableExtensions() {
         extensions.conservative_rasterization;
     const bool supports_line_stipple_enable =
         features.extended_dynamic_state3.extendedDynamicState3LineStippleEnable &&
-        extensions.line_rasterization && features.line_rasterization.stippledRectangularLines;
+        extensions.line_rasterization &&
+        AllowsDynamicLineStipple({
+            .rectangular = SupportsRectangularLines(),
+            .smooth = SupportsSmoothLines(),
+            .stippled_rectangular = SupportsStippledRectangularLines(),
+            .stippled_smooth = SupportsStippledSmoothLines(),
+            .strict_lines = IsStrictLines(),
+        });
     const bool supports_alpha_to_coverage =
         features.extended_dynamic_state3.extendedDynamicState3AlphaToCoverageEnable;
     const bool supports_alpha_to_one =

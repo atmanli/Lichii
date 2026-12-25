@@ -38,6 +38,9 @@ constexpr size_t MaxDepth = 40;
 // report at the same time.
 std::mutex g_dbghelp_mutex;
 
+// Held while threads are paused: two samplers that pause each other would never run again.
+std::mutex g_suspend_mutex;
+
 struct Sample {
     unsigned thread;
     unsigned depth;
@@ -451,6 +454,7 @@ std::string SampleThreads(const std::vector<std::string>& patterns, double secon
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::duration<double>(seconds);
     while (std::chrono::steady_clock::now() < deadline &&
            samples.size() + targets.size() <= samples.capacity()) {
+        std::unique_lock suspend_lock{g_suspend_mutex};
         for (unsigned i = 0; i < targets.size(); ++i) {
             const HANDLE handle = targets[i].handle;
             if (SuspendThread(handle) == static_cast<DWORD>(-1)) {
@@ -466,6 +470,7 @@ std::string SampleThreads(const std::vector<std::string>& patterns, double secon
             }
             ResumeThread(handle);
         }
+        suspend_lock.unlock();
         Sleep(1);
     }
     std::unique_lock report_lock{g_dbghelp_mutex};
@@ -518,6 +523,7 @@ std::string SnapshotThreads(unsigned samples, unsigned interval_ms,
         if (round != 0) {
             Sleep(interval_ms);
         }
+        std::scoped_lock suspend_lock{g_suspend_mutex};
         for (unsigned i = 0; i < targets.size(); ++i) {
             const HANDLE handle = targets[i].handle;
             if (SuspendThread(handle) == static_cast<DWORD>(-1)) {

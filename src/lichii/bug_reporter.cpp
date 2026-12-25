@@ -90,6 +90,7 @@ BugReporter::BugReporter(Core::System& system_, QWidget* area_, QWidget* window_
             }
         });
         heartbeat.start(1000);
+        stall_watch = std::make_unique<Core::Nx2Debug::StallWatch>(system);
     }
     if (server.empty()) {
         return;
@@ -233,6 +234,7 @@ void BugReporter::Close() {
     heartbeat.stop();
     hidden_window.End();
     freeze_watch.reset();
+    stall_watch.reset();
     if (dialog) {
         dialog->reject();
     }

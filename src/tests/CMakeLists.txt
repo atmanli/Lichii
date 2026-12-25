@@ -188,6 +188,7 @@ add_executable(tests
     core/vfs_real.cpp
     core/multi_wait_bounds.cpp
     core/vfs_file_flush.cpp
+    core/transactional_save.cpp
     core/kip_ini.cpp
     core/sf_path_terminated.cpp
     core/add_on_application_id.cpp

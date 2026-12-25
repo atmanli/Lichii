@@ -1380,13 +1380,20 @@ QString ControllerKeys(std::string_view action) {
 
 } // namespace
 
+static BugReporter::Answer AutomaticReportsAnswer() {
+    return {.on = UISettings::values.automatic_reports.GetValue(),
+            .knows_numbers = UISettings::values.automatic_reports_numbers_told.GetValue()};
+}
+
 void MainWindow::InitializeWidgets() {
     render_window = new GRenderWindow(this, input_subsystem);
     bug_reporter = new BugReporter(
-        *QtCommon::system, render_window, this, UISettings::values.automatic_reports.GetValue(),
+        *QtCommon::system, render_window, this, AutomaticReportsAnswer(),
         UISettings::values.update_channel.GetValue() == Settings::UpdateChannel::Nightly);
     connect(this, &MainWindow::EmulationStopping, bug_reporter, &BugReporter::StopCapture);
-    bug_reporter->may_show_fixed = [this] { return MayShowFixedReports(); };
+    bug_reporter->may_show_news = [this] { return MayShowReportNews(); };
+    connect(bug_reporter, &BugReporter::NumbersTold, this,
+            [this] { config->SaveAutomaticReportsNumbersTold(); });
     if (auto* const news = bug_reporter->News()) {
         news->find_icon = [this](quint64 program_id) {
             const auto* const library = game_list->GetModel();
@@ -6268,7 +6275,7 @@ void MainWindow::OpenGlobalConfiguration(bool profiles, bool get_started, bool b
         SetDefaultUIGeometry();
         RestoreUIState();
     }
-    bug_reporter->SetAutomatic(UISettings::values.automatic_reports.GetValue());
+    bug_reporter->SetAutomatic(AutomaticReportsAnswer());
     InitializeHotkeys();
 
     const bool background_tone_restored = restore_background_tone();
@@ -6945,7 +6952,7 @@ void MainWindow::MaybeAskAboutAutomaticReports() {
     startup_automatic_reports_pending = false;
     const bool on = AutomaticReportsQuestion::Ask(this);
     config->SaveAutomaticReports(on);
-    bug_reporter->SetAutomatic(on);
+    bug_reporter->SetAutomatic(AutomaticReportsAnswer());
     MaybeShowStartupGetStarted();
     MaybeShowStartupWhatsNew();
     MaybeReportCrashes();
@@ -6958,7 +6965,7 @@ void MainWindow::MaybeReportCrashes() {
     bug_reporter->ReportCrashes();
 }
 
-bool MainWindow::MayShowFixedReports() const {
+bool MainWindow::MayShowReportNews() const {
     return !startup_automatic_reports_pending && !startup_get_started_pending &&
            !startup_whats_new_pending && isVisible() && !boot_in_progress && !emulation_running &&
            !close_pending && !launcher->IsBigPictureBootRunning() &&

@@ -16,6 +16,7 @@
 #include "common/alignment.h"
 #include "common/host_memory.h"
 #include "common/memory_detect.h"
+#include "common/memory_numbers.h"
 #include "common/scope_exit.h"
 #include "core/core.h"
 #include "core/core_timing.h"
@@ -472,6 +473,31 @@ TEST_CASE("An allocation that doesn't fit in the host's commit takes none of it"
     kernel.Shutdown();
     kernel.SetCurrentEmuThread(nullptr);
     kernel.UnregisterKernelObject(&bootstrap);
+}
+
+TEST_CASE("What Lichii uses has the game's memory once", "[host_memory_commit]") {
+    constexpr size_t Size = size_t{256} << 20;
+    const auto used = [] { return Common::MemoryNumbers::Now().pc_lichii.value_or(0); };
+    const u64 before = used();
+#if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
+    REQUIRE(before != 0);
+    {
+        Common::HostMemory memory{Size, Size * 2};
+        REQUIRE(memory.BackingBasePointer() != nullptr);
+        REQUIRE(memory.CommitBacking(0, Size));
+        std::memset(memory.BackingBasePointer(), 1, Size);
+        if (memory.VirtualBasePointer() != nullptr) {
+            memory.Map(0, 0, Size, Common::MemoryPermission::ReadWrite, false);
+            for (size_t at = 0; at < Size; at += 0x1000) {
+                REQUIRE(memory.VirtualBasePointer()[at] == 1);
+            }
+        }
+        const u64 added = used() - before;
+        CHECK(added >= Size * 7 / 8);
+        CHECK(added <= Size * 5 / 4);
+    }
+    CHECK(used() <= before + Size / 4);
+#endif
 }
 
 TEST_CASE("Guest memory counts as still to be committed until it is committed or released",

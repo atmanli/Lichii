@@ -15,6 +15,7 @@
 #include <catch2/generators/catch_generators.hpp>
 
 #include "common/cpu_features.h"
+#include "common/memory_numbers.h"
 #include "common/scope_exit.h"
 #include "core/core.h"
 #include "core/core_timing.h"
@@ -96,6 +97,7 @@ TEST_CASE("System rejects missing guest memory before kernel initialization and 
         Common::g_wall_clock.SetGuestCNTFRQ(previous_frequency);
     };
     Common::HostMemoryTestAccess allocations;
+    Common::MemoryNumbers::ForgetRefused();
     Core::System system;
     SECTION("Initial allocation fails") {
         REQUIRE_FALSE(system.Initialize());
@@ -116,6 +118,10 @@ TEST_CASE("System rejects missing guest memory before kernel initialization and 
     CHECK(allocations.FallbackAttempts() == 2);
     CHECK(system.Load(window, "", params) == Core::SystemResultStatus::ErrorMemoryAllocation);
     CHECK(allocations.FallbackAttempts() == 3);
+    const auto refusal = Common::MemoryNumbers::LastRefusal();
+    REQUIRE(refusal);
+    CHECK(refusal->refused_pc == allocations.BackingSize());
+    CHECK_FALSE(refusal->refused_graphics);
 
     allocations.AllowFallback();
     REQUIRE(system.Initialize());
@@ -141,9 +147,16 @@ TEST_CASE("System reports a refused kernel memory commit and boots once commits 
     params.launch_type = Service::AM::LaunchType::ApplicationInitiated;
 
     // The kernel's own regions can't be committed: Load reports it before anything else starts.
+    Common::MemoryNumbers::ForgetRefused();
     Common::HostMemoryTestAccess::FailCommits(buffer, true);
     CHECK(system.Load(window, "", params) == Core::SystemResultStatus::ErrorMemoryAllocation);
     CHECK_FALSE(system.IsPoweredOn());
+    const auto refusal = Common::MemoryNumbers::LastRefusal();
+    REQUIRE(refusal);
+    CHECK(refusal->refused_pc.value_or(0) != 0);
+    Common::MemoryNumbers::ForgetRefused();
+    CHECK_FALSE(Common::MemoryNumbers::LastRefusal());
+    CHECK_FALSE(Common::MemoryNumbers::Now().refused_pc);
 
     // With commits allowed again the kernel initializes on the same guest memory. The empty path
     // has no loader: Load reports that only once the kernel is up, and shuts it down again.
@@ -170,12 +183,17 @@ TEST_CASE("Kernel allocation failure aborts boot and permits a retry", "[host_me
     Service::AM::FrontendAppletParameters params{};
     params.launch_type = Service::AM::LaunchType::ApplicationInitiated;
     auto& kernel = system.Kernel();
+    Common::MemoryNumbers::ForgetRefused();
     {
         Kernel::KMemoryManagerTestAccess allocation{successful_allocations};
         CHECK(system.Load(window, "", params) == Core::SystemResultStatus::ErrorMemoryAllocation);
         CHECK(allocation.FailedAllocation());
         CHECK_FALSE(system.IsPoweredOn());
         CHECK(kernel.GetSystemResourceLimit() == nullptr);
+        // The guest memory was full, so no size is known.
+        const auto refusal = Common::MemoryNumbers::LastRefusal();
+        REQUIRE(refusal);
+        CHECK_FALSE(refusal->refused_pc);
     }
 
     REQUIRE(kernel.Initialize().IsSuccess());

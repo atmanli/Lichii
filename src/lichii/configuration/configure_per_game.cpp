@@ -90,6 +90,7 @@
 #include "lichii/configuration/iidb_key_dialog.h"
 #include "lichii/configuration/per_game_artwork_policy.h"
 #include "lichii/configuration/settings_dialog.h"
+#include "lichii/configuration/settings_share.h"
 #include "lichii/configuration/steamgriddb_match_dialog.h"
 #include "lichii/game/artwork_image.h"
 #include "lichii/mod_store/mod_store_install.h"
@@ -1167,6 +1168,20 @@ void ConfigurePerGame::BuildSettings() {
         SettingsPage::WatchOverride(editor, settings_page->ScopeButton(), update_count);
     }
     update_count();
+    SettingsShare::AddShareButton(
+        this, settings_page->ShareButton(),
+        {
+            .current_section =
+                [this, sections = QHash<int, QString>{{graphics, QStringLiteral("gfx")},
+                                                      {system_category, QStringLiteral("sys")},
+                                                      {cpu, QStringLiteral("cpu")},
+                                                      {audio, QStringLiteral("aud")},
+                                                      {applets, QStringLiteral("app")}}] {
+                    return sections.value(settings_page->CurrentCategory());
+                },
+            .build_fields = {},
+            .builder = builder.get(),
+        });
     settings_page->SetCategory(quick);
     ConfigurationShared::FitSettingsToScreen(this);
 }

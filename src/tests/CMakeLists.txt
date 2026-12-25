@@ -57,6 +57,7 @@ add_executable(tests
     core/news_msgpack.cpp
     core/mii_ver3_tables.cpp
     core/address_space.cpp
+    core/am_event_observer.cpp
     core/nx2_streamplay.cpp
     core/steady_clock_base_time.cpp
     core/nx2_gpu_only_regions.cpp

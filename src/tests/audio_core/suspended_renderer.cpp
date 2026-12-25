@@ -45,6 +45,7 @@ TEST_CASE("A suspended process's renderer outputs silence in place of its voices
         CHECK(stream.GetQueueSize() == 1);
         render(false);
         CHECK(stream.GetQueueSize() == 2);
+        CHECK(stream.HasPendingAudio());
         const auto samples = stream.ReleaseBuffer(TargetSampleCount * 2 * 2);
         CHECK(std::ranges::all_of(samples, [](s16 sample) { return sample == 0; }));
     }

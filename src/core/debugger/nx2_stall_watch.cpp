@@ -4,8 +4,10 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <deque>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <utility>
 
@@ -85,13 +87,14 @@ std::string Describe(const Stall& stall, s64 now_ns) {
         return bytes ? fmt::format("{} MiB", *bytes >> 20) : std::string{"not available"};
     };
     return fmt::format(
-        "\n=== Last frame {:.1f} s before the report ===\n"
+        "\n=== Last frame {:.1f} s {} the report ===\n"
         "After that frame: threads of Lichii read from {} to {}, threads of the game at {}, next "
         "frame at {}\n"
         "Memory at the first look: commit left {}, RAM available {}\n"
         "While Lichii's threads were read: {} entries into the game's code, {} KiB read, {} "
         "pipelines built, {} GPU ticks, {} GPU commands\n\n{}\n{}",
-        seconds(now_ns - stall.last_frame_ns), after_frame(stall.begin_ns),
+        seconds(std::abs(now_ns - stall.last_frame_ns)),
+        now_ns < stall.last_frame_ns ? "after" : "before", after_frame(stall.begin_ns),
         after_frame(stall.host_done_ns), after_frame(stall.guest_done_ns),
         after_frame(stall.next_frame_ns), mib(stall.commit_room), mib(stall.available),
         stall.after.guest_runs - stall.before.guest_runs,
@@ -148,45 +151,49 @@ void StallWatch::Run(std::stop_token stop) {
     s64 session = 0;
     s64 look_session = 0;
     while (!stop.stop_requested()) {
-        if (const s64 now_session = SessionStartNs(); now_session != session) {
-            session = now_session;
-            std::scoped_lock lock{stalls_mutex};
-            stalls.clear();
-        }
-        const s64 last_present_ns = LastGuestPresentNs();
-        if (look && look->Ended()) {
-            auto outcome = look->Take(std::atomic<bool>{true});
-            look.reset();
-            if (outcome.value && look_session == session) {
+        try {
+            if (const s64 now_session = SessionStartNs(); now_session != session) {
+                session = now_session;
                 std::scoped_lock lock{stalls_mutex};
-                stalls.push_back(std::move(*outcome.value));
-                if (stalls.size() > StallsKept) {
-                    stalls.pop_front();
+                stalls.clear();
+            }
+            const s64 last_present_ns = LastGuestPresentNs();
+            if (look && look->Ended()) {
+                auto outcome = look->Take(std::atomic<bool>{true});
+                look.reset();
+                if (outcome.value && look_session == session) {
+                    std::scoped_lock lock{stalls_mutex};
+                    stalls.push_back(std::move(*outcome.value));
+                    if (stalls.size() > StallsKept) {
+                        stalls.pop_front();
+                    }
                 }
             }
-        }
-        {
-            std::scoped_lock lock{stalls_mutex};
-            for (Stall& stall : stalls) {
-                if (stall.next_frame_ns == 0 && last_present_ns > stall.last_frame_ns) {
-                    const auto frames = GuestPresentsSince(stall.last_frame_ns + 1);
-                    stall.next_frame_ns = frames.empty() ? 0 : frames.front();
+            {
+                std::scoped_lock lock{stalls_mutex};
+                for (Stall& stall : stalls) {
+                    if (stall.next_frame_ns == 0 && last_present_ns > stall.last_frame_ns) {
+                        const auto frames = GuestPresentsSince(stall.last_frame_ns + 1);
+                        stall.next_frame_ns = frames.empty() ? 0 : frames.front();
+                    }
                 }
             }
-        }
-        const StallReading reading{.now_ns = NowNs(),
-                                   .last_present_ns = last_present_ns,
-                                   .shows_frames = CurrentPhase() == Phase::Running &&
-                                                   !PictureHeld() &&
-                                                   last_present_ns > CurrentLoadStage().ns};
-        if (detector.Update(reading) && !look) {
-            if (auto use = SessionUse::Begin(); use && CurrentPhase() == Phase::Running) {
-                look_session = session;
-                look.emplace(10s, [use = std::move(use), &game_system = system,
-                                   last_present_ns](const TimedPart<Stall>::Early& early) {
-                    return Look(game_system, last_present_ns, early);
-                });
+            const StallReading reading{.now_ns = NowNs(),
+                                       .last_present_ns = last_present_ns,
+                                       .shows_frames = CurrentPhase() == Phase::Running &&
+                                                       !PictureHeld() &&
+                                                       last_present_ns > CurrentLoadStage().ns};
+            if (detector.Update(reading) && !look) {
+                if (auto use = SessionUse::Begin(); use && CurrentPhase() == Phase::Running) {
+                    look_session = session;
+                    look.emplace(10s, [use = std::move(use), &game_system = system,
+                                       last_present_ns](const TimedPart<Stall>::Early& early) {
+                        return Look(game_system, last_present_ns, early);
+                    });
+                }
             }
+        } catch (const std::bad_alloc&) {
+            // A stall can come from a PC that is out of memory: it must not end the emulator.
         }
         Common::StoppableTimedWait(stop, 250ms);
     }

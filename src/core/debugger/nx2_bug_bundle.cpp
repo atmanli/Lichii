@@ -488,7 +488,11 @@ void BugBundle::Capture(const std::atomic<bool>& stop) {
     take("guest threads", guest_part, guest_threads);
     // The player may have asked during a stall: its next frame can come as late as the capture.
     SCOPE_EXIT {
-        stalls = StallsReport(now_ns);
+        try {
+            stalls = StallsReport(now_ns);
+        } catch (const std::bad_alloc&) {
+            // Without memory for it, the ones read at the start stay.
+        }
     };
     take("GPU memory", gpu_memory_part, memory["gpu"]);
     take("game, update, DLC and mods", game_part, game);

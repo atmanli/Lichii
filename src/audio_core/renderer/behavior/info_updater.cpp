@@ -177,14 +177,29 @@ Result InfoUpdater::UpdateVoices(VoiceContext& voice_context,
             biquad_fade_curve = vin->crossfade_curve;
         }
         const auto& in_param = local_in;
-        std::array<VoiceState*, MaxChannels> voice_states{};
 
         if (!in_param.in_use) {
             continue;
         }
 
-        auto& voice_info{voice_context.GetInfo(in_param.id)};
+        if (in_param.id >= voice_count || in_param.channel_count == 0 ||
+            in_param.channel_count > MaxChannels) {
+            LOG_ERROR(Service_Audio, "Invalid voice update: id={}, channel_count={}", in_param.id,
+                      in_param.channel_count);
+            return Service::Audio::ResultInvalidUpdateInfo;
+        }
 
+        for (u32 channel = 0; channel < in_param.channel_count; channel++) {
+            const auto resource_id = in_param.channel_resource_ids[channel];
+            if (resource_id >= voice_count) {
+                LOG_ERROR(Service_Audio, "Invalid channel resource id {} for voice {}", resource_id,
+                          in_param.id);
+                return Service::Audio::ResultInvalidUpdateInfo;
+            }
+        }
+
+        auto& voice_info{voice_context.GetInfo(in_param.id)};
+        std::array<VoiceState*, MaxChannels> voice_states{};
         for (u32 channel = 0; channel < in_param.channel_count; channel++) {
             voice_states[channel] = &voice_context.GetState(in_param.channel_resource_ids[channel]);
         }

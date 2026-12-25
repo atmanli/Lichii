@@ -80,10 +80,24 @@ server and the upload API are in `tools/bug-reports-server/`.
 - The zip is deleted only after the server confirms the whole file. When it can't be sent, it stays in
   `<log dir>/bug-reports/`.
 - **Cancel** stops the upload and asks the server to delete what it has.
-- The server gives the report its ID, `LR-XXXX-XXXX`. It is safe to post. The last ones are in
-  **Settings → Diagnostics**.
+- The server gives the report its ID, `LR-XXXX-XXXX`. It is safe to post. The last 50 are in
+  **Settings → Diagnostics → Bug reports**, where the player can also delete them.
 - Besides the zip, the server gets the description, the build, the OS, the game's title, ID and
   version, the GPU and driver, `state`, and the zip's size and SHA-256.
+
+## What happened to a report
+
+Lichii shows the player what happened to each sent report: received, in progress, should be fixed and in which build, not
+fixed yet, closed, or an answer from the maintainers. `src/frontend_common/bug_report_outcome.h` turns the server's
+answer into what the player reads, and `OutcomeWatch` in `bug_report_upload.h` asks for it.
+
+- It asks about each report at most once a day, from 20 s after the start, and when the player opens the list. Each
+  question has its own connection, in random order and about 40 s apart, so the questions don't show that the reports
+  come from one PC. The page above tells the player so.
+- **Still happens** opens the problem again on the server. Without a connection it is kept and sent later.
+- After an update, a card says once per build which reported problems should be fixed now. In Big Picture it is a window.
+  It never shows over a game. The update window names the reports that the update should fix.
+- A server that doesn't tell what happened leaves every report at "Sent".
 
 ## Files
 
@@ -176,19 +190,20 @@ In `frame_times.json`, over the same seconds as the frame times:
                   "mean": { "free_frame_ms": 1.37, "acquire_ms": 4.13, "present_ms": 0.13 } }
 ```
 
-- **`gpu_load`**: once a second, Lichii times the host GPU's work for one frame, as the performance
-  overlay shows it. `percent` is that work's share of the frame's time, averaged over the samples.
-  It leaves out the final copy to the window and other programs. Near 100 the card is the limit;
-  well below it, look at the display wait and the threads.
+- **`gpu_load`**: while the performance overlay is open, Lichii times the host GPU's work for one
+  frame at each of the overlay's updates. `percent` is that work's share of the frame's time,
+  averaged over the samples. It leaves out the final copy to the window and other programs. Near 100
+  the card is the limit; well below it, look at the display wait and the threads.
 - **`display_wait`**: one entry for each entry of `intervals_ms`, with the waits that ended in that
   interval. `free_frame_ms` is the renderer waiting for a frame to draw into, which the presenter or
   the GPU still used. `acquire_ms` is the wait for a free image of the window, and for the previous
   frame to be shown when the display paces the game. `present_ms` is the driver's present call. With
   a present thread, the last two hold the game back only through the first, so don't add them up.
   `null` means no such wait ended in that interval. `mean` is per game frame.
-- `"not available"` stands in place of a number or a list that Lichii couldn't measure: the driver
-  has no GPU timestamps, the renderer isn't Vulkan, or no frame was shown in those seconds. It is never
-  0 for that. `gpu_load_percent` in `bundle.json` does the same.
+- `"not available"` stands in place of a number or a list that Lichii couldn't measure: the
+  performance overlay was closed (`gpu_load` only), the driver has no GPU timestamps, the renderer
+  isn't Vulkan, or no frame was shown in those seconds. It is never 0 for that. `gpu_load_percent`
+  in `bundle.json` does the same.
 
 ## mod_files.json
 

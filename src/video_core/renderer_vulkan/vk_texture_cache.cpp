@@ -1608,6 +1608,19 @@ StagingBufferRef TextureCacheRuntime::UploadStagingBuffer(size_t size, bool defe
     throw std::bad_alloc{};
 }
 
+bool TextureCacheRuntime::IsOutOfMemory(const std::exception_ptr& error) {
+    try {
+        std::rethrow_exception(error);
+    } catch (const std::bad_alloc&) {
+        return true;
+    } catch (const vk::Exception& exception) {
+        return exception.GetResult() == VK_ERROR_OUT_OF_DEVICE_MEMORY ||
+               exception.GetResult() == VK_ERROR_OUT_OF_HOST_MEMORY;
+    } catch (...) {
+        return false;
+    }
+}
+
 StagingBufferRef TextureCacheRuntime::DownloadStagingBuffer(size_t size, bool deferred) {
     return staging_buffer_pool.Request(size, MemoryUsage::Download, deferred);
 }
@@ -5518,6 +5531,8 @@ bool Image::BindTiles(std::span<const VideoCommon::LevelRect> rects) {
 std::vector<u32> Image::BindLayers(std::span<const u32> layers) {
     SparseLayerMemory& s = sparse_layers;
     std::vector<u32> bound;
+    memory_refused_layers.clear();
+    memory_refused_layers.reserve(layers.size()); // roll_back must not allocate
     if (s.layer_memory.empty()) {
         return bound;
     }
@@ -5534,6 +5549,7 @@ std::vector<u32> Image::BindLayers(std::span<const u32> layers) {
     std::vector<u32> fresh; // Layers given memory by this call
     // A failed bind leaves the layers as they were, so the next call tries them again.
     const auto roll_back = [&] {
+        memory_refused_layers.insert(memory_refused_layers.end(), bound.begin(), bound.end());
         for (const u32 layer : fresh) {
             s.allocator->FreeSparseMemory(s.layer_memory[layer]);
             s.layer_memory[layer] = VK_NULL_HANDLE;
@@ -5549,12 +5565,16 @@ std::vector<u32> Image::BindLayers(std::span<const u32> layers) {
             bound.push_back(layer);
             continue;
         }
-        if (s.bound_bytes + s.layer_bytes > cap) {
+        if (s.bound_bytes + (memory_refused_layers.size() + 1) * s.layer_bytes > cap) {
             if (!std::exchange(s.warned, true)) {
                 LOG_WARNING(Render_Vulkan, "Sparse layered image {:#x}: {} MiB bound, more layers "
                                            "stay without memory",
                             gpu_addr, s.bound_bytes >> 20);
             }
+            continue;
+        }
+        if (!memory_refused_layers.empty()) {
+            memory_refused_layers.push_back(layer);
             continue;
         }
         const VkMemoryRequirements requirements{
@@ -5567,7 +5587,8 @@ std::vector<u32> Image::BindLayers(std::span<const u32> layers) {
         const VmaAllocation allocation = s.allocator->AllocateSparseMemory(requirements, memory, offset);
         if (allocation == VK_NULL_HANDLE) {
             LOG_WARNING(Render_Vulkan, "Sparse layered image {:#x}: out of device memory", gpu_addr);
-            break;
+            memory_refused_layers.push_back(layer);
+            continue;
         }
         s.layer_memory[layer] = allocation;
         s.bound_bytes += s.layer_bytes;

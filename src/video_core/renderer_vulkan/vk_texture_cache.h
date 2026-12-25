@@ -7,6 +7,7 @@
 
 #include <chrono>
 #include <deque>
+#include <exception>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -115,6 +116,9 @@ public:
 
     /// Throws std::bad_alloc when the device has no memory for it.
     StagingBufferRef UploadStagingBuffer(size_t size, bool deferred = false);
+
+    /// Whether an upload threw for want of host or device memory.
+    static bool IsOutOfMemory(const std::exception_ptr& error);
 
     StagingBufferRef DownloadStagingBuffer(size_t size, bool deferred = false);
 
@@ -834,6 +838,8 @@ public:
     /// SparseLayers images: gives `layers` device memory where they have none yet. Returns the
     /// layers that have memory afterwards (a cap per image can leave some out).
     std::vector<u32> BindLayers(std::span<const u32> layers);
+    /// The layers the last BindLayers left out for want of device memory, not because of the cap.
+    std::vector<u32> memory_refused_layers;
 
     /// SparseTiles images: gives the host sparse blocks under `rects` (and the mip tail, for
     /// levels in it) device memory where they have none yet. False if that failed.

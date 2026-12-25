@@ -71,6 +71,8 @@ enum class ImageFlagBits : u32 {
     /// has nowhere else to put it): its layers are uploaded as they are written like the sparse
     /// ones, where a full upload of it is over a gigabyte.
     StreamedLayers = 1 << 27,
+    /// Some refused_layers are due: the next refresh uploads them, unless the GPU writes first.
+    RefusedLayersDue = 1 << 28,
 };
 DECLARE_ENUM_FLAG_OPERATORS(ImageFlagBits)
 
@@ -137,6 +139,10 @@ struct ImageBase {
     /// Large layered images uploaded by layer: one bit per layer written since the last upload
     /// while CpuModified. Empty while CpuModified means the whole image.
     std::vector<u64> dirty_layers;
+    /// SparseLayers images: written layers that got no device memory, or whose upload failed
+    /// (RetryRefusedLayers), one bit each. Cleared by a GPU write, which they must not be
+    /// uploaded over.
+    std::vector<u64> refused_layers;
     /// SparseTiles images: the guest byte ranges (offset, size) written since the last upload while
     /// CpuModified. Empty while CpuModified means all of it that can hold data.
     std::vector<std::pair<u64, u64>> dirty_ranges;

@@ -7,14 +7,15 @@
 #include <optional>
 #include <span>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "common/common_funcs.h"
 #include "common/scope_exit.h"
 #include "core/file_sys/content_archive.h"
 #include "core/file_sys/errors.h"
-#include "core/file_sys/fssystem/fssystem_nca_header.h"
 #include "core/file_sys/nca_metadata.h"
 #include "core/file_sys/registered_cache.h"
 #include "core/file_sys/romfs.h"
@@ -28,7 +29,8 @@
 
 namespace {
 
-// A decrypted manual NCA. Without a RomFS its section holds zeros, which can't be read as one.
+// A decrypted manual NCA. Without a RomFS its section holds zeros, which can't be read as one. By
+// offset: fssystem_nca_header.h can't be included next to fsp_srv.h, both define HashSalt.
 FileSys::VirtualFile MakeManual(u64 title_id, bool readable) {
     using namespace FileSys;
     std::vector<u8> romfs(0x200);
@@ -39,22 +41,21 @@ FileSys::VirtualFile MakeManual(u64 title_id, bool readable) {
                     ->ReadAllBytes();
     }
     constexpr u32 start_sector = 6;
-    NcaHeader header{};
-    header.magic = NcaHeader::MagicDecrypted;
-    header.content_type = NcaHeader::ContentType::Manual;
-    header.program_id = title_id;
-    header.sdk_addon_version = 0x000C0000;
-    header.fs_info[0].start_sector = start_sector;
-    header.fs_info[0].end_sector = start_sector + static_cast<u32>((romfs.size() + 0x1FF) / 0x200);
-    header.content_size = header.fs_info[0].end_sector * 0x200ULL;
-    NcaFsHeader fs{};
-    fs.version = 2;
-    fs.fs_type = NcaFsHeader::FsType::RomFs;
-    fs.hash_type = NcaFsHeader::HashType::None;
-    fs.encryption_type = NcaFsHeader::EncryptionType::None;
-    std::vector<u8> bytes(header.content_size);
-    std::memcpy(bytes.data(), &header, sizeof(header));
-    std::memcpy(bytes.data() + NcaHeader::Size, &fs, sizeof(fs));
+    const u32 end_sector = start_sector + static_cast<u32>((romfs.size() + 0x1FF) / 0x200);
+    std::vector<u8> bytes(end_sector * 0x200ULL);
+    const auto put = [&bytes](size_t offset, auto value) {
+        std::memcpy(bytes.data() + offset, &value, sizeof(value));
+    };
+    put(0x200, Common::MakeMagic('D', 'N', 'C', 'A'));
+    put(0x205, u8{3}); // Manual
+    put(0x208, u64{bytes.size()});
+    put(0x210, title_id);
+    put(0x21C, u32{0x000C0000}); // SDK version
+    put(0x240, start_sector);
+    put(0x244, end_sector);
+    put(0x400, u16{2}); // Section header version; its type 0 is a RomFS
+    put(0x403, u8{1});  // No hashes
+    put(0x404, u8{1});  // No encryption
     std::memcpy(bytes.data() + start_sector * 0x200, romfs.data(), romfs.size());
     return std::make_shared<VectorVfsFile>(std::move(bytes), "manual.nca");
 }

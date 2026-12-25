@@ -592,8 +592,9 @@ public:
 
     /// Copies the cached images covered by a compute shader's storage-buffer write range that the
     /// GPU wrote since the buffer last had their contents into the GPU buffer before the dispatch,
-    /// preserving untouched pixels on partial or sparse writes. Returns true if any GPU work was
-    /// recorded.
+    /// preserving untouched pixels on partial or sparse writes. Returns true if a copy to the
+    /// buffer was recorded. Copies between aliased images don't count: the callers only reset the
+    /// state they track, and those copies either bind nothing or reset it themselves.
     bool PrepareComputeStorageWrite(BufferType dst_buffer, u64 dst_offset, DAddr device_addr,
                                     GPUVAddr gpu_addr, u32 write_size, bool exact_size);
 

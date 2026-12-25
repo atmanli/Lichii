@@ -748,7 +748,9 @@ public:
                  boost::container::small_vector<std::pair<DAddr, size_t>, 4>* gpu_written_dest =
                      nullptr);
 
-    bool DMAClear(GPUVAddr src_address, u64 amount, u32 value);
+    /// Fills `amount` words with `value` in the buffers over them. `dst_address` must be a multiple
+    /// of four. Returns false if there are none, or the words are too many for the host.
+    bool DMAClear(GPUVAddr dst_address, u64 amount, u32 value);
 
     /// Switch 2 GPU-written command lists (nx2.h, g_nx2_command_list_pages). While collecting (a
     /// compute dispatch or a DMA copy being recorded), writes to command list pages are noted;

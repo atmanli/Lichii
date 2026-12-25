@@ -3507,20 +3507,33 @@ void TextureCache<P>::WriteDmaCopy(GPUVAddr src_addr, GPUVAddr dest_addr, size_t
             MarkImageWritten(image_id, image, *dest, size);
         }
     });
-    NoteBufferReplaced(dest_addr, size);
+    // DMACopy writes one span from the first page: over a split range that isn't the images' bytes.
+    if (gpu_memory->IsContinuousRange(dest_addr, size)) {
+        NoteBufferReplaced(dest_addr, size);
+    }
 }
 
 template <class P>
 void TextureCache<P>::NoteBufferReplaced(GPUVAddr gpu_addr, size_t size) {
-    const std::optional<DAddr> begin = gpu_memory->GpuToCpuAddress(gpu_addr);
-    if (!begin || !gpu_memory->IsContinuousRange(gpu_addr, size)) {
+    // Guest memory isn't written at all by a range that leaves the address space
+    if (!gpu_memory->IsWithinGPUAddressRange(gpu_addr + size - 1)) {
         return;
     }
-    ForEachImageInRegion(*begin, size, [&](ImageId, Image& image) {
-        if (*begin <= image.cpu_addr && image.cpu_addr_end <= *begin + size) {
-            image.buffer_tick = modification_tick;
+    auto spans = gpu_memory->GetSubmappedDeviceRange(gpu_addr, size);
+    std::ranges::sort(spans);
+    for (size_t index = 0; index < spans.size();) {
+        // Those that touch are one span to the images
+        const DAddr begin = spans[index].first;
+        DAddr end = begin + spans[index].second;
+        for (++index; index < spans.size() && spans[index].first <= end; ++index) {
+            end = (std::max)(end, spans[index].first + spans[index].second);
         }
-    });
+        ForEachImageInRegion(begin, end - begin, [&](ImageId, Image& image) {
+            if (begin <= image.cpu_addr && image.cpu_addr_end <= end) {
+                image.buffer_tick = modification_tick;
+            }
+        });
+    }
 }
 
 template <class P>

@@ -74,6 +74,7 @@
 #include "video_core/host1x/host1x.h"
 #include "video_core/host1x/nx2_video_decoder.h"
 #include "video_core/nx2.h"
+#include "video_core/nx2_stutter_trace.h"
 #include "video_core/textures/decoders.h"
 #include "video_core/textures/texture.h"
 #include "core/hle/service/hle_ipc.h"
@@ -3084,6 +3085,8 @@ private:
         // command buffers ahead misses the equal-value gates its other channels acquire.
         const auto deadline = start + std::chrono::milliseconds{4000};
         if (!syncpoints.IsReadyGuest(fence_id, fence_value)) {
+            const VideoCommon::StutterTrace::SiteScope site{
+                VideoCommon::StutterTrace::Site::GuestFenceWait};
             // Fixed waits suspend the guest service thread so its core can run other work.
             // Adaptive waits retain their semaphore escape path below.
             if (!unless_gpu_waits && EnsureFrameWaitEvent()) {

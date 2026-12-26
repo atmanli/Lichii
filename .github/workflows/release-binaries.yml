@@ -57,9 +57,6 @@ on:
       - "cpmfile.json"
       - "*.profdata"
       - ".github/workflows/release-binaries.yml"
-  # Refreshes nx2's compiler caches, which every branch's build restores (see docs/CI.md).
-  schedule:
-    - cron: "17 3 * * *"
 
 permissions:
   contents: read
@@ -109,21 +106,10 @@ jobs:
       contents: write
       actions: read
     outputs:
-      build: ${{ steps.nightly.outputs.build || 'true' }}
       label: ${{ steps.version.outputs.label }}
       built: ${{ steps.version.outputs.built }}
       matrix: ${{ steps.matrix.outputs.matrix }}
     steps:
-      - name: Skip a nightly run for a commit nx2 already built
-        id: nightly
-        if: github.event_name == 'schedule'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          built=$(gh run list -R "$GITHUB_REPOSITORY" -w release-binaries.yml -b nx2 -s success -L 1 \
-            --json headSha --jq '.[0].headSha // ""')
-          echo "build=$([ "$built" = "$GITHUB_SHA" ] && echo false || echo true)" >> "$GITHUB_OUTPUT"
-
       - name: Refuse to publish an Aftermath build
         if: inputs.nsight_aftermath && inputs.publish_release
         run: |
@@ -186,7 +172,6 @@ jobs:
   build:
     name: ${{ matrix.platform }} binary
     needs: prepare-release
-    if: needs.prepare-release.outputs.build == 'true'
     runs-on: ${{ fromJSON('{"linux-x86_64":"ubuntu-24.04","linux-x86_64-pgo":"ubuntu-24.04","windows-x86_64":"windows-2022","windows-x86_64-pgo":"windows-2022","linux-aarch64":"ubuntu-24.04-arm","macos-arm64":"macos-15"}')[matrix.platform] }}
     permissions:
       contents: read
@@ -197,8 +182,8 @@ jobs:
       LICHII_BUILD_TAG: ${{ inputs.nightly && 'nightly' || format('build-{0}', github.run_number) }}
       LICHII_BUILD_LABEL: ${{ needs.prepare-release.outputs.label }}
       # Report a Bug sends to this server. Runs started on nx2 or release/* get it, published or not; forks and
-      # other branches leave it empty, and then a report is only saved on the PC. So do scheduled
-      # runs: they have no "Test build" label, so their reports would say they are stable builds.
+      # other branches leave it empty, and then a report is only saved on the PC. So do pushes to
+      # nx2-experimental: they have no "Test build" label, so their reports would say they are stable builds.
       LICHII_BUG_REPORT_URL: ${{ github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/nx2' || startsWith(github.ref, 'refs/heads/release/')) && github.repository == 'zortos293/lichii' && 'https://lichii-bugs.zortos.me' || '' }}
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_MAXSIZE: 3000M

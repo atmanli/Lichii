@@ -269,6 +269,12 @@ jobs:
           ccache --show-stats
           ccache --evict-older-than "$(( $(date +%s) - start + 60 ))s"
 
+      - name: Run tests
+        run: ctest --test-dir build --output-on-failure --no-tests=error --parallel "$(nproc)"
+
+      - name: Test debug adapter
+        run: python3 tools/nx2/test_debug_mcp.py
+
       - name: Save RenHDrum
         if: github.ref == 'refs/heads/nx2' && steps.renhdrum-cache.outputs.cache-hit != 'true'
         continue-on-error: true
@@ -276,12 +282,6 @@ jobs:
         with:
           path: build/src/input_common/renhdrum
           key: ${{ steps.renhdrum-cache.outputs.cache-primary-key }}
-
-      - name: Run tests
-        run: ctest --test-dir build --output-on-failure --no-tests=error --parallel "$(nproc)"
-
-      - name: Test debug adapter
-        run: python3 tools/nx2/test_debug_mcp.py
 
       # docs/nx2/gpu-trace.md: the corpus replays headless on Mesa's CPU Vulkan driver.
       - name: Replay GPU traces on lavapipe

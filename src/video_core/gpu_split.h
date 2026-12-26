@@ -1421,9 +1421,6 @@ public:
     /// yet.
     [[nodiscard]] std::optional<QueuedSemaphoreWrite> QueuedSemaphoreWriteAt(
         u64 device_address) const;
-    /// Whether the last write sent to the semaphore word at `device_address` carried `value`: the
-    /// GPU released it, not the CPU.
-    [[nodiscard]] bool GpuReleased(u64 device_address, u32 value) const;
     /// Records a queued syncpoint increment for `id` (syncpoint shim reads settle without draining
     /// while no increment for that id is in flight).
     void NoteSyncpointIncrement(u32 id, Landing landing);

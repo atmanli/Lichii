@@ -528,6 +528,9 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
                         };
                         const u32 guest = memory_manager.Read<u32>(address);
                         const u32 value = combine(guest);
+                        if (const auto device = memory_manager.GpuToCpuAddress(address)) {
+                            Tegra::Nx2AcquiredWords::Get().OnGpuWrite(*device, 1);
+                        }
                         memory_manager.Write<u32>(address, value);
                         VideoCommon::Nx2DrainCheck::BackReleased(value);
                         if (const auto device = memory_manager.GpuToCpuAddress(address)) {
@@ -564,6 +567,9 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
                         const auto combine = [payload](u32 current) { return (std::max)(current, payload); };
                         const u32 guest = memory_manager.Read<u32>(address);
                         const u32 value = combine(guest);
+                        if (const auto device = memory_manager.GpuToCpuAddress(address)) {
+                            Tegra::Nx2AcquiredWords::Get().OnGpuWrite(*device, 1);
+                        }
                         memory_manager.Write<u32>(address, value);
                         VideoCommon::Nx2DrainCheck::BackReleased(value);
                         if (const auto device = memory_manager.GpuToCpuAddress(address)) {

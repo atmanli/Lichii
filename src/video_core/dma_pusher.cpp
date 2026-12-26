@@ -1454,6 +1454,19 @@ void DmaPusher::RefreshSnapshot(CommandList& list, u64 now, size_t first_entry) 
     list.deferred_entries.clear();
 }
 
+void DmaPusher::LearnGate(GPUVAddr address) {
+    const auto device = memory_manager.GpuToCpuAddress(address);
+    if (!device || !Nx2AcquiredWords::Get().Add(*device) ||
+        std::ranges::any_of(gate_words, [&](const GateWord& known) {
+            return known.address.load(std::memory_order_relaxed) == address;
+        })) {
+        return;
+    }
+    GateWord& word = gate_words[next_gate_word++ % gate_words.size()];
+    word.passed.reset();
+    word.address.store(address, std::memory_order_release);
+}
+
 void DmaPusher::SampleGates(CommandList& list) const {
     list.gate_values.clear();
     list.gate_passes = gate_passes.load(std::memory_order_acquire);
@@ -1465,7 +1478,7 @@ void DmaPusher::SampleGates(CommandList& list) const {
         if (const u8* const pointer = std::as_const(memory_manager).GetPointer(address)) {
             u32 value;
             std::memcpy(&value, pointer, sizeof(value));
-            list.gate_values.push_back({address, value});
+            list.gate_values.push_back({.address = address, .value = value});
         }
     }
     std::atomic_thread_fence(std::memory_order_acquire);
@@ -1474,8 +1487,8 @@ void DmaPusher::SampleGates(CommandList& list) const {
 bool DmaPusher::CopiedBefore(const CommandList& list,
                              const Engines::Puller::PendingAcquire& acquire) {
     return !list.submitted_offsets.empty() &&
-           std::ranges::none_of(list.gate_values, [&](const CommandList::GateValue& gate) {
-               return gate.address == acquire.address && acquire.Matches(gate.value);
+           std::ranges::any_of(list.gate_values, [&](const CommandList::GateValue& gate) {
+               return gate.address == acquire.address && !acquire.Matches(gate.value);
            });
 }
 
@@ -1489,12 +1502,11 @@ void DmaPusher::OnGatePassed(const Engines::Puller::PendingAcquire& acquire) {
     if (!ResnapshotEnabled()) {
         return;
     }
-    auto word = std::ranges::find_if(gate_words, [&](const GateWord& known) {
+    const auto word = std::ranges::find_if(gate_words, [&](const GateWord& known) {
         return known.address.load(std::memory_order_relaxed) == acquire.address;
     });
     if (word == gate_words.end()) {
-        word = gate_words.begin() + (next_gate_word++ % gate_words.size());
-        word->address.store(acquire.address, std::memory_order_release);
+        return;
     }
     word->passed = acquire;
     word->pass = gate_passes.load(std::memory_order_relaxed) + 1;

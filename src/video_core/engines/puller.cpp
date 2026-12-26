@@ -272,11 +272,8 @@ void FenceReports(DmaPusher& dma_pusher) {
 // An acquire is met by the word in memory and its channel goes on without a suspension.
 void PassedInMemory(DmaPusher& dma_pusher, const Puller::PendingAcquire& acquire) {
     const auto device = dma_pusher.memory_manager.GpuToCpuAddress(acquire.address);
-    if (!device) {
-        return;
-    }
-    const u32 word = dma_pusher.memory_manager.Read<u32>(acquire.address);
-    if (!VideoCommon::GpuSplit::Get().GpuReleased(*device, word)) {
+    if (device && !Nx2AcquiredWords::Get().GpuWritten(*device) &&
+        !Nx2MayBeGpuWritten(*device, sizeof(u32))) {
         dma_pusher.OnGatePassed(acquire);
     }
 }
@@ -587,8 +584,7 @@ void Puller::ProcessSemaphoreTriggerMethod(DmaPusher& dma_pusher) {
             // Unvalued: it lands in guest memory as the release does, unless a direct release makes
             // the word its own first (Nx2DirectReleaseWords).
             if (const auto device = dma_pusher.memory_manager.GpuToCpuAddress(mirror)) {
-                split.NoteSemaphoreWrite(*device, payload, false, false, landing);
-                split.NoteUnknownWrites(*device + sizeof(u32), size - sizeof(u32), landing);
+                split.NoteUnknownWrites(*device, size, landing);
             }
         }
     } else if (g_nx2_ampere) {
@@ -613,6 +609,7 @@ void Puller::ProcessSemaphoreTriggerMethod(DmaPusher& dma_pusher) {
             LOG_ERROR(HW_GPU, "Invalid semaphore operation {}", static_cast<u32>(op));
             return;
         }
+        dma_pusher.LearnGate(acquire.address);
         VideoCommon::Nx2Profile::Add(VideoCommon::Nx2Profile::Counter::AcquireChecks, 1);
         auto& stats = VideoCommon::g_acquire_stats;
         u64 release = 0;

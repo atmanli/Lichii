@@ -147,7 +147,7 @@ struct CommandWordsAllocator {
     }
 };
 
-/// The semaphore words a channel's acquires found met by the CPU, newest acquire of each.
+/// The semaphore words a channel acquires that its command list copies are checked against.
 inline constexpr size_t MaxGateWords = 16;
 
 struct CommandList final {
@@ -174,10 +174,11 @@ struct CommandList final {
     /// release the acquire.
     u64 snapshot_suspensions = 0;
     /// What the channel's gate words (DmaPusher::gate_words) held just before the words were
-    /// copied. A word not known then counts as unmet.
+    /// copied. Nothing is known of the others: the list keeps its copy when they are met.
     struct GateValue {
         GPUVAddr address;
         u32 value;
+        u32 padding{};
     };
     boost::container::static_vector<GateValue, MaxGateWords> gate_values;
     u64 gate_passes = 0; ///< DmaPusher::gate_passes then
@@ -296,10 +297,12 @@ public:
     /// Waits until the snapshot copier copied everything queued (before work that may change the
     /// GPU's mappings, and before a channel goes away).
     static void WaitForSnapshotCopies();
+    /// The channel acquires this word: copies made from now on note what it holds.
+    void LearnGate(GPUVAddr address);
     /// Notes what the gate words hold. Called before the list's words are copied, so a gate found
     /// met was released, and the commands behind it written, before the copy.
     void SampleGates(CommandList& list) const;
-    /// An acquire passed without a suspension, on a value the CPU stored: the game may have
+    /// An acquire of a word only the CPU writes passed without a suspension: the game may have
     /// submitted the lists behind it before it wrote them. Copies those copied before the release
     /// again. A list copied after it keeps its copy: its memory may hold a later frame by now.
     void OnGatePassed(const Engines::Puller::PendingAcquire& acquire);

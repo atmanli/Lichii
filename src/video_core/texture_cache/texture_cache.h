@@ -2347,6 +2347,9 @@ void TextureCache<P>::TickFrame() {
     if (out_of_memory || spill_collect || total_used_memory > minimum_memory) {
         RunGarbageCollector(out_of_memory, spill_collect);
     }
+    if (alias_refusals_stale) {
+        LiftAliasRefusals();
+    }
     if (out_of_memory) {
         // Textures left out for lack of memory are made again on their next read, once a frame
         // while images keep failing.
@@ -6669,7 +6672,18 @@ bool TextureCache<P>::ScaleUp(Image& image) {
 
 template <class P>
 void TextureCache<P>::RefuseScaleOfAliases() noexcept {
+    if (SpreadScaleRefusals() && maxwell3d != nullptr) {
+        // One may be a bound render target. Without newer contents in its aliases, nothing else
+        // would take it back to its own size: the next draw has to look at the targets again.
+        VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::Invalidation);
+        maxwell3d->dirty.flags[Dirty::RenderTargets] = true;
+    }
+}
+
+template <class P>
+bool TextureCache<P>::SpreadScaleRefusals() noexcept {
     // Until a pass finds none left. It allocates nothing: memory has just run out.
+    bool any_rescaled = false;
     for (bool found = true; found;) {
         found = false;
         for (const auto [image_id, image] : slot_images) {
@@ -6680,11 +6694,25 @@ void TextureCache<P>::RefuseScaleOfAliases() noexcept {
                 Image& other = slot_images[alias.id];
                 if (!other.RefusesScale()) {
                     other.alias_scale_refused = true;
+                    any_rescaled |= True(other.flags & ImageFlagBits::Rescaled);
                     found = true;
                 }
             }
         }
     }
+    return any_rescaled;
+}
+
+template <class P>
+void TextureCache<P>::LiftAliasRefusals() noexcept {
+    alias_refusals_stale = false;
+    for (const auto [image_id, image] : slot_images) {
+        image->alias_scale_refused = false;
+    }
+    // This only marks images that were marked until now: a refusal is passed on as soon as an image
+    // refuses or gets new aliases, so everything it reaches was marked already. The bound targets
+    // among them were looked at then, or the next draw is about to.
+    static_cast<void>(SpreadScaleRefusals());
 }
 
 template <class P>
@@ -8273,13 +8301,7 @@ void TextureCache<P>::DeleteImage(ImageId image_id, bool immediate_delete) {
         }
     }
     slot_images.erase(image_id);
-    if (lifts_refusals) {
-        // Those images can scale again, unless a refused one still reaches them
-        for (const auto [other_id, other] : slot_images) {
-            other->alias_scale_refused = false;
-        }
-        RefuseScaleOfAliases();
-    }
+    alias_refusals_stale |= lifts_refusals;
 
     alloc_images.erase(alloc_image_it);
     if (alloc_images.empty()) {

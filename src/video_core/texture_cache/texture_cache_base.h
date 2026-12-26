@@ -984,6 +984,11 @@ private:
     /// Refuses the scale of every image that reaches a refused one through aliases. One that is
     /// scaled already would otherwise keep taking its aliases back up.
     void RefuseScaleOfAliases() noexcept;
+    /// Marks those images. Returns whether one that wasn't marked is scaled.
+    bool SpreadScaleRefusals() noexcept;
+    /// Lets the images scale again that only a deleted one kept at their own size. Once a frame,
+    /// since it looks at every image, and one frame can delete many.
+    void LiftAliasRefusals() noexcept;
     u64 GetScaledImageSizeBytes(const ImageBase& image);
 
     /// The device memory an image counts for in total_used_memory between two driver readings:
@@ -1018,6 +1023,8 @@ private:
     /// image it reaches through aliases got no memory. If it is a render target, the others have
     /// to follow (UpdateRenderTargets).
     bool alias_refused_scale = false;
+    /// An image that refused its aliases' scale, or passed that on, was deleted this frame.
+    bool alias_refusals_stale = false;
     Churn churn;
     u64 image_view_removal_serial = 0;
     u64 image_structure_serial = 0;

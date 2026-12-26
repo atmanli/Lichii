@@ -2,6 +2,8 @@
 
 #pragma once
 
+#include <mutex>
+
 #include <jni.h>
 
 #include "core/frontend/applets/software_keyboard.h"
@@ -55,8 +57,10 @@ private:
     mutable SubmitInlineCallback submit_inline_callback;
 
 private:
+    mutable std::mutex m_inline_mutex;
     mutable bool m_is_inline_active{};
-    std::u16string m_current_text;
+    mutable u32 m_inline_max_text_length{};
+    mutable std::u16string m_current_text;
 };
 
 // Should be called in JNI_Load

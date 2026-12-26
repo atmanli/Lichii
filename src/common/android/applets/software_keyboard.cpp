@@ -98,6 +98,9 @@ void AndroidKeyboard::InitializeKeyboard(
             Frontend,
             "(STUBBED) called, backend requested to initialize the inline software keyboard.");
 
+        std::scoped_lock lock{m_inline_mutex};
+        m_is_inline_active = false;
+        m_current_text.clear();
         submit_inline_callback = std::move(submit_inline_callback_);
     } else {
         LOG_WARNING(
@@ -182,8 +185,14 @@ void AndroidKeyboard::ShowInlineKeyboard(
              appear_parameters.key_top_as_floating, appear_parameters.enable_backspace_button,
              appear_parameters.enable_return_button, appear_parameters.disable_cancel_button);
 
+    {
+        std::scoped_lock lock{m_inline_mutex};
+        m_current_text.clear();
+        m_inline_max_text_length = appear_parameters.max_text_length;
+        m_is_inline_active = true;
+    }
+
     // Pivot to a new thread, as we cannot call GetEnvForThread() from a Fiber.
-    m_is_inline_active = true;
     std::thread([&] {
         GetEnvForThread()->CallStaticVoidMethod(s_software_keyboard_class, s_swkbd_execute_inline,
                                                 ToJKeyboardParams(parameters));
@@ -191,6 +200,9 @@ void AndroidKeyboard::ShowInlineKeyboard(
 }
 
 void AndroidKeyboard::HideInlineKeyboard() const {
+    std::scoped_lock lock{m_inline_mutex};
+    m_is_inline_active = false;
+    m_current_text.clear();
     LOG_WARNING(Frontend,
                 "(STUBBED) called, backend requested to hide the inline software keyboard.");
 }
@@ -206,58 +218,91 @@ void AndroidKeyboard::InlineTextChanged(
              "\ncursor_position={}",
              Common::UTF16ToUTF8(text_parameters.input_text), text_parameters.cursor_position);
 
-    submit_inline_callback(Service::AM::Frontend::SwkbdReplyType::ChangedString,
-                           text_parameters.input_text, text_parameters.cursor_position);
+    SubmitInlineCallback callback;
+    {
+        std::scoped_lock lock{m_inline_mutex};
+        callback = submit_inline_callback;
+    }
+    callback(Service::AM::Frontend::SwkbdReplyType::ChangedString, text_parameters.input_text,
+             text_parameters.cursor_position);
 }
 
 void AndroidKeyboard::ExitKeyboard() const {
+    std::scoped_lock lock{m_inline_mutex};
+    m_is_inline_active = false;
+    m_current_text.clear();
     LOG_WARNING(Frontend, "(STUBBED) called, backend requested to exit the software keyboard.");
 }
 
 void AndroidKeyboard::SubmitInlineKeyboardText(std::u16string submitted_text) {
-    if (!m_is_inline_active) {
-        return;
+    SubmitInlineCallback callback;
+    std::u16string text;
+    {
+        std::scoped_lock lock{m_inline_mutex};
+        if (!m_is_inline_active) {
+            return;
+        }
+
+        const auto remaining = m_inline_max_text_length - m_current_text.size();
+        const auto accepted = Core::Frontend::LimitInlineText(submitted_text, remaining);
+        if (accepted.empty()) {
+            return;
+        }
+        m_current_text.append(accepted);
+        text = m_current_text;
+        callback = submit_inline_callback;
     }
 
-    m_current_text += submitted_text;
-
-    submit_inline_callback(Service::AM::Frontend::SwkbdReplyType::ChangedString, m_current_text,
-                           static_cast<int>(m_current_text.size()));
+    const auto cursor = static_cast<s32>(text.size());
+    callback(Service::AM::Frontend::SwkbdReplyType::ChangedString, std::move(text), cursor);
 }
 
 void AndroidKeyboard::SubmitInlineKeyboardInput(int key_code) {
+    using Service::AM::Frontend::SwkbdReplyType;
     static constexpr int KEYCODE_BACK = 4;
     static constexpr int KEYCODE_ENTER = 66;
     static constexpr int KEYCODE_DEL = 67;
 
-    if (!m_is_inline_active) {
-        return;
-    }
-
-    switch (key_code) {
-    case KEYCODE_BACK:
-    case KEYCODE_ENTER:
-        m_is_inline_active = false;
-        submit_inline_callback(Service::AM::Frontend::SwkbdReplyType::DecidedEnter, m_current_text,
-                               static_cast<s32>(m_current_text.size()));
-        break;
-    case KEYCODE_DEL: {
-        if (m_current_text.empty()) {
+    SubmitInlineCallback callback;
+    std::u16string text;
+    SwkbdReplyType reply_type;
+    {
+        std::scoped_lock lock{m_inline_mutex};
+        if (!m_is_inline_active) {
             return;
         }
-        // A character outside the BMP is a surrogate pair: remove both units, so no lone high
-        // surrogate is left behind.
-        const auto is_high = [](char16_t unit) { return unit >= 0xD800 && unit <= 0xDBFF; };
-        const auto is_low = [](char16_t unit) { return unit >= 0xDC00 && unit <= 0xDFFF; };
-        const std::size_t size = m_current_text.size();
-        const bool pair =
-            size >= 2 && is_low(m_current_text[size - 1]) && is_high(m_current_text[size - 2]);
-        m_current_text.resize(size - (pair ? 2 : 1));
-        submit_inline_callback(Service::AM::Frontend::SwkbdReplyType::ChangedString, m_current_text,
-                               static_cast<int>(m_current_text.size()));
-        break;
+
+        switch (key_code) {
+        case KEYCODE_BACK:
+        case KEYCODE_ENTER:
+            m_is_inline_active = false;
+            text.swap(m_current_text);
+            reply_type = SwkbdReplyType::DecidedEnter;
+            break;
+        case KEYCODE_DEL: {
+            if (m_current_text.empty()) {
+                return;
+            }
+            // A character outside the BMP is a surrogate pair: remove both units, so no lone high
+            // surrogate is left behind.
+            const auto is_high = [](char16_t unit) { return unit >= 0xD800 && unit <= 0xDBFF; };
+            const auto is_low = [](char16_t unit) { return unit >= 0xDC00 && unit <= 0xDFFF; };
+            const std::size_t size = m_current_text.size();
+            const bool pair =
+                size >= 2 && is_low(m_current_text[size - 1]) && is_high(m_current_text[size - 2]);
+            m_current_text.resize(size - (pair ? 2 : 1));
+            text = m_current_text;
+            reply_type = SwkbdReplyType::ChangedString;
+            break;
+        }
+        default:
+            return;
+        }
+        callback = submit_inline_callback;
     }
-    }
+
+    const auto cursor = static_cast<s32>(text.size());
+    callback(reply_type, std::move(text), cursor);
 }
 
 void AndroidKeyboard::SubmitNormalText(const ResultData& data) const {

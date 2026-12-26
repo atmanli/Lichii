@@ -346,6 +346,9 @@ add_executable(tests
     video_core/pipeline_cache_files.cpp
     video_core/shader_cache_v2.cpp
     video_core/evicted_pointer_slots.cpp
+    video_core/pointer_table_slots.cpp
+    video_core/compute_table_rebuild.cpp
+    video_core/rejected_program.h
     video_core/shader_cache_v2_programs.cpp
     video_core/shader_cache_v2_driver.cpp
     video_core/vulkan_physical_device_enumeration.cpp

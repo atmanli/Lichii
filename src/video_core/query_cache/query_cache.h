@@ -350,26 +350,13 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
     }
     const bool report_noted =
         posted ? posted->noted : impl->rasterizer.NoteReportPending(cpu_addr, report_size);
-    // What the operation needs, small enough for MSVC's std::function to hold without allocating:
-    // a report per draw (Ocarina of Time's occlusion counts) allocated one each. Host pointers are
-    // looked up when it runs.
-    struct ReportOp {
-        QueryBase* query;
-        u64 timestamp;
-        GPUVAddr addr;
-        QueryLocation location;
-        u32 asid;
-        u8 counter_type;
-        bool mirrored;
-        bool wide;
-        bool noted;
-        bool timestamp_captured;
-    };
-    const ReportOp report_op{
-        .query = query,
+    // What the operation needs: a report per draw (Ocarina of Time's occlusion counts) allocated
+    // one each. Host pointers are looked up when it runs.
+    const QueryReport report{
         .timestamp = report_timestamp,
         .addr = addr,
-        .location = query_location,
+        .stream_id = static_cast<u32>(streamer_id),
+        .query_id = static_cast<u32>(new_query_id),
         .asid = static_cast<u32>(gpu_memory->GetID()),
         .counter_type = static_cast<u8>(counter_type),
         .mirrored = mirrored,
@@ -377,15 +364,16 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
         .noted = report_noted,
         .timestamp_captured = sync_timestamp,
     };
-    const auto operation_body = [this, op = report_op] {
-        const DAddr op_cpu_addr = op.query->guest_address;
+    const auto land = [this](QueryBase* const query_base, const QueryReport op) {
+        const DAddr op_cpu_addr = query_base->guest_address;
         const GPUVAddr op_addr = op.addr;
         const size_t asid = op.asid;
         const QueryType op_counter_type = static_cast<QueryType>(op.counter_type);
         const bool op_mirrored = op.mirrored;
         const u64 op_report_size = op.wide ? 16 : 4;
-        const QueryLocation op_location = op.location;
-        QueryBase* const query_base = op.query;
+        QueryLocation op_location{};
+        op_location.stream_id.Assign(op.stream_id);
+        op_location.query_id.Assign(op.query_id);
         auto* const op_streamer = impl->streamers[op_location.stream_id.Value()];
         SCOPE_EXIT {
             if (op.noted) {
@@ -461,8 +449,10 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
         }
         impl->pending_unregister.push_back(op_location);
     };
-    static_assert(sizeof(operation_body) <= 48,
-                  "the report operation must fit MSVC's std::function storage");
+    // Two pointers, which every std::function holds without allocating.
+    query->report = report;
+    const auto operation_body = [land, query] { land(query, query->report); };
+    static_assert(sizeof(operation_body) <= 2 * sizeof(void*));
     std::function<void()> operation(operation_body);
     if (is_fence) {
         VideoCore::g_signaling_query_report_fence = true;

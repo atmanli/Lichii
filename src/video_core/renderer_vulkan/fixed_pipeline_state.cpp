@@ -128,6 +128,31 @@ u64 FixedPipelineState::DynamicAttributeTypes(const Maxwell& regs) noexcept {
     return types;
 }
 
+DepthClampClip MaxwellDepthClampClip(const Maxwell& regs, bool has_depth_clip_enable) {
+    using GeometryClip = Maxwell::ViewportClipControl::GeometryClip;
+    const auto& control = regs.viewport_clip_control;
+    const bool clip = control.geometry_clip == GeometryClip::Passthrough ||
+                      control.geometry_clip == GeometryClip::FrustumXYZ ||
+                      control.geometry_clip == GeometryClip::FrustumZ;
+    if (!has_depth_clip_enable) {
+        return {.clamp = !clip, .clip = clip};
+    }
+    // With depth_0_to_1 the range is 0 to 1, not the viewport's, which Vulkan's clamp uses.
+    const bool clamp =
+        control.depth_0_to_1 == 0 && (control.pixel_min_z != 0 || control.pixel_max_z != 0);
+    return {.clamp = clamp, .clip = clip};
+}
+
+bool SwizzleKeepsDepth(u32 swizzle) noexcept {
+    const decltype(Maxwell::ViewportTransform::swizzle) unpacked{.raw = swizzle};
+    return unpacked.z == Maxwell::ViewportSwizzle::PositiveZ &&
+           unpacked.w == Maxwell::ViewportSwizzle::PositiveW;
+}
+
+bool PipelineClipsDepth(bool guest_clips, bool on_far_plane, u32 swizzle) noexcept {
+    return guest_clips && !(on_far_plane && SwizzleKeepsDepth(swizzle));
+}
+
 void FixedPipelineState::Refresh(Tegra::Engines::Maxwell3D& maxwell3d, DynamicFeatures& features) {
     const Maxwell& regs = maxwell3d.regs;
     const auto topology_ = maxwell3d.draw_manager.draw_state.topology;
@@ -408,13 +433,12 @@ void FixedPipelineState::DynamicState::Refresh3(const Maxwell& regs,
     if (!features.has_dynamic_state3_logic_op_enable) {
         logic_op_enable.Assign(regs.logic_op.enable != 0 ? 1 : 0);
     }
+    const DepthClampClip depth = MaxwellDepthClampClip(regs, features.has_depth_clip_enable);
     if (!features.has_dynamic_state3_depth_clamp_enable) {
-        depth_clamp_disabled.Assign(regs.viewport_clip_control.geometry_clip ==
-                                        Maxwell::ViewportClipControl::GeometryClip::Passthrough ||
-                                    regs.viewport_clip_control.geometry_clip ==
-                                        Maxwell::ViewportClipControl::GeometryClip::FrustumXYZ ||
-                                    regs.viewport_clip_control.geometry_clip ==
-                                        Maxwell::ViewportClipControl::GeometryClip::FrustumZ);
+        depth_clamp_disabled.Assign(depth.clamp ? 0 : 1);
+    }
+    if (features.has_depth_clip_enable) {
+        depth_clip_disabled.Assign(depth.clip ? 0 : 1);
     }
     if (!features.has_dynamic_state3_line_stipple_enable) {
         line_stipple_enable.Assign(regs.line_stipple_enable);

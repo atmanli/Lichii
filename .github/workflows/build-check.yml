@@ -287,6 +287,9 @@ jobs:
       - name: Test offline RADV shader checks
         run: python3 tools/nx2/radv_offline/test_checks.py
 
+      - name: Test the release job matrix
+        run: python3 -B tools/ci/test_release_matrix.py
+
       - name: Test Linux switch discovery
         run: CXX=g++-13 python3 tools/nx2/test_switches.py
 

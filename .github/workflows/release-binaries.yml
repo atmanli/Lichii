@@ -26,6 +26,19 @@ on:
         description: Build for the nightly channel; with publish_release, update today's nightly pre-release or roll over on a new UTC day (nx2 only)
         type: boolean
         default: false
+      platforms:
+        description: Platforms of a test build; a published build always has all of them
+        type: choice
+        default: all
+        options:
+          - all
+          - windows and linux x86_64
+          - windows-x86_64
+          - windows-x86_64-pgo
+          - linux-x86_64
+          - linux-x86_64-pgo
+          - linux-aarch64
+          - macos-arm64
   push:
     branches:
       - nx2-experimental
@@ -97,6 +110,7 @@ jobs:
       actions: read
     outputs:
       build: ${{ steps.nightly.outputs.build || 'true' }}
+      matrix: ${{ steps.matrix.outputs.matrix }}
       label: ${{ steps.version.outputs.label }}
       built: ${{ steps.version.outputs.built }}
     steps:
@@ -128,12 +142,19 @@ jobs:
           echo "Only nx2 publishes the nightly pre-release; run other branches with publish_release=false"
           exit 1
 
-      - name: Check out the build label script
-        if: github.event_name == 'workflow_dispatch'
+      - name: Check out the release scripts
         uses: actions/checkout@v5
         with:
           sparse-checkout: tools/ci
           persist-credentials: false
+
+      - name: Choose the platforms
+        id: matrix
+        env:
+          PLATFORMS: ${{ inputs.platforms }}
+          PGO_TRAIN: ${{ inputs.pgo_train }}
+          PUBLISH_RELEASE: ${{ inputs.publish_release }}
+        run: python3 -B tools/ci/release_matrix.py >> "$GITHUB_OUTPUT"
 
       - name: Choose one display label for every package
         id: version
@@ -166,7 +187,7 @@ jobs:
     name: ${{ matrix.platform }} binary
     needs: prepare-release
     if: needs.prepare-release.outputs.build == 'true'
-    runs-on: ${{ fromJSON('{"linux-x86_64":"ubuntu-24.04","linux-x86_64-pgo":"ubuntu-24.04","windows-x86_64":"windows-2022","windows-x86_64-pgo":"windows-2022","linux-aarch64":"ubuntu-24.04-arm","macos-arm64":"macos-15"}')[matrix.platform] }}
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
       actions: write
@@ -184,23 +205,8 @@ jobs:
       CCACHE_COMPILERCHECK: content
     strategy:
       fail-fast: false
-      # A pgo_train run builds only the PGO entries. The runner is looked up from the platform
-      # above, because an include entry for a platform the list leaves out would add it back.
-      matrix:
-        platform: ${{ fromJSON(inputs.pgo_train && '["linux-x86_64-pgo","windows-x86_64-pgo"]' || '["linux-x86_64","linux-x86_64-pgo","windows-x86_64","windows-x86_64-pgo","linux-aarch64","macos-arm64"]') }}
-        include:
-          # Linux x86-64 PGO builds the same programs with clang against eglantine.profdata (see
-          # docs/CI.md). Eden's profile (Eden-CI/PGO) comes from Switch 1 games: with it Mario
-          # Kart World ran at about half the speed of the normal build, with eglantine.profdata at
-          # about the same speed. Both Windows builds are clang-cl with ThinLTO; windows-x86_64-pgo
-          # adds lichii-windows.profdata, an MSVC-ABI profile trained on Ocarina of Time (see
-          # docs/CI.md). MSVC still builds for development.
-          - platform: linux-x86_64-pgo
-            pgo: true
-            profile: eglantine.profdata
-          - platform: windows-x86_64-pgo
-            pgo: true
-            profile: lichii-windows.profdata
+      # tools/ci/release_matrix.py lists the platforms with their runners and PGO profiles.
+      matrix: ${{ fromJSON(needs.prepare-release.outputs.matrix) }}
 
     steps:
       - name: Check out source

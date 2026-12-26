@@ -839,6 +839,21 @@ class NightlyScripts(unittest.TestCase):
         self.prune("objects-linux-missing")
         self.assertEqual(self.load()["caches"], caches)
 
+    # --- prune-branch-caches.sh ---
+
+    def test_prunes_only_unused_caches_of_other_refs(self):
+        old, new = "2020-01-01T00:00:00Z", "2999-01-01T00:00:00Z"
+        caches = [{"id": 1, "key": "gcc-a", "ref": "refs/heads/nx2", "lastAccessedAt": old},
+                  {"id": 2, "key": "gcc-b", "ref": "refs/pull/7/merge", "lastAccessedAt": old},
+                  {"id": 3, "key": "D:\\a\\Qt-==3.3.*", "ref": "refs/heads/test/x", "lastAccessedAt": old},
+                  {"id": 4, "key": "gcc-d", "ref": "refs/pull/8/merge", "lastAccessedAt": new}]
+        for expected in ([1, 4], [1, 4]):
+            self.save(caches=caches)
+            subprocess.run([str(HERE / "prune-branch-caches.sh"), "nx2", "3"], env=self.env,
+                           capture_output=True, text=True, check=True)
+            caches = self.load()["caches"]
+            self.assertEqual([c["id"] for c in caches], expected)
+
 
 if __name__ == "__main__":
     sys.exit(unittest.main())

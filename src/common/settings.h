@@ -82,6 +82,7 @@ SWITCHABLE(NvdecEmulation, false);
 SWITCHABLE(Region, true);
 SWITCHABLE(RendererBackend, true);
 SWITCHABLE(ScalingFilter, false);
+SWITCHABLE(ShaderFloat16Mode, false);
 SWITCHABLE(SpirvOptimizeMode, true);
 SWITCHABLE(TimeZone, true);
 SETTING(VSyncMode, true);
@@ -891,6 +892,9 @@ struct Values {
 
     SwitchableSetting<MeshShaderMode> mesh_shaders{linkage, MeshShaderMode::Automatic,
                                                    "mesh_shaders", Category::RendererExtensions};
+
+    SwitchableSetting<ShaderFloat16Mode> shader_float16_mode{
+        linkage, ShaderFloat16Mode::Auto, "shader_float16_mode", Category::RendererExtensions};
 
     Setting<bool> renderer_debug{linkage, false, "debug", Category::RendererDebug};
     Setting<bool> renderer_shader_feedback{linkage, false, "shader_feedback",

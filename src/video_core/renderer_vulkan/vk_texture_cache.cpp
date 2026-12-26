@@ -3725,9 +3725,10 @@ void TextureCacheRuntime::CopyImageMSAA(Image& dst, Image& src,
                     VkImageMemoryBarrier{
                         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
                         .pNext = nullptr,
-                        // The shadow is written by a render pass resolve: COLOR_ATTACHMENT_WRITE
-                        // in COLOR_ATTACHMENT_OUTPUT, for depth and stencil formats too.
-                        .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                        // A render pass resolve writes the shadow with COLOR_ATTACHMENT_WRITE in
+                        // COLOR_ATTACHMENT_OUTPUT, for depth and stencil formats too. The store
+                        // operation after it uses the format's own attachment access.
+                        .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | attachment_write,
                         .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
                         .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
                         .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -3752,9 +3753,9 @@ void TextureCacheRuntime::CopyImageMSAA(Image& dst, Image& src,
                                           VK_REMAINING_ARRAY_LAYERS},
                     },
                 };
-                // The shadow's return to GENERAL is a layout transition too, which its next use
-                // must see. That use is a render pass resolve, which writes in
-                // COLOR_ATTACHMENT_OUTPUT with colour attachment access for depth and stencil too.
+                // The next pass takes the shadow from UNDEFINED again, and that transition already
+                // orders the pass after this one. The colour attachment access is named because
+                // synchronization validation reports the resolve of a depth shadow without it.
                 const std::array post_barriers{
                     VkImageMemoryBarrier{
                         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
@@ -3788,7 +3789,8 @@ void TextureCacheRuntime::CopyImageMSAA(Image& dst, Image& src,
                     },
                 };
                 // The destination's srcAccessMask includes SHADER_WRITE: name shader stages too.
-                // COLOR_ATTACHMENT_OUTPUT is the shadow's resolve, whatever its aspect.
+                // COLOR_ATTACHMENT_OUTPUT is the shadow's resolve, whatever its aspect, and
+                // attachment_stage includes the stage of its store operation.
                 cmdbuf.PipelineBarrier(
                     attachment_stage | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |

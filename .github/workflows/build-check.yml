@@ -208,6 +208,15 @@ jobs:
           restore-keys: |
             gcc13-qt683-${{ runner.os }}-
 
+      # Cargo checks the restored folder against the sources and the Rust version, and builds again if
+      # they differ.
+      - name: Restore RenHDrum
+        id: renhdrum-cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: build/src/input_common/renhdrum
+          key: renhdrum-v1-${{ runner.os }}-${{ steps.runner-env.outputs.image_version }}-${{ hashFiles('cpmfile.json', 'src/input_common/renhdrum.cmake') }}
+
       - name: Configure production and tests
         run: |
           probe_args=()
@@ -260,6 +269,14 @@ jobs:
           ccache --show-stats
           ccache --evict-older-than "$(( $(date +%s) - start + 60 ))s"
 
+      - name: Save RenHDrum
+        if: github.ref == 'refs/heads/nx2' && steps.renhdrum-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: build/src/input_common/renhdrum
+          key: ${{ steps.renhdrum-cache.outputs.cache-primary-key }}
+
       - name: Run tests
         run: ctest --test-dir build --output-on-failure --no-tests=error --parallel "$(nproc)"
 
@@ -311,6 +328,7 @@ jobs:
           tools/ci/prune-caches.sh '^apt-build-check-linux-v[0-9]+-' '${{ steps.apt-cache.outputs.cache-primary-key }}'
           img_re=$(printf '%s' '${{ steps.runner-env.outputs.image_version }}' | sed 's/[][\\.^$*+?(){}|]/\\&/g')
           tools/ci/prune-caches.sh "^cmake-probes-v[0-9]+-build-check-linux-${img_re}-" '${{ steps.probe-cache.outputs.cache-primary-key }}'
+          tools/ci/prune-caches.sh "^renhdrum-v[0-9]+-${{ runner.os }}-${img_re}-" '${{ steps.renhdrum-cache.outputs.cache-primary-key }}'
 
   linux-arm64-nce:
     name: Linux ARM64 NCE build and synthetic guests
@@ -591,6 +609,15 @@ jobs:
           restore-keys: |
             clang-cl-ccache-qt683-${{ runner.os }}-
 
+      # Cargo checks the restored folder against the sources and the Rust version, and builds again if
+      # they differ.
+      - name: Restore RenHDrum
+        id: renhdrum-cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: build/src/input_common/renhdrum
+          key: renhdrum-v1-${{ runner.os }}-${{ steps.runner-env.outputs.image_version }}-${{ hashFiles('cpmfile.json', 'src/input_common/renhdrum.cmake') }}
+
       - name: Configure production and tests
         run: |
           probe_args=()
@@ -670,6 +697,14 @@ jobs:
             fi
           done
 
+      - name: Save RenHDrum
+        if: github.ref == 'refs/heads/nx2' && steps.renhdrum-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: build/src/input_common/renhdrum
+          key: ${{ steps.renhdrum-cache.outputs.cache-primary-key }}
+
       - name: Run tests
         run: ctest --test-dir build --output-on-failure --no-tests=error --parallel "$NUMBER_OF_PROCESSORS"
 
@@ -691,4 +726,5 @@ jobs:
           tools/ci/prune-caches.sh '^clang-cl-ccache-qt683-${{ runner.os }}-' 'clang-cl-ccache-qt683-${{ runner.os }}-${{ github.sha }}'
           img_re=$(printf '%s' '${{ steps.runner-env.outputs.image_version }}' | sed 's/[][\\.^$*+?(){}|]/\\&/g')
           tools/ci/prune-caches.sh "^cmake-probes-v[0-9]+-build-check-windows-${img_re}-" '${{ steps.probe-cache.outputs.cache-primary-key }}'
+          tools/ci/prune-caches.sh "^renhdrum-v[0-9]+-${{ runner.os }}-${img_re}-" '${{ steps.renhdrum-cache.outputs.cache-primary-key }}'
           tools/ci/prune-caches.sh '^llvm-win64-v[0-9]+-' '${{ steps.llvm-cache.outputs.cache-primary-key }}'

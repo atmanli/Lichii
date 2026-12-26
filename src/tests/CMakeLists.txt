@@ -360,6 +360,7 @@ add_executable(tests
     video_core/vulkan_push_descriptor_limit.cpp
     video_core/vulkan_queue_families.cpp
     video_core/vulkan_buffer_oom.cpp
+    video_core/vulkan_driver_allocator.cpp
     video_core/vulkan_instance_extensions.cpp
     video_core/vk_opaque_astc_usage.cpp
     video_core/vk_staging_buffer_entries.cpp

@@ -7,6 +7,7 @@
 #include <QAbstractButton>
 #include <QAbstractSpinBox>
 #include <QApplication>
+#include <QCoreApplication>
 #include <QDialog>
 #include <QGridLayout>
 #include <QKeyEvent>
@@ -105,6 +106,8 @@ public:
 };
 
 class ControllerKeyboard final : public QDialog {
+    Q_DECLARE_TR_FUNCTIONS(Spotlight::ControllerKeyboard)
+
 public:
     template <typename Editor>
     ControllerKeyboard(QWidget* target, Draft<Editor>* draft)

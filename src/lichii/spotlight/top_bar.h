@@ -147,9 +147,11 @@ signals:
     void PlatformChanged(Lichii::LibraryPlatform platform);
 
 protected:
+    void changeEvent(QEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
 
 private:
+    void RetranslateUI();
     void UpdateResponsiveLayout(int width);
 
     QHBoxLayout* row;

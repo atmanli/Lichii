@@ -10,6 +10,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -40,6 +41,10 @@ bool SpeedLimitEnabled();
 namespace VideoCommon {
 template <typename Trait>
 class QueryCacheBase;
+}
+
+namespace Tegra::Texture::ASTC {
+class TranscodeJob;
 }
 
 namespace Vulkan {
@@ -112,7 +117,9 @@ public:
     /// Keeps the worker from executing chunks while the lock is held. Take it before submit_mutex.
     [[nodiscard]] std::unique_lock<std::mutex> PauseWorker() {
         JoinRecorders();
-        return std::unique_lock{execution_mutex};
+        std::unique_lock lock{execution_mutex};
+        SubmitHeld(true);
+        return lock;
     }
 
     enum class FrameMark : u8 { None, Start, End, Both };
@@ -146,6 +153,10 @@ public:
 
     /// Sends currently recorded work to the worker thread.
     void DispatchWork();
+
+    /// The next submission reaches the GPU only once the job is finished. Until then the worker
+    /// keeps recording: a copy may be recorded before its source is written, not submitted.
+    void RecordTranscode(std::shared_ptr<Tegra::Texture::ASTC::TranscodeJob> job);
 
     /// Identifies commands the recording thread still owns, not the Vulkan submission tick.
     [[nodiscard]] u64 RecordingChunk() const noexcept {
@@ -416,19 +427,7 @@ public:
     template <typename T>
         requires std::is_invocable_v<T, vk::CommandBuffer>
     void Record(T&& c, std::source_location location = std::source_location::current()) {
-        JoinRecorders();
-        if (VideoCommon::GpuSplit::check_owner) {
-            VideoCommon::GpuSplit::CheckOwner("Scheduler::Record");
-            BufferArena::CheckRecord("Scheduler::Record", location);
-        }
-        if (uploads_pending) {
-            // Pending uploads precede every other recorded command, including upload-buffer work.
-            FlushUploads(location);
-        }
-        ++record_serial;
-        if (Common::DkbFrameTrace::GpuSitesEnabled()) {
-            RecordSiteMarker(location);
-        }
+        PrepareRecord(location);
         if (chunk->Record(c)) {
             return;
         }
@@ -586,6 +585,25 @@ private:
     u64 submitted_serial{}; ///< record_serial at the last Flush or Finish
     u64 recording_chunk{};
 
+    template <typename Finalize>
+    void QueueChunk(Finalize finalize);
+
+    void PrepareRecord(std::source_location location) {
+        JoinRecorders();
+        if (VideoCommon::GpuSplit::check_owner) {
+            VideoCommon::GpuSplit::CheckOwner("Scheduler::Record");
+            BufferArena::CheckRecord("Scheduler::Record", location);
+        }
+        if (uploads_pending) {
+            // Pending uploads precede every other recorded command, including upload-buffer work.
+            FlushUploads(location);
+        }
+        ++record_serial;
+        if (Common::DkbFrameTrace::GpuSitesEnabled()) {
+            RecordSiteMarker(location);
+        }
+    }
+
     class Command {
     public:
         virtual ~Command() = default;
@@ -626,14 +644,20 @@ private:
         void ExecuteAll(vk::CommandBuffer cmdbuf);
 
         template <typename T>
-        bool Record(T& command) {
+        bool CanRecord() const noexcept {
             using FuncType = TypedCommand<T>;
             static_assert(sizeof(FuncType) < sizeof(data), "Lambda is too large");
+            return Common::AlignUp(command_offset, alignof(FuncType)) <=
+                   sizeof(data) - sizeof(FuncType);
+        }
 
-            command_offset = Common::AlignUp(command_offset, alignof(FuncType));
-            if (command_offset > sizeof(data) - sizeof(FuncType)) {
+        template <typename T>
+        bool Record(T& command) {
+            using FuncType = TypedCommand<T>;
+            if (!CanRecord<T>()) {
                 return false;
             }
+            command_offset = Common::AlignUp(command_offset, alignof(FuncType));
             Command* const current_last = last;
             last = new (data.data() + command_offset) FuncType(std::move(command));
 
@@ -730,6 +754,15 @@ private:
         alignas(std::max_align_t) std::array<u8, 0x8000> data{};
     };
 
+    struct HeldSubmission {
+        vk::CommandBuffer cmdbuf;
+        VkCommandBuffer upload_cmdbuf;
+        VkSemaphore signal_semaphore;
+        VkSemaphore wait_semaphore;
+        u64 tick;
+        u64 jobs; ///< transcode_added when it was recorded: the jobs it waits for
+    };
+
     struct State {
         VkRenderPass renderpass{};
         VkFramebuffer framebuffer{};
@@ -766,6 +799,14 @@ private:
 
     void WorkerThread(std::stop_token stop_token);
 
+    void SubmitNow(HeldSubmission& submission);
+    /// Submits, in order, what waits for no job any more. finish_jobs finishes the jobs, so that
+    /// nothing is held back afterwards. Call it with execution_mutex locked.
+    void SubmitHeld(bool finish_jobs);
+    /// Worker thread, with an empty queue: converts one tile, or finishes the jobs when all are
+    /// taken. False when no job is left.
+    bool HelpTranscode();
+
     void AllocateWorkerCommandBuffer();
     vk::CommandBuffer EnsureUploadCommandBuffer(bool has_writes);
 
@@ -800,7 +841,8 @@ private:
 
     void EndRenderPass();
 
-    void AcquireNewChunk();
+    /// A chunk from the reserve, or a new one. Changes nothing when there is no memory for it.
+    [[nodiscard]] std::unique_ptr<CommandChunk> AcquireNewChunk();
 
     static void JoinActiveRecorders(std::source_location site);
 
@@ -938,6 +980,12 @@ private:
     std::condition_variable empty_cv;
     bool worker_waiting{}; ///< The worker is waiting for work (guarded by queue_mutex)
     u32 empty_waiters{};   ///< Threads waiting for work_queue.empty() (guarded by queue_mutex)
+
+    // Guarded by execution_mutex.
+    std::deque<std::shared_ptr<Tegra::Texture::ASTC::TranscodeJob>> transcode_jobs; ///< Unfinished
+    std::deque<HeldSubmission> held_submissions; ///< Recorded, waiting for transcode_jobs
+    u64 transcode_added{};
+    u64 transcode_finished{};
     std::jthread worker_thread;
 
     FramePacer frame_pacer;

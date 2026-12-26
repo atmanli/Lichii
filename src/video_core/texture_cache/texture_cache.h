@@ -58,6 +58,7 @@
 #include "video_core/texture_cache/samples_helper.h"
 #include "video_core/texture_cache/texture_cache_base.h"
 #include "video_core/texture_cache/util.h"
+#include "video_core/textures/astc_transcode.h"
 #include "video_core/textures/decoders.h"
 
 namespace VideoCommon {
@@ -2235,10 +2236,7 @@ void TextureCache<P>::TickFrame() {
         }
         u64 decode_bytes{};
         for (const auto& decode : async_decodes) {
-            // The worker sizes the buffer before it publishes complete.
-            if (decode->complete.load(std::memory_order_acquire)) {
-                decode_bytes += decode->decoded_data.capacity();
-            }
+            decode_bytes += decode->decoded_data.size();
         }
         const u64 sentenced = std::accumulate(sentenced_image_bytes.begin(),
                                               sentenced_image_bytes.end(), gpu_sentenced_bytes);
@@ -2680,6 +2678,11 @@ void TextureCache<P>::FillImageViews(std::span<ImageViewInOut> views, bool compu
                         continue;
                     }
                     auto& image = slot_images[image_view.image_id];
+                    // Writable storage views are visited as reads before the shader runs.
+                    if (True(image.flags & ImageFlagBits::AsynchronousDecode) &&
+                        !async_decodes.empty()) {
+                        TickAsyncDecode(image_view.image_id);
+                    }
                     if (ScaleDown(image)) {
                         has_blacklisted = true;
                         guest_scale_images.push_back(image_view.image_id);
@@ -5465,8 +5468,29 @@ void TextureCache<P>::RefreshContents(Image& image, ImageId image_id) {
         runtime.TransitionImageLayout(image);
         return;
     }
-    if (True(image.flags & ImageFlagBits::AsynchronousDecode)) {
-        QueueAsyncDecode(image, image_id);
+    const auto leave_for_retry = [&](const char* what) {
+        image.flags |= ImageFlagBits::CpuModified;
+        NoteSamplingChange();
+        image.load_tick = previous_load_tick;
+        image.storage_written_levels = previous_storage_written_levels;
+        if (False(image.flags & ImageFlagBits::Sparse) ||
+            True(image.flags & ImageFlagBits::Registered)) {
+            UntrackImage(image, image_id);
+        }
+        NoteHostOutOfMemory(what, image);
+        // Sampled as it is until it is uploaded again.
+        LeaveWithoutContents(image, recycled, RecycledCase::UploadNoMemory, false);
+    };
+    // V2 has nothing to show yet at the first upload, so that one takes the path below.
+    if (True(image.flags & ImageFlagBits::AsynchronousDecode) &&
+        (True(image.flags & ImageFlagBits::ZeroFilled) ||
+         Settings::values.accelerate_astc.GetValue() !=
+             Settings::AstcDecodeMode::CpuAsynchronousV2)) {
+        try {
+            QueueAsyncDecode(image, image_id);
+        } catch (const std::bad_alloc&) {
+            leave_for_retry("decode");
+        }
         return;
     }
 
@@ -5539,21 +5563,18 @@ void TextureCache<P>::RefreshContents(Image& image, ImageId image_id) {
             if (tc_trace) {
                 trace_staged = TraceClock::now();
             }
+            upload_was_preview = false;
             UploadImageContents(image, staging);
             runtime.InsertUploadMemoryBarrier();
+            if (True(image.flags & ImageFlagBits::AsynchronousDecode)) {
+                image.flags |= ImageFlagBits::ZeroFilled;
+                if (upload_was_preview) {
+                    QueueAsyncDecode(image, image_id);
+                }
+            }
         }
     } catch (const std::bad_alloc&) {
-        image.flags |= ImageFlagBits::CpuModified;
-        NoteSamplingChange();
-        image.load_tick = previous_load_tick;
-        image.storage_written_levels = previous_storage_written_levels;
-        if (False(image.flags & ImageFlagBits::Sparse) ||
-            True(image.flags & ImageFlagBits::Registered)) {
-            UntrackImage(image, image_id);
-        }
-        NoteHostOutOfMemory(whole_upload ? "upload" : "upload in chunks", image);
-        // Sampled as it is until it is uploaded again.
-        LeaveWithoutContents(image, recycled, RecycledCase::UploadNoMemory, false);
+        leave_for_retry(whole_upload ? "upload" : "upload in chunks");
         return;
     }
     ++images_uploaded;
@@ -6048,6 +6069,68 @@ void TextureCache<P>::UploadLayers(Image& image, std::span<const u32> layers) {
     }
 }
 
+/// The levels of an unswizzled ASTC image. Changes `copies` to the layout of the converted one.
+inline std::vector<Tegra::Texture::ASTC::TranscodeJob::Mip> TranscodeMips(
+    const ImageInfo& info, std::span<BufferImageCopy> copies) {
+    std::vector<Tegra::Texture::ASTC::TranscodeJob::Mip> mips(copies.size());
+    for (size_t i = 0; i < copies.size(); ++i) {
+        const auto& extent = copies[i].image_extent;
+        mips[i].src = copies[i].buffer_offset;
+        mips[i].width = extent.width;
+        mips[i].height = extent.height;
+        mips[i].layers = extent.depth * static_cast<u32>(copies[i].image_subresource.num_layers);
+    }
+    ConvertedLayout(info, copies);
+    for (size_t i = 0; i < copies.size(); ++i) {
+        mips[i].dst = copies[i].buffer_offset;
+    }
+    return mips;
+}
+
+template <class P>
+void TextureCache<P>::ConvertUpload(Image& image, std::span<u8> output,
+                                    std::span<BufferImageCopy> copies) {
+    using Tegra::Texture::ASTC::TranscodeJob;
+
+    const auto recompression = Settings::GetAstcRecompression();
+    if (False(image.flags & ImageFlagBits::AsynchronousDecode) ||
+        recompression == Settings::AstcRecompression::Uncompressed) {
+        ConvertImage(unswizzle_data_buffer, image.info, output, copies);
+        return;
+    }
+    auto mips = TranscodeMips(image.info, copies);
+    std::vector<TranscodeJob::Fill> fills;
+    const u32 block_height = DefaultBlockHeight(image.info.format);
+    // With too much to convert for one frame, show the third level enlarged until a decode in the
+    // background has the first two.
+    constexpr u32 preview_level = 2;
+    if (mips.size() > preview_level &&
+        mips.size() == static_cast<size_t>(image.info.resources.levels) &&
+        image.info.type != ImageType::e3D && TranscodeJob::WouldStall(mips, block_height)) {
+        for (u32 level = 0; level < preview_level; ++level) {
+            fills.push_back({mips[level].dst, mips[level].width, mips[level].height,
+                             preview_level - level});
+        }
+        mips.erase(mips.begin(), mips.begin() + preview_level);
+        upload_was_preview = true;
+    }
+    const auto job = std::make_shared<TranscodeJob>(
+        std::move(unswizzle_data_buffer), output, std::move(mips),
+        DefaultBlockWidth(image.info.format), block_height,
+        recompression == Settings::AstcRecompression::Bc1 || image.info.astc_opaque,
+        std::move(fills));
+    unswizzle_data_buffer = TranscodeJob::TakeSpareInput();
+    if constexpr (requires { runtime.scheduler; }) {
+        // The submission of the copy recorded next waits for the job. Recorded first: once
+        // helpers write to the staging memory, something must wait.
+        runtime.scheduler.RecordTranscode(job);
+        TranscodeJob::Queue(job);
+    } else {
+        TranscodeJob::Queue(job);
+        job->Finish();
+    }
+}
+
 template <class P>
 template <typename StagingBuffer>
 void TextureCache<P>::UploadImageContents(Image& image, StagingBuffer& staging) {
@@ -6100,7 +6183,7 @@ void TextureCache<P>::UploadImageContents(Image& image, StagingBuffer& staging) 
             unswizzle_data_buffer.resize_destructive(image.unswizzled_size_bytes);
             auto copies = UnswizzleImage(*gpu_memory, gpu_addr, compact_info, swizzle_data,
                                          unswizzle_data_buffer, &unswizzle_worker);
-            ConvertImage(unswizzle_data_buffer, image.info, mapped_span, copies);
+            ConvertUpload(image, mapped_span, copies);
             trace_untile();
             image.UploadMemory(staging, copies);
         } else {
@@ -6152,7 +6235,7 @@ void TextureCache<P>::UploadImageContents(Image& image, StagingBuffer& staging) 
         unswizzle_data_buffer.resize_destructive(image.unswizzled_size_bytes);
         auto copies = UnswizzleImage(*gpu_memory, gpu_addr, image.info, swizzle_data,
                                     unswizzle_data_buffer, &unswizzle_worker);
-        ConvertImage(unswizzle_data_buffer, image.info, mapped_span, copies);
+        ConvertUpload(image, mapped_span, copies);
         trace_untile();
         image.UploadMemory(staging, copies);
     } else {
@@ -6539,32 +6622,57 @@ void TextureCache<P>::QueueAsyncDecode(Image& image, ImageId image_id) {
     UNIMPLEMENTED_IF(False(image.flags & ImageFlagBits::Converted));
     LOG_DEBUG(HW_GPU, "Queuing async texture decode {:#x}", image.gpu_addr);
 
-    image.flags |= ImageFlagBits::IsDecoding;
-    ++async_decodes_queued;
     auto decode = std::make_unique<AsyncDecodeContext>();
     auto* decode_ptr = decode.get();
     decode->image_id = image_id;
-    async_decodes.push_back(std::move(decode));
+    decode->modification_tick = image.modification_tick;
 
     std::vector<u8> local_unswizzle_data_buffer(image.unswizzled_size_bytes, 0);
-    Tegra::Memory::GpuGuestMemory<u8, Tegra::Memory::GuestMemoryFlags::UnsafeRead> swizzle_data(*gpu_memory, image.gpu_addr, image.guest_size_bytes, &swizzle_data_buffer);
+    // Not through GpuGuestMemory: its read is noexcept, so a copy it has no memory for ends the
+    // process instead of reaching the caller.
+    std::span<const u8> swizzle_data;
+    if (const u8* direct = gpu_memory->GetSpan(image.gpu_addr, image.guest_size_bytes)) {
+        swizzle_data = {direct, image.guest_size_bytes};
+    } else {
+        swizzle_data_buffer.resize_destructive(image.guest_size_bytes);
+        gpu_memory->ReadBlockUnsafe(image.gpu_addr, swizzle_data_buffer.data(),
+                                    image.guest_size_bytes);
+        swizzle_data = {swizzle_data_buffer.data(), swizzle_data_buffer.size()};
+    }
     auto copies = UnswizzleImage(*gpu_memory, image.gpu_addr, image.info, swizzle_data, local_unswizzle_data_buffer);
     const size_t out_size = MapSizeBytes(image);
     if (False(image.flags & ImageFlagBits::ZeroFilled)) {
         // Until the decode lands (a second or more while title 1 streams ~40 textures a second)
         // a new image showed whatever its memory last held, often other textures. Zero blocks
         // read as opaque black (BC1) or transparent (BC3) instead.
-        image.flags |= ImageFlagBits::ZeroFilled;
         auto zero_copies = copies;
         ConvertedLayout(image.info, zero_copies);
         auto staging = runtime.UploadStagingBuffer(out_size);
         std::memset(staging.mapped_span.data(), 0, out_size);
         image.UploadMemory(staging, zero_copies);
         runtime.InsertUploadMemoryBarrier();
+        image.flags |= ImageFlagBits::ZeroFilled;
     }
 
-    ScheduleAsyncDecode(decode_ptr, out_size, copies, image.info,
-                        std::move(local_unswizzle_data_buffer));
+    // Decode directly into an upload buffer held until the consuming tick. In particular,
+    // a partial GPU write must not need a fresh staging allocation to install its baseline.
+    // A refused reservation takes the existing retry path before we queue any work.
+    decode->runtime = &runtime;
+    decode->staging.emplace(runtime.UploadStagingBuffer(out_size, true));
+    decode->decoded_data = decode->staging->mapped_span.first(out_size);
+
+    // Everything above can run out of memory. A decode no worker finishes would never leave the
+    // list, so it only stays there once the worker has it.
+    async_decodes.push_back(std::move(decode));
+    try {
+        ScheduleAsyncDecode(decode_ptr, out_size, copies, image.info,
+                            std::move(local_unswizzle_data_buffer));
+    } catch (...) {
+        async_decodes.pop_back();
+        throw;
+    }
+    image.flags |= ImageFlagBits::IsDecoding;
+    ++async_decodes_queued;
 }
 
 template <class P>
@@ -6572,23 +6680,44 @@ void TextureCache<P>::ScheduleAsyncDecode(
     AsyncDecodeContext* decode, size_t out_size,
     const boost::container::small_vector<BufferImageCopy, 16>& copies, const ImageInfo& info,
     std::vector<u8> input) {
+    const auto recompression = Settings::GetAstcRecompression();
+    const bool v2 = Settings::values.accelerate_astc.GetValue() ==
+                        Settings::AstcDecodeMode::CpuAsynchronousV2 &&
+                    recompression != Settings::AstcRecompression::Uncompressed;
+    const bool bc1 = recompression == Settings::AstcRecompression::Bc1 || info.astc_opaque;
     auto func = [out_size, copies = copies, info = info, input = std::move(input),
-                 async_decode = decode]() mutable {
+                 async_decode = decode, v2, bc1]() mutable {
         try {
-            async_decode->decoded_data.resize_destructive(out_size);
+            if (async_decode->decoded_data.size() != out_size) {
+                throw std::bad_alloc{};
+            }
             std::span copies_span{copies.data(), copies.size()};
-            ConvertImage(input, info, async_decode->decoded_data, copies_span);
+            if (v2) {
+                using Tegra::Texture::ASTC::TranscodeJob;
+                auto blocks = TranscodeJob::TakeSpareInput();
+                blocks.resize_destructive(input.size());
+                std::ranges::copy(input, blocks.begin());
+                auto mips = TranscodeMips(info, copies_span);
+                TranscodeJob::FinishInBackground(std::make_shared<TranscodeJob>(
+                    std::move(blocks), async_decode->decoded_data, std::move(mips),
+                    DefaultBlockWidth(info.format), DefaultBlockHeight(info.format), bc1,
+                    std::vector<TranscodeJob::Fill>{}, false));
+            } else {
+                ConvertImage(input, info, async_decode->decoded_data, copies_span);
+            }
         } catch (const std::bad_alloc&) {
             std::scoped_lock lock{async_decode->mutex};
             async_decode->failed = true;
             async_decode->complete = true;
+            async_decode->ready.notify_one();
             return;
         }
 
-        // TODO: Do we need this lock?
+        // Publish and notify under the lock. The consumer can destroy the context on unlock.
         std::unique_lock lock{async_decode->mutex};
         async_decode->copies = std::move(copies);
         async_decode->complete = true;
+        async_decode->ready.notify_one();
     };
     texture_decode_worker.QueueWork(std::move(func));
 }
@@ -6608,17 +6737,23 @@ void TextureCache<P>::QueueAsyncUnswizzle(Image& image, ImageId image_id) {
 }
 
 template <class P>
-void TextureCache<P>::TickAsyncDecode() {
+void TextureCache<P>::TickAsyncDecode(ImageId before_write) {
     VideoCommon::Nx2Profile::Scope profile_scope{VideoCommon::Nx2Profile::Zone::TextureCache};
     bool has_uploads{};
     auto i = async_decodes.begin();
     while (i != async_decodes.end()) {
         auto* async_decode = i->get();
+        if (before_write && (async_decode->image_id != before_write || async_decode->cancelled)) {
+            ++i;
+            continue;
+        }
         {
             // Release the lock before the context is erased below: unlocking it afterwards wrote
             // into freed memory (heap corruption, crashes minutes into title 1).
             std::unique_lock lock{async_decode->mutex};
-            if (!async_decode->complete) {
+            if (before_write) {
+                async_decode->ready.wait(lock, [&] { return async_decode->complete.load(); });
+            } else if (!async_decode->complete) {
                 ++i;
                 continue;
             }
@@ -6628,8 +6763,10 @@ void TextureCache<P>::TickAsyncDecode() {
             continue;
         }
         Image& image = slot_images[async_decode->image_id];
-        if (async_decode->failed) {
-            // A newer decode of this image finishes it; otherwise upload it again later.
+        const bool stale = image.modification_tick != async_decode->modification_tick;
+        if (stale || async_decode->failed) {
+            // A GPU write, including a clear or alias copy, supersedes this snapshot. Never
+            // retry a whole-image upload over that write, even if recording failed again.
             const bool superseded = std::any_of(std::next(i), async_decodes.end(),
                                                 [&](const auto& other) {
                                                     return other->image_id ==
@@ -6638,12 +6775,17 @@ void TextureCache<P>::TickAsyncDecode() {
                                                 });
             if (!superseded) {
                 image.flags &= ~ImageFlagBits::IsDecoding;
-                image.flags |= ImageFlagBits::CpuModified;
-                NoteSamplingChange();
-                if (True(image.flags & ImageFlagBits::Tracked)) {
-                    UntrackImage(image, async_decode->image_id);
+                if (!stale) {
+                    image.flags |= ImageFlagBits::CpuModified;
+                    NoteSamplingChange();
+                    // A join can finish the decode before its sparse image is registered.
+                    if (True(image.flags & ImageFlagBits::Tracked) &&
+                        (False(image.flags & ImageFlagBits::Sparse) ||
+                         True(image.flags & ImageFlagBits::Registered))) {
+                        UntrackImage(image, async_decode->image_id);
+                    }
+                    NoteHostOutOfMemory("decode", image);
                 }
-                NoteHostOutOfMemory("decode", image);
             }
             i = async_decodes.erase(i);
             continue;
@@ -6654,10 +6796,33 @@ void TextureCache<P>::TickAsyncDecode() {
             i = async_decodes.erase(i);
             continue;
         }
-        auto staging = runtime.UploadStagingBuffer(MapSizeBytes(image));
-        std::memcpy(staging.mapped_span.data(), async_decode->decoded_data.data(),
-                    async_decode->decoded_data.size());
-        image.UploadMemory(staging, async_decode->copies);
+        try {
+            image.UploadMemory(*async_decode->staging, async_decode->copies);
+        } catch (const std::bad_alloc&) {
+            // Tried again every tick: renewing the uploads' retry frame from here would hold the
+            // large ones back for as long as this fails.
+            const u64 retry_frame = host_oom_retry_frame;
+            NoteHostOutOfMemory("upload the decode of", image);
+            host_oom_retry_frame = retry_frame;
+            // A newer decode of this image replaces it. Kept, it would be uploaded after that
+            // one and put the older contents back.
+            const bool superseded = std::any_of(std::next(i), async_decodes.end(),
+                                                [&](const auto& other) {
+                                                    return other->image_id ==
+                                                               async_decode->image_id &&
+                                                           !other->cancelled;
+                                                });
+            if (superseded) {
+                i = async_decodes.erase(i);
+            } else {
+                // The finished decode stays in the list for the next tick; the image shows
+                // what it has until then. Nothing decodes it any more, so the collector may
+                // take the image: deleting it drops this decode.
+                image.flags &= ~ImageFlagBits::IsDecoding;
+                ++i;
+            }
+            continue;
+        }
         image.flags &= ~ImageFlagBits::IsDecoding;
         has_uploads = true;
         i = async_decodes.erase(i);
@@ -7234,6 +7399,15 @@ ImageId TextureCache<P>::JoinImages(const ImageInfo& info, GPUVAddr gpu_addr, DA
         }
         // TODO: Only upload what we need
         RefreshContents(new_image, new_image_id);
+        // A join can copy only part of a layer. Install the decoded guest data underneath
+        // those copies before they advance the modification tick.
+        if (True(new_image.flags & ImageFlagBits::IsDecoding) &&
+            std::ranges::any_of(join_copies_to_do, [&](const JoinCopy& copy) {
+                return copy.is_alias ? alias_copy(copy) != nullptr
+                                     : True(slot_images[copy.id].flags & ImageFlagBits::GpuModified);
+            })) {
+            TickAsyncDecode(new_image_id);
+        }
     }
 
     if (can_rescale) {
@@ -8785,6 +8959,10 @@ void TextureCache<P>::SynchronizeAliases(ImageId image_id) {
         NoteSamplingChange();
         return;
     }
+    // Both sampling and readback can synchronize aliases without preparing a write.
+    if (True(image.flags & ImageFlagBits::AsynchronousDecode) && !async_decodes.empty()) {
+        TickAsyncDecode(image_id);
+    }
     bool can_rescale = ImageCanRescale(image);
     if (any_rescaled) {
         if (can_rescale) {
@@ -8858,6 +9036,12 @@ void TextureCache<P>::PrepareImage(ImageId image_id, bool is_modification, bool 
         }
     } else {
         RefreshContents(image, image_id);
+        // A partial write needs the decoded contents underneath it. Include finished
+        // uploads retained after a recording failure, even though IsDecoding is clear.
+        if (is_modification && True(image.flags & ImageFlagBits::AsynchronousDecode) &&
+            !async_decodes.empty()) {
+            TickAsyncDecode(image_id);
+        }
         if (!image.aliased_images.empty()) {
             SynchronizeAliases(image_id);
         }

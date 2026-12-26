@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <deque>
 #include <functional>
 #include <limits>
@@ -148,16 +149,6 @@ struct SampledTextureMemo {
     bool via_header_index{}; ///< The sampler binding the handles were split with
     bool valid{};
     u32 misses{}; ///< Draws in a row that did not find the memo good
-};
-
-struct AsyncDecodeContext {
-    ImageId image_id;
-    Common::ScratchBuffer<u8> decoded_data;
-    boost::container::small_vector<BufferImageCopy, 16> copies;
-    std::mutex mutex;
-    std::atomic_bool complete;
-    bool failed{}; ///< No host memory for the result: nothing to upload.
-    bool cancelled{}; ///< The image was deleted meanwhile: drop the result (GPU thread only).
 };
 
 using TextureCacheGPUMap = ::Common::unordered_map<u64, std::vector<ImageId>, Common::IdentityHash<u64>>;
@@ -822,6 +813,10 @@ private:
     template <typename StagingBuffer>
     void UploadImageContents(Image& image, StagingBuffer& staging_buffer);
 
+    /// Converts the unswizzled image of a whole upload into `output`. Spare threads help with the
+    /// first V2 upload when it becomes BC1 or BC3.
+    void ConvertUpload(Image& image, std::span<u8> output, std::span<BufferImageCopy> copies);
+
     /// Create a new image view from a guest descriptor
     [[nodiscard]] ImageViewId CreateImageView(const TICEntry& config, bool& retry);
 
@@ -1027,10 +1022,32 @@ private:
     u64 ImageAllocationBytes(const Image& image) const;
 
     void QueueAsyncDecode(Image& image, ImageId image_id);
+    struct AsyncDecodeContext {
+        ImageId image_id;
+        u64 modification_tick{}; ///< GPU contents when the guest bytes were captured.
+        std::condition_variable ready;
+        Runtime* runtime{};
+        std::optional<AsyncBuffer> staging;
+        std::span<u8> decoded_data;
+        boost::container::small_vector<BufferImageCopy, 16> copies;
+        std::mutex mutex;
+        std::atomic_bool complete{};
+        bool failed{}; ///< No host memory for the result: nothing to upload.
+        bool cancelled{}; ///< The image was deleted meanwhile: drop the result (GPU thread only).
+
+        ~AsyncDecodeContext() {
+            // Destruction follows worker completion (or the worker join on shutdown).
+            // Release after recording the upload so the pool stamps the consuming tick.
+            if (staging) {
+                runtime->FreeDeferredStagingBuffer(*staging);
+            }
+        }
+    };
+
     void ScheduleAsyncDecode(AsyncDecodeContext* decode, size_t out_size,
                              const boost::container::small_vector<BufferImageCopy, 16>& copies,
                              const ImageInfo& info, std::vector<u8> input);
-    void TickAsyncDecode();
+    void TickAsyncDecode(ImageId before_write = {});
 
     void QueueAsyncUnswizzle(Image& image, ImageId image_id);
     void TickAsyncUnswizzle();
@@ -1449,9 +1466,11 @@ private:
     std::vector<u32> view_header_scratch;
     u64 next_fill_serial{};
 
+    std::vector<std::unique_ptr<AsyncDecodeContext>> async_decodes;
+    bool upload_was_preview{}; ///< The last V2 upload left its largest levels to a later decode.
+    // Destroyed before async_decodes: the worker writes into those contexts until it joins.
     Common::ThreadWorker texture_decode_worker{1, "TextureDecoder", {},
                                                Common::ThreadPlacement::Efficiency};
-    std::vector<std::unique_ptr<AsyncDecodeContext>> async_decodes;
     /// Guest memory images were uploaded from since the last cold hint (device address, size).
     std::vector<std::pair<DAddr, u64>> uploaded_ranges;
 

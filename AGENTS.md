@@ -200,10 +200,11 @@ GPU traces, shader caches, shader and RADV dumps, macro captures and bug bundles
 - Hard fixes (emulation, shaders, GPU): the current GPT Astra at high reasoning.
 - When an Astra subagent can't find the cause, switch that subagent to the current Claude Opus at high reasoning.
 - The main thread (Opus) orchestrates and reviews.
+- Don't wait for a GitHub run in a shell loop (`gh run watch`, `sleep`): the machine stays awake and is paid for until it ends. Checks on your own pull request wake you, so end the turn. For any other run, subscribe to its branch's `workflow_run` event.
 
 ## Builds
 
-- Cloud machines build with clang and Ninja for compile and unit-test checks.
+- On a cloud machine, build with `tools/dev-build.sh [target...]` (`tests` by default). It installs what is missing and uses GCC 13, as CI does, with a compiler cache that all checkouts on the machine share. Give a check with clang its own folder: `CC=clang-19 CXX=clang++-19 BUILD_DIR=<dir>`. Ubuntu's default clang 18 can't build nx2.
 - The build the owner tests runs on the owner's Windows PC (DESKTOP-4UD89UT, Ryzen 9 5900X), built with clang using 12 jobs (`cmake --build <dir> --parallel 12`).
 - On the PC the toolchain is clang-cl (LLVM 22) with the VS 2022 SDK, Qt 6.8.3 in `C:/lx/qt`, Ninja and sccache. Source is `C:/lx/src`, the persistent build dir is `C:/lx/build`, and `C:/lx/configure.sh` holds the configure flags. Build and package a fix with one command: `bash C:/lx/build-fix.sh <branch> <build-name> "<Game> - <fix>" ["ENV=VAL ..."] ["log filter"]`.
 - Every round of fixes gets one debug build on that PC in `C:\Users\Zortos\.capy\work\lichii-debug\<build>\` and a desktop shortcut `Lichii Debug - <Game> - <fix>` that launches it with the owner's existing user data and keeps the log next to the build, so the owner can run it and send the log back.
@@ -212,4 +213,4 @@ GPU traces, shader caches, shader and RADV dumps, macro captures and bug bundles
 ## Toggles and merging
 
 - Experiment switches (env flags that pick between candidate fixes) never merge to nx2. A proven fix ships as unconditional behaviour, and a disproven one is dropped.
-- Diagnostic tools (frame dump, `EDEN_NX2_REJECT_HASH`, traces, the debug server) stay in nx2, off unless their variable is set. Exception: the stall recording is always on, but not in stable builds.
+- Diagnostic tools (frame dump, `EDEN_NX2_REJECT_HASH`, traces, the debug server) stay in nx2, off unless their variable is set. Exceptions: the stall recording and the bad command report are always on, but not in stable builds.

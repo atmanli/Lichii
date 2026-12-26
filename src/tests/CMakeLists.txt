@@ -3,6 +3,12 @@
 
 # SPDX-License-Identifier: GPL-2.0-or-later
 
+# Optimizing the tests' own files takes longer than running them faster saves. The code they test
+# keeps its flags, apart from what sits in headers and the sources a test program compiles itself.
+if (NOT MSVC)
+    add_compile_options($<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Release,RelWithDebInfo>>:-O1>)
+endif()
+
 add_executable(tests
     common/addon_config.cpp
     common/atomic_ref.cpp
@@ -163,6 +169,7 @@ add_executable(tests
     core/guest_service_stop.cpp
     core/nx2_web_applet.cpp
     core/swkbd_config_140010.cpp
+    core/scoped_system_test_context.cpp
     core/system_test_context.cpp
     core/kernel_start_commits.h
     core/system_test_context.h
@@ -289,6 +296,7 @@ add_executable(tests
     video_core/nx2_render_view.cpp
     video_core/gpu_written_pages.cpp
     video_core/nx2_semaphore_mirror.cpp
+    video_core/bad_commands_report.cpp
     video_core/command_writer.cpp
     video_core/kepler_memory_methods.cpp
     video_core/split_fence_wait.cpp
@@ -891,6 +899,7 @@ if (NOT ANDROID)
 
     # Its own program, because it starts and stops SDL's joysticks.
     add_executable(two_controllers_tests
+        core/scoped_system_test_context.cpp
         input_common/two_controllers.cpp
         ../lichii/util/controller_auto_assign.cpp)
     target_link_libraries(two_controllers_tests PRIVATE common core frontend_common hid_core

@@ -495,6 +495,15 @@ if (ENABLE_LSFG)
     target_compile_definitions(video_core PUBLIC HAS_LSFG)
 endif()
 
+if (ENABLE_LSFG4)
+    target_sources(video_core PRIVATE
+        renderer_vulkan/present/lsfg4_frame_gen.cpp
+        renderer_vulkan/present/lsfg4_frame_gen.h
+    )
+    target_link_libraries(video_core PRIVATE LSFG4::Vulkan)
+    target_compile_definitions(video_core PUBLIC HAS_LSFG4)
+endif()
+
 if (ENABLE_RESHADE)
     set(BUNDLED_FX_DIR ${CMAKE_SOURCE_DIR}/dist/post_shaders)
     set(BUNDLED_FX_HEADER ${CMAKE_CURRENT_BINARY_DIR}/bundled_fx_effects.h)

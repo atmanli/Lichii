@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <span>
 
@@ -13,6 +14,10 @@
 #include "common/fs/path_util.h"
 #include "video_core/frame_gen/lossless_dll.h"
 #include "video_core/frame_gen/lsfg_translate.h"
+
+#ifdef HAS_LSFG4
+#include <ff4/session.hpp>
+#endif
 
 namespace VideoCore::FrameGen {
 
@@ -360,9 +365,13 @@ template <typename Map>
 }
 
 [[nodiscard]] LosslessStatus ReadImageFile(const std::filesystem::path& path,
-                                          std::vector<u8>& out_image) {
+                                          std::vector<u8>& out_image,
+                                          u64 limit = std::numeric_limits<size_t>::max()) {
     if (!Common::FS::Exists(path)) {
         return LosslessStatus::NotInstalled;
+    }
+    if (!Common::FS::IsFile(path)) {
+        return LosslessStatus::UnreadableFile;
     }
 
     Common::FS::IOFile file{path, Common::FS::FileAccessMode::Read,
@@ -371,7 +380,11 @@ template <typename Map>
         return LosslessStatus::UnreadableFile;
     }
 
-    out_image.resize(static_cast<size_t>(file.GetSize()));
+    const u64 length = file.GetSize();
+    if (length > limit) {
+        return LosslessStatus::UnreadableFile;
+    }
+    out_image.resize(static_cast<size_t>(length));
     if (out_image.empty() || file.Read(out_image) != out_image.size()) {
         return LosslessStatus::UnreadableFile;
     }
@@ -425,6 +438,16 @@ template <typename Map>
 std::filesystem::path GetLosslessDllPath() {
     return Common::FS::GetEdenPath(Common::FS::EdenPath::LosslessDir) / LOSSLESS_DLL_FILE;
 }
+
+#ifdef HAS_LSFG4
+LosslessStatus ReadLsfg4Model(const std::filesystem::path& path, std::vector<u8>& image) {
+    const auto result = ReadImageFile(path, image, ff4::maxFileBytes);
+    if (result != LosslessStatus::Ok) {
+        return result;
+    }
+    return ff4::accepts(image) ? LosslessStatus::Ok : LosslessStatus::MissingShaders;
+}
+#endif
 
 std::filesystem::path GetShaderCachePath() {
     return Common::FS::GetEdenPath(Common::FS::EdenPath::LosslessDir) / LOSSLESS_CACHE_FILE;

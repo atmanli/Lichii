@@ -30,6 +30,7 @@ add_executable(lichii-cmd
 )
 
 target_link_libraries(lichii-cmd PRIVATE common core input_common frontend_common video_core)
+lichii_add_lsfg4_notices(lichii-cmd)
 target_link_libraries(lichii-cmd PRIVATE ${PLATFORM_LIBRARIES} Threads::Threads)
 
 create_resource("../../dist/eden.bmp" "lichii_cmd/lichii_icon.h" "lichii_icon")

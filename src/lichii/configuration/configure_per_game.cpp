@@ -78,6 +78,9 @@
 #include "lichii/configuration/configure_audio.h"
 #include "lichii/configuration/configure_cpu.h"
 #include "lichii/configuration/configure_graphics.h"
+#ifdef HAS_LSFG4
+#include "lichii/configuration/lsfg4_panel.h"
+#endif
 #include "lichii/configuration/configure_graphics_advanced.h"
 #include "lichii/configuration/configure_graphics_extensions.h"
 #include "lichii/configuration/configure_input_per_game.h"
@@ -942,7 +945,11 @@ void ConfigurePerGame::BuildSettings() {
         {tr("Frame generation"),
          {},
          {row("frame_gen", tr("Frame generation"), tr("Adds frames between rendered frames")),
-          row(">frame_gen_type", tr("Type")), row(">frame_gen_multiplier", tr("Multiplier")),
+          row(">frame_gen_type", tr("Type")),
+#ifdef HAS_LSFG4
+          QStringLiteral("lsfg4_model"),
+#endif
+          row(">frame_gen_multiplier", tr("Multiplier")),
           row(">frame_gen_target_rate", tr("Target frame rate")),
           row(">frame_gen_flow_scale_auto", tr("Auto flow scale")),
           row(">frame_gen_flow_scale", tr("Flow scale")),
@@ -1034,6 +1041,9 @@ void ConfigurePerGame::BuildSettings() {
         AddPresetRow(graphics);
         Spotlight::AddPictureAndFpsRows(settings_page, graphics, graphics_tab.get(),
                                         Settings::ResolutionScaleLockedTo1X(title_id));
+#ifdef HAS_LSFG4
+        Lsfg4Panel::AddToSettings(settings_page, graphics, graphics_tab.get(), system.IsPoweredOn());
+#endif
     });
 
     settings_page->SetAdvancedSections(

@@ -71,6 +71,7 @@ add_executable(tests
     core/guest_memory_commit.cpp
     core/kernel_core_threads.cpp
     core/kernel_finish_termination.cpp
+    core/debugger_connection.cpp
     core/kernel_starved_worker.cpp
     core/ldn_ssid.cpp
     core/nx2_thread_stats.cpp
@@ -88,6 +89,7 @@ add_executable(tests
     core/nvhost_ctrl_escalated_wait.cpp
     core/nvmap_device_share.cpp
     core/nx2_closed_session_mappings.cpp
+    core/nx2_copyright_picture.cpp
     core/nx2_queued_release_teardown.cpp
     core/switch2_metadata.h
     core/nx2_fence_action.cpp
@@ -96,6 +98,7 @@ add_executable(tests
     core/ldn_scan_cap.cpp
     core/perf_stats.cpp
     core/service_auto_stub.cpp
+    core/service_sessions.cpp
     core/ipc_latency.cpp
     core/key_derivation.cpp
     core/profile_manager_reset.cpp
@@ -169,6 +172,7 @@ add_executable(tests
     video_core/fast_fusion_surface_store.cpp
     video_core/native_local_memory.cpp
     video_core/fast_fusion_byte_store.cpp
+    video_core/transform_feedback.cpp
     video_core/typeless_read_format.cpp
     video_core/vk_byte_addressed_shadow.cpp
     video_core/global_memory_coherence.cpp
@@ -297,6 +301,7 @@ add_executable(tests
     video_core/safe_command_reads.cpp
     video_core/pending_maps.cpp
     video_core/maxwell_fast_method.cpp
+    video_core/dma_copy_split.cpp
     video_core/dma_line_tail.cpp
     video_core/minecraft_visual_fixes.cpp
     video_core/maxwell_dma_const_a.cpp
@@ -309,6 +314,7 @@ add_executable(tests
     hid_core/jcms.cpp
     hid_core/nmouse.cpp
     hid_core/npad_assignment.cpp
+    hid_core/npad_system_ext_style.cpp
     hid_core/second_button_binding.cpp
     hid_core/sensor_info.cpp
     hid_core/joycon2link_reconnect_replay.cpp
@@ -456,6 +462,7 @@ add_executable(tests
     core/bsd_ipv6_ipc.cpp
     core/bsd_airplane_loopback_ipc.cpp
     core/bsd_nosf_nomem_ipc.cpp
+    core/bsd_sockets_stop.cpp
     core/ipv6_sockets.cpp
     core/numeric_name_info.cpp
     core/numeric_name_info_ipc.cpp
@@ -869,6 +876,11 @@ if (NOT ANDROID)
                                  input_common/rumble_mapping.cpp
                                  input_common/switch2_protocol.cpp)
     target_link_libraries(tests PRIVATE SDL3::SDL3)
+
+    if (ENABLE_CUBEB AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        target_sources(tests PRIVATE audio_core/cubeb_alsa.cpp)
+        target_link_libraries(tests PRIVATE cubeb::cubeb)
+    endif()
 
     if (ENABLE_RENHDRUM)
         add_executable(renhdrum_tests input_common/renhdrum.cpp)

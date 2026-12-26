@@ -103,18 +103,46 @@ Users report game bugs with Lichii logs (`eden_log.txt`, `eden_log.txt.old`). Ea
 | 04000470212CE000 | Kunitsu-Gami: Path of the Goddess |
 | 040094B02455C000 | MOUSE: P.I. For Hire |
 | 0100000000010000 | Super Mario Odyssey (Switch 1) |
-| 0400000000010000 | Super Mario Odyssey - Nintendo Switch 2 Edition |
 | 010049900F546000 | Super Mario 3D All-Stars (Switch 1) |
 | 010049900F546002 | Super Mario Sunshine in Super Mario 3D All-Stars (Switch 1) |
 | 0100A00019DE0000 | Hades II |
-| 0100D2F00D5C0000 | Nintendo Switch Sports (Switch 1) |
-| 01005AC025FDC000 | 70s-style Robot Anime Geppy-X (Switch 1) |
-| 0400DCD01F306000 | Mina the Hollower - Nintendo Switch 2 Edition |
-| 01002C9022770000 | Trails in the Sky 1st Chapter (Switch 1) |
 | 0100000000001000 | HOME Menu |
 | 0100000000001009 | Mii editor applet |
 | 01008EC006BE2000 | Art of Balance (Switch 1) |
+| 0100755004608000 | Arcade Archives MARIO BROS. (Switch 1) |
+| 0400D1E0237CC000 | Monster Hunter Stories 3: Twisted Reflection |
+| 0100A3D008C5C000 | Pokémon Scarlet (Switch 1) |
+| 0400A3D008C5C000 | Pokémon Scarlet - Nintendo Switch 2 Edition |
+| 010028600EBDA000 | Super Mario 3D World + Bowser's Fury (Switch 1) |
+| 0100559011740000 | Monster Hunter Rise (Switch 1) |
+| 0100F3400A432000 | Toki (Switch 1) |
+| 01009EA00B714000 | Horizon Chase Turbo (Switch 1) |
+| 0400000000010000 | Super Mario Odyssey - Nintendo Switch 2 Edition |
+| 0100D2F00D5C0000 | Nintendo Switch Sports (Switch 1) |
+| 01005AC025FDC000 | 70s-style Robot Anime Geppy-X (Switch 1) |
+| 0400DCD01F306000 | Mina the Hollower |
+| 01002C9022770000 | Trails in the Sky 1st Chapter (Switch 1) |
+| 04007EF00011E001 | The Legend of Zelda: Breath of the Wild - Nintendo Switch 2 Edition |
 | 01001AE005166000 | Worms W.M.D (Switch 1) |
+| 010054400D2E6000 | SEGA AGES Virtua Racing (Switch 1) |
+| 01001CC00FA1A000 | Hatsune Miku: Project DIVA Mega Mix (Switch 1) |
+| 01008F701C074000 | Sonic Superstars (Switch 1) |
+| 01006F900BF8E000 | Everybody 1-2-Switch! (Switch 1) |
+| 0400617024E42000 | DYNASTY WARRIORS: ORIGINS |
+| 04009360204A8000 | Wo Long: Fallen Dynasty Complete Edition |
+| 0400208024DFE000 | MY HERO ACADEMIA: All's Justice |
+| 01007CD01FAE0000 | BAKERU (Switch 1) |
+| 010027502A090000 | SUNSOFT is Back! 2 (Switch 1) |
+| 0100704020A44000 | Arcade Archives THE OUTFOXIES (Switch 1) |
+| 0100CE60261E4000 | Arcade Archives QUESTER (Switch 1) |
+| 010046F022B3A000 | Arcade Archives RIDGE RACER (Switch 1) |
+| 010011C028A2A000 | Arcade Archives RIDGE RACER 2 (Switch 1) |
+| 01004C3025908000 | Arcade Archives MIDNIGHT LANDING (Switch 1) |
+| 01006BF025E36000 | Arcade Archives BOMB JACK TWIN (Switch 1) |
+| 0100EB6025964000 | Arcade Archives TOP SPEED (Switch 1) |
+| 04008150213A2000 | Assassin's Creed Shadows |
+| 010075D026910000 | Poppy Playtime: Chapter 5 (Switch 1) |
+| 0100A2902051A000 | Poppy Playtime: Chapter 4 (Switch 1) |
 
 Add ids here when a report identifies a new game.
 
@@ -184,4 +212,4 @@ GPU traces, shader caches, shader and RADV dumps, macro captures and bug bundles
 ## Toggles and merging
 
 - Experiment switches (env flags that pick between candidate fixes) never merge to nx2. A proven fix ships as unconditional behaviour, and a disproven one is dropped.
-- Diagnostic tools (frame dump, `EDEN_NX2_REJECT_HASH`, traces, the debug server) stay in nx2, off unless their variable is set.
+- Diagnostic tools (frame dump, `EDEN_NX2_REJECT_HASH`, traces, the debug server) stay in nx2, off unless their variable is set. Exception: the stall recording is always on, but not in stable builds.

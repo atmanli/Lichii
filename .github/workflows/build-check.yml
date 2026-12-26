@@ -209,6 +209,7 @@ jobs:
 
       # Objects are keyed by content, so nx2's newest cache always helps;
       # keying it on cpmfile.json threw the whole cache away whenever a dependency changed.
+      # .ccache also holds the results of tools/moc-cache.
       - name: Restore dependencies and compiler objects
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
         with:
@@ -256,6 +257,7 @@ jobs:
             -DENABLE_UPDATE_CHECKER=ON \
             -DUSE_DISCORD_PRESENCE=ON \
             -DUSE_FASTER_LINKER=ON \
+            "-DCMAKE_AUTOMOC_EXECUTABLE=$GITHUB_WORKSPACE/tools/moc-cache/moc_cache.py" \
             -DUSE_CCACHE=ON
 
       - name: Export CMake feature probes
@@ -286,6 +288,7 @@ jobs:
           test -x build/bin/renhdrum_tests
           ccache --show-stats
           ccache --evict-older-than "$(( $(date +%s) - start + 60 ))s"
+          python3 tools/moc-cache/moc_cache.py --evict-older-than "$(( $(date +%s) - start + 60 ))s"
 
       # Only nx2 saves: pull requests restore nx2's cache, and their own entries (one per push)
       # filled the repository's 10 GB cache budget and evicted the release builds' caches. The save comes
@@ -301,6 +304,9 @@ jobs:
 
       - name: Run tests
         run: ctest --test-dir build --output-on-failure --no-tests=error --parallel "$(nproc)"
+
+      - name: Test the moc result cache
+        run: python3 -B tools/moc-cache/test_moc_cache.py
 
       - name: Test debug adapter
         run: python3 tools/nx2/test_debug_mcp.py
@@ -714,6 +720,8 @@ jobs:
             -DLICHII_USE_BUNDLED_SDL3=ON \
             -DENABLE_UPDATE_CHECKER=ON \
             -DUSE_DISCORD_PRESENCE=ON \
+            "-DCMAKE_AUTOMOC_EXECUTABLE=$(cygpath -m "$GITHUB_WORKSPACE/tools/moc-cache/moc_cache.cmd")" \
+            -DCMAKE_AUTOGEN_COMMAND_LINE_LENGTH_MAX=1 \
             -DUSE_CCACHE=ON
 
       - name: Export CMake feature probes
@@ -748,6 +756,7 @@ jobs:
           test -f build/bin/renhdrum_tests.exe
           ccache --show-stats -v
           ccache --evict-older-than "$(( $(date +%s) - start + 60 ))s"
+          python tools/moc-cache/moc_cache.py --evict-older-than "$(( $(date +%s) - start + 60 ))s"
 
       - name: Save dependencies and compiler objects
         if: github.ref == 'refs/heads/nx2' && !cancelled()

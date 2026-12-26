@@ -260,6 +260,18 @@ jobs:
           ccache --show-stats
           ccache --evict-older-than "$(( $(date +%s) - start + 60 ))s"
 
+      # Only nx2 saves: pull requests restore nx2's cache, and their own entries (one per push)
+      # filled the repository's 10 GB cache budget and evicted the release builds' caches. The save comes
+      # before the tests, so that pull requests started meanwhile already get it.
+      - name: Save dependencies and compiler objects
+        if: github.ref == 'refs/heads/nx2' && !cancelled()
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: |
+            .cache/cpm
+            .ccache
+          key: gcc13-qt683-${{ runner.os }}-${{ github.sha }}
+
       - name: Run tests
         run: ctest --test-dir build --output-on-failure --no-tests=error --parallel "$(nproc)"
 
@@ -289,17 +301,6 @@ jobs:
 
       - name: Test Linux switch discovery
         run: CXX=g++-13 python3 tools/nx2/test_switches.py
-
-      # Only nx2 saves: pull requests restore nx2's cache, and their own entries (one per push)
-      # filled the repository's 10 GB cache budget and evicted the release builds' caches.
-      - name: Save dependencies and compiler objects
-        if: github.ref == 'refs/heads/nx2' && !cancelled()
-        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25
-        with:
-          path: |
-            .cache/cpm
-            .ccache
-          key: gcc13-qt683-${{ runner.os }}-${{ github.sha }}
 
       - name: Delete superseded caches
         if: github.ref == 'refs/heads/nx2' && !cancelled()
@@ -648,6 +649,15 @@ jobs:
           ccache --show-stats -v
           ccache --evict-older-than "$(( $(date +%s) - start + 60 ))s"
 
+      - name: Save dependencies and compiler objects
+        if: github.ref == 'refs/heads/nx2' && !cancelled()
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: |
+            .cache/cpm
+            .ccache
+          key: clang-cl-ccache-qt683-${{ runner.os }}-${{ github.sha }}
+
       # nxformat is linked statically: lichii.exe must not need an nxformat.dll, which Windows
       # may refuse to load (Smart App Control, code integrity policies) or that may be missing.
       - name: Check lichii.exe does not import nxformat.dll
@@ -672,15 +682,6 @@ jobs:
 
       - name: Run tests
         run: ctest --test-dir build --output-on-failure --no-tests=error --parallel "$NUMBER_OF_PROCESSORS"
-
-      - name: Save dependencies and compiler objects
-        if: github.ref == 'refs/heads/nx2' && !cancelled()
-        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25
-        with:
-          path: |
-            .cache/cpm
-            .ccache
-          key: clang-cl-ccache-qt683-${{ runner.os }}-${{ github.sha }}
 
       - name: Delete superseded caches
         if: github.ref == 'refs/heads/nx2' && !cancelled()

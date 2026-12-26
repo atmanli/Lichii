@@ -3160,17 +3160,14 @@ void BufferCache<P>::BindHostIndexBuffer() {
             draw_state.topology != Maxwell::PrimitiveTopology::QuadStrip &&
             runtime.WidensUint8IndicesOnHost()) {
             std::span<const u8> indices;
-            const auto& index_buffer = draw_state.index_buffer;
-            const u32 guest_size = (std::min)(
-                static_cast<u32>(index_buffer.EndAddress() - index_buffer.StartAddress()),
-                index_buffer.first + index_buffer.count);
             if (!draw_state.inline_index_draw_indexes.empty()) {
                 indices = std::span{draw_state.inline_index_draw_indexes.data(), size};
-            } else if (guest_size != 0 &&
-                       !IsRegionGpuModified(channel_state->index_buffer.device_addr, guest_size)) {
-                guest_uint8_indices.resize(guest_size);
+            } else if (size != 0 &&
+                       !IsRegionGpuModified(channel_state->index_buffer.device_addr, size)) {
+                // The bound size: it is zero when nothing is bound
+                guest_uint8_indices.resize(size);
                 device_memory.ReadBlockUnsafe(channel_state->index_buffer.device_addr,
-                                              guest_uint8_indices.data(), guest_size);
+                                              guest_uint8_indices.data(), size);
                 indices = guest_uint8_indices;
             }
             if (!indices.empty()) {
@@ -4527,14 +4524,13 @@ void BufferCache<P>::UpdateIndexBuffer() {
     }
 
     const GPUVAddr gpu_addr_begin = index_buffer_ref.StartAddress();
-    const GPUVAddr gpu_addr_end = index_buffer_ref.EndAddress();
-    const u32 address_size = static_cast<u32>(gpu_addr_end - gpu_addr_begin);
-    const u32 draw_size = (index_buffer_ref.count + index_buffer_ref.first) * u32(index_buffer_ref.FormatSizeInBytes());
-    u32 size = (std::min)(address_size, draw_size);
-    // An end address below the start wraps address_size to ~4 GiB, and a bogus index count
-    // does the same to draw_size: the draw then creates a multi-GiB buffer the guest never
-    // has, and VRAM grows until the machine locks up (Metroid Prime Remastered's Morph
-    // Ball, eden-emulator/Issue-Reports#763). Clamp to the mapped range, as
+    const u64 draw_size = (u64{index_buffer_ref.first} + index_buffer_ref.count) *
+                          index_buffer_ref.FormatSizeInBytes();
+    u32 size =
+        static_cast<u32>((std::min)(maxwell3d->IndexBufferSize(index_buffer_ref), draw_size));
+    // A bogus index count, with an end address below the start or none, creates a multi-GiB buffer
+    // the guest never has, and VRAM grows until the machine locks up (Metroid Prime Remastered's
+    // Morph Ball, eden-emulator/Issue-Reports#763). Clamp to the mapped range, as
     // UpdateVertexBuffer already does.
     if (!gpu_memory->IsWithinGPUAddressRange(gpu_addr_begin + size) || size >= 64_MiB) {
         size = static_cast<u32>(gpu_memory->MaxContinuousRange(gpu_addr_begin, size));

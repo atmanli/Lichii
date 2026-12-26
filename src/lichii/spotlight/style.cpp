@@ -23,6 +23,7 @@
 #include <QStyleFactory>
 #include <QStyleOptionButton>
 #include <QStylePainter>
+#include <QWindow>
 
 #include "lichii/spotlight/big_picture.h"
 #include "lichii/spotlight/dialog.h"
@@ -140,6 +141,36 @@ public:
     using QProxyStyle::polish;
 };
 
+#ifdef Q_OS_MACOS
+// macOS shows a window that is modal to its parent as a sheet, with a background and an outline of
+// its own. They show around our cards, and hide what a scrim should let through.
+void ShowCardWithoutSheet(QWidget* window) {
+    if (!window->isWindow() || window->windowModality() != Qt::WindowModal ||
+        !window->testAttribute(Qt::WA_TranslucentBackground)) {
+        return;
+    }
+    // Over a game in a window of its own, the main window has to stay free to stop the game.
+    for (auto* parent = window->parentWidget(); parent != nullptr;
+         parent = parent->parentWidget()) {
+        if (parent->isWindow() && parent->inherits("GRenderWindow")) {
+            return;
+        }
+    }
+    // Only the native window changes: QDialog puts back what its open changed in the widget.
+    auto* native = window->windowHandle();
+    native->setModality(Qt::ApplicationModal);
+    // QDialog::open also makes the window a sheet, with a frame, until the dialog closes.
+    if (native->type() == Qt::Sheet) {
+        native->setFlags(Qt::Dialog | Qt::FramelessWindowHint);
+    }
+    static bool warned = false;
+    if (!warned && (native->modality() != Qt::ApplicationModal || native->type() == Qt::Sheet)) {
+        warned = true;
+        qWarning("Qt still shows %s as a sheet", window->metaObject()->className());
+    }
+}
+#endif
+
 // Gives dialogs their chrome while they are built, before their window exists and before the
 // style sheet matches them (Qt creates a window before polishing it), and marks buttons that
 // took focus from the keyboard, so their focus ring stays hidden after a click.
@@ -195,6 +226,11 @@ private:
 
 protected:
     bool eventFilter(QObject* watched, QEvent* event) override {
+#ifdef Q_OS_MACOS
+        if (event->type() == QEvent::Show && watched->isWidgetType()) {
+            ShowCardWithoutSheet(static_cast<QWidget*>(watched));
+        }
+#endif
         if (!active) {
             return false;
         }

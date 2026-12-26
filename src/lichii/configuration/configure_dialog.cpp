@@ -2583,7 +2583,7 @@ bool ConfigureDialog::OpenGetStarted(int controls, const QList<PresetCard*>& pre
                                          input_tab->PlayerConnected(0)->isChecked(),
                                      .presets = presets,
                                  });
-    if (isFullScreen()) {
+    if (isFullScreen() || Spotlight::IsBigPictureActive()) {
         ConfigurationShared::FitSettingsToScreen(&wizard);
     }
     wizard.exec();

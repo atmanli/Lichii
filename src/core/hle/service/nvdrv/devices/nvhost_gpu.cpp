@@ -490,6 +490,7 @@ NvResult nvhost_gpu::SubmitGPFIFOImpl(IoctlSubmitGpfifo& params, Tegra::CommandL
             // Before the copy: a suspension during it must count as one after it.
             entries.snapshot_suspensions =
                 channel_state->payload->dma_pusher.suspensions.load(std::memory_order_acquire);
+            channel_state->payload->dma_pusher.SampleGates(entries);
             size_t words = 0;
             for (const auto& entry : entries.command_lists) {
                 words += entry.size;

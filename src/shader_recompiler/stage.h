@@ -29,4 +29,3 @@ constexpr u32 MaxStageTypes = 6;
 }
 
 } // namespace Shader
-// Measuring the pull request object cache; removed before review.

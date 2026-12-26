@@ -70,23 +70,12 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Test which jobs a change needs
-        run: python3 -B tools/ci/test_check_scope.py
-
-      - name: Test release retests against a local API fixture
-        run: python3 -B tools/ci/test_release_retest.py
-
-      - name: Test the nightly check and publish scripts against a fake gh
-        run: python3 -B tools/ci/test_nightly.py
-
-      - name: Test release display labels
-        run: python3 -B tools/ci/test_build_label.py
-
-      - name: Test CMake feature probe cache extractor
-        run: python3 -B tools/ci/test_cmake_probe_cache.py
-
-      - name: Test macOS DMG creation retries against a fake hdiutil
-        run: python3 -B tools/ci/test_create_dmg.py
+      - name: Test the scripts of the workflows
+        run: |
+          for test in tools/ci/test_*.py; do
+            echo "== $test"
+            python3 -B "$test"
+          done
 
       - name: Test crash address lookup and the symbols archive
         run: python3 -B tools/nx2/test_symbolize.py

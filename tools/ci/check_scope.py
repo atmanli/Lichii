@@ -23,9 +23,10 @@ READ = re.compile(
     r"|tools/ci/(?:cmake_probe_cache\.py|prune-caches\.sh)$"
 )
 ARM = re.compile(r"src/core/arm/|src/core/memory\.(?:cpp|h)$|src/tests/core/arm_cpu_guest")
+# CMake and Qt resource files too: test_check_scope.py checks that they don't read a path above.
 SCRIPTS = re.compile(
     r"tools/ci/|\.github/workflows/(?:build-check|release-binaries)\.yml$"
-    r"|tools/nx2/(?:test_)?symbolize\.py$"
+    r"|tools/nx2/(?:test_)?symbolize\.py$|(?:.*/)?CMakeLists\.txt$|.*\.(?:cmake|qrc)$"
 )
 
 

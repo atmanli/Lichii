@@ -31,7 +31,9 @@ class CheckScopeTest(unittest.TestCase):
     def test_scripts_without_a_build(self) -> None:
         self.assertEqual(needed("tools/ci/publish-nightly.sh"), {"scripts"})
         self.assertEqual(needed(".github/workflows/release-binaries.yml"), {"scripts"})
-        self.assertEqual(needed("tools/nx2/symbolize.py"), {"build", "scripts"})
+        for file in ("tools/nx2/symbolize.py", "CMakeLists.txt", "src/core/CMakeLists.txt",
+                     "CMakeModules/NxFormat.cmake", "src/lichii/bug_report_privacy.qrc"):
+            self.assertEqual(needed(file), {"build", "scripts"}, file)
 
     def test_a_document_in_the_program_builds(self) -> None:
         self.assertEqual(needed("docs/nx2/bug-report-privacy.md"), {"build"})

@@ -5786,6 +5786,9 @@ TEST_CASE("Only colour images of one format share a multisampled target's sample
     SECTION("Another number of samples") {
         texture.num_samples = 4;
     }
+    SECTION("A part of a pixel's samples") {
+        texture.size.width = 63;
+    }
     const ImageId drawn = Access::Insert(cache, target, gpu_addr, cpu_addr);
     Access::RegisterAllocation(cache, drawn);
     Access::WriteGpu(cache, drawn, {});

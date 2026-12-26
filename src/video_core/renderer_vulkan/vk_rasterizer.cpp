@@ -6027,9 +6027,11 @@ void RasterizerVulkan::TraceRenderState(bool is_indexed, const char* outcome,
         }
     }
     if (is_indexed) {
-        LOG_DEBUG(Render_Vulkan, "Render trace index: address={:#x} limit={:#x} format={} first={}",
-                  regs.index_buffer.StartAddress(), regs.index_buffer.EndAddress(),
-                  static_cast<u32>(regs.index_buffer.format), draw.index_buffer.first);
+        LOG_DEBUG(Render_Vulkan, "Render trace index: address={:#x} size={:#x} format={} first={}",
+                  draw.index_buffer.StartAddress(),
+                  (u64{draw.index_buffer.first} + draw.index_buffer.count) *
+                      draw.index_buffer.FormatSizeInBytes(),
+                  static_cast<u32>(draw.index_buffer.format), draw.index_buffer.first);
     }
     LOG_DEBUG(Render_Vulkan, "Render trace condition: address={:#x} mode={} override={}",
               regs.render_enable.Address(), static_cast<u32>(regs.render_enable.mode),

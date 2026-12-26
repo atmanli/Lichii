@@ -577,6 +577,8 @@ TEST_CASE("Fast draw keeps vertex stream addresses and sizes light", "[fast_draw
     CHECK(light(0x600 / 4 + 1));          // SET_VERTEX_STREAM_SIZE_B(0)
     CHECK(light(0x600 / 4 + 31 * 2));     // SET_VERTEX_STREAM_SIZE_A(31)
     CHECK(light(MAXWELL3D_REG_INDEX(vertex_stream_limits) + 5 * 2 + 1));
+    CHECK(light(0x238 / 4));              // SET_INDEX_BUFFER_SIZE_A
+    CHECK(light(0x238 / 4 + 1));          // SET_INDEX_BUFFER_SIZE_B
     CHECK_FALSE(light(stream(0, 0)));     // stride and enable
     CHECK_FALSE(light(stream(0, 3)));     // frequency
     CHECK_FALSE(light(0x600 / 4 + 64));   // past the sizes

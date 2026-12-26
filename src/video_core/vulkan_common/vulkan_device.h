@@ -634,6 +634,10 @@ FN_MAX_LIMIT_LIST
         return features.descriptor_indexing.shaderSampledImageArrayNonUniformIndexing;
     }
 
+    bool IsStorageBufferArrayNonUniformIndexingSupported() const {
+        return features.descriptor_indexing.shaderStorageBufferArrayNonUniformIndexing;
+    }
+
     bool IsStorageImageArrayNonUniformIndexingSupported() const {
         return features.descriptor_indexing.shaderStorageImageArrayNonUniformIndexing;
     }

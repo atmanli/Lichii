@@ -189,11 +189,33 @@ TEST_CASE("Jamboree's frame span is scaled across a present", "[video_core][gpu_
     CHECK(span(StarFox, Settings::GpuClock::Boost) > LastNs - FirstNs);
 }
 
-TEST_CASE("Only Jamboree's Switch 2 edition gets duration timestamps",
+TEST_CASE("Jamboree's Switch 2 edition gets duration timestamps, others keep theirs",
           "[video_core][gpu_timestamp]") {
     using enum Tegra::AmpereTimestamps;
     CHECK(Tegra::AmpereTimestampsFor(0x0400965017338001ULL) == Durations);
     CHECK(Tegra::AmpereTimestampsFor(0x0400C3F00006E000ULL) == Ticks);      // Mario Kart World
     CHECK(Tegra::AmpereTimestampsFor(0x0400E88025B1A000ULL) == Calibrated); // Star Fox
     CHECK(Tegra::AmpereTimestampsFor(0) == Calibrated);
+}
+
+TEST_CASE("Kirby and the Forgotten Land's Switch 2 edition gets duration timestamps",
+          "[video_core][gpu_timestamp]") {
+    // Medians on Boost: the game was told 15.3 ms where 11.4 ms passed across a present.
+    constexpr u64 LastPresentNs = 293'036'000'000'000;
+    constexpr u64 PresentNs = LastPresentNs + 16'666'667;
+    constexpr u64 LastNs = PresentNs + 200'000;
+    constexpr u64 FirstNs = LastNs - 11'400'000;
+    for (const auto clock : Clocks) {
+        CAPTURE(clock);
+        const auto read = [&](u64 now, u64 present_ns) {
+            return Tegra::AmpereTimestampsFor(0x04004D300C5AE001ULL) ==
+                           Tegra::AmpereTimestamps::Durations
+                       ? Tegra::ReadGpuDurationTimestamp(At(now), clock)
+                       : Ampere(now, clock, present_ns);
+        };
+        const u64 scaled = (LastNs - FirstNs) / Tegra::AmpereClockDivisor(clock);
+        const u64 told = read(LastNs, PresentNs) - read(FirstNs, LastPresentNs);
+        CHECK(told >= scaled);
+        CHECK(told <= scaled + 1);
+    }
 }

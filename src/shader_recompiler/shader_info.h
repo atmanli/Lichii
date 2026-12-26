@@ -392,9 +392,9 @@ struct Info {
     bool uses_global_memory{};
     bool requires_coherent_global_memory{};
     bool requires_coherent_image_memory{};
-    /// A texture descriptor's handle word is a pointer the program doesn't bind as a storage
+    /// A texture or image's handle word is a pointer the program doesn't bind as a storage
     /// buffer: the capture saw that pointer null or unmapped, and a capture with it mapped
-    /// translates differently (a handle table instead of the word)
+    /// translates differently (a handle program or table instead of the word)
     bool binds_unmapped_pointer_word{};
     /// Set by the SPIR-V backend when HMMA runs on cooperative matrices, which need full subgroups
     bool uses_cooperative_matrix{};

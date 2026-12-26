@@ -20,6 +20,7 @@
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "core/core_timing.h"
+#include "core/nx2_protect_stats.h"
 #include "core/frontend/graphics_context.h"
 #include "video_core/capture.h"
 #include "video_core/gpu.h"
@@ -399,6 +400,7 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
 #endif
 
     gpu.RendererFrameEndNotify();
+    Core::Nx2ProtectStats::ReportIfEnabled();
     rasterizer.TickFrame();
     if (trace) {
         const auto end = std::chrono::steady_clock::now();

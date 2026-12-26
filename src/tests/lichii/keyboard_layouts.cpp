@@ -62,3 +62,19 @@ TEST_CASE("Backspace takes Hangul apart key by key", "[lichii][keyboard]") {
     REQUIRE(Type(u"ㅗㅏ-") == u"ㅗ");
     REQUIRE(Type(u"ㅎㅏㄴ-ㅁ") == u"함");
 }
+
+TEST_CASE("The language key starts with the system's language", "[lichii][keyboard]") {
+    REQUIRE(LAYOUTS[LayoutForLocale("ko_KR")].name == u"한글");
+    REQUIRE(LAYOUTS[LayoutForLocale("ru")].name == u"РУС");
+    REQUIRE(LAYOUTS[LayoutForLocale("fr_FR")].name == u"ÀÉÜ");
+    REQUIRE(LAYOUTS[LayoutForLocale("")].name == u"ÀÉÜ");
+
+    // Shift goes through every other language and never to LATIN.
+    std::size_t index = KOREAN;
+    for (std::size_t step = 1; step < LAYOUTS.size() - 1; ++step) {
+        index = NextLayout(index);
+        REQUIRE(index != LATIN);
+        REQUIRE(index != KOREAN);
+    }
+    REQUIRE(NextLayout(index) == KOREAN);
+}

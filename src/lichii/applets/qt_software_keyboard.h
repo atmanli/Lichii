@@ -7,6 +7,7 @@
 #include <array>
 #include <atomic>
 #include <memory>
+#include <optional>
 
 #include <QDialog>
 #include <QTimer>
@@ -141,13 +142,14 @@ private:
     /// Disables the letter keys that hold a symbol the game doesn't accept.
     void DisableSymbolKeys();
 
-    /// Switches to the next language, or the previous one with Shift, and keeps it for the next
-    /// software keyboard.
-    void SwitchLayout(bool backwards);
+    /// Switches between the Latin letters and the user's language, or to the next language with
+    /// Shift, and keeps it for the next software keyboard.
+    void SwitchLayout(bool next_language);
 
     /// The text and the cursor, wherever this keyboard keeps them.
     std::u16string EditedText() const;
     s32 EditedCursor() const;
+    bool HasSelection() const;
 
     /// Replaces the character before the cursor.
     void ReplaceCharacter(std::u16string_view string);
@@ -161,6 +163,9 @@ private:
     /// Whether the character before the cursor is still being built with the on-screen keys.
     bool IsBuildingCharacter() const;
     void SetBuildingCharacter();
+
+    /// Forgets that character once the text or the cursor changed in another way.
+    void EndBuildingIfChanged();
 
     /// Processes a keyboard button click from the UI as normal keyboard input.
     void NormalKeyboardButtonClicked(QPushButton* button);
@@ -176,6 +181,9 @@ private:
 
     /// Shows the text field in the inline software keyboard, so the system IME can compose in it.
     void SetupInlineTextField();
+
+    /// Tells the game what that text field has now, with what the system IME is composing.
+    void SendInlineTextField();
 
     /// Puts current_text and cursor_position into that text field without telling the game.
     void ShowInlineText();
@@ -244,12 +252,14 @@ private:
     // Common software keyboard initialize parameters.
     Core::Frontend::KeyboardInitializeParameters initialize_parameters;
 
-    // Used only by the inline software keyboard. With inline_ime these follow line_edit_osk,
-    // otherwise the QLineEdit or QTextEdit is hidden.
+    // Used only by the inline software keyboard. With inline_ime these follow line_edit_osk and
+    // include composing_text, otherwise the QLineEdit or QTextEdit is hidden.
     std::u16string current_text;
     s32 cursor_position{0};
-    // Length of what the system IME is composing, which isn't in current_text yet.
-    std::size_t composing_length{0};
+    // What the system IME is composing at the cursor. line_edit_osk->text() doesn't have it yet.
+    std::u16string composing_text;
+    // The last text the game set during that. Setting it at once would end the composition.
+    std::optional<Core::Frontend::InlineTextParameters> ignored_text;
 
     static constexpr std::size_t NUM_ROWS_NORMAL = 5;
     static constexpr std::size_t NUM_COLUMNS_NORMAL = 12;
@@ -273,8 +283,9 @@ private:
     std::atomic<bool> caps_lock_enabled{false};
 
     std::size_t layout_index{0};
-    // The language last picked with the language key.
+    // The layout last picked with the language key, and the one that key switches to from LATIN.
     static inline std::size_t picked_layout_index{0};
+    static inline std::size_t picked_language_index{0};
 
     // The text and the cursor right after an on-screen key that the next one can still combine
     // with. Any other change ends that.

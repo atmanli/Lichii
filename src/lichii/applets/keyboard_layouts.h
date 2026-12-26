@@ -114,6 +114,8 @@ constexpr std::size_t NUM_COLUMNS = 11;
 struct Layout {
     /// Shown on the language key.
     std::u16string_view name;
+    /// ISO 639 code of the system language that starts with this layout. None if it has several.
+    std::string_view language{};
     /// The keys below the numbers, row by row, without and with Shift.
     std::u16string_view lower;
     std::u16string_view upper;
@@ -127,8 +129,8 @@ struct Layout {
 constexpr std::size_t LATIN = 0;
 constexpr std::size_t KOREAN = 1;
 
-/// The language key goes through these in order, and backwards with Shift. A new language only
-/// needs an entry here.
+/// The language key switches between LATIN and one of the others. With Shift it picks which one,
+/// in this order. A new language only needs an entry here.
 constexpr std::array LAYOUTS{
     Layout{
         .name = u"ABC",
@@ -141,6 +143,7 @@ constexpr std::array LAYOUTS{
     },
     Layout{
         .name = u"한글",
+        .language = "ko",
         .lower = u"ㅂㅈㄷㄱㅅㅛㅕㅑㅐㅔ/"
                  u"ㅁㄴㅇㄹㅎㅗㅓㅏㅣ:'"
                  u"ㅋㅌㅊㅍㅠㅜㅡ,.?!",
@@ -152,6 +155,7 @@ constexpr std::array LAYOUTS{
     },
     Layout{
         .name = u"РУС",
+        .language = "ru",
         .lower = u"йцукенгшщзх"
                  u"фывапролджэ"
                  u"ячсмитьбюъё",
@@ -174,5 +178,22 @@ static_assert(std::ranges::all_of(LAYOUTS, [](const Layout& layout) {
            layout.upper.size() == NUM_ROWS * NUM_COLUMNS;
 }));
 static_assert(LAYOUTS[KOREAN].name == u"한글");
+
+/// The layout to start with next to LATIN. locale is like "ko_KR". The last one has the accents
+/// that most languages with Latin letters need.
+constexpr std::size_t LayoutForLocale(std::string_view locale) {
+    const auto language = locale.substr(0, locale.find('_'));
+    for (std::size_t index = LATIN + 1; index < LAYOUTS.size(); ++index) {
+        if (LAYOUTS[index].language == language) {
+            return index;
+        }
+    }
+    return LAYOUTS.size() - 1;
+}
+
+/// The one after index, without LATIN.
+constexpr std::size_t NextLayout(std::size_t index) {
+    return index % (LAYOUTS.size() - 1) + 1;
+}
 
 } // namespace KeyboardLayouts

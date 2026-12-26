@@ -415,6 +415,9 @@ jobs:
     if: needs.changes.outputs.build == 'true' && (startsWith(github.head_ref, 'capy/nce-macos') || needs.changes.outputs.arm == 'true')
     runs-on: macos-15
     timeout-minutes: 90
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_COMPILERCHECK: content
     steps:
       - name: Check out source
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
@@ -431,31 +434,46 @@ jobs:
         run: |
           test "$(uname -m)" = arm64
           brew install boost cmake ffmpeg fmt glslang libusb lz4 ninja \
-            nlohmann-json openssl pkg-config sdl3 spirv-tools vulkan-loader zlib
+            nlohmann-json openssl pkg-config sdl3 spirv-tools vulkan-loader zlib ccache
+
+      # The nightly release build saves these every few hours. Its objects fit only while this job
+      # uses the same build folder and compiler options; "Hits" in the build step shows it.
+      - name: Restore the release build's compiler objects
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: |
+            .ccache
+            .lto-cache
+          key: objects-macos-arm64-v4-
+          restore-keys: |
+            objects-macos-arm64-v4-
 
       - name: Configure headless build and tests
         run: |
-          cmake -S . -B build -G Ninja \
+          cmake -S . -B build/release -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_OSX_ARCHITECTURES=arm64 \
             -DBUILD_TESTING=ON -DLICHII_TESTS=ON \
             -DENABLE_QT=OFF -DLICHII_CMD=ON \
             -DLICHII_ROOM=OFF -DLICHII_ROOM_STANDALONE=OFF \
-            "-DCMAKE_PREFIX_PATH=$(brew --prefix zlib)" \
+            "-DCMAKE_PREFIX_PATH=$(brew --prefix);$(brew --prefix zlib)" \
             "-DOPENSSL_ROOT_DIR=$(brew --prefix openssl)" \
-            -DVulkanHeaders_FORCE_BUNDLED=ON -DVulkanUtilityLibraries_FORCE_BUNDLED=ON
+            -DVulkanHeaders_FORCE_BUNDLED=ON -DVulkanUtilityLibraries_FORCE_BUNDLED=ON \
+            -DENABLE_UPDATE_CHECKER=ON -DUSE_CCACHE=ON \
+            -DLICHII_SRC_COMPILE_OPTIONS=-gline-tables-only
 
       - name: Build and verify both executable signatures
         run: |
-          cmake --build build --parallel 3 --target arm_cpu_guest_tests lichii-cmd
-          for binary in build/bin/arm_cpu_guest_tests build/bin/eden-cli; do
+          ccache --zero-stats
+          cmake --build build/release --parallel 3 --target arm_cpu_guest_tests lichii-cmd
+          ccache --show-stats
+          for binary in build/release/bin/arm_cpu_guest_tests build/release/bin/eden-cli; do
             codesign --verify --strict "$binary"
             codesign -d --entitlements - "$binary" | grep -F com.apple.security.hypervisor
             if otool -L "$binary" | grep -F /usr/lib/libhvf.dylib; then
               exit 1
             fi
           done
-          ctest --test-dir build --output-on-failure --no-tests=error -R '^arm_cpu_guest_dynarmic$'
+          ctest --test-dir build/release --output-on-failure --no-tests=error -R '^arm_cpu_guest_dynarmic$'
 
   windows-clang-cl:
     name: Windows clang-cl production build and tests

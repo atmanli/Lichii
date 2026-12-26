@@ -16,6 +16,7 @@ add_executable(dynarmic_tests
     A32/test_thumb_instructions.cpp
     A32/testenv.h
     decoder_tests.cpp
+    identity_chain_tests.cpp
     # A64
     A64/a64.cpp
     A64/fibonacci.cpp

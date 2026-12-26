@@ -24,21 +24,59 @@
 
 namespace WebService {
 
-static std::string public_key;
-std::string GetPublicKey(const std::string& host) {
-    if (public_key.empty()) {
-        Client client(host, "", ""); // no need for credentials here
-        public_key = client.GetPlain("/jwt/external/key.pem", true).returned_data;
-        if (public_key.empty()) {
-            LOG_ERROR(WebService, "Could not fetch external JWT public key, verification may fail");
-        } else {
-            LOG_INFO(WebService, "Fetched external JWT public key (size={})", public_key.size());
+// The key, or the error in place of it
+static WebResult GetPublicKey(const std::string& host, std::chrono::seconds timeout) {
+    static std::mutex mutex;
+    static std::string public_key;
+    {
+        std::scoped_lock lock{mutex};
+        if (!public_key.empty()) {
+            return WebResult{WebResult::Code::Success, "", public_key};
         }
     }
-    return public_key;
+    Client client(host, "", "", timeout); // no need for credentials here
+    WebResult result = client.GetPlain("/jwt/external/key.pem", true);
+    if (result.result_code == WebResult::Code::Success && result.returned_data.empty()) {
+        result = WebResult{WebResult::Code::WrongContent, "Empty key", ""};
+    }
+    if (result.result_code == WebResult::Code::Success) {
+        LOG_INFO(WebService, "Fetched external JWT public key (size={})",
+                 result.returned_data.size());
+        std::scoped_lock lock{mutex};
+        public_key = result.returned_data;
+    }
+    return result;
 }
 
-VerifyUserJWT::VerifyUserJWT(const std::string& host) : pub_key(GetPublicKey(host)) {}
+VerifyUserJWT::VerifyUserJWT(const std::string& host, std::chrono::milliseconds first_retry_delay) {
+    // Whether there is nothing left to ask for
+    const auto fetch = [this, host](std::chrono::seconds timeout) {
+        const WebResult result = GetPublicKey(host, timeout);
+        if (result.result_code == WebResult::Code::Success) {
+            std::scoped_lock lock{pub_key_mutex};
+            pub_key = result.returned_data;
+            return true;
+        }
+        const bool is_final = IsFinalError(result);
+        LOG_ERROR(WebService,
+                  "Could not fetch external JWT public key ({}): accounts are not verified{}",
+                  result.result_string, is_final ? "" : " until a later try gets it");
+        return is_final;
+    };
+    if (fetch(Client::DefaultTimeout)) {
+        return;
+    }
+    retry_thread = std::jthread([fetch, first_retry_delay](std::stop_token stop_token) {
+        // Closing the room waits for the request in flight
+        constexpr std::chrono::seconds RetryTimeout{5};
+        RetryDelays delays{first_retry_delay};
+        while (Common::StoppableTimedWait(stop_token, delays.Next())) {
+            if (fetch(RetryTimeout)) {
+                break;
+            }
+        }
+    });
+}
 
 Network::VerifyUser::UserData VerifyUserJWT::LoadUserData(const std::string& verify_uid,
                                                           const std::string& token) try {
@@ -53,10 +91,15 @@ Network::VerifyUser::UserData VerifyUserJWT::LoadUserData(const std::string& ver
     const std::string audience = fmt::format("external-{}", verify_uid);
     using namespace jwt::params;
     std::error_code error;
+    std::string key;
+    {
+        std::scoped_lock lock{pub_key_mutex};
+        key = pub_key;
+    }
 
     // We use the Citra backend so the issuer is citra-core
     auto decoded =
-        jwt::decode(token, algorithms({"rs256"}), error, secret(pub_key), issuer("citra-core"),
+        jwt::decode(token, algorithms({"rs256"}), error, secret(key), issuer("citra-core"),
                     aud(audience), validate_iat(true), validate_jti(true));
     if (error) {
         LOG_INFO(WebService, "Verification failed: category={}, code={}, message={}",

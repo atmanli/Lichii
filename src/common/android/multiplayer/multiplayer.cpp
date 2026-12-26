@@ -179,6 +179,12 @@ NetPlayStatus AndroidMultiplayer::NetPlayCreateRoom(const std::string &ipaddress
 
     port = (port == 0) ? Network::DefaultRoomPort : static_cast<u16>(port);
 
+    // The last room's announcement may still be waiting: it would list this room, public or not.
+    // Leaving a room doesn't stop it, since that would block the interface.
+    if (auto session = announce_multiplayer_session.lock()) {
+        session->Stop();
+    }
+
     if (!room->Create(room_name, "", ipaddress, static_cast<u16>(port), password,
                       static_cast<u32>(std::min(max_players, 16)), username, game,
                       CreateVerifyBackend(isPublic), {})) {

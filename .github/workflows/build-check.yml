@@ -270,7 +270,6 @@ jobs:
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
             mkdir -p .ccache-pr
             echo "PR_OBJECTS_START=$start" >> "$GITHUB_ENV"
-            echo "PR_FILES_BEFORE=$(find .ccache-pr -type f | wc -l)" >> "$GITHUB_ENV"
             export CCACHE_REMOTE_STORAGE="file://$PWD/.ccache-pr|update-mtime=true"
           fi
           cmake --build build --parallel "$(nproc)"
@@ -292,17 +291,17 @@ jobs:
             --corpus tests/gpu_traces/corpus.json
 
       # ccache writes only what it compiled here, so the folder holds what nx2's cache lacks. Saving
-      # starts at 200 objects (two files each): smaller ones take little time to compile again and
-      # would fill the repository's 10 GB.
+      # starts at 200 compiled files: fewer take little time to compile again, and an entry for
+      # every push would fill the repository's 10 GB.
       - name: Choose which of this pull request's objects to keep
         id: pr-objects
         if: github.event_name == 'pull_request' && !cancelled() && env.PR_OBJECTS_START != ''
         run: |
-          new=$(( ($(find .ccache-pr -type f | wc -l) - PR_FILES_BEFORE) / 2 ))
+          new=$(ccache --print-stats | awk '$1 == "cache_miss" { print $2 }')
           if [ '${{ steps.build.outcome }}' = success ]; then
             find .ccache-pr -type f ! -newermt "@$(( PR_OBJECTS_START - 60 ))" -delete
           fi
-          echo "$new objects compiled that nx2's cache lacks: $(du -sh .ccache-pr | cut -f1)"
+          echo "$new files compiled; keeping $(du -sh .ccache-pr | cut -f1) that nx2's cache lacks"
           echo "save=$([ "$new" -ge 200 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
 
       - name: Save this pull request's objects
@@ -320,6 +319,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: tools/ci/prune-caches.sh '^pr-objects-${{ runner.os }}-' 'pr-objects-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}'
+
+      - name: Delete pull requests' objects that nothing used for 3 hours
+        if: github.ref == 'refs/heads/nx2' && !cancelled()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: tools/ci/prune-pr-objects.sh 3
 
       - name: Test cache metrics and bench
         run: |
@@ -706,7 +712,6 @@ jobs:
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
             mkdir -p .ccache-pr
             echo "PR_OBJECTS_START=$start" >> "$GITHUB_ENV"
-            echo "PR_FILES_BEFORE=$(find .ccache-pr -type f | wc -l)" >> "$GITHUB_ENV"
             export CCACHE_REMOTE_STORAGE="file:///$(cygpath -m "$PWD")/.ccache-pr|update-mtime=true"
           fi
           cmake --build build --parallel
@@ -730,11 +735,11 @@ jobs:
         id: pr-objects
         if: github.event_name == 'pull_request' && !cancelled() && env.PR_OBJECTS_START != ''
         run: |
-          new=$(( ($(find .ccache-pr -type f | wc -l) - PR_FILES_BEFORE) / 2 ))
+          new=$(ccache --print-stats | awk '$1 == "cache_miss" { print $2 }')
           if [ '${{ steps.build.outcome }}' = success ]; then
             find .ccache-pr -type f ! -newermt "@$(( PR_OBJECTS_START - 60 ))" -delete
           fi
-          echo "$new objects compiled that nx2's cache lacks: $(du -sh .ccache-pr | cut -f1)"
+          echo "$new files compiled; keeping $(du -sh .ccache-pr | cut -f1) that nx2's cache lacks"
           echo "save=$([ "$new" -ge 200 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
 
       - name: Save this pull request's objects

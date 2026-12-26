@@ -833,6 +833,17 @@ class NightlyScripts(unittest.TestCase):
         self.prune("objects-linux-nightly")
         self.assertEqual([c["id"] for c in self.load()["caches"]], [3, 4])
 
+    def test_prunes_only_unused_pull_request_objects(self):
+        old, new = "2020-01-01T00:00:00Z", "2999-01-01T00:00:00Z"
+        self.save(caches=[{"id": 1, "key": "objects-linux-a", "lastAccessedAt": old},
+                          {"id": 2, "key": "pr-objects-Linux-1-1", "lastAccessedAt": old},
+                          {"id": 3, "key": "pr-objects-Windows-1-1", "lastAccessedAt": old},
+                          {"id": 4, "key": "pr-objects-Linux-2-1", "lastAccessedAt": new}])
+        for _ in range(2):
+            subprocess.run([str(HERE / "prune-pr-objects.sh"), "3"], env=self.env,
+                           capture_output=True, text=True, check=True)
+            self.assertEqual([c["id"] for c in self.load()["caches"]], [1, 4])
+
     def test_prune_keeps_everything_without_the_saved_cache(self):
         caches = [{"id": 1, "key": "objects-linux-old", "createdAt": "2026-12-10T10:00:00Z"}]
         self.save(caches=caches)

@@ -132,6 +132,8 @@ The daily scheduled `release-binaries` run (03:17 UTC) builds `nx2` without publ
 
 All Windows clang-cl jobs build without precompiled headers (`-DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON`): ccache cannot cache clang-cl PCH consumers (`/Yu`), which previously left all 305 SDL3 files uncached on every build, and could restore a stale PCH timestamp in PGO builds. Windows release builds also scope `/Z7 -gcodeview-ghash -flto=thin` (and PGO flags) to `src/` via `LICHII_SRC_COMPILE_OPTIONS` so bundled third-party externals compile as cached native objects instead of entering ThinLTO or PDB type merging, pair `-gcodeview-ghash` with `/DEBUG:GHASH /DEBUG:FULL`, serialize linking with `CMAKE_JOB_POOL_LINK`, and pass `prune_interval=0s:prune_after=1h:cache_size_bytes=1600m` so `.lto-cache` prunes on every run.
 
+The one thing a pull request saves is what its own build check compiled and `nx2`'s cache lacks (`pr-objects-*`), from 200 compiled files, so that its next push doesn't compile them again. ccache keeps these files apart in `.ccache-pr`. A pull request has one entry per system, and each `nx2` build check deletes the entries that nothing used for 3 hours (`tools/ci/prune-pr-objects.sh`).
+
 ## Linux PGO profile
 
 `linux-x86_64-pgo` is the `linux-x86_64` build compiled by clang (`PGO_LLVM_VERSION`) with `-fprofile-use=eglantine.profdata`. That profile was trained on Eglantine's tree, so on this one it covers only the functions that still match. It was trained against libstdc++ 14 or later (it holds `std::vector::_M_realloc_append`, which GCC 13's headers lack).

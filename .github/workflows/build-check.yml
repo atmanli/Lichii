@@ -86,6 +86,9 @@ jobs:
       - name: Test CMake feature probe cache extractor
         run: python3 -B tools/ci/test_cmake_probe_cache.py
 
+      - name: Test the moc result cache
+        run: python3 -B tools/ci/test_moc_cache.py
+
       - name: Test macOS DMG creation retries against a fake hdiutil
         run: python3 -B tools/ci/test_create_dmg.py
 
@@ -235,6 +238,7 @@ jobs:
             -DENABLE_UPDATE_CHECKER=ON \
             -DUSE_DISCORD_PRESENCE=ON \
             -DUSE_FASTER_LINKER=ON \
+            "-DCMAKE_AUTOMOC_EXECUTABLE=$GITHUB_WORKSPACE/tools/ci/moc_cache.py" \
             -DUSE_CCACHE=ON
 
       - name: Export CMake feature probes
@@ -259,6 +263,7 @@ jobs:
           test -x build/bin/renhdrum_tests
           ccache --show-stats
           ccache --evict-older-than "$(( $(date +%s) - start + 60 ))s"
+          python3 tools/ci/moc_cache.py --evict-older-than "$(( $(date +%s) - start + 60 ))s"
 
       - name: Run tests
         run: ctest --test-dir build --output-on-failure --no-tests=error --parallel "$(nproc)"
@@ -619,6 +624,8 @@ jobs:
             -DLICHII_USE_BUNDLED_SDL3=ON \
             -DENABLE_UPDATE_CHECKER=ON \
             -DUSE_DISCORD_PRESENCE=ON \
+            "-DCMAKE_AUTOMOC_EXECUTABLE=$(cygpath -m "$GITHUB_WORKSPACE/tools/ci/moc_cache.cmd")" \
+            -DCMAKE_AUTOGEN_COMMAND_LINE_LENGTH_MAX=1 \
             -DUSE_CCACHE=ON
 
       - name: Export CMake feature probes
@@ -647,6 +654,7 @@ jobs:
           test -f build/bin/renhdrum_tests.exe
           ccache --show-stats -v
           ccache --evict-older-than "$(( $(date +%s) - start + 60 ))s"
+          python tools/ci/moc_cache.py --evict-older-than "$(( $(date +%s) - start + 60 ))s"
 
       # nxformat is linked statically: lichii.exe must not need an nxformat.dll, which Windows
       # may refuse to load (Smart App Control, code integrity policies) or that may be missing.

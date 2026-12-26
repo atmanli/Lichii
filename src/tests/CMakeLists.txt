@@ -193,6 +193,7 @@ add_executable(tests
     video_core/depth_clamp_clip.cpp
     video_core/far_plane_position.cpp
     video_core/storage_buffer_shared_tracking.cpp
+    video_core/storage_buffer_word_reach.cpp
     video_core/native_route_cbuf_declared.cpp
     core/nup_validation.cpp
     core/fs_read_throttle.cpp

@@ -23,6 +23,7 @@ Users report game bugs with Lichii logs (`eden_log.txt`, `eden_log.txt.old`). Ea
 | 0400A4802437E000 | Drag x Drive Global Jam |
 | 040041E0212AE000 | Fast Fusion |
 | 04008A90274EC000 | Minecraft Switch 2 Edition |
+| 0100D71004694000 | Minecraft (Switch 1) |
 | 04005B902517C000 | Kirby Air Riders Global Test Ride |
 | 040057C02159A000 | Nintendo Switch 2 Welcome Tour |
 | 040004F027560000 | Orbitals Global Friends Pass |

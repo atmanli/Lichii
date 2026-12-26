@@ -39,6 +39,7 @@
 #include "video_core/renderer_null/null_rasterizer.h"
 #include "video_core/texture_cache/image_info.h"
 #include "video_core/texture_cache/image_view_info.h"
+#include "video_core/texture_cache/samples_helper.h"
 #include "video_core/texture_cache/util.h"
 
 #include "tests/common/test_log.h"
@@ -218,6 +219,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateImage(VkDevice device, const VkImageCreateI
     if (no_msaa_scratch && info->samples == VK_SAMPLE_COUNT_1_BIT &&
         (info->flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) == 0 &&
         ((info->usage & ~attachment) == VK_IMAGE_USAGE_TRANSFER_SRC_BIT ||
+         (info->usage & ~attachment) == VK_IMAGE_USAGE_SAMPLED_BIT ||
          info->usage == (VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT))) {
         ++refusals;
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -630,21 +632,27 @@ struct DrawnMultisampled {
         if (scaled) {
             REQUIRE(image.ScaleUp());
         }
+        Clear(image, format == PixelFormat::D32_FLOAT ? 0.5f : 1.0f);
+        Access::MarkDrawn(*guest.cache, id);
+        h.scheduler->Finish();
+    }
+
+    /// To this depth, or this much red.
+    void Clear(Vulkan::Image& image, f32 value) {
         h.scheduler->RequestOutsideRenderPassOperationContext();
-        h.scheduler->Record([handle = image.Handle(), depth = format == PixelFormat::D32_FLOAT](
+        h.scheduler->Record([handle = image.Handle(), value,
+                             depth = image.info.format == PixelFormat::D32_FLOAT](
                                 Vulkan::vk::CommandBuffer cmdbuf) {
             if (depth) {
                 cmdbuf.ClearDepthStencilImage(
-                    handle, VK_IMAGE_LAYOUT_GENERAL, {.depth = 0.5f, .stencil = 0},
+                    handle, VK_IMAGE_LAYOUT_GENERAL, {.depth = value, .stencil = 0},
                     VkImageSubresourceRange{VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1});
                 return;
             }
             cmdbuf.ClearColorImage(handle, VK_IMAGE_LAYOUT_GENERAL,
-                                   VkClearColorValue{.float32 = {1.0f, 0.0f, 0.0f, 1.0f}},
+                                   VkClearColorValue{.float32 = {value, 0.0f, 0.0f, 1.0f}},
                                    VkImageSubresourceRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1});
         });
-        Access::MarkDrawn(*guest.cache, id);
-        h.scheduler->Finish();
     }
 
     void FillGuest(u32 value) {
@@ -1302,6 +1310,51 @@ TEST_CASE("A multisampled upload without memory to copy it in is tried again",
     if (!scaled) {
         CHECK(drawn->GuestHolds(NewWord));
     }
+}
+
+// Software drivers have 4x alone; two images with other sample counts are copied the same way.
+TEST_CASE("A copy between multisampled images without memory leaves the new image as it is",
+          "[video_core][vulkan][msaa_scratch]") {
+    using Drawn = DrawnMultisampled;
+    const auto format =
+        GENERATE(Drawn::PixelFormat::A8B8G8R8_UNORM, Drawn::PixelFormat::D32_FLOAT);
+    CAPTURE(format);
+    const auto drawn = std::make_unique<Drawn>(format, false);
+    auto& h = drawn->h;
+    auto& cache = *drawn->guest.cache;
+    constexpr DAddr CpuAddr = GuestTextures::CpuAddr + Drawn::GuestBytes;
+    const VideoCommon::ImageInfo info = drawn->Image().info;
+    const auto id = Drawn::Access::Insert(cache, info, GuestTextures::GpuAddr + Drawn::GuestBytes,
+                                          CpuAddr);
+    Drawn::Access::RegisterAllocation(cache, id);
+    auto& image = Drawn::Access::Get(cache, id);
+    h.runtime->TransitionImageLayout(image);
+    drawn->Clear(image, 0.0f);
+    const u32 cleared = format == Drawn::PixelFormat::D32_FLOAT ? 0 : 0xFF000000;
+    const auto holds = [&](u32 value) {
+        Drawn::Access::MarkDrawn(cache, id);
+        cache.DownloadMemory(CpuAddr, Drawn::GuestBytes);
+        std::vector<u32> words(Drawn::GuestBytes / sizeof(u32));
+        drawn->guest.device.ReadBlockUnsafe(CpuAddr, words.data(), Drawn::GuestBytes);
+        return std::ranges::all_of(words, [value](u32 texel) { return texel == value; });
+    };
+    const auto [x, y] = VideoCommon::SamplesLog2(info.num_samples);
+    const VideoCommon::ImageCopy whole{.extent = {Drawn::Size >> x, Drawn::Size >> y, 1}};
+    const auto copy = [&] {
+        h.runtime->CopyImageMSAA(image, drawn->Image(), std::span{&whole, 1});
+        h.scheduler->Finish();
+    };
+
+    const ErrorLines lines;
+    drawn->RefuseScratch();
+    REQUIRE_NOTHROW(copy());
+    CHECK(refusals != 0);
+    CHECK(lines.Count("to copy multisampled image") == 1);
+    no_msaa_scratch = false;
+    CHECK(holds(cleared));
+
+    copy();
+    CHECK(holds(drawn->word));
 }
 
 TEST_CASE("A DMA copy into a multisampled image without memory is left to the engine",

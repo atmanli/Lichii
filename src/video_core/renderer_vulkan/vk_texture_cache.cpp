@@ -3818,6 +3818,17 @@ void TextureCacheRuntime::CopyBetweenMSAA(Image& dst, Image& src,
         image_ci.arrayLayers = static_cast<u32>(
             (std::min)(copy.src_subresource.num_layers, copy.dst_subresource.num_layers));
         const VkImage scratch = AcquireMsaaScratchImage(image_ci);
+        if (scratch == VK_NULL_HANDLE) {
+            static std::atomic<u32> refused{};
+            if (refused.fetch_add(1, std::memory_order_relaxed) < 32) {
+                LOG_ERROR(Render_Vulkan,
+                          "No device memory to copy multisampled image {:#x} ({}x{}) from {}x to "
+                          "{}x samples; its new image keeps what it holds",
+                          src.gpu_addr, src.info.size.width, src.info.size.height,
+                          src.info.num_samples, dst.info.num_samples);
+            }
+            continue;
+        }
         scheduler.RequestOutsideRenderPassOperationContext();
         scheduler.Record([scratch, aspect_mask, attachment_access,
                           attachment_stage](vk::CommandBuffer cmdbuf) {

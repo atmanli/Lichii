@@ -239,7 +239,8 @@ public:
 
     void CopyImageMSAA(Image& dst, Image& src, std::span<const VideoCommon::ImageCopy> copies);
 
-    /// Copies between two multisampled images, by way of one with a texel for each sample.
+    /// Copies between two multisampled images, by way of one with a texel for each sample. A copy
+    /// that one has no memory for is left out, and `dst` keeps what it holds there.
     void CopyBetweenMSAA(Image& dst, Image& src, std::span<const VideoCommon::ImageCopy> copies);
 
     /// Copies samples to texels (`msaa_to_non_msaa`) or texels to samples.

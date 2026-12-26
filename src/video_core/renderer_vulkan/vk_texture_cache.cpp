@@ -3648,6 +3648,10 @@ void TextureCacheRuntime::CopyImageMSAA(Image& dst, Image& src,
     if (copies.empty())
         return;
 
+    if (src.info.num_samples > 1 && dst.info.num_samples > 1) {
+        CopyBetweenMSAA(dst, src, copies);
+        return;
+    }
     const bool msaa_to_non_msaa = src.info.num_samples > 1 && dst.info.num_samples == 1;
     const u32 num_samples = msaa_to_non_msaa ? src.info.num_samples : dst.info.num_samples;
     if (ENABLE_MSAA_RESOLVE_CONSUME && msaa_to_non_msaa && copies.size() == 1 &&
@@ -3766,21 +3770,107 @@ void TextureCacheRuntime::CopyImageMSAA(Image& dst, Image& src,
             return;
         }
     }
-    const VkImageAspectFlags dst_aspect_mask = dst.AspectMask();
-    if ((dst_aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0) {
-        const bool copies_stencil = (dst_aspect_mask & VK_IMAGE_ASPECT_STENCIL_BIT) != 0 &&
-                                    device.IsExtShaderStencilExportSupported();
-        blit_image_helper.CopyMSAADepth(render_pass_cache, dst.Handle(), dst.info.format,
-                                        src.Handle(), src.info.format, num_samples, copies,
-                                        copies_stencil, msaa_to_non_msaa);
+    ConvertSamples(dst.Handle(), dst.info.format, src.Handle(), src.info.format, dst.AspectMask(),
+                   num_samples, copies, msaa_to_non_msaa);
+}
+
+void TextureCacheRuntime::ConvertSamples(VkImage dst, PixelFormat dst_format, VkImage src,
+                                         PixelFormat src_format, VkImageAspectFlags aspect_mask,
+                                         u32 num_samples,
+                                         std::span<const VideoCommon::ImageCopy> copies,
+                                         bool msaa_to_non_msaa) {
+    if ((aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0) {
+        const bool has_stencil = (aspect_mask & VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
+        const bool exports_stencil = has_stencil && device.IsExtShaderStencilExportSupported();
+        blit_image_helper.CopyMSAADepth(render_pass_cache, dst, dst_format, src, src_format,
+                                        num_samples, copies, exports_stencil, msaa_to_non_msaa);
+        if (has_stencil && !exports_stencil) {
+            blit_image_helper.CopyMSAAStencil(render_pass_cache, dst, dst_format, src, src_format,
+                                              num_samples, copies, msaa_to_non_msaa);
+        }
         return;
     }
-    if ((dst_aspect_mask & VK_IMAGE_ASPECT_COLOR_BIT) == 0) {
+    if ((aspect_mask & VK_IMAGE_ASPECT_COLOR_BIT) == 0) {
         UNIMPLEMENTED_MSG("Copying images with different samples is not supported.");
         return;
     }
-    blit_image_helper.CopyMSAA(render_pass_cache, dst.Handle(), dst.info.format, src.Handle(),
-                               src.info.format, num_samples, copies, msaa_to_non_msaa);
+    blit_image_helper.CopyMSAA(render_pass_cache, dst, dst_format, src, src_format, num_samples,
+                               copies, msaa_to_non_msaa);
+}
+
+void TextureCacheRuntime::CopyBetweenMSAA(Image& dst, Image& src,
+                                          std::span<const VideoCommon::ImageCopy> copies) {
+    const VkImageAspectFlags aspect_mask = dst.AspectMask();
+    const bool is_color = (aspect_mask & VK_IMAGE_ASPECT_COLOR_BIT) != 0;
+    const VkAccessFlags attachment_access = is_color
+                                                ? VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                                                      VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
+                                                : VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                                                      VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    const VkPipelineStageFlags attachment_stage =
+        is_color ? VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
+                 : VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                       VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+    const auto [samples_x, samples_y] = VideoCommon::SamplesLog2(dst.info.num_samples);
+    for (const VideoCommon::ImageCopy& copy : copies) {
+        VkImageCreateInfo image_ci = MakeMsaaScratchImageCreateInfo(
+            device, dst.info,
+            VK_IMAGE_USAGE_SAMPLED_BIT | (is_color ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+                                                   : VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT));
+        // A texel for each sample the copy writes.
+        image_ci.flags = 0;
+        image_ci.extent = {copy.extent.width << samples_x, copy.extent.height << samples_y, 1};
+        image_ci.mipLevels = 1;
+        image_ci.arrayLayers = static_cast<u32>(
+            (std::min)(copy.src_subresource.num_layers, copy.dst_subresource.num_layers));
+        const VkImage scratch = AcquireMsaaScratchImage(image_ci);
+        if (scratch == VK_NULL_HANDLE) {
+            static std::atomic<u32> refused{};
+            if (refused.fetch_add(1, std::memory_order_relaxed) < 32) {
+                LOG_ERROR(Render_Vulkan,
+                          "No device memory to copy multisampled image {:#x} ({}x{}) from {}x to "
+                          "{}x samples; its new image keeps what it holds",
+                          src.gpu_addr, src.info.size.width, src.info.size.height,
+                          src.info.num_samples, dst.info.num_samples);
+            }
+            continue;
+        }
+        scheduler.RequestOutsideRenderPassOperationContext();
+        scheduler.Record([scratch, aspect_mask, attachment_access,
+                          attachment_stage](vk::CommandBuffer cmdbuf) {
+            const VkImageMemoryBarrier barrier{
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .pNext = nullptr,
+                .srcAccessMask = 0,
+                .dstAccessMask = attachment_access,
+                .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = scratch,
+                .subresourceRange{aspect_mask, 0, VK_REMAINING_MIP_LEVELS, 0,
+                                  VK_REMAINING_ARRAY_LAYERS},
+            };
+            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, attachment_stage, 0, barrier);
+        });
+        const VideoCommon::SubresourceLayers scratch_layers{
+            .base_level = 0,
+            .base_layer = 0,
+            .num_layers = static_cast<s32>(image_ci.arrayLayers),
+        };
+        VideoCommon::ImageCopy to_scratch = copy;
+        to_scratch.dst_subresource = scratch_layers;
+        to_scratch.dst_offset = {0, 0, 0};
+        to_scratch.extent = {image_ci.extent.width, image_ci.extent.height, 1};
+        VideoCommon::ImageCopy from_scratch = copy;
+        from_scratch.src_subresource = scratch_layers;
+        from_scratch.src_offset = {0, 0, 0};
+        ConvertSamples(scratch, dst.info.format, src.Handle(), src.info.format, aspect_mask,
+                       src.info.num_samples, std::span{&to_scratch, 1}, true);
+        ConvertSamples(dst.Handle(), dst.info.format, scratch, dst.info.format, aspect_mask,
+                       dst.info.num_samples, std::span{&from_scratch, 1}, false);
+        ReleaseMsaaScratchImage(scratch);
+    }
 }
 
 u64 TextureCacheRuntime::GetDeviceLocalMemory() const {

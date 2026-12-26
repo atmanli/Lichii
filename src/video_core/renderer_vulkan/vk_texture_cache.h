@@ -239,6 +239,16 @@ public:
 
     void CopyImageMSAA(Image& dst, Image& src, std::span<const VideoCommon::ImageCopy> copies);
 
+    /// Copies between two multisampled images, by way of one with a texel for each sample. A copy
+    /// that one has no memory for is left out, and `dst` keeps what it holds there.
+    void CopyBetweenMSAA(Image& dst, Image& src, std::span<const VideoCommon::ImageCopy> copies);
+
+    /// Copies samples to texels (`msaa_to_non_msaa`) or texels to samples.
+    void ConvertSamples(VkImage dst, VideoCore::Surface::PixelFormat dst_format, VkImage src,
+                        VideoCore::Surface::PixelFormat src_format, VkImageAspectFlags aspect_mask,
+                        u32 num_samples, std::span<const VideoCommon::ImageCopy> copies,
+                        bool msaa_to_non_msaa);
+
     bool ShouldReinterpret(Image& dst, Image& src);
 
     void ReinterpretImage(Image& dst, Image& src, std::span<const VideoCommon::ImageCopy> copies);

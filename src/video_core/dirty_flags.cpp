@@ -48,6 +48,9 @@ void SetupDirtyRenderTargets(Maxwell3D::DirtyState::Tables& tables) {
 
     tables[0][OFF(rt_control)] = RenderTargets;
     tables[1][OFF(rt_control)] = RenderTargetControl;
+    // The sample count of every bound target.
+    tables[0][OFF(anti_alias_samples_mode)] = RenderTargets;
+    tables[1][OFF(anti_alias_samples_mode)] = RenderTargetControl;
     tables[0][OFF(rt_layer)] = RenderTargets;
     tables[1][OFF(rt_layer)] = RenderTargetControl;
 

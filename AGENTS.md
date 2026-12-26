@@ -106,6 +106,7 @@ Users report game bugs with Lichii logs (`eden_log.txt`, `eden_log.txt.old`). Ea
 | 010049900F546000 | Super Mario 3D All-Stars (Switch 1) |
 | 010049900F546002 | Super Mario Sunshine in Super Mario 3D All-Stars (Switch 1) |
 | 0100A00019DE0000 | Hades II |
+| 0400A00019DE0000 | Hades II |
 | 0100000000001000 | HOME Menu |
 | 0100000000001009 | Mii editor applet |
 | 01008EC006BE2000 | Art of Balance (Switch 1) |

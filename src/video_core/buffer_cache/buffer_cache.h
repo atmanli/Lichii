@@ -88,9 +88,6 @@ void BufferCache<P>::RunGarbageCollector(bool aggressive_gc, u64 idle_frames) {
     const StutterTrace::SiteScope site{StutterTrace::Site::BufferCollect};
     const u64 ticks_to_destroy = idle_frames != 0 ? idle_frames : aggressive_gc ? 60 : 120;
     int num_iterations = aggressive_gc ? 64 : 32;
-    // Their GPU-written data is downloaded first, all with one wait for the GPU: one wait per
-    // buffer stalled the GPU thread every frame on title 1 (an 8 GB GPU near its budget, no
-    // per-fence downloads keeping the buffers clean), ~2.5% of its time.
     boost::container::small_vector<BufferId, 64> evicted;
     lru_cache.ForEachItemBelow(frame_tick - ticks_to_destroy, [&](BufferId buffer_id) {
         if (num_iterations == 0) {
@@ -108,6 +105,33 @@ void BufferCache<P>::RunGarbageCollector(bool aggressive_gc, u64 idle_frames) {
         evicted.push_back(buffer_id);
         return false;
     });
+    EvictBuffers(evicted);
+}
+
+template <class P>
+void BufferCache<P>::CollectCleanBuffers(u64 idle_frames, size_t max_evicted,
+                                         size_t max_looked_at) {
+    const StutterTrace::SiteScope site{StutterTrace::Site::BufferCollect};
+    boost::container::small_vector<BufferId, 64> evicted;
+    size_t looked_at = 0;
+    lru_cache.ScanBelow(frame_tick - idle_frames, [&](BufferId buffer_id) {
+        const Buffer& buffer = slot_buffers[buffer_id];
+        if (!gpu_modified_ranges.Intersects(buffer.CpuAddr(), buffer.SizeBytes())) {
+            evicted.push_back(buffer_id);
+        }
+        return ++looked_at >= max_looked_at || evicted.size() >= max_evicted;
+    });
+    EvictBuffers(evicted);
+}
+
+template <class P>
+void BufferCache<P>::EvictBuffers(std::span<const BufferId> evicted) {
+    if (evicted.empty()) {
+        return;
+    }
+    // Their GPU-written data is downloaded first, all with one wait for the GPU: one wait per
+    // buffer stalled the GPU thread every frame on title 1 (an 8 GB GPU near its budget, no
+    // per-fence downloads keeping the buffers clean), ~2.5% of its time.
     if constexpr (USE_MEMORY_MAPS) {
         DownloadBuffersMemory(evicted);
     } else {
@@ -121,6 +145,34 @@ void BufferCache<P>::RunGarbageCollector(bool aggressive_gc, u64 idle_frames) {
             create_trace.collected_bytes += slot_buffers[buffer_id].SizeBytes();
         }
         DeleteBuffer(buffer_id);
+    }
+}
+
+template <class P>
+void BufferCache<P>::UpdateBufferKeep() {
+    if constexpr (requires {
+                      runtime.GetDeviceMemoryBudget();
+                      runtime.MemoryShortages();
+                  }) {
+        bool changed = buffer_keep.NoteShortages(frame_tick, runtime.MemoryShortages());
+        if (buffer_bytes < BufferKeep::UsualLimit || !runtime.CanReportMemoryUsage()) {
+            buffer_keep.Rest();
+            return;
+        }
+        const BufferMemory memory{
+            .used = total_used_memory,
+            .budget = runtime.GetDeviceMemoryBudget(),
+            .hint = textures_hint,
+            .buffers = buffer_bytes,
+        };
+        changed |= buffer_keep.Update(frame_tick, memory);
+        if (changed) {
+            LOG_INFO(HW_GPU,
+                     "Buffers: {} MiB, collected from {} MiB on; device memory in use {} MiB, "
+                     "textures collected from {} MiB on",
+                     buffer_bytes >> 20, buffer_keep.Limits().collect_from >> 20,
+                     total_used_memory >> 20, BufferKeep::TexturesFrom(memory) >> 20);
+        }
     }
 }
 
@@ -217,9 +269,22 @@ void BufferCache<P>::TickFrame() {
         // ran aggressively every frame on the device-wide figure, evicting up to 64 buffers (and
         // downloading the GPU-written ones, ~5% of the GPU thread) that were recreated later.
         // Collect when the buffers themselves are large. At 1 GiB it held geometry of scenes
-        // long gone: title 1's title screen grew to ~0.9 GB of buffers in ten minutes.
-        if (buffer_bytes >= 512_MiB) {
-            RunGarbageCollector(buffer_bytes >= 1_GiB);
+        // long gone: title 1's title screen grew to ~0.9 GB of buffers in ten minutes. So where
+        // BufferKeep raises the limit, buffers unused for a minute still go below it.
+        UpdateBufferKeep();
+        const BufferLimits limits = buffer_keep.Limits();
+        if (buffer_bytes >= limits.collect_from) {
+            const bool release = buffer_keep.Releases(frame_tick);
+            if (release) {
+                // Shed kept clean buffers first; preserve written ages when aggressive
+                // collection can run on this tick.
+                CollectCleanBuffers(60, 256, 1024);
+            }
+            if (buffer_bytes >= limits.aggressive_from) {
+                RunGarbageCollector(true);
+            } else if (!release) {
+                RunGarbageCollector(false);
+            }
         } else {
             // Below that, buffers unused for a minute or more (3600 frames) go too: Mario Kart
             // World's race kept 21-80 MiB of menu, video and loading buffers nothing used again,
@@ -253,7 +318,22 @@ bool BufferCache<P>::NeedsFullFrameTick() const noexcept {
     if (!channel_state) {
         return false;
     }
-    return buffer_bytes >= 1_GiB || (frame_tick % 600 == 0);
+    // Raising eviction limits must not slow retirement of resources on the light-tick path.
+    if (buffer_bytes >= (u64{1} << 30) || frame_tick % 600 == 0) {
+        return true;
+    }
+    if constexpr (requires { runtime.MemoryShortages(); }) {
+        if (buffer_keep.NeedsUpdate(runtime.MemoryShortages(), textures_hint)) {
+            return true;
+        }
+    }
+    if constexpr (requires { runtime.GetDeviceMemoryBudget(); }) {
+        if (buffer_keep.Raised() && buffer_keep.BudgetFell(runtime.GetDeviceMemoryBudget())) {
+            return true;
+        }
+    }
+    return buffer_keep.Releases(frame_tick) &&
+           (buffer_bytes >= BufferKeep::UsualLimit || !delayed_destruction_ring.Empty());
 }
 
 template <class P>

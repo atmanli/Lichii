@@ -5867,6 +5867,60 @@ TEST_CASE("Aliases that get memory for their scaled copies are copied at the lar
     CHECK(f.runtime.image_copies->front().extent == VideoCommon::Extent3D{128, 128, 1});
 }
 
+TEST_CASE("A descriptor whose first read rescales its image samples the image's new scale",
+          "[video_core][texture_cache][rescaling]") {
+    using namespace Tegra::Texture;
+    using VideoCommon::ImageViewInOut;
+    const DoubleResolution scaling;
+    Fixture f;
+    auto& cache = *f.cache;
+    f.runtime.allow_cpu_uploads = true;
+    f.runtime.image_copies.emplace();
+    TICEntry tic{};
+    tic.address_low = 0x102000;
+    tic.format.Assign(TextureFormat::R32);
+    tic.r_type.Assign(ComponentType::UINT);
+    tic.g_type.Assign(ComponentType::UINT);
+    tic.b_type.Assign(ComponentType::UINT);
+    tic.a_type.Assign(ComponentType::UINT);
+    tic.texture_type.Assign(TextureType::Texture2D);
+    tic.header_version.Assign(TICHeaderVersion::BlockLinear);
+    tic.width_minus_one.Assign(63);
+    tic.height_minus_1.Assign(7);
+    // Two descriptors of one image.
+    for (u32 index = 0; index < 2; ++index) {
+        std::memcpy(f.bytes + 0xC000 + index * sizeof(tic), &tic, sizeof(tic));
+    }
+    Access::ImageTable(cache).Refresh(0x10C000, 1);
+
+    const auto read = [&](u32 index) {
+        std::array views{ImageViewInOut{.index = index}};
+        cache.FillImageViews(views, false, false);
+        return views[0].id;
+    };
+    const auto id = cache.GetImageView(read(0)).image_id;
+    Access::Image(cache, id).info.rescaleable = true;
+
+    // A render target over the same memory is drawn at the larger size.
+    const auto target = Access::Insert(cache, MakeScalableInfo(), 0x104000, 0x14000);
+    Access::PrepareRead(cache, target);
+    Access::Alias(cache, id, target);
+    REQUIRE(Access::ScaleUp(cache, target));
+    Access::MarkWritten(cache, target);
+
+    const auto& image = Access::Image(cache, id);
+    // The second descriptor's first read copies it, which scales the image up.
+    for (u32 pass = 0; pass < 2; ++pass) {
+        CAPTURE(pass);
+        for (const u32 index : {1U, 0U}) {
+            CAPTURE(index);
+            const auto view = read(index);
+            CHECK(IsScaled(image));
+            CHECK(std::ranges::find(image.image_view_ids, view) != image.image_view_ids.end());
+        }
+    }
+}
+
 TEST_CASE("An image made over others is copied at one scale when a scaled copy gets no memory",
           "[video_core][texture_cache][rescaling]") {
     const DoubleResolution scaling;

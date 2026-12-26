@@ -3422,9 +3422,13 @@ ImageViewId TextureCache<P>::VisitImageViewPrepared(u32 index, bool compute, boo
                 BindImageViewTicSlot(table, index, pair->second, compute);
                 return NULL_IMAGE_VIEW_ID;
             }
-            PrepareImageView(pair->second, false, false);
-            BindImageViewTicSlot(table, index, pair->second, compute);
-            return pair->second;
+            // Bound first: preparing the image can rescale it, which retires this view, erases
+            // `pair` and evicts the slots bound to the view. Bound after that, the slot would keep
+            // sampling the copy at the old scale, which is no longer written.
+            const ImageViewId view_id = pair->second;
+            BindImageViewTicSlot(table, index, view_id, compute);
+            PrepareImageView(view_id, false, false);
+            return view_id;
         }
         BindImageViewTicSlot(table, index, NULL_IMAGE_VIEW_ID, compute);
         return NULL_IMAGE_VIEW_ID;

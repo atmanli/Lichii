@@ -37,6 +37,14 @@ Android has a completely different build process than other platforms. See its [
 
 If the configure phase fails, see the `Troubleshooting` section below. Usually, as long as you followed the dependencies guide, the defaults *should* successfully configure and build.
 
+### Optional LSFG 4.0 backend
+
+On Windows or Linux, install the Vulkan SDK (headers and loader library) and configure with
+`-DENABLE_LSFG=ON -DENABLE_LSFG4=ON`. This builds the pinned [LSFG4-VK](https://github.com/AreChen/LSFG4-VK)
+runtime from source. The default build leaves this dependency off. Building and testing the
+frame-selection logic does not require a model. For playback, see the
+[graphics guide](user/Graphics.md#lsfg-40).
+
 ### Option A: Qt Creator
 
 This is the recommended GUI method for Linux, macOS, and Windows.

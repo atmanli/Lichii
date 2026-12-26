@@ -352,6 +352,26 @@ function(lichii_add_version_info target description file_name)
     target_sources(${target} PRIVATE ${rc})
 endfunction()
 
+function(lichii_add_lsfg4_notices target)
+    if (NOT ENABLE_LSFG4)
+        return()
+    endif()
+    # Preserve the relative license links in the runtime's NOTICE.md.
+    get_target_property(LSFG4_SOURCE_DIR lsfg4 SOURCE_DIR)
+    foreach(notice IN ITEMS LICENSE NOTICE.md third_party/dxbc/LICENSE.md third_party/picosha2/LICENSE)
+        get_filename_component(subdir "${notice}" DIRECTORY)
+        set(dest "licenses/lsfg4-vk/${subdir}")
+        add_custom_command(TARGET ${target} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:${target}>/${dest}"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${LSFG4_SOURCE_DIR}/${notice}" "$<TARGET_FILE_DIR:${target}>/${dest}"
+            VERBATIM)
+        if (UNIX AND (NOT ENABLE_QT OR target STREQUAL "lichii"))
+            install(FILES "${LSFG4_SOURCE_DIR}/${notice}" DESTINATION "share/${dest}")
+        endif()
+    endforeach()
+endfunction()
+
 if (LICHII_CMD)
     add_subdirectory(lichii_cmd)
     set_target_properties(lichii-cmd PROPERTIES OUTPUT_NAME "eden-cli")

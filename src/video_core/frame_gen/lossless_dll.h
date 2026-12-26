@@ -47,6 +47,12 @@ constexpr u32 NATIVE_FP32_OFFSET = 98;
 
 [[nodiscard]] std::filesystem::path GetLosslessDllPath();
 
+#ifdef HAS_LSFG4
+/// Read and validate the same bytes for the model importer and the Vulkan session.
+[[nodiscard]] LosslessStatus ReadLsfg4Model(const std::filesystem::path& path,
+                                           std::vector<u8>& image);
+#endif
+
 [[nodiscard]] std::filesystem::path GetShaderCachePath();
 
 [[nodiscard]] LosslessStatus ReadShaderResources(const std::filesystem::path& path,

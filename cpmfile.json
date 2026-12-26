@@ -208,6 +208,11 @@
         "repo": "eden-emu/llvm-mingw",
         "version": "20250828"
     },
+    "lsfg4-vk": {
+        "hash": "ac887a2aa48e7978dbd3731e2cec55838603b514c87e315c2b4c961e202eda97aa19a41a4320693e9646273d49d8a65b7904afd17b20de4f77dcd08093801403",
+        "repo": "AreChen/LSFG4-VK",
+        "version": "f77fa3d24ac9efbea5b921414f78064809937004"
+    },
     "lz4": {
         "hash": "35c21a5d9cfb5bbf314a5321d02b36819491d2ee3cf8007030ca09d13ca4dae672247b7aeab553e973093604fc48221cb03dc92197c6efe8fc3746891363fdab",
         "name": "lz4",

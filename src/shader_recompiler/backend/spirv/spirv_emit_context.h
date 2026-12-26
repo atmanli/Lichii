@@ -379,6 +379,8 @@ public:
     Id increment_cas_shared{};
     Id barrier_vote_func{};
     Id voted_barrier_func{};
+    /// Several storage buffer variables share each binding, so they are Aliased.
+    bool storage_buffers_aliased{};
     Id increment_cas_ssbo{};
     Id decrement_cas_shared{};
     Id decrement_cas_ssbo{};

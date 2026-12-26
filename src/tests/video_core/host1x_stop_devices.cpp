@@ -36,6 +36,16 @@ constexpr u32 Immediate(u32 method, u32 value) {
     return (static_cast<u32>(Tegra::ChSubmissionMode::Immediate) << 28) | (method << 16) | value;
 }
 
+/// Waits for something that takes no time unless a thread is stuck. That thread can't be joined, so
+/// a failed REQUIRE would hang: end the run instead, so that regression is a failure, not a hang.
+template <typename T>
+void WaitOrAbort(const std::future<T>& done, const char* failure) {
+    if (done.wait_for(std::chrono::seconds{5}) != std::future_status::ready) {
+        std::fprintf(stderr, "%s in 5 s\n", failure);
+        std::abort();
+    }
+}
+
 } // namespace
 
 TEST_CASE("Stopping Host1x's devices ends their work in flight and leaves them stopped",
@@ -84,12 +94,7 @@ TEST_CASE("Stopping Host1x's devices ends their work in flight and leaves them s
         host1x->StopDevices();
         stopped.set_value();
     }};
-    // A join that never returns would leave REQUIRE to throw and the jthread's destructor to wait
-    // for it forever: end the run instead, so that regression is a failure, not a hang.
-    if (done.wait_for(std::chrono::seconds{5}) != std::future_status::ready) {
-        std::fputs("Stopping Host1x's devices did not return in 5 s\n", stderr);
-        std::abort();
-    }
+    WaitOrAbort(done, "Stopping Host1x's devices did not return");
     CHECK_FALSE(host1x->HasDevice(nvdec_fd));
     CHECK_FALSE(host1x->HasDevice(vic_fd));
     CHECK(host1x->GetSyncpointManager().GetHostSyncpointValue(9) == 0);
@@ -135,12 +140,19 @@ TEST_CASE("Stopping Host1x's devices waits for one that is already being stopped
     host1x->PushEntries(nvdec_fd, Tegra::ChCommandHeaderList{process.Memory(),
                                                              Tests::Host1xTestProcess::PageAddress,
                                                              words.size()});
-    entered.get_future().wait();
+    WaitOrAbort(entered.get_future(), "The device's thread did not run its list");
 
     std::jthread closer{[&] { host1x->StopDevice(nvdec_fd, Tegra::Host1x::ChannelType::NvDec); }};
-    while (host1x->HasDevice(nvdec_fd)) {
-        std::this_thread::yield();
-    }
+    // On a thread of its own: a device destroyed under the lock of the table would block it here.
+    std::promise<void> taken_out;
+    std::jthread watcher{[&] {
+        while (host1x->HasDevice(nvdec_fd)) {
+            std::this_thread::yield();
+        }
+        taken_out.set_value();
+    }};
+    WaitOrAbort(taken_out.get_future(),
+                "HasDevice did not return false while the device was being stopped");
     std::atomic<bool> done_at_return{};
     std::promise<void> stopped;
     auto done = stopped.get_future();
@@ -152,10 +164,7 @@ TEST_CASE("Stopping Host1x's devices waits for one that is already being stopped
     // Only gives a stop that doesn't wait the time to return: a right one never does here.
     CHECK(done.wait_for(std::chrono::milliseconds{100}) == std::future_status::timeout);
     release.set_value();
-    if (done.wait_for(std::chrono::seconds{5}) != std::future_status::ready) {
-        std::fputs("Stopping Host1x's devices did not return in 5 s\n", stderr);
-        std::abort();
-    }
+    WaitOrAbort(done, "Stopping Host1x's devices did not return");
     CHECK(done_at_return);
 }
 
@@ -191,7 +200,7 @@ TEST_CASE("An escalated nvdrv wait on a stopped device's syncpoint returns at sh
 
     std::stop_source stop_event;
     std::mutex suspend_guard;
-    std::atomic<bool> stalled{};
+    std::promise<void> stalled;
     std::promise<bool> result;
     auto returned = result.get_future();
     std::jthread service{[&] {
@@ -199,20 +208,15 @@ TEST_CASE("An escalated nvdrv wait on a stopped device's syncpoint returns at sh
             host1x->GetSyncpointManager(), 9, 1, stop_event.get_token(),
             [&] {
                 std::unique_lock lock{suspend_guard};
-                stalled = true;
+                stalled.set_value();
                 return lock;
             },
             [] {}));
     }};
-    while (!stalled) {
-        std::this_thread::yield();
-    }
+    WaitOrAbort(stalled.get_future(), "The escalated wait did not stall the guest");
     stop_event.request_stop();
     host1x->StopDevices();
-    if (returned.wait_for(std::chrono::seconds{5}) != std::future_status::ready) {
-        std::fputs("The escalated wait did not return at shutdown in 5 s\n", stderr);
-        std::abort();
-    }
+    WaitOrAbort(returned, "The escalated wait did not return at shutdown");
     // Not reached: the device's list was dropped, and the wait gave up on the stop.
     CHECK_FALSE(returned.get());
     CHECK(host1x->GetSyncpointManager().GetHostSyncpointValue(9) == 0);

@@ -865,8 +865,9 @@ struct System::Impl {
         // services own (their sessions' memory mappings, which closing a session unmaps, and their
         // syncpoint actions) and Host1x's memory managers, bound to the GPU's rasterizer. Stop
         // them before CloseServices destroys the per-session nvdrv handlers (nvdrv:a's), and
-        // before the services and the GPU go away. The guest no longer runs; a request a service
-        // thread is still serving finds the devices stopped (StartDevice starts nothing now).
+        // before the services and the GPU go away. The guest is suspended, but a service thread can
+        // still be serving one of its requests, and AM may just have started the game: a device
+        // that is asked for from now on isn't started.
         if (host1x_core) {
             host1x_core->StopDevices();
         }

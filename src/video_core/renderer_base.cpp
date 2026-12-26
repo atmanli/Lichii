@@ -10,6 +10,7 @@
 #include "common/settings.h"
 #include "core/frontend/emu_window.h"
 #include "core/frontend/graphics_context.h"
+#include "video_core/hdr_tuning_settings.h"
 #include "video_core/renderer_base.h"
 
 namespace VideoCore {
@@ -17,6 +18,8 @@ namespace VideoCore {
 RendererBase::RendererBase(Core::Frontend::EmuWindow& window_,
                            std::unique_ptr<Core::Frontend::GraphicsContext> context_)
     : render_window{window_}, context{std::move(context_)} {
+    // A new program starts: a picture tuning preview from before does not carry over.
+    VideoCommon::HdrTuning::ProgramStarted();
     RefreshBaseSettings();
 }
 
@@ -24,6 +27,8 @@ RendererBase::~RendererBase() = default;
 
 void RendererBase::RefreshBaseSettings() {
     Settings::RefreshNvidiaDlssRuntimeSettings();
+    // The presentation reads this copy, never the settings (video_core/hdr_tuning.h).
+    VideoCommon::HdrTuning::PublishSettings();
     UpdateCurrentFramebufferLayout();
 }
 

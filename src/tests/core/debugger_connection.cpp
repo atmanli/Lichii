@@ -3,12 +3,15 @@
 
 #include <array>
 #include <chrono>
+#include <optional>
 #include <thread>
 
 #include <boost/asio.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
+#include "common/scope_exit.h"
+#include "common/settings.h"
 #include "core/core.h"
 #include "core/core_timing.h"
 #include "core/debugger/debugger.h"
@@ -26,6 +29,20 @@ tcp::endpoint FreePort() {
     boost::asio::io_context io;
     tcp::acceptor acceptor{io, {boost::asio::ip::address_v4::loopback(), 0}};
     return acceptor.local_endpoint();
+}
+
+/// This PC's own address on its network, or nothing without one.
+std::optional<boost::asio::ip::address> NetworkAddress() {
+    boost::asio::io_context io;
+    boost::asio::ip::udp::socket socket{io};
+    boost::system::error_code error;
+    // Picks the route and sends nothing. 192.0.2.0/24 is reserved for documentation.
+    socket.connect({boost::asio::ip::make_address("192.0.2.1"), 9}, error);
+    if (error) {
+        return std::nullopt;
+    }
+    const auto address = socket.local_endpoint().address();
+    return address.is_loopback() ? std::nullopt : std::optional{address};
 }
 
 /// Connects, and returns how the connection ended within 10 s.
@@ -68,6 +85,34 @@ TEST_CASE("The GDB stub turns a client away when no process is left", "[core][de
     CHECK(ConnectAndWait(server) == boost::asio::error::eof);
     // It still answers the next one.
     CHECK(ConnectAndWait(server) == boost::asio::error::eof);
+}
+
+TEST_CASE("The GDB stub is reachable from the network only with its setting on",
+          "[core][debugger]") {
+    const auto address = NetworkAddress();
+    if (!address) {
+        SKIP("This PC has no network address");
+    }
+    const bool allow_network = GENERATE(false, true);
+    CAPTURE(allow_network);
+    ScopedSystemTestContext environment;
+    REQUIRE_FALSE(Settings::values.gdbstub_allow_network.GetDefault());
+    Settings::values.gdbstub_allow_network = allow_network;
+    SCOPE_EXIT {
+        Settings::values.gdbstub_allow_network = false;
+    };
+    Core::System system;
+    const auto server = FreePort();
+    Core::Debugger debugger{system, server.port()};
+
+    // With no game it turns a client away, but only one that reached it.
+    CHECK(ConnectAndWait(server) == boost::asio::error::eof);
+    boost::asio::io_context io;
+    tcp::socket client{io};
+    boost::system::error_code error;
+    client.connect({*address, server.port()}, error);
+    CHECK(error == (allow_network ? boost::system::error_code{}
+                                  : boost::asio::error::connection_refused));
 }
 
 // The server listens before the game's first thread exists, and an ended thread stays in the list

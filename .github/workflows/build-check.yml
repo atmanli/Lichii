@@ -86,9 +86,6 @@ jobs:
       - name: Test CMake feature probe cache extractor
         run: python3 -B tools/ci/test_cmake_probe_cache.py
 
-      - name: Test the moc result cache
-        run: python3 -B tools/ci/test_moc_cache.py
-
       - name: Test macOS DMG creation retries against a fake hdiutil
         run: python3 -B tools/ci/test_create_dmg.py
 
@@ -201,6 +198,7 @@ jobs:
 
       # Objects are keyed by content, so nx2's newest cache always helps;
       # keying it on cpmfile.json threw the whole cache away whenever a dependency changed.
+      # .ccache also holds the results of tools/moc-cache.
       - name: Restore dependencies and compiler objects
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
         with:
@@ -238,7 +236,7 @@ jobs:
             -DENABLE_UPDATE_CHECKER=ON \
             -DUSE_DISCORD_PRESENCE=ON \
             -DUSE_FASTER_LINKER=ON \
-            "-DCMAKE_AUTOMOC_EXECUTABLE=$GITHUB_WORKSPACE/tools/ci/moc_cache.py" \
+            "-DCMAKE_AUTOMOC_EXECUTABLE=$GITHUB_WORKSPACE/tools/moc-cache/moc_cache.py" \
             -DUSE_CCACHE=ON
 
       - name: Export CMake feature probes
@@ -263,10 +261,13 @@ jobs:
           test -x build/bin/renhdrum_tests
           ccache --show-stats
           ccache --evict-older-than "$(( $(date +%s) - start + 60 ))s"
-          python3 tools/ci/moc_cache.py --evict-older-than "$(( $(date +%s) - start + 60 ))s"
+          python3 tools/moc-cache/moc_cache.py --evict-older-than "$(( $(date +%s) - start + 60 ))s"
 
       - name: Run tests
         run: ctest --test-dir build --output-on-failure --no-tests=error --parallel "$(nproc)"
+
+      - name: Test the moc result cache
+        run: python3 -B tools/moc-cache/test_moc_cache.py
 
       - name: Test debug adapter
         run: python3 tools/nx2/test_debug_mcp.py
@@ -624,7 +625,7 @@ jobs:
             -DLICHII_USE_BUNDLED_SDL3=ON \
             -DENABLE_UPDATE_CHECKER=ON \
             -DUSE_DISCORD_PRESENCE=ON \
-            "-DCMAKE_AUTOMOC_EXECUTABLE=$(cygpath -m "$GITHUB_WORKSPACE/tools/ci/moc_cache.cmd")" \
+            "-DCMAKE_AUTOMOC_EXECUTABLE=$(cygpath -m "$GITHUB_WORKSPACE/tools/moc-cache/moc_cache.cmd")" \
             -DCMAKE_AUTOGEN_COMMAND_LINE_LENGTH_MAX=1 \
             -DUSE_CCACHE=ON
 
@@ -654,7 +655,7 @@ jobs:
           test -f build/bin/renhdrum_tests.exe
           ccache --show-stats -v
           ccache --evict-older-than "$(( $(date +%s) - start + 60 ))s"
-          python tools/ci/moc_cache.py --evict-older-than "$(( $(date +%s) - start + 60 ))s"
+          python tools/moc-cache/moc_cache.py --evict-older-than "$(( $(date +%s) - start + 60 ))s"
 
       # nxformat is linked statically: lichii.exe must not need an nxformat.dll, which Windows
       # may refuse to load (Smart App Control, code integrity policies) or that may be missing.

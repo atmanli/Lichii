@@ -324,6 +324,7 @@ add_executable(tests
     common/range_set_move.cpp
     common/range_set_subtract.cpp
     video_core/uniform_cache_history.cpp
+    video_core/format_lookup_table.cpp
     video_core/x8d24_conversion.cpp
     video_core/vulkan_depth_stencil_download.cpp
     video_core/ampere_ported_half_compare.cpp

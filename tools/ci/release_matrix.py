@@ -18,14 +18,12 @@ import sys
 # are clang-cl with ThinLTO; windows-x86_64-pgo adds lichii-windows.profdata, an MSVC-ABI profile
 # trained on Ocarina of Time (see docs/CI.md). MSVC still builds for development.
 PLATFORMS = [
-    {"platform": "linux-x86_64", "runner": "ubuntu-24.04"},
-    {"platform": "linux-x86_64-pgo", "runner": "ubuntu-24.04",
-     "pgo": True, "profile": "eglantine.profdata"},
-    {"platform": "windows-x86_64", "runner": "windows-2022"},
-    {"platform": "windows-x86_64-pgo", "runner": "windows-2022",
-     "pgo": True, "profile": "lichii-windows.profdata"},
-    {"platform": "linux-aarch64", "runner": "ubuntu-24.04-arm"},
-    {"platform": "macos-arm64", "runner": "macos-15"},
+    {"platform": "linux-x86_64"},
+    {"platform": "linux-x86_64-pgo", "pgo": True, "profile": "eglantine.profdata"},
+    {"platform": "windows-x86_64"},
+    {"platform": "windows-x86_64-pgo", "pgo": True, "profile": "lichii-windows.profdata"},
+    {"platform": "linux-aarch64"},
+    {"platform": "macos-arm64"},
 ]
 GROUPS = {"windows and linux x86_64": ["linux-x86_64", "windows-x86_64"]}
 

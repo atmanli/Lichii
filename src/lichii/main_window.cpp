@@ -230,6 +230,7 @@ static void KeepOnScreen(QWidget* window) {
 // Frontend //
 #include "frontend_common/play_time_manager.h"
 #include "frontend_common/recommended_settings.h"
+#include "frontend_common/save_move.h"
 #include "frontend_common/settings_transfer.h"
 
 #ifdef ENABLE_UPDATE_CHECKER
@@ -607,6 +608,12 @@ MainWindow::MainWindow(bool has_broken_vulkan)
     QtCommon::Init(this);
 
     Common::FS::CreateEdenPaths();
+    // Before the settings are read: another window must not change the save folder after that.
+    if (!FrontendCommon::RunningMark::OfLichii().Registered() ||
+        FrontendCommon::RunningMark::MigrationPending()) {
+        throw std::runtime_error("Could not check the save location or a move is in progress. "
+                                 "Close the other settings window and try again.");
+    }
     this->config = std::make_unique<QtConfig>();
     if (!PcTrial::Check(PcTrial::Stage::Global)) {
         throw std::runtime_error("PC trial refused: check the isolated profile and package.");

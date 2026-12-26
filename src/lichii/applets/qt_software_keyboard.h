@@ -69,6 +69,9 @@ protected:
     /// We override the keyPressEvent for inputting text into the inline software keyboard.
     void keyPressEvent(QKeyEvent* event) override;
 
+    /// Watches what the system IME is composing in the inline software keyboard's text field.
+    bool eventFilter(QObject* watched, QEvent* event) override;
+
 private:
     enum class Direction {
         Left,
@@ -132,6 +135,33 @@ private:
     /// Marks the Shift key on the uppercase page as Caps Lock on or off
     void SetCapsLockShown(bool locked);
 
+    /// Puts a language of KeyboardLayouts on the letter keys.
+    void SetLayout(std::size_t index);
+
+    /// Disables the letter keys that hold a symbol the game doesn't accept.
+    void DisableSymbolKeys();
+
+    /// Switches to the next language, or the previous one with Shift, and keeps it for the next
+    /// software keyboard.
+    void SwitchLayout(bool backwards);
+
+    /// The text and the cursor, wherever this keyboard keeps them.
+    std::u16string EditedText() const;
+    s32 EditedCursor() const;
+
+    /// Replaces the character before the cursor.
+    void ReplaceCharacter(std::u16string_view string);
+
+    /// Types the text of a key, which can change the character that is being built.
+    void TypeKey(const QString& text);
+
+    /// Takes the last key back from the character that is being built. False if there is none.
+    bool EraseKey();
+
+    /// Whether the character before the cursor is still being built with the on-screen keys.
+    bool IsBuildingCharacter() const;
+    void SetBuildingCharacter();
+
     /// Processes a keyboard button click from the UI as normal keyboard input.
     void NormalKeyboardButtonClicked(QPushButton* button);
 
@@ -143,6 +173,18 @@ private:
      * This is only used for the inline software keyboard.
      */
     void InlineTextInsertString(std::u16string_view string);
+
+    /// Shows the text field in the inline software keyboard, so the system IME can compose in it.
+    void SetupInlineTextField();
+
+    /// Puts current_text and cursor_position into that text field without telling the game.
+    void ShowInlineText();
+
+    /// Updates the character count below that text field.
+    void ShowInlineTextLength();
+
+    /// Puts the syllable or word the system IME is still composing into the text.
+    void CommitComposition();
 
     /// Setup the mouse hover workaround for "focusing" buttons. This should only be called once.
     void SetupMouseHover();
@@ -196,12 +238,18 @@ private:
     // True if it is the inline software keyboard.
     bool is_inline;
 
+    // True if the inline software keyboard takes its text from line_edit_osk and the system IME.
+    bool inline_ime;
+
     // Common software keyboard initialize parameters.
     Core::Frontend::KeyboardInitializeParameters initialize_parameters;
 
-    // Used only by the inline software keyboard since the QLineEdit or QTextEdit is hidden.
+    // Used only by the inline software keyboard. With inline_ime these follow line_edit_osk,
+    // otherwise the QLineEdit or QTextEdit is hidden.
     std::u16string current_text;
     s32 cursor_position{0};
+    // Length of what the system IME is composing, which isn't in current_text yet.
+    std::size_t composing_length{0};
 
     static constexpr std::size_t NUM_ROWS_NORMAL = 5;
     static constexpr std::size_t NUM_COLUMNS_NORMAL = 12;
@@ -215,7 +263,7 @@ private:
     std::array<std::array<QPushButton*, NUM_COLUMNS_NUMPAD>, NUM_ROWS_NUMPAD> numberpad_buttons;
 
     // Contains a set of all buttons used in keyboard_buttons and numberpad_buttons.
-    std::array<QPushButton*, 112> all_buttons;
+    std::array<QPushButton*, 114> all_buttons;
     QPushButton* highlighted_button{};
 
     std::size_t row{0};
@@ -223,6 +271,15 @@ private:
 
     BottomOSKIndex bottom_osk_index{BottomOSKIndex::LowerCase};
     std::atomic<bool> caps_lock_enabled{false};
+
+    std::size_t layout_index{0};
+    // The language last picked with the language key.
+    static inline std::size_t picked_layout_index{0};
+
+    // The text and the cursor right after an on-screen key that the next one can still combine
+    // with. Any other change ends that.
+    std::u16string building_text;
+    s32 building_cursor{0};
 
     std::unique_ptr<InputInterpreter> input_interpreter;
     QTimer input_timer;

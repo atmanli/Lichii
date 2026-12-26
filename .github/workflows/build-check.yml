@@ -21,39 +21,75 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
+      actions: read
       contents: read
       pull-requests: read
     outputs:
       build: ${{ steps.files.outputs.build }}
       arm: ${{ steps.files.outputs.arm }}
+      scripts: ${{ steps.files.outputs.scripts }}
     steps:
-      - name: Skip builds for documentation-only pull requests
+      - name: Check out the CI scripts
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          sparse-checkout: tools/ci
+          persist-credentials: false
+
+      # nx2 compares with the last commit that passed, not with the push before: a newer push
+      # replaces a waiting run, whose changes would then never be built.
+      - name: Find the jobs that the changed files need
         id: files
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
-          BEFORE: ${{ github.event.before }}
         run: |
-          build=true
-          arm=false
+          set -o pipefail
+          limit=300
+          files=""
           if [ -n "$PR" ]; then
-            files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --jq '.[].filename')
-            if ! printf '%s\n' "$files" | grep -qvE '^(docs/.*|.*\.md)$'; then
-              build=false
-            fi
-            if printf '%s\n' "$files" | grep -qE '^(src/core/arm/|src/core/memory\.(cpp|h)$|src/tests/core/arm_cpu_guest)'; then
-              arm=true
-            fi
-          elif [ "$GITHUB_EVENT_NAME" = "push" ] && [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ]; then
-            files=$(gh api "repos/$GITHUB_REPOSITORY/compare/$BEFORE...$GITHUB_SHA" --jq '.files[].filename')
-            # GitHub's compare API caps the returned file list at 300 entries; fall back to
-            # running ARM checks when truncated so an ARM/memory change past 300 isn't missed.
-            if [ "$(printf '%s\n' "$files" | wc -l)" -ge 300 ] || printf '%s\n' "$files" | grep -qE '^(src/core/arm/|src/core/memory\.(cpp|h)$|src/tests/core/arm_cpu_guest)'; then
-              arm=true
+            limit=3000
+            files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --jq '.[] | .filename, (.previous_filename // empty)')
+          elif [ "$GITHUB_EVENT_NAME" = push ]; then
+            passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/build-check.yml/runs?branch=$GITHUB_REF_NAME&event=push&status=success&per_page=1" \
+              --jq '.workflow_runs[0].head_sha // ""')
+            if [ -n "$passed" ]; then
+              files=$(gh api "repos/$GITHUB_REPOSITORY/compare/$passed...$GITHUB_SHA" --jq '.files[] | .filename, (.previous_filename // empty)')
             fi
           fi
-          echo "build=$build" >> "$GITHUB_OUTPUT"
-          echo "arm=$arm" >> "$GITHUB_OUTPUT"
+          printf '%s' "$files" | python3 -B tools/ci/check_scope.py "$limit" | tee -a "$GITHUB_OUTPUT"
+
+  scripts:
+    name: CI script tests
+    needs: changes
+    if: needs.changes.outputs.scripts == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out source
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+
+      - name: Test which jobs a change needs
+        run: python3 -B tools/ci/test_check_scope.py
+
+      - name: Test release retests against a local API fixture
+        run: python3 -B tools/ci/test_release_retest.py
+
+      - name: Test the nightly check and publish scripts against a fake gh
+        run: python3 -B tools/ci/test_nightly.py
+
+      - name: Test release display labels
+        run: python3 -B tools/ci/test_build_label.py
+
+      - name: Test CMake feature probe cache extractor
+        run: python3 -B tools/ci/test_cmake_probe_cache.py
+
+      - name: Test macOS DMG creation retries against a fake hdiutil
+        run: python3 -B tools/ci/test_create_dmg.py
+
+      - name: Test crash address lookup and the symbols archive
+        run: python3 -B tools/nx2/test_symbolize.py
 
   linux-gcc:
     name: Linux GCC 13 production build and tests
@@ -73,24 +109,6 @@ jobs:
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           persist-credentials: false
-
-      - name: Test release retests against a local API fixture
-        run: python3 -B tools/ci/test_release_retest.py
-
-      - name: Test the nightly check and publish scripts against a fake gh
-        run: python3 -B tools/ci/test_nightly.py
-
-      - name: Test release display labels
-        run: python3 -B tools/ci/test_build_label.py
-
-      - name: Test CMake feature probe cache extractor
-        run: python3 -B tools/ci/test_cmake_probe_cache.py
-
-      - name: Test macOS DMG creation retries against a fake hdiutil
-        run: python3 -B tools/ci/test_create_dmg.py
-
-      - name: Test crash address lookup and the symbols archive
-        run: python3 -B tools/nx2/test_symbolize.py
 
       - name: Restore apt packages
         id: apt-cache

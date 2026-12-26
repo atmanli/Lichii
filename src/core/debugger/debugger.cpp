@@ -160,8 +160,16 @@ private:
 
         std::scoped_lock lk{connection_lock};
 
-        // Find the process we are going to debug.
-        SetDebugProcess();
+        // Find the process we are going to debug. A game that just starts has no thread yet, and
+        // one that shuts down has no process left.
+        auto processes = system.Kernel().GetProcessList();
+        Kernel::KScopedAutoObject<Kernel::KThread> first_thread =
+            FirstLiveThread(processes.empty() ? nullptr : processes.back().GetPointerUnsafe());
+        if (first_thread.IsNull()) {
+            LOG_WARNING(Debug_GDBStub, "There is nothing to debug, closing the connection");
+            return;
+        }
+        debug_process = std::move(processes.back());
 
         // Ensure everything is stopped.
         PauseEmulation();
@@ -177,7 +185,7 @@ private:
         AsyncReceiveInto(state->client_socket, state->client_data, [&](auto d) { ClientData(d); });
 
         // Set the active thread.
-        UpdateActiveThread();
+        state->active_thread = std::move(first_thread);
 
         // Set up the frontend.
         frontend->Connected();
@@ -331,8 +339,17 @@ private:
     }
 
 private:
-    void SetDebugProcess() {
-        debug_process = std::move(system.Kernel().GetProcessList().back());
+    Kernel::KScopedAutoObject<Kernel::KThread> FirstLiveThread(Kernel::KProcess* process) {
+        if (process == nullptr) {
+            return {system.Kernel(), nullptr};
+        }
+        Kernel::KScopedLightLock ll{process->GetListLock()};
+        for (auto& thread : process->GetThreadList()) {
+            if (thread.GetState() != Kernel::ThreadState::Terminated) {
+                return {system.Kernel(), std::addressof(thread)};
+            }
+        }
+        return {system.Kernel(), nullptr};
     }
 
     Kernel::KProcess::ThreadList& ThreadList() {

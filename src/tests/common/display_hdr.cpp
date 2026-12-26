@@ -9,6 +9,43 @@ using Common::DisplayHdrInfo;
 using Common::ResolveHdrOutput;
 using Settings::HdrMode;
 
+TEST_CASE("Only the presenting session's HDR queries change the recorder", "[display_hdr]") {
+    Common::DisplayHdrMonitor monitor;
+    const int first = 1;
+    const int second = 2;
+    monitor.SetToldGuestHdr(false, &first);
+    monitor.SetToldGuestHdr(true, &second);
+    CHECK(monitor.ToldGuestHdr() == false);
+    monitor.SetToldGuestHdr(false, &first, true);
+    monitor.SetPresentingHdr(true);
+    monitor.SetToldGuestHdr(true, &second);
+    CHECK(monitor.ToldGuestHdr() == false);
+    monitor.SetToldGuestHdr(true, &first);
+    CHECK(monitor.ToldGuestHdr() == true);
+    monitor.SetToldGuestHdr(false, &second, true);
+    monitor.SetToldGuestHdr(std::nullopt, &first);
+    CHECK(monitor.ToldGuestHdr() == false);
+    monitor.SetToldGuestHdr(std::nullopt, &second);
+    CHECK_FALSE(monitor.ToldGuestHdr().has_value());
+    monitor.SetToldGuestHdr(true, &second);
+    monitor.SetToldGuestHdr(std::nullopt);
+    monitor.SetToldGuestHdr(false, &first);
+    CHECK(monitor.ToldGuestHdr() == false);
+}
+
+TEST_CASE("Guest HDR status changes only on a new answer or guest", "[display_hdr]") {
+    Common::DisplayHdrMonitor monitor;
+    REQUIRE_FALSE(monitor.ToldGuestHdr().has_value());
+    monitor.SetToldGuestHdr(false);
+    monitor.SetPresentingHdr(true);
+    REQUIRE(monitor.ToldGuestHdr() == false);
+    monitor.SetToldGuestHdr(true);
+    monitor.SetPresentingHdr(false);
+    REQUIRE(monitor.ToldGuestHdr() == true);
+    monitor.SetToldGuestHdr(std::nullopt);
+    REQUIRE_FALSE(monitor.ToldGuestHdr().has_value());
+}
+
 TEST_CASE("HDR Auto follows the monitor's HDR state", "[display_hdr]") {
     const DisplayHdrInfo hdr{
         .hdr_enabled = true, .max_luminance = 1000.0f, .sdr_white_level = 240.0f};

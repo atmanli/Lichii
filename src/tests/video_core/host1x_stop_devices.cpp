@@ -12,7 +12,6 @@
 #include <mutex>
 #include <stop_token>
 #include <thread>
-#include <variant>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -91,18 +90,73 @@ TEST_CASE("Stopping Host1x's devices ends their work in flight and leaves them s
         std::fputs("Stopping Host1x's devices did not return in 5 s\n", stderr);
         std::abort();
     }
-    CHECK(std::holds_alternative<std::monostate>(host1x->devices[nvdec_fd]));
-    CHECK(std::holds_alternative<std::monostate>(host1x->devices[vic_fd]));
+    CHECK_FALSE(host1x->HasDevice(nvdec_fd));
+    CHECK_FALSE(host1x->HasDevice(vic_fd));
     CHECK(host1x->GetSyncpointManager().GetHostSyncpointValue(9) == 0);
 
     // Stopped devices refuse what comes late, a new device included; stopping again does nothing.
     host1x->PushEntries(nvdec_fd, list());
     host1x->StopDevice(vic_fd, Tegra::Host1x::ChannelType::VIC);
     host1x->StartDevice(nvdec_fd, Tegra::Host1x::ChannelType::NvDec, 1);
-    CHECK(std::holds_alternative<std::monostate>(host1x->devices[nvdec_fd]));
+    CHECK_FALSE(host1x->HasDevice(nvdec_fd));
     host1x->StopDevices();
-    CHECK(std::holds_alternative<std::monostate>(host1x->devices[nvdec_fd]));
-    CHECK(std::holds_alternative<std::monostate>(host1x->devices[vic_fd]));
+    CHECK_FALSE(host1x->HasDevice(nvdec_fd));
+    CHECK_FALSE(host1x->HasDevice(vic_fd));
+}
+
+TEST_CASE("Stopping Host1x's devices waits for one that is already being stopped",
+          "[video_core][host1x_stop_devices]") {
+    // A service thread closes a video channel as the shutdown begins: the device is out of the
+    // table, but its thread still runs an action of the services that the shutdown goes on to
+    // destroy.
+    ScopedSystemTestContext context;
+    Core::System system;
+    SCOPE_EXIT {
+        system.CoreTiming().Reset();
+    };
+    system.Initialize();
+    Tests::Host1xTestProcess process{system};
+    auto host1x = std::make_unique<Tegra::Host1x::Host1x>(system);
+    const std::array<u32, 2> words{
+        SetClass(Tegra::ChClassId::NvDec),
+        Immediate(static_cast<u32>(Tegra::ThiMethod::IncSyncpt), 9),
+    };
+    std::memcpy(process.Page(), words.data(), sizeof(words));
+    std::promise<void> entered;
+    std::promise<void> release;
+    std::atomic<bool> action_done{};
+    host1x->GetSyncpointManager().RegisterHostAction(9, 1, [&] {
+        entered.set_value();
+        release.get_future().wait();
+        action_done = true;
+    });
+    constexpr s32 nvdec_fd = 3;
+    host1x->StartDevice(nvdec_fd, Tegra::Host1x::ChannelType::NvDec, 1);
+    host1x->PushEntries(nvdec_fd, Tegra::ChCommandHeaderList{process.Memory(),
+                                                             Tests::Host1xTestProcess::PageAddress,
+                                                             words.size()});
+    entered.get_future().wait();
+
+    std::jthread closer{[&] { host1x->StopDevice(nvdec_fd, Tegra::Host1x::ChannelType::NvDec); }};
+    while (host1x->HasDevice(nvdec_fd)) {
+        std::this_thread::yield();
+    }
+    std::atomic<bool> done_at_return{};
+    std::promise<void> stopped;
+    auto done = stopped.get_future();
+    std::jthread stopper{[&] {
+        host1x->StopDevices();
+        done_at_return = action_done.load();
+        stopped.set_value();
+    }};
+    // Only gives a stop that doesn't wait the time to return: a right one never does here.
+    CHECK(done.wait_for(std::chrono::milliseconds{100}) == std::future_status::timeout);
+    release.set_value();
+    if (done.wait_for(std::chrono::seconds{5}) != std::future_status::ready) {
+        std::fputs("Stopping Host1x's devices did not return in 5 s\n", stderr);
+        std::abort();
+    }
+    CHECK(done_at_return);
 }
 
 TEST_CASE("An escalated nvdrv wait on a stopped device's syncpoint returns at shutdown",

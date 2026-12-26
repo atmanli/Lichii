@@ -92,6 +92,7 @@ add_executable(tests
     core/nx2_present_pacer.cpp
     core/nx2_present_queue.cpp
     core/nx2_syncpoint_allocator.cpp
+    core/nvdrv_file_descriptors.cpp
     core/nvdrv_syncpoint_complete.cpp
     core/nvhost_ctrl_escalated_wait.cpp
     core/nvmap_device_share.cpp
@@ -209,6 +210,7 @@ add_executable(tests
     core/lm_log_reader.cpp
     core/placeholder_cache_write.cpp
     core/vfs_file_flush.cpp
+    core/parcel_bounds.cpp
     core/kip_ini.cpp
     core/sf_path_terminated.cpp
     core/add_on_application_id.cpp

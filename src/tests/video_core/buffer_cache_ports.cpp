@@ -3853,6 +3853,22 @@ TEST_CASE("A transform feedback range that leaves the GPU address space binds no
     CHECK(IsNull(f.BindFeedback(-0x100, Last)));
 }
 
+TEST_CASE("Transform feedback caps apply before the end of the GPU address space",
+          "[buffer_ports]") {
+    TransformFeedbackFixture f;
+    // The last 256 MiB of the space are mapped. Bytes past a cap are never bound, so only a capped
+    // range that leaves the space binds nothing.
+    constexpr GPUVAddr End = 1ULL << 40;
+    f.Map(End - 0x10000000, 0x1000000, 0x10000000);
+    CHECK(f.BindFeedback(0x10000001, End - 0x10000000, 1, 0).size == 0x8000000);
+    CHECK(f.BindFeedback(0x8000001, End - 0x8000000, 1, 0).size == 0x8000000);
+    CHECK(IsNull(f.BindFeedback(0x8000001, End - 0x7FF0000, 1, 0)));
+    CHECK(f.BindFeedback(0x7FF0000, End - 0x7FF0000, 1, 0).size == 0x7FF0000);
+    // The 8 MiB of a negative size
+    CHECK(f.BindFeedback(-1, End - 0x800000, 1, 0).size == 0x800000);
+    CHECK(IsNull(f.BindFeedback(-1, End - 0x7F0000, 1, 0)));
+}
+
 TEST_CASE("The inline index buffer is unregistered when it is deleted or outgrown",
           "[buffer_ports]") {
     struct ChannelFixture : Fixture {

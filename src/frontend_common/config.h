@@ -6,6 +6,7 @@
 #pragma once
 
 #include <array>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -45,6 +46,10 @@ public:
     void ClearControlPlayerValues() const;
 
     [[nodiscard]] const std::string& GetConfigFilePath() const;
+
+    /// Commit the save directory before announcing a completed migration.
+    [[nodiscard]] bool CommitSaveDirectory(const std::filesystem::path& path,
+                                           bool* rollback_failed = nullptr);
 
     [[nodiscard]] bool Exists(const std::string& section, const std::string& key) const;
 

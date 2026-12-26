@@ -558,6 +558,17 @@ add_executable(network_tests network/packet.cpp ../network/packet.cpp)
 target_link_libraries(network_tests PRIVATE Catch2::Catch2WithMain ${PLATFORM_LIBRARIES})
 add_test(NAME network_tests COMMAND network_tests)
 
+add_executable(room_packet_tests network/room_packets.cpp)
+target_link_libraries(room_packet_tests PRIVATE common network enet::enet Catch2::Catch2WithMain
+    ${PLATFORM_LIBRARIES} Threads::Threads)
+if (ENABLE_WEB_SERVICE)
+    target_sources(room_packet_tests PRIVATE web_service/player_token.cpp
+        web_service/room_announcement.cpp)
+    target_link_libraries(room_packet_tests PRIVATE web_service OpenSSL::SSL OpenSSL::Crypto
+        nlohmann_json::nlohmann_json httplib::httplib cpp-jwt::cpp-jwt)
+endif()
+add_test(NAME room_packet_tests COMMAND room_packet_tests)
+
 add_executable(ncz_tests
     core/ncz_cache.cpp
     core/ncz_decompressor.cpp

@@ -2163,8 +2163,10 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
         }
     }
     DropImageWritesIndexedByDropped(to_replace, to_drop);
-    // Sort instructions to visit textures by constant buffer index, then by offset
-    std::ranges::sort(to_replace, [](const auto& a, const auto& b) {
+    // Sort instructions to visit textures by constant buffer index, then by offset. The ones that
+    // share both stay in order: the numbers of their descriptors and the type of a size query
+    // depend on it, and must not on the standard library.
+    std::ranges::stable_sort(to_replace, [](const auto& a, const auto& b) {
         if (a.cbuf.index != b.cbuf.index) return a.cbuf.index < b.cbuf.index;
         return a.cbuf.offset < b.cbuf.offset;
     });
@@ -2174,23 +2176,19 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
         program.info.texture_descriptors,
         program.info.image_descriptors,
     };
-    bool has_last_is_integer{false};
-    u32 last_cbuf_index{};
-    u32 last_cbuf_offset{};
+    std::optional<u32> last_handle;
     bool last_is_integer{false};
     const auto is_texture_pixel_format_integer{[&](const ConstBufferAddr& cbuf_addr) {
         if (cbuf_addr.handle_program != ~0U) {
-            // Every handle program is at cbuf 0 offset 0: the cache below can't tell them apart.
+            // Every handle program is at cbuf 0 offset 0: there is no handle to read there.
             return IsTexturePixelFormatIntegerCached(env, cbuf_addr);
         }
-        if (has_last_is_integer && last_cbuf_index == cbuf_addr.index &&
-            last_cbuf_offset == cbuf_addr.offset) {
-            return last_is_integer;
+        // By handle: textures read with one sampler can share the constant buffer word of it.
+        const u32 handle{GetTextureHandleCached(env, cbuf_addr)};
+        if (last_handle != handle) {
+            last_is_integer = env.IsTexturePixelFormatInteger(handle);
+            last_handle = handle;
         }
-        last_is_integer = IsTexturePixelFormatIntegerCached(env, cbuf_addr);
-        last_cbuf_index = cbuf_addr.index;
-        last_cbuf_offset = cbuf_addr.offset;
-        has_last_is_integer = true;
         return last_is_integer;
     }};
     // A handle program has no descriptor to read a type from, and ImageQueryDimensions carries

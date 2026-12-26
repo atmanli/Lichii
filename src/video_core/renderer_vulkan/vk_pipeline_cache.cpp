@@ -29,6 +29,9 @@
 #if defined(_M_X64) || defined(__x86_64__)
 #include <emmintrin.h>
 #endif
+#ifdef _WIN32
+#include <windows.h>
+#endif
 #include "common/cityhash.h"
 #include "common/fs/file_lock.h"
 #include "common/settings.h"
@@ -1274,6 +1277,19 @@ PipelineCache::~PipelineCache() {
     shader_cache_v2 = nullptr;
     cache_v2.reset();
     Common::NoteShutdownProgress();
+    if (Common::IsProcessExiting()) {
+        if (pipeline_binaries) {
+            pipeline_binaries->LogCounts("at the end of the session");
+            pipeline_binaries.reset();
+        }
+        LOG_INFO(Render_Vulkan,
+                 "Process exiting after persistent caches flushed; skipping GPU teardown");
+        Common::Log::Stop();
+#ifdef _WIN32
+        TerminateProcess(GetCurrentProcess(), 0);
+#endif
+        std::_Exit(0);
+    }
     DestroyPipelinesWithProgress(graphics_cache);
     DestroyPipelinesWithProgress(evicted_pipelines);
     if (pipeline_binaries) {

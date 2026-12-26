@@ -528,7 +528,8 @@ bool Replayer::Submit(const Record& record, std::string& error) {
     }
     list.deferred_entries.assign(deferred.begin(), deferred.end());
     for (const GateValueRecord& gate : gates) {
-        list.gate_values.push_back({.address = gate.address, .value = gate.value});
+        list.gate_values.push_back(
+            {.address = u64{gate.address_high} << 32 | gate.address_low, .value = gate.value});
     }
     system.GPU().PushGPUEntries(it->second->bind_id, std::move(list));
     return true;

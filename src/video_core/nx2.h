@@ -257,12 +257,18 @@ public:
         return true;
     }
 
-    /// Called before the GPU's release of `value_words` words is stored, so that whoever reads
-    /// the released value finds the word marked.
-    void OnGpuWrite(u64 device_address, size_t value_words) {
-        for (size_t i = 0; i < value_words; ++i) {
-            if (Word* const word = Find(device_address + i * sizeof(u32))) {
-                word->gpu_written.store(true, std::memory_order_release);
+    [[nodiscard]] bool Any() const {
+        return count.load(std::memory_order_acquire) != 0;
+    }
+
+    /// Called before the GPU's write is stored, so that whoever reads the released value finds
+    /// the word marked.
+    void OnGpuWrite(u64 device_address, u64 size) {
+        const size_t known = count.load(std::memory_order_acquire);
+        for (size_t i = 0; i < known; ++i) {
+            const u64 address = words[i].address.load(std::memory_order_relaxed);
+            if (address < device_address + size && device_address < address + sizeof(u32)) {
+                words[i].gpu_written.store(true, std::memory_order_release);
             }
         }
     }

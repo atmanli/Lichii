@@ -158,9 +158,9 @@ struct SubmitRecord {
 
 /// CommandList::GateValue: what a semaphore word held just before the list was copied.
 struct GateValueRecord {
-    u64 address;
+    u32 address_low;
+    u32 address_high;
     u32 value;
-    u32 padding{};
 };
 
 struct PresentLayer {

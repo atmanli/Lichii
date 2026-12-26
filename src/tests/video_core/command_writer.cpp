@@ -246,9 +246,12 @@ TEST_CASE("GPFIFO runs lists the game writes after it submits them",
     constexpr GPUVAddr commands = 0x101000;
     constexpr GPUVAddr semaphore = 0x102000;
     constexpr u32 acquire_gequal = 4;
+    const auto cpu_write = [&](GPUVAddr address, u32 value) {
+        std::memcpy(backing + (address - gate), &value, sizeof(value));
+    };
     const auto write_words = [&](GPUVAddr address, std::span<const u32> words) {
         for (size_t i = 0; i < words.size(); ++i) {
-            memory.Write<u32>(address + i * sizeof(u32), words[i]);
+            cpu_write(address + i * sizeof(u32), words[i]);
         }
     };
     const auto header = [](u32 method, u32 count) {
@@ -288,23 +291,23 @@ TEST_CASE("GPFIFO runs lists the game writes after it submits them",
         run();
         REQUIRE(pusher.HasPendingAcquire());
         write_words(commands, std::array{header(0x4c8, 1), u32{7}});
-        memory.Write<u32>(semaphore, 1);
+        cpu_write(semaphore, 1);
         run();
         check_ran_new_words();
     }
     // The channel knows the semaphore from an earlier acquire.
     const auto acquire_once = [&] {
         pusher.Push(submit(gate, 5));
-        memory.Write<u32>(semaphore, 1);
+        cpu_write(semaphore, 1);
         run();
-        memory.Write<u32>(gate + 3 * sizeof(u32), 2);
+        cpu_write(gate + 3 * sizeof(u32), 2);
     };
     SECTION("released before the GPU thread reaches the acquire") {
         acquire_once();
         auto gate_list = submit(gate, 5);
         auto command_list = submit(commands, 2);
         write_words(commands, std::array{header(0x4c8, 1), u32{7}});
-        memory.Write<u32>(semaphore, 2);
+        cpu_write(semaphore, 2);
         pusher.Push(std::move(gate_list));
         SECTION("with the list queued behind it") {}
         SECTION("with the list still on its way") {
@@ -321,7 +324,7 @@ TEST_CASE("GPFIFO runs lists the game writes after it submits them",
             acquire_once();
         }
         SECTION("on a semaphore it acquires for the first time") {}
-        memory.Write<u32>(semaphore, 2);
+        cpu_write(semaphore, 2);
         auto gate_list = submit(gate, 5);
         auto command_list = submit(commands, 2);
         write_words(commands, std::array{header(0x4c7, 1), u32{0xbeef}});
@@ -335,10 +338,13 @@ TEST_CASE("GPFIFO runs lists the game writes after it submits them",
         acquire_once();
         auto gate_list = submit(gate, 5);
         auto command_list = submit(commands, 2);
-        const auto device = memory.GpuToCpuAddress(semaphore);
-        REQUIRE(device);
-        Tegra::Nx2AcquiredWords::Get().OnGpuWrite(*device, 1);
-        memory.Write<u32>(semaphore, 2);
+        SECTION("with a semaphore release") {
+            memory.Write<u32>(semaphore, 2);
+        }
+        SECTION("with a block of data") {
+            const std::array<u32, 3> block{0, 2, 0};
+            memory.WriteBlockUnsafe(semaphore - sizeof(u32), block.data(), sizeof(block));
+        }
         write_words(commands, std::array{header(0x4c7, 1), u32{0xbeef}});
         pusher.Push(std::move(gate_list));
         pusher.Push(std::move(command_list));

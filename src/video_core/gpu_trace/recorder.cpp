@@ -227,7 +227,8 @@ void WriteSubmit(const Tegra::CommandList& list, s32 channel, Recorder& r) {
     std::vector<GateValueRecord> gates;
     gates.reserve(list.gate_values.size());
     for (const auto& gate : list.gate_values) {
-        gates.push_back({gate.address, gate.value});
+        gates.push_back({static_cast<u32>(gate.address), static_cast<u32>(gate.address >> 32),
+                         gate.value});
     }
     const std::array<std::span<const u8>, 7> parts{
         Bytes(header),

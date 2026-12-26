@@ -572,6 +572,7 @@ jobs:
             -DENABLE_QT_TRANSLATION=ON
             "-DCMAKE_PREFIX_PATH=$QT_ROOT_DIR"
             -DLICHII_USE_BUNDLED_SDL3=ON
+            -DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON
             -DVulkanHeaders_FORCE_BUNDLED=ON
             -DVulkanUtilityLibraries_FORCE_BUNDLED=ON
             -DENABLE_UPDATE_CHECKER=ON

@@ -230,6 +230,7 @@ jobs:
             -DLICHII_USE_BUNDLED_QT=OFF \
             "-DCMAKE_PREFIX_PATH=$QT_ROOT_DIR" \
             -DLICHII_USE_BUNDLED_SDL3=ON \
+            -DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON \
             -DVulkanHeaders_FORCE_BUNDLED=ON \
             -DVulkanUtilityLibraries_FORCE_BUNDLED=ON \
             -DENABLE_UPDATE_CHECKER=ON \
@@ -371,6 +372,7 @@ jobs:
             -DLICHII_ROOM=OFF \
             -DLICHII_ROOM_STANDALONE=OFF \
             -DLICHII_USE_BUNDLED_SDL3=ON \
+            -DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON \
             -DVulkanHeaders_FORCE_BUNDLED=ON \
             -DVulkanUtilityLibraries_FORCE_BUNDLED=ON \
             -DUSE_FASTER_LINKER=ON \

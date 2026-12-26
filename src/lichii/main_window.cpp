@@ -9556,6 +9556,9 @@ void MainWindow::OnLanguageChanged(const QString& locale) {
 
     const QString previous_title = windowTitle();
     ui->retranslateUi(this);
+    if (big_picture_action) {
+        big_picture_action->setText(tr("Big Picture Mode"));
+    }
     multiplayer_state->retranslateUi();
     if (emulation_running) {
         setWindowTitle(previous_title);

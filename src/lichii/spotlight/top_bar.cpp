@@ -6,6 +6,7 @@
 #include <QAction>
 #include <QApplication>
 #include <QCursor>
+#include <QEvent>
 #include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -102,6 +103,16 @@ public:
                 break;
             }
         });
+        RetranslateUI();
+    }
+
+    void RetranslateUI() {
+        const QString description = kind == Kind::Minimize ? QWidget::tr("Minimize window")
+                                    : kind == Kind::Maximize
+                                        ? QWidget::tr("Maximize or restore window")
+                                        : QWidget::tr("Close window");
+        setToolTip(description);
+        setAccessibleName(description);
     }
 
 #ifdef Q_OS_WIN
@@ -116,6 +127,13 @@ public:
 #endif
 
 protected:
+    void changeEvent(QEvent* event) override {
+        if (event->type() == QEvent::LanguageChange) {
+            RetranslateUI();
+        }
+        QAbstractButton::changeEvent(event);
+    }
+
     void paintEvent(QPaintEvent*) override {
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing);
@@ -669,15 +687,9 @@ void WindowDragBar::AddWindowControls(QHBoxLayout* row) {
     controls->setContentsMargins(5, 0, 0, 0);
     controls->setSpacing(3);
     using enum WindowButton::Kind;
-    const auto add = [&](WindowButton::Kind kind, const QString& description) {
-        auto* button = new WindowButton(kind, window_controls);
-        button->setToolTip(description);
-        button->setAccessibleName(description);
-        controls->addWidget(button);
-    };
-    add(Minimize, QWidget::tr("Minimize window"));
-    add(Maximize, QWidget::tr("Maximize or restore window"));
-    add(Close, QWidget::tr("Close window"));
+    for (const auto kind : {Minimize, Maximize, Close}) {
+        controls->addWidget(new WindowButton(kind, window_controls));
+    }
     row->addWidget(window_controls);
 }
 
@@ -1041,6 +1053,65 @@ void TopBar::UpdateResponsiveLayout(int width) {
     if (height() != target_h) {
         setFixedHeight(target_h);
     }
+}
+
+void TopBar::RetranslateUI() {
+    const bool phone = form_factor == BigPictureFormFactor::Phone;
+    if (wordmark != nullptr) {
+        wordmark->setText(tr("Lichii"));
+    }
+    if (platforms != nullptr) {
+        platforms->SetOptions({tr("All"), tr("Switch 2"), tr("Switch 1")});
+        platforms->setAccessibleName(tr("Filter by console"));
+    }
+    if (multiplayer_button != nullptr) {
+        const QString label = tr("Multiplayer");
+        multiplayer_button->setText(phone ? QString{} : label);
+        multiplayer_button->setToolTip(tr("Multiplayer rooms and public lobby"));
+        multiplayer_button->setAccessibleName(label);
+    }
+    if (add_button != nullptr) {
+        add_button->setToolTip(tr("Add or load games"));
+        add_button->setAccessibleName(add_button->toolTip());
+    }
+    if (settings_button != nullptr) {
+        const QString label = tr("Settings");
+        settings_button->setText(phone ? QString{} : label);
+        settings_button->setAccessibleName(label);
+    }
+    if (more_button != nullptr) {
+        const QString label = tr("Tools & help");
+        more_button->setText(phone ? QString{} : label);
+        more_button->setAccessibleName(label);
+    }
+    if (phone_search != nullptr) {
+        phone_search->setAccessibleName(tr("Search games"));
+    }
+    if (form_factor == BigPictureFormFactor::Desktop) {
+        row->invalidate();
+        const int multiplayer_width = multiplayer_button != nullptr
+                                          ? multiplayer_button->sizeHint().width() + row->spacing()
+                                          : 0;
+        const int filters_width =
+            platforms->sizeHint().width() + multiplayer_width + search_field->minimumWidth();
+        if (!compact) {
+            wide_minimum = row->minimumSize().width();
+        } else {
+            wide_minimum = row->minimumSize().width() + filters_width + 2 * row->spacing();
+        }
+        compact_minimum = std::max(wide_minimum - filters_width - 2 * row->spacing(),
+                                   filters_width + row->spacing() + row->contentsMargins().left() +
+                                       row->contentsMargins().right());
+    }
+    UpdateResponsiveLayout(width());
+    updateGeometry();
+}
+
+void TopBar::changeEvent(QEvent* event) {
+    if (event->type() == QEvent::LanguageChange) {
+        RetranslateUI();
+    }
+    WindowDragBar::changeEvent(event);
 }
 
 void TopBar::resizeEvent(QResizeEvent* event) {

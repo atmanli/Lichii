@@ -269,6 +269,18 @@ void FenceReports(DmaPusher& dma_pusher) {
     OnBack([rasterizer = dma_pusher.rasterizer] { rasterizer->KickPendingFences(); }, FenceWrites);
 }
 
+// An acquire is met by the word in memory and its channel goes on without a suspension.
+void PassedInMemory(DmaPusher& dma_pusher, const Puller::PendingAcquire& acquire) {
+    const auto device = dma_pusher.memory_manager.GpuToCpuAddress(acquire.address);
+    if (!device) {
+        return;
+    }
+    const u32 word = dma_pusher.memory_manager.Read<u32>(acquire.address);
+    if (!VideoCommon::GpuSplit::Get().GpuReleased(*device, word)) {
+        dma_pusher.OnGatePassed(acquire);
+    }
+}
+
 // EDEN_NX2_ACQUIRE_VERIFY=1: drains anyway and counts where the word after the drain disagrees
 // with what CheckWithoutDrain decided.
 void VerifyWithoutDrain(DmaPusher& dma_pusher, const Puller::PendingAcquire& acquire,
@@ -575,7 +587,8 @@ void Puller::ProcessSemaphoreTriggerMethod(DmaPusher& dma_pusher) {
             // Unvalued: it lands in guest memory as the release does, unless a direct release makes
             // the word its own first (Nx2DirectReleaseWords).
             if (const auto device = dma_pusher.memory_manager.GpuToCpuAddress(mirror)) {
-                split.NoteUnknownWrites(*device, size, landing);
+                split.NoteSemaphoreWrite(*device, payload, false, false, landing);
+                split.NoteUnknownWrites(*device + sizeof(u32), size - sizeof(u32), landing);
             }
         }
     } else if (g_nx2_ampere) {
@@ -614,6 +627,9 @@ void Puller::ProcessSemaphoreTriggerMethod(DmaPusher& dma_pusher) {
             }
             VideoCommon::Count(stats.passed);
             VerifyWithoutDrain(dma_pusher, acquire, without_drain);
+            if (without_drain == AcquireCheck::Met) {
+                PassedInMemory(dma_pusher, acquire);
+            }
             // Found met: the CPU may have rewritten what the next draws read before it released.
             VideoCommon::Nx2FastDraw::NoteSync();
             return;
@@ -628,6 +644,7 @@ void Puller::ProcessSemaphoreTriggerMethod(DmaPusher& dma_pusher) {
             VideoCommon::Count(stats.drained);
             DrainBack();
             if (acquire.Matches(ReadSemaphoreWord(dma_pusher, acquire.address))) {
+                PassedInMemory(dma_pusher, acquire);
                 VideoCommon::Nx2FastDraw::NoteSync();
                 return;
             }
@@ -664,6 +681,7 @@ void Puller::ProcessSemaphoreTriggerMethod(DmaPusher& dma_pusher) {
             VideoCommon::Nx2Profile::Add(VideoCommon::Nx2Profile::Counter::AcquireWaits, 1);
         } else {
             waiters.Remove(this);
+            PassedInMemory(dma_pusher, acquire);
         }
     } else {
         DrainBack();

@@ -1330,6 +1330,10 @@ TEST_CASE("Split counts a fenced semaphore write in memory once its fence ran, n
     REQUIRE(queued->payload == 23);
     split.Drain(VideoCommon::DrainSite::Other);
     REQUIRE_FALSE(split.QueuedSemaphoreWriteAt(0x1000).has_value());
+    // The word still tells the release from a value the CPU stores.
+    REQUIRE(split.GpuReleased(0x1000, 23));
+    REQUIRE_FALSE(split.GpuReleased(0x1000, 24));
+    REQUIRE_FALSE(split.GpuReleased(0x3000, 23));
     // A later entry cannot retire an earlier one whose operation has yet to run.
     Hold first;
     Hold later;

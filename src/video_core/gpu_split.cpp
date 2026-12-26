@@ -761,6 +761,11 @@ std::optional<GpuSplit::QueuedSemaphoreWrite> GpuSplit::QueuedSemaphoreWriteAt(
                                 it->second.fenced, it->second.position, it->second.entry};
 }
 
+bool GpuSplit::GpuReleased(u64 device_address, u32 value) const {
+    const auto it = semaphore_writes.find(device_address & ~u64{3});
+    return it != semaphore_writes.end() && it->second.payload == value;
+}
+
 void GpuSplit::NoteSyncpointIncrement(u32 id, Landing landing) {
     if (id >= NumTrackedSyncpoints) {
         return;

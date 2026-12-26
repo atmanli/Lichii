@@ -525,6 +525,9 @@ bool Replayer::Submit(const Record& record, std::string& error) {
         list.submitted_words.push_back(Tegra::CommandHeader{word});
     }
     list.deferred_entries.assign(deferred.begin(), deferred.end());
+    if (it->second->payload) {
+        it->second->payload->dma_pusher.SampleGates(list);
+    }
     system.GPU().PushGPUEntries(it->second->bind_id, std::move(list));
     return true;
 }

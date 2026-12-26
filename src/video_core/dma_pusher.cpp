@@ -8,6 +8,7 @@
 #include <bit>
 #include <cstdlib>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
 #include <span>
 #include <thread>
@@ -286,6 +287,7 @@ void DmaPusher::WaitForSnapshotCopies() {
 }
 
 bool DmaPusher::QueueSnapshotCopy(CommandList& list, u64 now) {
+    SampleGates(list);
     const u64 number = SnapshotCopier::Get().Queue({&memory_manager, &list});
     if (number == 0) {
         return false;
@@ -1437,6 +1439,7 @@ void DmaPusher::NoteEngineWrites(Engines::EngineTypes type, u32 method) {
 void DmaPusher::RefreshSnapshot(CommandList& list, u64 now, size_t first_entry) {
     // An older job of the copier (queued at an earlier resume) still writes these words.
     WaitForCopyJob(list);
+    SampleGates(list);
     list.snapshot_suspensions = now;
     for (size_t i = first_entry; i < list.command_lists.size() && i < list.submitted_offsets.size();
          ++i) {
@@ -1449,6 +1452,86 @@ void DmaPusher::RefreshSnapshot(CommandList& list, u64 now, size_t first_entry) 
                                        entry.size * sizeof(u32));
     }
     list.deferred_entries.clear();
+}
+
+void DmaPusher::SampleGates(CommandList& list) const {
+    list.gate_values.clear();
+    list.gate_passes = gate_passes.load(std::memory_order_acquire);
+    for (const GateWord& word : gate_words) {
+        const GPUVAddr address = word.address.load(std::memory_order_acquire);
+        if (address == 0) {
+            continue;
+        }
+        if (const u8* const pointer = std::as_const(memory_manager).GetPointer(address)) {
+            u32 value;
+            std::memcpy(&value, pointer, sizeof(value));
+            list.gate_values.push_back({address, value});
+        }
+    }
+    std::atomic_thread_fence(std::memory_order_acquire);
+}
+
+bool DmaPusher::CopiedBefore(const CommandList& list,
+                             const Engines::Puller::PendingAcquire& acquire) {
+    return !list.submitted_offsets.empty() &&
+           std::ranges::none_of(list.gate_values, [&](const CommandList::GateValue& gate) {
+               return gate.address == acquire.address && acquire.Matches(gate.value);
+           });
+}
+
+bool DmaPusher::CopiedBeforePassedGate(const CommandList& list) const {
+    return std::ranges::any_of(gate_words, [&](const GateWord& word) {
+        return word.passed && list.gate_passes < word.pass && CopiedBefore(list, *word.passed);
+    });
+}
+
+void DmaPusher::OnGatePassed(const Engines::Puller::PendingAcquire& acquire) {
+    if (!ResnapshotEnabled()) {
+        return;
+    }
+    auto word = std::ranges::find_if(gate_words, [&](const GateWord& known) {
+        return known.address.load(std::memory_order_relaxed) == acquire.address;
+    });
+    if (word == gate_words.end()) {
+        word = gate_words.begin() + (next_gate_word++ % gate_words.size());
+        word->address.store(acquire.address, std::memory_order_release);
+    }
+    word->passed = acquire;
+    word->pass = gate_passes.load(std::memory_order_relaxed) + 1;
+    gate_passes.store(word->pass, std::memory_order_release);
+    const u64 now = suspensions.load(std::memory_order_acquire);
+    // The words of the current entry before the acquire ran already; those after it are read from
+    // the copy, in place.
+    size_t first_entry = dma_pushbuffer_subindex;
+    for (CommandList& list : dma_pushbuffer) {
+        if (CopiedBefore(list, acquire)) {
+            RefreshBehindGate(list, now, first_entry);
+        }
+        first_entry = 0;
+    }
+}
+
+void DmaPusher::RefreshBehindGate(CommandList& list, u64 now, size_t first_entry) {
+    static const bool check = std::getenv("EDEN_NX2_LIVE_READ_CHECK") != nullptr;
+    if (!check) {
+        RefreshSnapshot(list, now, first_entry);
+        return;
+    }
+    WaitForCopyJob(list);
+    const auto old_words = list.submitted_words;
+    RefreshSnapshot(list, now, first_entry);
+    static std::atomic<u64> copied{};
+    static std::atomic<u64> differing{};
+    const u64 total = copied.fetch_add(1) + 1;
+    const bool differs = !std::ranges::equal(old_words, list.submitted_words, {},
+                                             &CommandHeader::argument, &CommandHeader::argument);
+    const u64 changed = differs ? differing.fetch_add(1) + 1 : differing.load();
+    if ((differs && changed <= 8) || total % 10000 == 0) {
+        LOG_INFO(HW_GPU,
+                 "Channel {}: {} lists copied again behind an acquire met without a wait, {} had "
+                 "changed since they were submitted",
+                 channel_state.bind_id, total, changed);
+    }
 }
 
 void DmaPusher::RefreshDeferredEntries(CommandList& list) {

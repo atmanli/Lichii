@@ -1826,12 +1826,11 @@ void BlockLinearUnswizzle3DPass::UnswizzleChunk(
         };
 
         // Single barrier handles both buffer and image
+        // TRANSFER: after the first chunk, pre_barrier's srcAccessMask is the previous chunk's
+        // TRANSFER_WRITE.
         cmdbuf.PipelineBarrier(
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-            VK_PIPELINE_STAGE_TRANSFER_BIT,
-            0,
-            nullptr, buffer_barrier, pre_barrier
-        );
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, nullptr, buffer_barrier, pre_barrier);
 
         // Copy chunk to correct Z position in image
         const VkBufferImageCopy copy{

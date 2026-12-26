@@ -16,6 +16,7 @@
 #include "network/room.h"
 #include "network/room_enet.h"
 #include "network/room_member.h"
+#include "network/room_mod_packet.h"
 
 namespace Network {
 
@@ -57,6 +58,7 @@ public:
     mutable std::mutex member_information_mutex;
     /// Information about the room we're connected to.
     RoomInformation room_information;
+    mutable std::mutex room_information_mutex;
 
     /// The current game name, id and version
     GameInfo current_game_info;
@@ -331,12 +333,6 @@ void RoomMember::RoomMemberImpl::HandleRoomInformationPacket(const ENetEvent* ev
     packet.Read(info.port);
     packet.Read(info.preferred_game.name);
     packet.Read(info.host_username);
-    room_information.name = info.name;
-    room_information.description = info.description;
-    room_information.member_slots = info.member_slots;
-    room_information.port = info.port;
-    room_information.preferred_game = info.preferred_game;
-    room_information.host_username = info.host_username;
 
     u32 num_members;
     packet.Read(num_members);
@@ -367,7 +363,13 @@ void RoomMember::RoomMemberImpl::HandleRoomInformationPacket(const ENetEvent* ev
         }
     }
     members_lock.unlock();
-    Invoke(room_information);
+    ReadRoomModManifestTail(packet, info.preferred_game.id, info.mod_list,
+                            &info.mod_list_truncated, &info.has_mod_manifest);
+    {
+        std::lock_guard lock{room_information_mutex};
+        room_information = info;
+    }
+    Invoke(info);
 }
 
 void RoomMember::RoomMemberImpl::HandleJoinPacket(const ENetEvent* event, u64 generation,
@@ -500,8 +502,10 @@ void RoomMember::RoomMemberImpl::Disconnect() {
         std::lock_guard lock{member_information_mutex};
         member_information.clear();
     }
-    room_information.member_slots = 0;
-    room_information.name.clear();
+    {
+        std::lock_guard lock{room_information_mutex};
+        room_information = {};
+    }
 
     if (!server) {
         return;
@@ -637,6 +641,7 @@ const IPv4Address& RoomMember::GetFakeIpAddress() const {
 }
 
 RoomInformation RoomMember::GetRoomInformation() const {
+    std::lock_guard lock{room_member_impl->room_information_mutex};
     return room_member_impl->room_information;
 }
 

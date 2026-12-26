@@ -110,9 +110,9 @@ jobs:
       actions: read
     outputs:
       build: ${{ steps.nightly.outputs.build || 'true' }}
-      matrix: ${{ steps.matrix.outputs.matrix }}
       label: ${{ steps.version.outputs.label }}
       built: ${{ steps.version.outputs.built }}
+      matrix: ${{ steps.matrix.outputs.matrix }}
     steps:
       - name: Skip a nightly run for a commit nx2 already built
         id: nightly

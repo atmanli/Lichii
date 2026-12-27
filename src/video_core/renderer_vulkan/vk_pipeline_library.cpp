@@ -39,12 +39,13 @@ std::shared_ptr<const GplLibrary> GraphicsPipelineLibraryCache::GetOrCreate(
     bool owner = false;
     {
         std::scoped_lock lock{mutex};
-        auto [it, inserted] = entries.try_emplace(key);
-        if (inserted) {
-            it->second = std::make_shared<Entry>();
+        if (const auto it = entries.find(key); it != entries.end()) {
+            entry = it->second;
+        } else {
+            entry = std::make_shared<Entry>();
+            entries.emplace(key, entry);
             owner = true;
         }
-        entry = it->second;
     }
     if (!owner) {
         std::unique_lock lock{entry->mutex};

@@ -1332,6 +1332,35 @@ TEST_CASE("Inline writes supersede pending payload timestamps before or after ha
     }
 }
 
+TEST_CASE("A 32-bit pixel count report leads with its payload", "[buffer_ports][query_cache]") {
+    Fixture f;
+    const auto accuracy = Settings::values.current_gpu_accuracy;
+    SCOPE_EXIT {
+        Settings::values.current_gpu_accuracy = accuracy;
+    };
+    Settings::values.current_gpu_accuracy = Settings::GpuAccuracy::Low;
+    Tegra::Control::ChannelState state{0};
+    state.memory_manager = &*f.memory;
+    state.payload.emplace(f.system, *f.memory, state);
+    PayloadRuntime runtime;
+    VideoCommon::QueryCacheBase<PayloadRuntime> queries{f.gpu, f.rasterizer, f.device, runtime};
+    queries.CreateChannel(state);
+    queries.BindToChannel(state.bind_id);
+    const auto report = [&](VideoCommon::QueryType type, u32 payload) {
+        std::memset(f.bytes, 0xff, 16);
+        queries.CounterReport(0x100000, type, VideoCommon::QueryPropertiesFlags::HasTimeout,
+                              payload, 0);
+        u32 word{};
+        std::memcpy(&word, f.bytes, sizeof(word));
+        return word;
+    };
+    // The guest marks the word with 1 and waits for the payload it sent.
+    CHECK(report(VideoCommon::QueryType::ZPassPixelCount, 0) == 0);
+    CHECK(report(VideoCommon::QueryType::ZPassPixelCount, 7) == 7);
+    CHECK(report(VideoCommon::QueryType::Payload, 7) == 7);
+    CHECK(report(VideoCommon::QueryType::ZCullStats0, 7) == 1);
+}
+
 TEST_CASE("Deferred compute binds the packed descriptor captured before cbuf reuse",
           "[buffer_ports]") {
     Fixture f;

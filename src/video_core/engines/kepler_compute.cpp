@@ -672,6 +672,13 @@ void KeplerCompute::CallMethod(Core::System& system, u32 method, u32 method_argu
         break;
     }
     case KEPLER_COMPUTE_REG_INDEX(launch): {
+        // SEND_SIGNALING_PCAS_B: bit 0 invalidates the QMD, bit 1 schedules it.
+        if (!(method_argument & 2)) {
+            // No launch takes its grid from before this: Mesa's drivers, for one, send both bits at
+            // once, after they uploaded the grid.
+            uploads.clear();
+            break;
+        }
         const GPUVAddr launch_desc_loc = regs.launch_desc_loc.Address();
 
         for (auto& data : uploads) {

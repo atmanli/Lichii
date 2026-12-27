@@ -71,6 +71,7 @@ add_executable(tests
     core/nx2_hdr_notifications.cpp
     core/nx2_video_ready.cpp
     core/general_channel.cpp
+    core/hle_reply_address.cpp
     core/home_menu.cpp
     core/window_system.cpp
     core/applet_system_data.cpp

@@ -2855,7 +2855,8 @@ void BufferCache<P>::UnbindComputeTextureBuffers() {
 
 template <class P>
 void BufferCache<P>::BindComputeTextureBuffer(size_t tbo_index, GPUVAddr gpu_addr, u32 size,
-                                              PixelFormat format, bool is_written, bool is_image) {
+                                              PixelFormat format, bool is_written, bool is_image,
+                                              bool preserve_null_format) {
     if (tbo_index >= channel_state->compute_texture_buffers.size()) [[unlikely]] {
         LOG_ERROR(HW_GPU, "Texture buffer index {} exceeds maximum texture buffer count",
                   tbo_index);
@@ -2866,8 +2867,13 @@ void BufferCache<P>::BindComputeTextureBuffer(size_t tbo_index, GPUVAddr gpu_add
     if constexpr (SEPARATE_IMAGE_BUFFERS_BINDINGS) {
         channel_state->image_compute_texture_buffers |= (is_image ? 1U : 0U) << tbo_index;
     }
-    channel_state->compute_texture_buffers[tbo_index] =
-        GetTextureBufferBinding(gpu_addr, size, format, is_written);
+    auto& binding = channel_state->compute_texture_buffers[tbo_index];
+    binding = GetTextureBufferBinding(gpu_addr, size, format, is_written);
+    // Without native null descriptors Vulkan binds a real zero buffer. Its view must
+    // still match the unsigned sampled type declared by the shader.
+    if (preserve_null_format && binding.format == PixelFormat::Invalid) {
+        binding.format = format;
+    }
 }
 
 template <class P>

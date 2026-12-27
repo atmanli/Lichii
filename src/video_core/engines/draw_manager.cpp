@@ -286,6 +286,9 @@ void Maxwell3D::DrawManager::DrawEnd(Maxwell3D& maxwell3d, u32 instance_count, b
         draw_state.base_index = maxwell3d.regs.global_base_vertex_index;
         if (draw_state.draw_indexed) {
             draw_state.index_buffer = maxwell3d.regs.index_buffer;
+            // The write of its count marked it too, but a small or inline index draw since then
+            // may have used that mark for indices of its own
+            maxwell3d.dirty.flags[VideoCommon::Dirty::IndexBuffer] = true;
             ProcessDraw(maxwell3d, true, instance_count);
         } else {
             draw_state.vertex_buffer = maxwell3d.regs.vertex_buffer;

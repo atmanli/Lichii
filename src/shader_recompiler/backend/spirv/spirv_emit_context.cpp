@@ -532,6 +532,7 @@ void DefineSsbos(EmitContext& ctx, StorageTypeDefinition& type_def,
         ctx.Decorate(id, spv::Decoration::Binding, binding);
         ctx.Decorate(id, spv::Decoration::DescriptorSet, 0U);
         ctx.Name(id, "ssbos");
+        variables.push_back(id);
         if (ctx.profile.supported_spirv >= 0x00010400) {
             ctx.interfaces.push_back(id);
         }
@@ -2166,9 +2167,10 @@ void EmitContext::DefineStorageBuffers(const Info& info, u32& binding) {
         DefineSsbos(*this, storage_types.U32x4, &StorageDefinitions::U32x4, info, binding, U32[4],
                     sizeof(u32[4]), variables);
     }
-    // With more than one variable per descriptor, those of a binding name the same memory. Unless
+    // With more than one variable per binding, those of a binding name the same memory. Unless
     // they are Aliased, the driver may assume that a store to one doesn't change the others.
-    storage_buffers_aliased = variables.size() > info.storage_buffers_descriptors.size();
+    const size_t num_bindings{storage_buffer_array ? 1 : info.storage_buffers_descriptors.size()};
+    storage_buffers_aliased = variables.size() > num_bindings;
     if (storage_buffers_aliased) {
         for (const Id variable : variables) {
             Decorate(variable, spv::Decoration::Aliased);

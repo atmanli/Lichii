@@ -4,6 +4,7 @@
 #include <map>
 #include <set>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
@@ -21,8 +22,9 @@ struct StorageVariables {
     std::set<u32> aliased;                 ///< Every id decorated Aliased, of any kind
 };
 
-/// Two storage buffer descriptors read and written as `types`.
-StorageVariables Emit(IR::Type types, bool descriptor_aliasing, bool cas_loops = false) {
+/// Two storage buffer descriptors, or an array of `array_size`, read and written as `types`.
+StorageVariables Emit(IR::Type types, bool descriptor_aliasing, bool cas_loops = false,
+                      u32 array_size = 0) {
     ObjectPool<IR::Inst> pool;
     IR::Block block{pool};
     IR::Program program;
@@ -36,6 +38,10 @@ StorageVariables Emit(IR::Type types, bool descriptor_aliasing, bool cas_loops =
     program.info.uses_int8 = True(types & IR::Type::U8);
     program.info.uses_int64 = True(types & IR::Type::U64);
     program.info.storage_buffers_descriptors = {{0, 0, 1, true}, {0, 0x10, 1, true}};
+    for (u32 index = 2; index < array_size; ++index) {
+        program.info.storage_buffers_descriptors.push_back({0, index * 0x10, 1, true});
+    }
+    program.info.storage_buffer_array = array_size != 0;
     // Both helpers that take a storage buffer pointer: the atomics' loop and the one of the 8-bit
     // writes, which needs 8-bit storage access to be missing
     program.info.uses_global_increment = cas_loops;
@@ -123,6 +129,23 @@ TEST_CASE("Storage buffer variables alone on their binding are not Aliased",
             CHECK(ids.size() == 1);
         }
         CHECK(emitted.aliased.empty());
+    }
+}
+
+TEST_CASE("Storage buffer arrays that share their binding are Aliased",
+          "[video_core][spirv][storage_aliased]") {
+    // The number of variables doesn't depend on the number of descriptors
+    for (const u32 array_size : {2U, 4U}) {
+        for (const auto& [types, variables] :
+             {std::pair{IR::Type::U32, size_t{1}}, std::pair{IR::Type::U32x4, size_t{2}},
+              std::pair{IR::Type::U64 | IR::Type::U32x2, size_t{3}}}) {
+            CAPTURE(array_size, static_cast<u32>(types));
+            const StorageVariables emitted = Emit(types, true, false, array_size);
+            REQUIRE(emitted.bindings.size() == 1);
+            const std::set<u32>& ids = emitted.bindings.begin()->second;
+            CHECK(ids.size() == variables);
+            CHECK(emitted.aliased == (variables > 1 ? ids : std::set<u32>{}));
+        }
     }
 }
 

@@ -85,6 +85,9 @@ struct Runtime {
     u64 GetMaxStorageBufferRange() const {
         return 1ULL << 30;
     }
+    u64 GetMaxTransformFeedbackBufferSize() const {
+        return max_feedback_size;
+    }
     u32 GetStorageBufferAlignment() const {
         return alignment;
     }
@@ -211,6 +214,7 @@ struct Runtime {
     }
 
     u32 alignment{256};
+    u64 max_feedback_size{128ULL << 20};
     u32 allocations{}, downloads{}, uploads{}, finishes{}, waits{};
     u32 host_read_barriers{}, host_read_waits{}, queued_host_reads{};
     u64 upload_bytes{}, waited_tick{};
@@ -4002,7 +4006,9 @@ TEST_CASE("Transform feedback bindings in a large mapping are capped", "[buffer_
     constexpr GPUVAddr Large = 0x5'0000'0000;
     f.Map(Large, 0x1000000, 0xC000000);
 
-    // A negative size takes 8 MiB, a positive one what it asks for up to 128 MiB.
+    // A negative size takes 8 MiB, a positive one what it asks for up to the device's limit, here
+    // the smallest one the Vulkan specification allows.
+    REQUIRE(f.runtime.GetMaxTransformFeedbackBufferSize() == 0x8000000);
     CHECK(f.BindFeedback(-0x100, Large).size == 0x800000);
     CHECK(f.BindFeedback(0x1000000, Large).size == 0x1000000);
     CHECK(f.BindFeedback(0x8000000, Large).size == 0x8000000);
@@ -4014,6 +4020,25 @@ TEST_CASE("Transform feedback bindings in a large mapping are capped", "[buffer_
     constexpr GPUVAddr Exact = 0x6'0000'0000;
     f.Map(Exact, 0xE000000, 0x800000);
     CHECK(f.BindFeedback(-1, Exact, 1, 0).size == 0x800000);
+}
+
+TEST_CASE("Transform feedback bindings are as large as the device allows", "[buffer_ports]") {
+    TransformFeedbackFixture f;
+    constexpr GPUVAddr Large = 0x5'0000'0000;
+    f.Map(Large, 0x1000000, 0xC000000);
+
+    // 160 MiB of a 192 MiB mapping
+    f.runtime.max_feedback_size = 0xA000000;
+    CHECK(f.BindFeedback(0x8000001, Large).size == 0x8000001);
+    CHECK(f.BindFeedback(0xA000000, Large).size == 0xA000000);
+    CHECK(f.BindFeedback(0xA000001, Large).size == 0xA000000);
+
+    // No limit but the mapping's end. 4 GiB does not fit in 32 bits.
+    f.runtime.max_feedback_size = 1ULL << 32;
+    CHECK(f.BindFeedback(0xA000000, Large).size == 0xA000000);
+    CHECK(f.BindFeedback(0xC000000, Large, 1, 0).size == 0xC000000);
+    CHECK(f.BindFeedback((std::numeric_limits<s32>::max)(), Large).size == 0xC000000 - f.Offset);
+    CHECK(f.BindFeedback(-0x100, Large).size == 0x800000);
 }
 
 TEST_CASE("Transform feedback without mapped bytes binds nothing", "[buffer_ports]") {

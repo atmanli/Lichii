@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <array>
 #include <optional>
 #include "common/settings_enums.h"
 
@@ -12,6 +13,8 @@ using Quality = Settings::NvidiaDlssQuality;
 struct Extent {
     u32 width;
     u32 height;
+
+    bool operator==(const Extent&) const = default;
 };
 
 struct Range {
@@ -69,5 +72,39 @@ Selection Select(Quality requested, Extent render, Extent output, Query&& query)
     }
     return {std::nullopt, requested_range, requested != Quality::Automatic};
 }
+
+/// Ocarina's LDR input can change every frame. NGX's ranges depend on the output and
+/// preset, not the input. Only cache successful queries so a temporary failure can recover.
+class OcarinaRanges {
+public:
+    template <typename Query>
+    Selection Choose(Quality requested, Settings::NvidiaDlssPreset preset, Extent render,
+                     Extent output, Query&& query) {
+        if (output != last_output || preset != last_preset) {
+            ranges = {};
+            last_output = output;
+            last_preset = preset;
+        }
+        std::array<bool, ModeCount> tried{};
+        return Select(requested, render, output, [&](Quality mode) -> std::optional<Range> {
+            const auto index = static_cast<u32>(mode);
+            if (index >= ModeCount) {
+                return std::nullopt;
+            }
+            auto& range = ranges[index];
+            if (!range && !tried[index]) {
+                tried[index] = true;
+                range = query(mode);
+            }
+            return range;
+        });
+    }
+
+private:
+    static constexpr u32 ModeCount = static_cast<u32>(Quality::UltraPerformance) + 1;
+    Extent last_output{};
+    Settings::NvidiaDlssPreset last_preset{};
+    std::array<std::optional<Range>, ModeCount> ranges{};
+};
 
 } // namespace VideoCommon::DlssMode

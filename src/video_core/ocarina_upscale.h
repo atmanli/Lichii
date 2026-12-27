@@ -73,6 +73,15 @@ constexpr bool OcarinaUpscaleSizesMatch(OcarinaUpscalePass pass, bool full_size_
     return target_width == scene_width * 4 / 3 && target_height == scene_height * 4 / 3;
 }
 
+/// A scaled pass also occurs when the game drops below the usual 3/4 scale. Only a fixed
+/// DLSS render-scale patch makes that a Max Resolution pass.
+constexpr bool OcarinaUpscale4k(OcarinaUpscalePass pass, OcarinaUpscaleBackend backend,
+                                bool pass_1440p, bool native_resolution, bool render_scaled) {
+    return pass_1440p && !native_resolution &&
+           (backend != OcarinaUpscaleBackend::Dlss || pass != OcarinaUpscalePass::Scaled ||
+            render_scaled);
+}
+
 /// render_scaled: a DLSS render-scale patch shrank the scene to a size FSR 3.1 takes, so FSR 3.1
 /// reconstructs it when DLSS can't run.
 /// resolution_scaled: the resolution setting is not 1x. The upscaler refuses the rescaled scene on

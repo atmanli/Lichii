@@ -30,6 +30,7 @@ struct DynamicFeatures {
     bool has_extended_dynamic_state_3_blend;
     bool has_extended_dynamic_state_3_enables;
     bool has_dynamic_state3_depth_clamp_enable;
+    bool has_depth_clip_enable;
     bool has_dynamic_state3_logic_op_enable;
     bool has_dynamic_state3_line_stipple_enable;
     bool has_dynamic_vertex_input;
@@ -43,6 +44,23 @@ struct DynamicFeatures {
     bool has_viewport_fixup;
     ViewportLimits viewport_limits;
 };
+
+struct DepthClampClip {
+    bool clamp;
+    bool clip;
+};
+
+/// Whether pixels are clamped to the depth range, and whether geometry is clipped to it. Without
+/// VK_EXT_depth_clip_enable Vulkan clips exactly when it doesn't clamp, and geometry decides.
+[[nodiscard]] DepthClampClip MaxwellDepthClampClip(const Maxwell& regs, bool has_depth_clip_enable);
+
+/// Whether a viewport swizzle, given as the bits of its register, leaves z and w as they are.
+[[nodiscard]] bool SwizzleKeepsDepth(u32 swizzle) noexcept;
+
+/// Whether a pipeline clips geometry to the depth range when the guest does (`guest_clips`). One
+/// that puts every vertex on the far plane doesn't, as rounding can put them past it, unless the
+/// swizzle of its viewport takes them somewhere else.
+[[nodiscard]] bool PipelineClipsDepth(bool guest_clips, bool on_far_plane, u32 swizzle) noexcept;
 
 struct FixedPipelineState {
     static u32 PackComparisonOp(Maxwell::ComparisonOp op) noexcept;
@@ -169,6 +187,7 @@ struct FixedPipelineState {
             BitField<10, 1, u32> logic_op_enable;
             BitField<11, 1, u32> depth_clamp_disabled;
             BitField<12, 1, u32> line_stipple_enable;
+            BitField<13, 1, u32> depth_clip_disabled;
         };
         union {
             u32 raw2;

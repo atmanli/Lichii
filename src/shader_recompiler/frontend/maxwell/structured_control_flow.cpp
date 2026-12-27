@@ -1141,16 +1141,6 @@ private:
             // use a condition that isn't known yet.
             return;
         }
-        // Every demote must be the body of a selection before any is moved: stopping halfway
-        // would lose the demotes already taken out
-        const auto is_if_body{[&](const IR::Block* demote_block) {
-            return std::ranges::any_of(syntax_list, [&](const IR::AbstractSyntaxNode& asn) {
-                return asn.type == Type::If && asn.data.if_node.body == demote_block;
-            });
-        }};
-        if (!std::ranges::all_of(demote_blocks, is_if_body)) {
-            return;
-        }
         auto& asl{syntax_list};
         // A demote moves only when its selection holds nothing else: the demote alone in the
         // body block, then the empty block the kill opens, then the end of the selection. Code
@@ -1171,6 +1161,9 @@ private:
             const auto if_it{std::ranges::find_if(asl, [&](const IR::AbstractSyntaxNode& asn) {
                 return asn.type == Type::If && asn.data.if_node.body == demote_block;
             })};
+            if (if_it == asl.end()) {
+                return false;
+            }
             const auto body_it{std::next(if_it)};
             if (body_it == asl.end() || body_it->type != Type::Block ||
                 body_it->data.block != demote_block) {
@@ -1191,39 +1184,6 @@ private:
         if (demote_blocks.empty()) {
             return;
         }
-        const auto epilogue_func{[](const IR::AbstractSyntaxNode& asn) {
-            if (asn.type != Type::Block) {
-                return false;
-            }
-            for (const auto& inst : asn.data.block->Instructions()) {
-                if (inst.GetOpcode() == IR::Opcode::Epilogue) {
-                    return true;
-                }
-            }
-            return false;
-        }};
-        // The combined demote goes before the last block with the epilogue, so that block must
-        // follow every demote's selection: a program whose only EXIT comes before a demote would
-        // use the demote's condition before computing it
-        const auto epilogue_it{std::find_if(asl.rbegin(), asl.rend(), epilogue_func)};
-        if (epilogue_it == asl.rend()) {
-            return;
-        }
-        const auto epilogue_index{std::distance(asl.begin(), epilogue_it.base()) - 1};
-        const auto ends_before_epilogue{[&](const IR::Block* demote_block) {
-            const auto if_it{std::ranges::find_if(asl, [&](const IR::AbstractSyntaxNode& asn) {
-                return asn.type == Type::If && asn.data.if_node.body == demote_block;
-            })};
-            const IR::Block* const merge{if_it->data.if_node.merge};
-            const auto end_if_it{
-                std::find_if(if_it, asl.end(), [&](const IR::AbstractSyntaxNode& asn) {
-                    return asn.type == Type::EndIf && asn.data.end_if.merge == merge;
-                })};
-            return std::distance(asl.begin(), end_if_it) < epilogue_index;
-        }};
-        if (!std::ranges::all_of(demote_blocks, ends_before_epilogue)) {
-            return;
-        }
         s64 last_iterator_offset{};
         for (const IR::Block* demote_block : demote_blocks) {
             const auto start_it{asl.begin() + last_iterator_offset};
@@ -1231,7 +1191,7 @@ private:
                 return asn.type == Type::If && asn.data.if_node.body == demote_block;
             })};
             if (asl_it == asl.end()) {
-                // Not reached: the check above found a selection for every demote.
+                // Not reached: every demote left is alone in a selection.
                 return;
             }
             const IR::Block* const end_if = asl_it->data.if_node.merge;
@@ -1249,6 +1209,17 @@ private:
             });
             asl_it = asl.erase(asl_it);
         }
+        const auto epilogue_func{[](const IR::AbstractSyntaxNode& asn) {
+            if (asn.type != Type::Block) {
+                return false;
+            }
+            for (const auto& inst : asn.data.block->Instructions()) {
+                if (inst.GetOpcode() == IR::Opcode::Epilogue) {
+                    return true;
+                }
+            }
+            return false;
+        }};
         const auto reverse_it{std::find_if(asl.rbegin(), asl.rend(), epilogue_func)};
         const auto return_block_it{(reverse_it + 1).base()};
 

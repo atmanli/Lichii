@@ -17,6 +17,8 @@
 #include <algorithm>
 #include <exception>
 #include <system_error>
+#include <openssl/err.h>
+#include <openssl/pem.h>
 #include "common/logging.h"
 #include "web_service/verify_user_jwt.h"
 #include "web_service/web_backend.h"
@@ -24,34 +26,48 @@
 
 namespace WebService {
 
+// Whether tokens can be checked with it, read as cpp-jwt does
+static bool IsPublicKey(const std::string& pem) {
+    const jwt::BIO_uptr bio{BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size())),
+                            jwt::bio_deletor};
+    const jwt::EC_PKEY_uptr key{PEM_read_bio_PUBKEY(bio.get(), nullptr, nullptr, nullptr),
+                                jwt::ev_pkey_deletor};
+    ERR_clear_error();
+    return key != nullptr;
+}
+
 // The key, or the error in place of it
-static WebResult GetPublicKey(const std::string& host, std::chrono::seconds timeout) {
+static WebResult GetPublicKey(const std::string& host, std::chrono::seconds timeout,
+                              std::chrono::seconds reply_timeout) {
     static std::mutex mutex;
     static std::string public_key;
+    static std::string key_host;
     {
         std::scoped_lock lock{mutex};
-        if (!public_key.empty()) {
+        if (!public_key.empty() && key_host == host) {
             return WebResult{WebResult::Code::Success, "", public_key};
         }
     }
-    Client client(host, "", "", timeout); // no need for credentials here
+    Client client(host, "", "", timeout, reply_timeout); // no need for credentials here
     WebResult result = client.GetPlain("/jwt/external/key.pem", true);
-    if (result.result_code == WebResult::Code::Success && result.returned_data.empty()) {
-        result = WebResult{WebResult::Code::WrongContent, "Empty key", ""};
+    if (result.result_code == WebResult::Code::Success && !IsPublicKey(result.returned_data)) {
+        result = WebResult{WebResult::Code::WrongContent, "Not a public key", ""};
     }
     if (result.result_code == WebResult::Code::Success) {
         LOG_INFO(WebService, "Fetched external JWT public key (size={})",
                  result.returned_data.size());
         std::scoped_lock lock{mutex};
         public_key = result.returned_data;
+        key_host = host;
     }
     return result;
 }
 
 VerifyUserJWT::VerifyUserJWT(const std::string& host, std::chrono::milliseconds first_retry_delay) {
     // Whether there is nothing left to ask for
-    const auto fetch = [this, host](std::chrono::seconds timeout) {
-        const WebResult result = GetPublicKey(host, timeout);
+    const auto fetch = [this, host](std::chrono::seconds timeout,
+                                    std::chrono::seconds reply_timeout = {}) {
+        const WebResult result = GetPublicKey(host, timeout, reply_timeout);
         if (result.result_code == WebResult::Code::Success) {
             std::scoped_lock lock{pub_key_mutex};
             pub_key = result.returned_data;
@@ -71,7 +87,7 @@ VerifyUserJWT::VerifyUserJWT(const std::string& host, std::chrono::milliseconds 
         constexpr std::chrono::seconds RetryTimeout{5};
         RetryDelays delays{first_retry_delay};
         while (Common::StoppableTimedWait(stop_token, delays.Next())) {
-            if (fetch(RetryTimeout)) {
+            if (fetch(RetryTimeout, RetryTimeout)) {
                 break;
             }
         }

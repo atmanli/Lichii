@@ -136,7 +136,8 @@ void RoomJson::ClearPlayers() {
 }
 
 AnnounceMultiplayerRoom::RoomList RoomJson::GetRoomList() {
-    auto reply = client.GetJson("/lobby", true).returned_data;
+    // The lobby asks from its own thread, also while the room is announced
+    auto reply = Client{host, username, token}.GetJson("/lobby", true).returned_data;
     if (reply.empty()) {
         return {};
     }
@@ -156,10 +157,11 @@ void RoomJson::Delete() {
     if (room_id.empty()) {
         LOG_ERROR(WebService, "Room must be registered to be deleted");
     } else {
-        // The threads stay in the vector until the destructor joins them, so the client is valid.
-        // The id is copied: the next room can be registered before the thread runs.
-        detached_tasks.emplace_back(
-            [this, id = room_id] { client.DeleteJson(fmt::format("/lobby/{}", id), "", false); });
+        // The next room can be registered meanwhile: the thread has its own client, and the id is
+        // copied. The threads stay in the vector until the destructor joins them.
+        detached_tasks.emplace_back([this, id = room_id] {
+            Client{host, username, token}.DeleteJson(fmt::format("/lobby/{}", id), "", false);
+        });
     }
 }
 

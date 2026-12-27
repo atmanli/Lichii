@@ -45,9 +45,9 @@ std::string ServerOrigin(std::string_view address) {
 
 struct Client::Impl {
     Impl(std::string host_, std::string username_, std::string token_,
-         std::chrono::seconds timeout_)
+         std::chrono::seconds timeout_, std::chrono::seconds reply_timeout_)
         : host{ServerOrigin(host_)}, username{std::move(username_)}, token{std::move(token_)},
-          timeout{timeout_} {
+          timeout{timeout_}, reply_timeout{reply_timeout_} {
         std::scoped_lock lock{jwt_cache.mutex};
         if (this->host == jwt_cache.host && this->username == jwt_cache.username &&
             this->token == jwt_cache.token) {
@@ -105,6 +105,7 @@ struct Client::Impl {
                 cli->set_connection_timeout(timeout);
                 cli->set_read_timeout(timeout);
                 cli->set_write_timeout(timeout);
+                cli->set_max_timeout(reply_timeout);
                 Common::Net::ConfigureCaStore(*cli);
             }
         }
@@ -142,6 +143,8 @@ struct Client::Impl {
         request.path = path;
         request.headers = params;
         request.body = data;
+        // Only httplib's own Get, Post and so on set it, and the reply's limit counts from it.
+        request.start_time_ = std::chrono::steady_clock::now();
 
         httplib::Result result = cli->send(request);
 
@@ -203,6 +206,7 @@ struct Client::Impl {
     std::string token;
     std::string jwt;
     std::chrono::seconds timeout;
+    std::chrono::seconds reply_timeout;
     std::unique_ptr<httplib::Client> cli;
     bool warned_plain{};
 
@@ -217,9 +221,9 @@ struct Client::Impl {
 };
 
 Client::Client(std::string host, std::string username, std::string token,
-               std::chrono::seconds timeout)
-    : impl{std::make_unique<Impl>(std::move(host), std::move(username), std::move(token),
-                                  timeout)} {}
+               std::chrono::seconds timeout, std::chrono::seconds reply_timeout)
+    : impl{std::make_unique<Impl>(std::move(host), std::move(username), std::move(token), timeout,
+                                  reply_timeout)} {}
 
 Client::~Client() = default;
 

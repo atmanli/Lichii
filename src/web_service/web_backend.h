@@ -26,8 +26,10 @@ public:
     static constexpr std::chrono::seconds DefaultTimeout{30};
 
     /// @param timeout The limit to connect, and for each wait to send or receive
+    /// @param reply_timeout The limit from the start of a request to the end of its reply, checked
+    /// while it waits for the reply; none if zero
     Client(std::string host, std::string username, std::string token,
-           std::chrono::seconds timeout = DefaultTimeout);
+           std::chrono::seconds timeout = DefaultTimeout, std::chrono::seconds reply_timeout = {});
     ~Client();
 
     /**

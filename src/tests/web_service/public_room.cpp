@@ -28,6 +28,8 @@
 #endif
 
 #include "common/httplib.h"
+#include "common/scope_exit.h"
+#include "common/settings.h"
 #include "network/announce_multiplayer_session.h"
 #include "network/network.h"
 #include "web_service/verify_user_jwt.h"
@@ -144,6 +146,24 @@ std::string PlayerToken(const std::string& private_key) {
     token.add_claim("username", "player");
     return token.signature();
 }
+
+/// A web service on this machine. Handlers are set before it starts. Declared after what they use,
+/// as its destructor waits for them.
+struct LocalService {
+    ~LocalService() {
+        server.stop();
+    }
+    void Start() {
+        const int port = server.bind_to_any_port("127.0.0.1");
+        url = fmt::format("http://127.0.0.1:{}", port);
+        thread = std::jthread{[this] { server.listen_after_bind(); }};
+        server.wait_until_ready();
+    }
+
+    httplib::Server server;
+    std::string url;
+    std::jthread thread;
+};
 
 } // Anonymous namespace
 
@@ -283,4 +303,142 @@ TEST_CASE("Accounts are verified once the service gives its key", "[web_service]
         CHECK(verify.LoadUserData("another-uid", token).username.empty());
     }
     server.stop();
+}
+
+TEST_CASE("Closing a room ends a retry whose reply trickles in", "[web_service]") {
+    std::atomic<int> requests{};
+    std::atomic<bool> stop{};
+    LocalService service;
+    service.server.Get(
+        "/jwt/external/key.pem", [&](const httplib::Request&, httplib::Response& response) {
+            if (++requests == 1) {
+                response.status = 503;
+                return;
+            }
+            // 30 s for all of it, and never long without a byte
+            response.set_content_provider(150, "text/plain",
+                                          [&](std::size_t, std::size_t, httplib::DataSink& sink) {
+                                              std::this_thread::sleep_for(200ms);
+                                              return !stop && sink.write("x", 1);
+                                          });
+        });
+    service.Start();
+    auto verify = std::make_unique<WebService::VerifyUserJWT>(service.url, 5ms);
+    CHECK(WaitUntil([&] { return requests >= 2; }));
+    const auto start = std::chrono::steady_clock::now();
+    verify.reset();
+    CHECK(std::chrono::steady_clock::now() - start < 15s);
+    stop = true;
+}
+
+TEST_CASE("A key that can't be read is asked for again", "[web_service]") {
+    const std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key{EVP_RSA_gen(2048),
+                                                                  &EVP_PKEY_free};
+    REQUIRE(key);
+    const std::string token{PlayerToken(Pem(key.get(), true))};
+    const std::string public_key{Pem(key.get(), false)};
+
+    std::atomic<int> requests{};
+    LocalService service;
+    service.server.Get("/jwt/external/key.pem",
+                       [&](const httplib::Request&, httplib::Response& response) {
+                           const int request = ++requests;
+                           // The first one is what the constructor asks for, the second a retry's
+                           response.set_content(request == 1   ? "maintenance"
+                                                : request == 2 ? public_key.substr(0, 100)
+                                                               : public_key,
+                                                "text/plain");
+                       });
+    service.Start();
+    WebService::VerifyUserJWT verify{service.url, 5ms};
+    CHECK(WaitUntil([&] { return verify.LoadUserData("uid", token).username == "player"; }));
+    CHECK(requests == 3);
+}
+
+TEST_CASE("A room is listed while other requests are in flight", "[web_service]") {
+    std::atomic<int> logins{};
+    std::atomic<int> registers{};
+    std::atomic<int> lists{};
+    std::atomic<bool> updating{};
+    std::atomic<bool> deleting{};
+    std::atomic<bool> update_alone{};
+    std::atomic<bool> delete_alone{};
+    std::atomic<int> deleted{};
+    // The first login expires once the first room is closed
+    const auto expired = [&](const httplib::Request& request, httplib::Response& response) {
+        if (deleting && request.get_header_value("Authorization") == "Bearer jwt-1") {
+            response.status = 401;
+            return true;
+        }
+        return false;
+    };
+    const auto wait_for = [](std::atomic<int>& count, int value) {
+        for (int i = 0; i < 1000 && count < value; ++i) {
+            std::this_thread::sleep_for(5ms);
+        }
+        return count >= value;
+    };
+    LocalService service;
+    service.server.Post("/jwt/internal", [&](const httplib::Request&, httplib::Response& response) {
+        response.set_content(fmt::format("jwt-{}", ++logins), "text/html");
+    });
+    service.server.Post(
+        "/lobby", [&](const httplib::Request& request, httplib::Response& response) {
+            ++registers;
+            if (!expired(request, response)) {
+                response.set_content(R"({"id":"room","externalGuid":"uid","address":"127.0.0.1",
+                "name":"room","owner":"player","port":1,"preferredGameName":"","preferredGameId":0,
+                "maxPlayers":4,"netVersion":1,"hasPassword":false})",
+                                     "application/json");
+            }
+        });
+    service.server.Get("/lobby", [&](const httplib::Request&, httplib::Response& response) {
+        ++lists;
+        response.set_content(R"({"rooms":[]})", "application/json");
+    });
+    service.server.Post("/lobby/room", [&](const httplib::Request&, httplib::Response& response) {
+        updating = true;
+        update_alone = !wait_for(lists, 1);
+        response.set_content("{}", "application/json");
+    });
+    service.server.Delete("/lobby/room",
+                          [&](const httplib::Request& request, httplib::Response& response) {
+                              deleting = true;
+                              if (!wait_for(registers, 2)) {
+                                  delete_alone = true;
+                              }
+                              if (!expired(request, response)) {
+                                  ++deleted;
+                                  response.set_content("{}", "application/json");
+                              }
+                          });
+    service.Start();
+
+    const std::string old_url{Settings::values.web_api_url.GetValue()};
+    const std::string old_username{Settings::values.eden_username.GetValue()};
+    const std::string old_token{Settings::values.eden_token.GetValue()};
+    SCOPE_EXIT {
+        Settings::values.web_api_url = old_url;
+        Settings::values.eden_username = old_username;
+        Settings::values.eden_token = old_token;
+    };
+    Settings::values.web_api_url = service.url;
+    Settings::values.eden_username = "listed-user";
+    Settings::values.eden_token = "token";
+    OpenRoom room;
+    {
+        Core::AnnounceMultiplayerSession session;
+        REQUIRE(session.Register().result_code == Code::Success);
+        session.Start();
+        // As the lobby does while the room is announced
+        CHECK(WaitUntil([&] { return updating.load(); }));
+        session.GetRoomList();
+        // And as closing the room and opening the next one do
+        session.Stop();
+        CHECK(WaitUntil([&] { return deleting.load(); }));
+        CHECK(session.Register().result_code == Code::Success);
+    }
+    CHECK_FALSE(update_alone);
+    CHECK_FALSE(delete_alone);
+    CHECK(deleted == 1);
 }

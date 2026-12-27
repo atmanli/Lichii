@@ -29,6 +29,7 @@ public:
     bool integer_texture{};
     u32 format_reads{};
     u32 expected_handle{0xabc};
+    Shader::TextureType texture_type{Shader::TextureType::Color2D};
     std::map<std::pair<u32, u32>, u32> cbuf_values{{{0, 0}, 0xabc}};
 
     u64 ReadInstruction(u32) override { throw std::logic_error("Unexpected instruction read"); }
@@ -37,7 +38,9 @@ public:
         REQUIRE(it != cbuf_values.end());
         return it->second;
     }
-    Shader::TextureType ReadTextureType(u32) override { return Shader::TextureType::Color2D; }
+    Shader::TextureType ReadTextureType(u32) override {
+        return texture_type;
+    }
     Shader::TexturePixelFormat ReadTexturePixelFormat(u32) override {
         return Shader::TexturePixelFormat::A8B8G8R8_UNORM;
     }
@@ -941,8 +944,8 @@ TEST_CASE("An image write refused for its index does not take a word behind a lo
 TEST_CASE("An image write takes no first element of an array behind a load read after it",
           "[video_core][texture_handles]") {
     // The latch loads the next handle through a pointer it reads at an index: only the search
-    // through loads finds that word. A read keeps its first element, and so does a write where the
-    // pass gives the table one element, which uses no index.
+    // through loads finds that word. It is no handle, with an index or, where the pass gives the
+    // table one element, without: the write is dropped and the read is zero.
     const Opcode opcode{GENERATE(Opcode::BindlessImageWrite, Opcode::BindlessImageRead)};
     const u32 base{GENERATE(160U, 0x3FF8U)};
     CAPTURE(opcode, base);
@@ -964,14 +967,9 @@ TEST_CASE("An image write takes no first element of an array behind a load read 
     shader.Run();
 
     const bool is_write{opcode == Opcode::BindlessImageWrite};
-    if (is_write && base == 160) {
-        CHECK(shader.program.info.image_descriptors.empty());
-        CHECK(access.GetOpcode() == Opcode::Void);
-    } else {
-        REQUIRE(shader.program.info.image_descriptors.size() == 1);
-        CHECK(shader.program.info.image_descriptors.front().cbuf_offset == base);
-        CHECK(shader.program.info.image_descriptors.front().is_written == is_write);
-    }
+    CHECK(shader.program.info.binds_unmapped_pointer_word);
+    CHECK(shader.program.info.image_descriptors.empty());
+    CHECK(access.GetOpcode() == (is_write ? Opcode::Void : Opcode::Identity));
 }
 
 TEST_CASE("An image write or atomic whose index comes after it takes no handle program",
@@ -2341,4 +2339,254 @@ TEST_CASE("A loop's handle read as half of a pair after its use emits SPIR-V",
         }
     })};
     CHECK(code.size() > 5);
+}
+
+namespace {
+// A handle each invocation loads from a table whose address is a constant buffer word: no draw-time
+// evaluation can give it, and the search through loads finds the address. With direct the handle is
+// that word itself.
+Value PointerWordHandle(HandleProgram& shader, bool direct) {
+    shader.env.cbuf_values = {{{2, 0x10}, 0xabc}};
+    const Value word{shader.Emit(Opcode::GetCbufU32, {Value{2U}, Value{0x10U}})};
+    if (direct) {
+        return word;
+    }
+    const Value invocation{shader.Emit(Opcode::GetRegister, {Value{IR::Reg::R1}})};
+    return shader.Emit(Opcode::LoadStorage32, {Value{0U}, shader.Add(invocation, word)});
+}
+
+void CheckZeros(const IR::Inst& read, Opcode construct) {
+    REQUIRE(read.GetOpcode() == Opcode::Identity);
+    const IR::Inst* const zeros{read.Arg(0).InstRecursive()};
+    REQUIRE(zeros->GetOpcode() == construct);
+    for (size_t i = 0; i < 4; ++i) {
+        const Value zero{zeros->Arg(i)};
+        CHECK(
+            (construct == Opcode::CompositeConstructF32x4 ? zero.F32() == 0.0f : zero.U32() == 0U));
+    }
+}
+} // namespace
+
+TEST_CASE("A pointer word is no storage image handle", "[video_core][texture_handles]") {
+    const Opcode opcode{GENERATE(Opcode::BindlessImageWrite, Opcode::BindlessImageAtomicIAdd32,
+                                 Opcode::BindlessImageRead)};
+    const auto type{GENERATE(Shader::TextureType::Color2D, Shader::TextureType::Buffer)};
+    const bool direct{GENERATE(false, true)};
+    CAPTURE(opcode, type, direct);
+    HandleProgram shader;
+    const Value handle{PointerWordHandle(shader, direct)};
+    IR::Inst& access{AccessImage(shader, opcode, handle, type)};
+    // Keeps the result in use
+    if (opcode == Opcode::BindlessImageAtomicIAdd32) {
+        shader.Emit(Opcode::SetRegister, {Value{IR::Reg::R2}, Value{&access}});
+    }
+    shader.Run();
+
+    const Shader::Info& info{shader.program.info};
+    const size_t descriptors{info.image_descriptors.size() + info.image_buffer_descriptors.size()};
+    CHECK(info.binds_unmapped_pointer_word == !direct);
+    CHECK(descriptors == (direct ? 1 : 0));
+    if (direct) {
+        const Opcode kept{opcode == Opcode::BindlessImageWrite  ? Opcode::ImageWrite
+                          : opcode == Opcode::BindlessImageRead ? Opcode::ImageRead
+                                                                : Opcode::ImageAtomicIAdd32};
+        CHECK(access.GetOpcode() == kept);
+    } else if (opcode == Opcode::BindlessImageWrite) {
+        CHECK(access.GetOpcode() == Opcode::Void);
+    } else if (opcode == Opcode::BindlessImageRead) {
+        CheckZeros(access, Opcode::CompositeConstructU32x4);
+    } else {
+        REQUIRE(access.GetOpcode() == Opcode::Identity);
+        CHECK(access.Arg(0).U32() == 0);
+    }
+}
+
+TEST_CASE("A pointer word is no texel buffer handle", "[video_core][texture_handles]") {
+    // The translator gives a fetch from one the type of a 1D texture; its header tells them apart.
+    const auto type{GENERATE(Shader::TextureType::Buffer, Shader::TextureType::Color1D)};
+    const bool direct{GENERATE(false, true)};
+    CAPTURE(type, direct);
+    HandleProgram shader;
+    shader.handle_table_arrays = false;
+    shader.env.texture_type = Shader::TextureType::Buffer;
+    const Value handle{PointerWordHandle(shader, direct)};
+    IR::IREmitter ir{*shader.insertion_block};
+    IR::TextureInstInfo flags{};
+    flags.type.Assign(type);
+    IR::Inst& fetch{*ir.ImageFetch(handle, ir.Imm32(0), {}, {}, {}, flags).Inst()};
+    shader.Run();
+
+    const Shader::Info& info{shader.program.info};
+    CHECK(info.binds_unmapped_pointer_word == !direct);
+    CHECK(info.texture_buffer_descriptors.size() == (direct ? 1 : 0));
+    CHECK(info.texture_descriptors.empty());
+    if (direct) {
+        CHECK(fetch.GetOpcode() == Opcode::ImageFetch);
+    } else {
+        CheckZeros(fetch, Opcode::CompositeConstructF32x4);
+    }
+}
+
+TEST_CASE("Only the accesses through a pointer word are dropped", "[video_core][texture_handles]") {
+    // Every value read through the pointer is used after, by a write to an image of its own.
+    const bool texel_buffer{GENERATE(false, true)};
+    CAPTURE(texel_buffer);
+    HandleProgram shader;
+    shader.handle_table_arrays = false;
+    const Value pointer{PointerWordHandle(shader, false)};
+    shader.env.cbuf_values.insert({{3, 0x20}, 0xabc});
+    const Value good{shader.Emit(Opcode::GetCbufU32, {Value{3U}, Value{0x20U}})};
+    IR::IREmitter ir{*shader.insertion_block};
+    const IR::Inst& dropped{AccessImage(shader, Opcode::BindlessImageWrite, pointer)};
+    IR::Inst& atomic{AccessImage(shader, Opcode::BindlessImageAtomicIAdd32, pointer)};
+    IR::U32 element{};
+    IR::U1 resident{ir.Imm1(true)};
+    if (texel_buffer) {
+        IR::TextureInstInfo flags{};
+        flags.type.Assign(Shader::TextureType::Buffer);
+        const Value fetch{ir.ImageFetch(pointer, ir.Imm32(0), {}, {}, {}, flags)};
+        element = ir.BitCast<IR::U32>(IR::F32{ir.CompositeExtract(fetch, 3)});
+        resident = ir.GetSparseFromOp(fetch);
+    } else {
+        IR::Inst& read{AccessImage(shader, Opcode::BindlessImageRead, pointer)};
+        element = IR::U32{ir.CompositeExtract(Value{&read}, 3)};
+    }
+    const IR::U32 selected{ir.Select(resident, element, ir.Imm32(9))};
+    IR::Inst& write{
+        *shader
+             .Emit(Opcode::BindlessImageWrite,
+                   {good, ir.CompositeConstruct(ir.Imm32(0), ir.Imm32(0)),
+                    ir.CompositeConstruct(selected, IR::U32{Value{&atomic}}, element, element)})
+             .Inst()};
+    IR::TextureInstInfo flags{};
+    flags.type.Assign(Shader::TextureType::Color2D);
+    flags.image_format.Assign(Shader::ImageFormat::R32_UINT);
+    write.SetFlags(flags);
+    shader.program.syntax_list = {
+        {{.block = &shader.block}, IR::AbstractSyntaxNode::Type::Block},
+        {{}, IR::AbstractSyntaxNode::Type::Return},
+    };
+    shader.Run();
+
+    const Shader::Info& info{shader.program.info};
+    CHECK(dropped.GetOpcode() == Opcode::Void);
+    CHECK(write.GetOpcode() == Opcode::ImageWrite);
+    REQUIRE(info.image_descriptors.size() == 1);
+    CHECK(info.image_descriptors.front().cbuf_index == 3);
+    CHECK(info.image_descriptors.front().cbuf_offset == 0x20);
+    CHECK(info.image_descriptors.front().is_written);
+    CHECK_FALSE(info.image_descriptors.front().is_read);
+    CHECK(info.image_buffer_descriptors.empty());
+    CHECK(info.texture_buffer_descriptors.empty());
+    CHECK(info.texture_descriptors.empty());
+    CHECK((!texel_buffer || resident.Resolve().U1()));
+
+    // Nothing reads the pointer's handle anymore: the rest can be emitted without its instructions.
+    Shader::Optimization::IdentityRemovalPass(shader.program);
+    Shader::Optimization::DeadCodeEliminationPass(shader.program);
+    Shader::Optimization::CollectShaderInfoPass(shader.env, shader.program);
+    Shader::Profile profile{};
+    profile.supported_spirv = 0x00010300;
+    const std::vector<u32> code{Shader::Backend::SPIRV::EmitSPIRV(profile, shader.program)};
+    CHECK(HasSpirvOpcode(code, 99));       // OpImageWrite
+    CHECK_FALSE(HasSpirvOpcode(code, 98)); // OpImageRead
+    CHECK_FALSE(HasSpirvOpcode(code, 95)); // OpImageFetch
+    CHECK_FALSE(HasSpirvOpcode(code, 60)); // OpImageTexelPointer
+}
+
+TEST_CASE("A pointer word the program doesn't bind marks the record for textures and images",
+          "[video_core][texture_handles]") {
+    enum class Access { Sample, Fetch, ImageRead, ImageWrite, ImageAtomic };
+    const Access access{GENERATE(Access::Sample, Access::Fetch, Access::ImageRead,
+                                 Access::ImageWrite, Access::ImageAtomic)};
+    // Whether the program binds a storage buffer at the pointer
+    const bool bound{GENERATE(false, true)};
+    CAPTURE(static_cast<int>(access), bound);
+    HandleProgram shader;
+    shader.handle_table_arrays = false;
+    if (bound) {
+        shader.program.info.storage_buffers_descriptors.push_back(
+            {.cbuf_index = 2, .cbuf_offset = 0x10, .count = 1});
+    }
+    const Value handle{PointerWordHandle(shader, false)};
+    switch (access) {
+    case Access::Sample:
+        shader.Sample(handle);
+        break;
+    case Access::Fetch: {
+        IR::IREmitter ir{*shader.insertion_block};
+        IR::TextureInstInfo flags{};
+        flags.type.Assign(Shader::TextureType::Buffer);
+        static_cast<void>(ir.ImageFetch(handle, ir.Imm32(0), {}, {}, {}, flags));
+        break;
+    }
+    case Access::ImageRead:
+        AccessImage(shader, Opcode::BindlessImageRead, handle);
+        break;
+    case Access::ImageWrite:
+        AccessImage(shader, Opcode::BindlessImageWrite, handle);
+        break;
+    case Access::ImageAtomic:
+        AccessImage(shader, Opcode::BindlessImageAtomicIAdd32, handle);
+        break;
+    }
+    shader.Run();
+
+    const Shader::Info& info{shader.program.info};
+    CHECK(info.binds_unmapped_pointer_word == !bound);
+    // Bound or not, the pointer is no handle of an image or a texel buffer.
+    CHECK(info.image_descriptors.empty());
+    CHECK(info.image_buffer_descriptors.empty());
+    CHECK(info.texture_buffer_descriptors.empty());
+}
+
+TEST_CASE("An image write or atomic indexed by an access through a pointer word is dropped",
+          "[video_core][texture_handles]") {
+    // The first access doesn't give the shader's value: it would select another image of the table.
+    enum class First { Read, Atomic, Fetch, Residency, Sample };
+    const First first{
+        GENERATE(First::Read, First::Atomic, First::Fetch, First::Residency, First::Sample)};
+    const Opcode opcode{GENERATE(Opcode::BindlessImageWrite, Opcode::BindlessImageAtomicIAdd32,
+                                 Opcode::BindlessImageRead)};
+    CAPTURE(static_cast<int>(first), opcode);
+    HandleProgram shader;
+    shader.handle_table_arrays = false;
+    const Value pointer{PointerWordHandle(shader, false)};
+    IR::IREmitter ir{*shader.insertion_block};
+    IR::U32 index;
+    switch (first) {
+    case First::Read:
+        index = IR::U32{ir.CompositeExtract(
+            Value{&AccessImage(shader, Opcode::BindlessImageRead, pointer)}, 0)};
+        break;
+    case First::Atomic:
+        index = IR::U32{Value{&AccessImage(shader, Opcode::BindlessImageAtomicIAdd32, pointer)}};
+        break;
+    case First::Fetch:
+    case First::Residency: {
+        IR::TextureInstInfo flags{};
+        flags.type.Assign(Shader::TextureType::Buffer);
+        const Value fetch{ir.ImageFetch(pointer, ir.Imm32(0), {}, {}, {}, flags)};
+        index = first == First::Fetch
+                    ? ir.BitCast<IR::U32>(IR::F32{ir.CompositeExtract(fetch, 0)})
+                    : IR::U32{ir.Select(ir.GetSparseFromOp(fetch), ir.Imm32(1), ir.Imm32(2))};
+        break;
+    }
+    case First::Sample:
+        index =
+            ir.BitCast<IR::U32>(IR::F32{ir.CompositeExtract(Value{&shader.Sample(pointer)}, 0)});
+        break;
+    }
+    const IR::Inst& second{AccessImage(shader, opcode, TableHandle(shader, index))};
+    shader.Run();
+
+    if (opcode == Opcode::BindlessImageRead) {
+        // Reading another image changes none.
+        CHECK(second.GetOpcode() == Opcode::ImageRead);
+        CHECK(shader.program.info.image_descriptors.size() == 1);
+    } else {
+        CHECK(second.GetOpcode() ==
+              (opcode == Opcode::BindlessImageWrite ? Opcode::Void : Opcode::Identity));
+        CHECK(shader.program.info.image_descriptors.empty());
+    }
 }

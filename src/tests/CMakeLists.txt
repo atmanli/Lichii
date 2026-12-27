@@ -911,6 +911,7 @@ add_executable(shader_translation_tests
     video_core/tess_indexed_attribute_load.cpp
     video_core/indexed_stores_direct_outputs.cpp
     video_core/spirv_declared_image_capabilities.cpp
+    video_core/spirv_storage_image_array.cpp
     ../video_core/shader_stage_translation.cpp
     ../video_core/stage_cache.cpp)
 target_sources(shader_translation_tests PRIVATE video_core/unreachable_software_hmma.cpp)

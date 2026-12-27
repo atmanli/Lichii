@@ -247,6 +247,7 @@ static void KeepOnScreen(QWidget* window) {
 #include "common/nextendo_switch2.h"
 #include "common/nx2_activity.h"
 #include "common/npln_patch_catalog.h"
+#include "core/internal_network/local_redirect.h"
 #include "common/scm_rev.h"
 #include "common/scope_exit.h"
 #include "common/string_util.h"
@@ -3549,6 +3550,8 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
         per_game_auto_preset = per_game_config.IsAutoGraphicsPreset();
         QtCommon::system->HIDCore().ReloadInputDevices();
         QtCommon::system->ApplySettings();
+    } else if (loader && type == StartGameType::Normal) {
+        Config::LoadGameNetworkBlock(0, filename.toStdString());
     }
 
     if (!PcTrial::Check(PcTrial::Stage::PerGame, filename.toStdString(), title_id)) {
@@ -3616,7 +3619,8 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
         }
     }
 
-    if (loader && Common::Nextendo::OnlinePlayActive()) {
+    if (loader && !Settings::values.block_game_network.GetValue() &&
+        Common::Nextendo::OnlinePlayActive()) {
         QProgressDialog progress(tr("Checking online patches..."), QString{}, 0, 0, this);
         progress.setWindowModality(Qt::ApplicationModal);
         progress.setWindowFlag(Qt::WindowCloseButtonHint, false);
@@ -4116,7 +4120,7 @@ void MainWindow::OnEmulationStopped() {
     nextendo_version_check.reset();
 
     nextendo_social_timer.stop();
-    if (Common::Nextendo::OnlinePlayActive()) {
+    if (Network::LocalRedirect::OnlinePlayAllowed()) {
         const auto post_offline =
             [client_id = Settings::values.nextendo_client_id.GetValue(),
              profile = Service::Account::Nextendo::CurrentProfile(*QtCommon::system)] {
@@ -8171,7 +8175,7 @@ void MainWindow::KeepNextendoSessionAlive() {
 }
 
 void MainWindow::UpdateNextendoSocial() {
-    if (!Common::Nextendo::OnlinePlayActive() || nextendo_social_watcher.isRunning()) {
+    if (!Network::LocalRedirect::OnlinePlayAllowed() || nextendo_social_watcher.isRunning()) {
         return;
     }
     nextendo_social_watcher.setFuture(
@@ -8217,7 +8221,7 @@ void MainWindow::CheckNextendoOnlineStatus() {
 
 void MainWindow::CheckNextendoGameVersion(u64 title_id,
                                          std::optional<std::string> foreground_version) {
-    if (title_id == 0 || !Common::Nextendo::OnlinePlayActive()) {
+    if (title_id == 0 || !Network::LocalRedirect::OnlinePlayAllowed()) {
         nextendo_version_check.reset();
         return;
     }

@@ -7,15 +7,24 @@
 #include <csignal>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <iterator>
 #include <memory>
+#include <semaphore>
 #include <span>
 #include <string>
 #include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
+
+#ifdef __APPLE__
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
@@ -246,19 +255,169 @@ TEST_CASE("Network::BlockingReceivesBesideNonblockingSends", "[core][sockets]") 
 // Only macOS goes on with such calls itself. Elsewhere this would test the host, or on Windows a
 // wait without a limit.
 #ifdef __APPLE__
+namespace {
+/// Called with the number of the socket before each of the host's sends, while set
+std::atomic<const std::function<void(int)>*> before_send = nullptr;
+
+/// What a call gives that has to end soon. One that doesn't fails the test, which then closes the
+/// connection's other side to let it end.
+std::pair<s32, Network::Errno> EndOf(std::future<std::pair<s32, Network::Errno>>& call,
+                                     Connection& connection) {
+    const bool ended = call.wait_for(std::chrono::seconds{5}) == std::future_status::ready;
+    CHECK(ended);
+    if (!ended) {
+        connection.peer->Close();
+    }
+    return call.get();
+}
+
+/// Sends pieces that don't wait until there is no space left
+void Fill(Network::Socket& socket, std::span<const u8> piece) {
+    for (int full = 0; full < 20; ++full) {
+        while (socket.Send(piece, Network::FLAG_MSG_DONTWAIT).first > 0) {
+            full = 0;
+        }
+        // The host may still move data to the peer's side.
+        std::this_thread::sleep_for(std::chrono::milliseconds{5});
+    }
+}
+
+/// Keeps the host's socket nonblocking: holds a send of nothing that doesn't wait right before the
+/// host's send. Calls next before the socket's other sends, which have to end before this does.
+class NonblockingHold {
+public:
+    explicit NonblockingHold(Network::Socket& socket, std::function<void()> next)
+        : hook{[this, number = socket.GetFD(), next_send = std::move(next)](int fd) {
+              if (fd != number) {
+                  return;
+              }
+              if (first.exchange(false)) {
+                  held.release();
+                  go.acquire();
+              } else {
+                  next_send();
+              }
+          }} {
+        before_send = &hook;
+        sender = std::jthread{[&socket] { socket.Send({}, Network::FLAG_MSG_DONTWAIT); }};
+        held.acquire();
+    }
+    ~NonblockingHold() {
+        go.release();
+        sender.join();
+        before_send = nullptr;
+    }
+
+private:
+    std::atomic_bool first = true;
+    std::binary_semaphore held{0};
+    std::binary_semaphore go{0};
+    const std::function<void(int)> hook;
+    std::jthread sender;
+};
+} // namespace
+
+// The emulator's sends come here too, as the linker takes the program's own function first.
+extern "C" ssize_t send(int fd, const void* data, size_t size, int flags) {
+    static const auto host_send = reinterpret_cast<decltype(&send)>(dlsym(RTLD_NEXT, "send"));
+    if (const auto* const hook = before_send.load()) {
+        (*hook)(fd);
+    }
+    return host_send(fd, data, size, flags);
+}
+
+TEST_CASE("Network::CloseDuringASendThatGoesOn", "[core][sockets]") {
+    using namespace std::chrono_literals;
+    Connection connection;
+    Network::Socket& socket = connection.local;
+    const int number = socket.GetFD();
+    // More than there ever is space for, so that the host's own call can't send all of it
+    const std::vector<u8> message(32'000'000, 'x');
+    std::vector<u8> buffer(0x10000);
+
+    // Hold the call that goes on right before the host's send, and close the socket there.
+    std::binary_semaphore held{0};
+    std::binary_semaphore go{0};
+    std::atomic_int sends = 0;
+    const NonblockingHold hold{socket, [&] {
+                                   if (sends++ == 1) {
+                                       held.release();
+                                       go.acquire();
+                                   }
+                               }};
+    auto send = std::async(std::launch::async, [&] { return socket.Send(message, 0); });
+    bool is_held = false;
+    for (int i = 0; i < 1000 && !is_held; ++i) {
+        connection.peer->Recv(Network::FLAG_MSG_DONTWAIT, buffer);
+        is_held = held.try_acquire_for(10ms);
+    }
+    CHECK(is_held);
+    auto close = std::async(std::launch::async, [&] { return socket.Close(); });
+    std::array<int, 2> others{-1, -1};
+    SCOPE_EXIT {
+        for (const int fd : others) {
+            if (fd >= 0) {
+                ::close(fd);
+            }
+        }
+    };
+    const auto open_others = [&] {
+        // They get the lowest numbers that are free.
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, others.data()) == 0);
+        for (const int fd : others) {
+            CHECK(fcntl(fd, F_SETFL, O_NONBLOCK) == 0);
+        }
+    };
+    const bool closed = close.wait_for(200ms) == std::future_status::ready;
+    if (closed) {
+        open_others();
+    }
+    go.release();
+    CHECK(EndOf(send, connection).first == -1);
+    CHECK(close.get() == Network::Errno::SUCCESS);
+    if (!closed) {
+        open_others();
+    }
+    REQUIRE((others[0] == number || others[1] == number));
+    const int other_side = others[0] == number ? others[1] : others[0];
+    CHECK(recv(other_side, buffer.data(), buffer.size(), 0) == -1);
+}
+
+TEST_CASE("Network::TimeoutChangedDuringASend", "[core][sockets]") {
+    using namespace std::chrono_literals;
+    Connection connection;
+    Network::Socket& socket = connection.local;
+    const std::vector<u8> piece(0x1000);
+    Fill(socket, piece);
+    REQUIRE(socket.SetSndTimeo(500) == Network::Errno::SUCCESS);
+    // Change it once the call runs, right before the host's own send, which then fails at once.
+    std::atomic_int sends = 0;
+    std::chrono::steady_clock::time_point start;
+    Network::Errno changed{};
+    const NonblockingHold hold{socket, [&] {
+                                   if (sends++ == 0) {
+                                       start = std::chrono::steady_clock::now();
+                                       changed = socket.SetSndTimeo(3000);
+                                   }
+                               }};
+    auto send = std::async(std::launch::async, [&] {
+        const auto result = socket.Send(piece, 0);
+        return std::pair{result, std::chrono::steady_clock::now()};
+    });
+    const auto [result, end] = send.get();
+    CHECK(changed == Network::Errno::SUCCESS);
+    CHECK(result == std::pair{-1, Network::Errno::AGAIN});
+    CHECK(end - start >= 490ms);
+    CHECK(end - start < 1500ms);
+}
+
 TEST_CASE("Network::TimeoutsBesideOverlappingNonblockingSends", "[core][sockets]") {
     using namespace std::chrono_literals;
     Connection connection;
     Network::Socket& socket = connection.local;
     // There is no space left, so these sends fail and one of them runs at nearly any time.
     const std::vector<u8> piece(0x1000);
-    for (int full = 0; full < 20; ++full) {
-        while (socket.Send(piece, Network::FLAG_MSG_DONTWAIT).first > 0) {
-            full = 0;
-        }
-        // The host may still move data to the peer's side.
-        std::this_thread::sleep_for(5ms);
-    }
+    Fill(socket, piece);
     std::atomic_bool stop = false;
     std::vector<std::jthread> senders;
     const auto start_senders = [&] {
@@ -386,7 +545,8 @@ TEST_CASE("Network::TimeoutsBesideOverlappingNonblockingSends", "[core][sockets]
                 // Lets a send that still waits end
                 socket.Shutdown(Network::ShutdownHow::RDWR);
             }
-            CHECK(send.get() == std::pair{static_cast<s32>(data.size()), Network::Errno::SUCCESS});
+            CHECK(EndOf(send, connection) ==
+                  std::pair{static_cast<s32>(data.size()), Network::Errno::SUCCESS});
             if (!same) {
                 break;
             }
@@ -420,7 +580,7 @@ TEST_CASE("Network::TimeoutsBesideOverlappingNonblockingSends", "[core][sockets]
         const auto start = std::chrono::steady_clock::now();
         CHECK((closes ? socket.Close() : socket.Shutdown(Network::ShutdownHow::RDWR)) ==
               Network::Errno::SUCCESS);
-        CHECK(send.get().first == -1);
+        CHECK(EndOf(send, connection).first == -1);
         CHECK(std::chrono::steady_clock::now() - start < 2s);
     }
     SECTION("A receive gets data that comes before its timeout, if it has one") {
@@ -441,7 +601,7 @@ TEST_CASE("Network::TimeoutsBesideOverlappingNonblockingSends", "[core][sockets]
         stop = true;
         senders.clear();
         CHECK(socket.Close() == Network::Errno::SUCCESS);
-        CHECK(receive.get().first == -1);
+        CHECK(EndOf(receive, connection).first == -1);
         CHECK(std::chrono::steady_clock::now() - start < 2s);
     }
 }

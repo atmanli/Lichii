@@ -1257,14 +1257,25 @@ std::pair<s32, Errno> Socket::Transfer([[maybe_unused]] Direction direction, int
     }
 #endif
     if ((flags & FLAG_MSG_DONTWAIT) != 0) {
-        if (const Errno begin_errno = BeginDontWait(); begin_errno != Errno::SUCCESS) {
-            return {-1, begin_errno};
+        {
+            std::scoped_lock lock{mode_mutex};
+            if (const Errno begin_errno = BeginDontWait(); begin_errno != Errno::SUCCESS) {
+                return {-1, begin_errno};
+            }
         }
         const std::pair<s32, Errno> result = operation(0, message);
+        std::scoped_lock lock{mode_mutex};
         EndDontWait();
         return result;
     }
 #ifdef __APPLE__
+    // Sends that don't wait never cut these short: only a stream's change the host socket's mode,
+    // and a nonblocking socket's calls don't wait.
+    if (socket_type == Type::DGRAM || is_non_blocking) {
+        return operation(0, message);
+    }
+    // Read first, as a change of the timeout doesn't move the end of a call that already runs.
+    const auto timeout = HostTimeout(direction);
     const auto start = std::chrono::steady_clock::now();
     const u64 epoch = dont_wait_epoch;
     const std::pair<s32, Errno> result = operation(0, message);
@@ -1276,13 +1287,12 @@ std::pair<s32, Errno> Socket::Transfer([[maybe_unused]] Direction direction, int
     }
     // Another blocking call could be cut short too, and would start the socket's timeout anew. Go
     // on with calls that don't wait, until this one's timeout ends if it has one.
-    const auto timeout = HostTimeout(direction);
     const auto deadline =
         timeout.count() != 0 ? start + timeout : std::chrono::steady_clock::time_point::max();
     size_t done = cut_short ? static_cast<size_t>(result.first) : 0;
     while (WaitUntilReady(direction == Direction::Receive ? POLLIN : POLLOUT, deadline)) {
         const std::pair<s32, Errno> next =
-            Transfer(direction, flags | FLAG_MSG_DONTWAIT, message.subspan(done), operation);
+            TransferLocked(direction, message.subspan(done), operation);
         if (next.second == Errno::AGAIN) {
             continue;
         }
@@ -1310,9 +1320,27 @@ std::pair<s32, Errno> Socket::Transfer([[maybe_unused]] Direction direction, int
 #endif
 }
 
+#ifdef __APPLE__
+template <typename Byte, typename Operation>
+std::pair<s32, Errno> Socket::TransferLocked(Direction direction, std::span<Byte> message,
+                                             Operation operation) {
+    // Close waits for this, so that no other socket can take the number before operation uses it.
+    // Once closed, operation fails as on any closed socket.
+    std::scoped_lock lock{mode_mutex};
+    if (direction == Direction::Receive || socket_type == Type::DGRAM) {
+        return operation(MSG_DONTWAIT, message);
+    }
+    if (const Errno begin_errno = BeginDontWait(); begin_errno != Errno::SUCCESS) {
+        return {-1, begin_errno};
+    }
+    const std::pair<s32, Errno> result = operation(0, message);
+    EndDontWait();
+    return result;
+}
+#endif
+
 #if defined(_WIN32) || defined(__APPLE__)
 Errno Socket::BeginDontWait() {
-    std::scoped_lock lock{mode_mutex};
     if (dont_wait_calls == 0 && !is_non_blocking) {
         if (!EnableNonBlock(fd, true)) {
             return ForDomain(socket_domain, GetAndLogLastError());
@@ -1324,7 +1352,6 @@ Errno Socket::BeginDontWait() {
 }
 
 void Socket::EndDontWait() {
-    std::scoped_lock lock{mode_mutex};
     if (--dont_wait_calls != 0 || is_non_blocking) {
         return;
     }
@@ -1358,9 +1385,12 @@ bool Socket::RanBesideDontWait(u64 epoch) {
 }
 
 std::chrono::microseconds Socket::HostTimeout(Direction direction) {
-    const int option = direction == Direction::Send ? SO_SNDTIMEO : SO_RCVTIMEO;
-    const auto [value, error] = GetSockOpt<timeval>(fd, SOL_SOCKET, option);
-    if (error != Errno::SUCCESS) {
+    timeval value{};
+    socklen_t length = sizeof(value);
+    std::scoped_lock lock{mode_mutex};
+    // This fails without an error of its own to report: the call that follows then fails too.
+    if (getsockopt(fd, SOL_SOCKET, direction == Direction::Send ? SO_SNDTIMEO : SO_RCVTIMEO, &value,
+                   &length) == SOCKET_ERROR) {
         return {};
     }
     return std::chrono::seconds{value.tv_sec} + std::chrono::microseconds{value.tv_usec};
@@ -1368,20 +1398,28 @@ std::chrono::microseconds Socket::HostTimeout(Direction direction) {
 
 bool Socket::WaitUntilReady(short events, std::chrono::steady_clock::time_point deadline) {
     using namespace std::chrono_literals;
-    while (fd != INVALID_SOCKET) {
+    while (true) {
+        SOCKET host_fd;
+        {
+            std::scoped_lock lock{mode_mutex};
+            host_fd = fd;
+        }
+        if (host_fd == INVALID_SOCKET) {
+            // Closed: the call reports it.
+            return true;
+        }
         const auto left = std::chrono::ceil<std::chrono::milliseconds>(
             deadline - std::chrono::steady_clock::now());
         if (left <= 0ms) {
             return false;
         }
-        // Closing the socket doesn't end a poll on macOS, so look at it again now and then.
-        WSAPOLLFD host_pollfd{fd, events, 0};
+        // Closing the socket doesn't end a poll on macOS, so look at it again now and then. Another
+        // socket may take the number meanwhile: the call then finds this one closed.
+        WSAPOLLFD host_pollfd{host_fd, events, 0};
         if (WSAPoll(&host_pollfd, 1, static_cast<int>((std::min)(left, 50ms).count())) > 0) {
             return true;
         }
     }
-    // Closed: the call reports it.
-    return true;
 }
 #endif
 

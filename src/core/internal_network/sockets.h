@@ -257,9 +257,10 @@ private:
     // call ran meanwhile. On Windows it is then retried once none runs. On macOS, where a send may
     // also stop after a part of its data, it goes on with calls that don't wait.
 
-    /// Makes the host socket nonblocking for a call given FLAG_MSG_DONTWAIT
+    /// Makes the host socket nonblocking for a call given FLAG_MSG_DONTWAIT. Needs mode_mutex held.
     Errno BeginDontWait();
-    /// Gives the host socket back the socket's mode once no call given FLAG_MSG_DONTWAIT runs
+    /// Gives the host socket back the socket's mode once no call given FLAG_MSG_DONTWAIT runs.
+    /// Needs mode_mutex held.
     void EndDontWait();
 #ifdef _WIN32
     /// Whether a blocking call that failed with EAGAIN, having started at dont_wait_epoch epoch,
@@ -285,6 +286,10 @@ private:
     /// Whether calls given FLAG_MSG_DONTWAIT made the host socket nonblocking while a blocking call
     /// ran that started at dont_wait_epoch epoch.
     bool RanBesideDontWait(u64 epoch);
+    /// Transfer without waiting, for a blocking call that goes on: holds mode_mutex while it runs.
+    template <typename Byte, typename Operation>
+    std::pair<s32, Errno> TransferLocked(Direction direction, std::span<Byte> message,
+                                         Operation operation);
     /// How long a blocking call waits before it fails with EAGAIN, or zero if it always waits.
     std::chrono::microseconds HostTimeout(Direction direction);
     /// Waits until the host socket has one of the poll events or is closed. False at deadline.

@@ -1137,6 +1137,14 @@ FN_MAX_LIMIT_LIST
         return extensions.transform_feedback;
     }
 
+    /// Returns the maximum size of a transform feedback binding. A device without the extension
+    /// binds none: it gets the smallest maximum the specification allows.
+    VkDeviceSize GetMaxTransformFeedbackBufferSize() const {
+        return extensions.transform_feedback
+                   ? properties.transform_feedback.maxTransformFeedbackBufferSize
+                   : VkDeviceSize{1} << 27;
+    }
+
     /// Returns true if transform feedback draw commands are supported.
     bool IsTransformFeedbackDrawSupported() const {
         return extensions.transform_feedback && properties.transform_feedback.transformFeedbackDraw;

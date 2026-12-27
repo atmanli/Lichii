@@ -54,13 +54,15 @@ public:
     VkImage CompositedImage() const;
     VkImageView CompositedView() const;
 
-    /// Queue motion, temporal evaluation and guest writeback for one frame. A false return leaves
-    /// the guest dispatch in charge. The scheduler checks EvaluationFailed before skipping it.
-    bool Record(VkImageView color, VkImageView depth, VkImageView target, VkExtent2D extent,
-                VkExtent2D output_extent, VkExtent2D target_extent, const std::array<f32, 16>& current,
-                const std::array<f32, 16>& previous, const OcarinaActorMesh& mesh,
-                VkImage depth_image, u64 frame, std::array<f32, 2> jitter = {},
-                VkExtent2D depth_extent = {});
+    enum class RecordResult { Recorded, Declined, UnsupportedSize };
+
+    /// Only Recorded replaces the guest dispatch. UnsupportedSize is a per-frame decision
+    /// and must not park the upscaler when the game's dynamic resolution drops.
+    RecordResult Record(VkImageView color, VkImageView depth, VkImageView target, VkExtent2D extent,
+                        VkExtent2D output_extent, VkExtent2D target_extent,
+                        const std::array<f32, 16>& current, const std::array<f32, 16>& previous,
+                        const OcarinaActorMesh& mesh, VkImage depth_image, u64 frame,
+                        std::array<f32, 2> jitter = {}, VkExtent2D depth_extent = {});
 
 private:
     struct Impl;

@@ -832,7 +832,7 @@ ComputePipeline::ConfigureResult ComputePipeline::Configure(
             }
             buffer_cache.BindComputeTextureBuffer(index, image_view.GpuAddr(),
                                                   image_view.BufferSize(), format,
-                                                  is_written, is_image);
+                                                  is_written, is_image, !is_image && desc.is_integer);
             ++index;
         }
     }};

@@ -985,15 +985,13 @@ bool NupContainer::Parse() {
     }
 
     files.resize(header.file_count);
+    u64 mismatched = 0;
+    std::size_t first_mismatched = 0;
     for (u64 i = 0; i < header.file_count; ++i) {
         FileRecord record{};
         std::memcpy(&record, base + pos, sizeof(record));
         pos += FileRecordSize;
-        // A raw file is stored as is: its extent is exactly its size (the writer aligns where an
-        // extent starts, not its length). OpenFile would otherwise expose the extent's length,
-        // not the size the file records.
         if (record.codec > CodecZstd || record.codec_flags != 0 ||
-            (record.codec == CodecRaw && record.size != record.extent_size) ||
             (record.size == 0 && (record.extent_offset != 0 || record.extent_size != 0)) ||
             (record.size != 0 &&
              (record.extent_size == 0 || record.extent_offset < blob_offset ||
@@ -1011,6 +1009,19 @@ bool NupContainer::Parse() {
         files[i].extent_offset = record.extent_offset;
         files[i].extent_size = record.extent_size;
         files[i].codec = record.codec;
+        // A raw file is stored as is, so its extent should be exactly its size (the writer aligns
+        // where an extent starts, not its length). The extent lies in the file and OpenFile reads
+        // it whole, so the game can still run; VerifyIntegrity refuses it.
+        if (record.codec == CodecRaw && record.size != record.extent_size && mismatched++ == 0) {
+            first_mismatched = i;
+        }
+    }
+    if (mismatched != 0) {
+        const FileNode& first = files[first_mismatched];
+        LOG_WARNING(Loader,
+                    "NUP: {} uncompressed files record a size other than their stored length, the "
+                    "first {} ({} bytes, {} stored). Using the stored length.",
+                    mismatched, first.name, first.size, first.extent_size);
     }
 
     children.resize(children_bytes / sizeof(u32));

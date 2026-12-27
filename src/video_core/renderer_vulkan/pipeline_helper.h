@@ -16,6 +16,7 @@
 
 #include "common/cityhash.h"
 #include "common/common_types.h"
+#include "common/settings.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/shader_info.h"
 #include "video_core/renderer_vulkan/vk_texture_cache.h"

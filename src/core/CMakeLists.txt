@@ -1238,6 +1238,7 @@ add_library(core STATIC
     loader/xci.h
     memory.cpp
     memory.h
+    nx2_protect_stats.h
     memory/cheat_engine.cpp
     memory/cheat_engine.h
     memory/dmnt_cheat_types.h
@@ -1251,6 +1252,14 @@ add_library(core STATIC
     tools/freezer.h
     tools/renderdoc.cpp
     tools/renderdoc.h)
+
+if (LICHII_ENABLE_VTX_HLE)
+    target_sources(core PRIVATE
+        memory/page_tracker.h
+        memory/page_tracker_state.cpp
+        memory/page_tracker_state.h
+        memory/read_traps.h)
+endif()
 
 if (ENABLE_WIFI_SCAN)
     target_sources(core PRIVATE internal_network/wifi_scanner.cpp)

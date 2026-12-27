@@ -251,6 +251,12 @@ set(SHADER_TYPE_VARIANTS
     "convert_non_msaa_to_msaa.frag|sint|isampler2D|ivec4"
     "convert_non_msaa_to_msaa.frag|uint|usampler2D|uvec4"
 )
+if (LICHII_ENABLE_VTX_HLE)
+    list(APPEND SHADER_TYPE_VARIANTS
+        "nvn_clear.frag|sint|none|ivec4"
+        "nvn_clear.frag|uint|none|uvec4"
+    )
+endif()
 # The masked colour clear, per numeric type and colour slot (CLEAR_SLOT): each has one output, of
 # its type and at its slot. The float slot 0 one is vulkan_color_clear.frag's own header; the
 # others are vulkan_color_clear_[uint_|sint_][slotN_]frag (no sampler: "-").

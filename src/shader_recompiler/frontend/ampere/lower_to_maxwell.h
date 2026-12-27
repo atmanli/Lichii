@@ -630,7 +630,7 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
         };
         // Stores half2 texture results from F32 values in R250..: the first two in one register, the
         // rest in the other. An odd last value pairs with RZ.
-        const auto store_halves = [&](u32 count, u32 first, u32 second) {
+        const auto store_halves = [&](u32 count, u64 first, u64 second) {
             for (u32 i = 0; i * 2 < count; ++i) {
                 emit(0x5ca8000000000000ULL | predicate | 246 | (u64{1} << 8) | (u64{2} << 10) |
                      (u64{250 + i * 2} << 20));

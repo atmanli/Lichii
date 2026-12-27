@@ -31,9 +31,10 @@ constexpr std::size_t MinCoresForGpuThreadPinning = 6;
 /// (and to restrict a multi-CCD CPU to a single L3 cache domain without starving guest cores).
 constexpr std::size_t MinCoresForDedicatedRenderThread = 8;
 
-/// A CPU with exactly this many physical cores, all of one class and each with two SMT siblings
-/// (4 cores, 8 threads, as the Steam Deck), gets a smaller plan: only the back gets a whole core,
-/// and every other thread of the process is kept off it (see ReserveGpuBackCore in thread.h).
+/// A CPU with exactly this many physical performance cores gets a smaller plan when it is either
+/// uniform with two SMT siblings per core (4 cores, 8 threads, as the Steam Deck) or hybrid with at
+/// least 8 logical processors in total: only the back gets a whole core, and every other thread of
+/// the process is kept off it (see ReserveGpuBackCore in thread.h).
 constexpr std::size_t CoresForGpuBackCorePinning = 4;
 
 /// Logical processor ids for each pinned role. All roles are empty when the host has fewer than
@@ -52,7 +53,7 @@ struct GpuThreadPinning {
     /// Set when GPURender received its own dedicated physical performance core (8+ P-cores).
     bool render_core_dedicated{};
     /// Set by the four-core plan: only the back gets a dedicated core, and front/render/guest
-    /// share the other three cores.
+    /// share all the other processors.
     bool back_core_reserved{};
 };
 

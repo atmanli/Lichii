@@ -149,6 +149,11 @@ inline void HashStageCreateInfo(GplKeyWriter& writer, const VkPipelineShaderStag
                 reinterpret_cast<const VkPipelineRasterizationProvokingVertexStateCreateInfoEXT*>(
                     next);
             writer.Add(pv->provokingVertexMode);
+        } else if (next->sType ==
+                   VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT) {
+            const auto* clip =
+                reinterpret_cast<const VkPipelineRasterizationDepthClipStateCreateInfoEXT*>(next);
+            writer.Add(clip->depthClipEnable);
         }
     }
     if (whole.pDynamicState) {

@@ -1970,10 +1970,7 @@ VirtualFile PatchManager::PatchRomFS(const NCA* base_nca, VirtualFile base_romfs
             romfs = patched.GetRomFS();
         }
     } else if (!update && packed_update_raw && base_nca &&
-               std::ranges::find(disabled, "Update") == disabled.end() &&
-               std::ranges::none_of(disabled, [](const std::string& entry) {
-                   return entry.starts_with("Update@");
-               })) {
+               std::ranges::find(disabled, "Update") == disabled.end()) {
         const NCA packed{packed_update_raw, base_nca};
         if (packed.GetStatus() == Loader::ResultStatus::Success && packed.GetRomFS()) {
             LOG_INFO(Loader, "    RomFS: Update (PACKED) applied successfully");

@@ -159,6 +159,11 @@ Hero::Hero(QWidget* parent)
 
 void Hero::SetGame(const QString& name, Lichii::LibraryPlatform console, u64 seconds,
                    u64 program_id, const QString& game_version) {
+    current_game_name = name;
+    current_console = console;
+    current_playtime = seconds;
+    current_program_id = program_id;
+    current_game_version = game_version;
     online->SetProgramId(program_id);
     using enum Lichii::LibraryPlatform;
     platform->setText(console == Switch2 ? tr("Switch 2") : tr("Switch 1"));
@@ -182,6 +187,8 @@ void Hero::SetGame(const QString& name, Lichii::LibraryPlatform console, u64 sec
 }
 
 void Hero::SetEmpty(bool has_library, bool filtered) {
+    empty_has_library = has_library;
+    empty_filtered = filtered;
     online->SetProgramId(0);
     platform->hide();
     playtime->hide();
@@ -194,6 +201,35 @@ void Hero::SetEmpty(bool has_library, bool filtered) {
     SetTitle(!has_library ? tr("Add your games")
              : filtered   ? tr("No games found")
                           : tr("Select a game"));
+}
+
+void Hero::RetranslateUI() {
+    play->setText(tr("Play"));
+    if (form_factor != BigPictureFormFactor::Phone) {
+        const bool bp = form_factor != BigPictureFormFactor::Desktop;
+        const bool tv = form_factor == BigPictureFormFactor::TV;
+        play->setFixedWidth(bp ? std::max(play->sizeHint().width(),
+                                          tv ? qRound(181.0 * tv_scale) : 96)
+                               : play->fontMetrics().horizontalAdvance(play->text()) + 67);
+    }
+    add->setText(tr("Add game folder"));
+    menu->setAccessibleName(tr("Selected game actions"));
+    menu->setToolTip(tr("Selected game actions"));
+    grip->setAccessibleName(tr("Resize banner"));
+    grip->setToolTip(tr("Drag to resize the banner. Double-click to reset it."));
+    if (has_game) {
+        SetGame(current_game_name, current_console, current_playtime, current_program_id,
+                current_game_version);
+    } else {
+        SetEmpty(empty_has_library, empty_filtered);
+    }
+}
+
+void Hero::changeEvent(QEvent* event) {
+    if (event->type() == QEvent::LanguageChange) {
+        RetranslateUI();
+    }
+    QWidget::changeEvent(event);
 }
 
 void Hero::SetTitle(const QString& text) {

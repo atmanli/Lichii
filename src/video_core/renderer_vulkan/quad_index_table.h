@@ -3,10 +3,12 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <limits>
 #include <optional>
 
+#include "common/alignment.h"
 #include "common/common_types.h"
 
 namespace Vulkan {
@@ -38,6 +40,25 @@ namespace Vulkan {
     const u32 part = first % 4;
     const u32 quads_before = (first - part) / (is_strip ? 2 : 4);
     return size_t{part} * QuadCount(table_vertices, is_strip) + quads_before;
+}
+
+/// What QuadIndexedPass reads of an index buffer.
+struct QuadIndexInput {
+    u32 num_indices; ///< The draw's indices that are in the buffer
+    u32 range;       ///< Bytes to bind for them, zero if there are none
+};
+
+/// The input of a draw of num_indices indices from an index buffer of `size` bytes at `offset`. The
+/// pass reads whole words counted from the offset, so for offsets that are multiples of 4 the range
+/// ends with one. That never goes past the host buffer, whose size is a multiple of the page size.
+[[nodiscard]] constexpr QuadIndexInput MakeQuadIndexInput(u32 offset, u32 size, u32 num_indices,
+                                                          u32 index_shift) noexcept {
+    const u32 bound = (std::min)(num_indices, size >> index_shift);
+    if (bound == 0) {
+        return {};
+    }
+    const u64 end = Common::AlignUp(u64{offset} + (u64{bound} << index_shift), sizeof(u32));
+    return {.num_indices = bound, .range = static_cast<u32>(end - offset)};
 }
 
 } // namespace Vulkan

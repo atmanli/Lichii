@@ -23,7 +23,8 @@ uint AssembleIndex(uint id) {
 
 void main() {
     uint id = gl_GlobalInvocationID.x;
-    if (id < input_indexes.length()) {
-        output_indexes[id] = uint16_t(AssembleIndex(id));
+    if (id < output_indexes.length()) {
+        // The input ends with the bound index buffer, which the draw can go past
+        output_indexes[id] = uint16_t(id < input_indexes.length() ? AssembleIndex(id) : 0);
     }
 }

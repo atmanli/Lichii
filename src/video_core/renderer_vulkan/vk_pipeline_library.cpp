@@ -49,7 +49,7 @@ std::shared_ptr<const GplLibrary> GraphicsPipelineLibraryCache::GetOrCreate(
     if (!owner) {
         std::unique_lock lock{entry->mutex};
         if (!entry->done) {
-            waited[index].fetch_add(1, std::memory_order_relaxed);
+            waited[index].fetch_add(1, std::memory_order_release);
             entry->condition.wait(lock, [&] { return entry->done; });
         }
         if (entry->device_lost) {

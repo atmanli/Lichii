@@ -271,6 +271,9 @@ TEST_CASE("GraphicsPipelineLibraryCache propagates VK_ERROR_DEVICE_LOST to owner
             waiter_device_lost.store(ex.GetResult() == VK_ERROR_DEVICE_LOST);
         }
     });
+    while (cache.WaitCount(Vulkan::GplPart::VertexInput) == 0) {
+        std::this_thread::yield();
+    }
     release.count_down();
     t1.join();
     t2.join();
@@ -353,6 +356,9 @@ TEST_CASE("GraphicsPipelineLibraryCache retries transient allocation failures on
                 waiter_threw.store(true);
             }
         });
+        while (cache.WaitCount(Vulkan::GplPart::VertexInput) == 0) {
+            std::this_thread::yield();
+        }
         release.count_down();
         t1.join();
         t2.join();

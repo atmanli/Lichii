@@ -93,6 +93,10 @@ public:
     /// Returns how many were released.
     size_t PruneUnused();
 
+    [[nodiscard]] u32 WaitCount(GplPart part) const noexcept {
+        return waited[static_cast<size_t>(part)].load(std::memory_order_acquire);
+    }
+
 private:
     struct Entry {
         std::mutex mutex;

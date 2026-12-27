@@ -670,6 +670,43 @@ ComputePipeline::ConfigureResult ComputePipeline::Configure(
         add_image(desc, desc.is_written, desc.format == Shader::ImageFormat::R64_UINT);
     }
     texture_cache.FillImageViews(std::span(views.data(), views.size()), true);
+    // Sampled texel buffers occupy the first views, including all array elements.
+    size_t texel_index{};
+    for (const auto& desc : info.texture_buffer_descriptors) {
+        if (desc.is_integer) {
+            for (u32 i = 0; i < desc.count; ++i) {
+                const auto& view = texture_cache.GetImageView(views[texel_index + i].id);
+                if (!view.IsBuffer() || !VideoCore::Surface::IsPixelFormatInteger(view.format) ||
+                    VideoCore::Surface::IsPixelFormatSignedInteger(view.format)) {
+                    LOG_ERROR(Render_Vulkan, "Expected unsigned texel buffer for shader {:016x} "
+                                             "at index {}, skipping dispatch",
+                              shader_hash, texel_index + i);
+                    return ConfigureResult::Skipped;
+                }
+            }
+        }
+        texel_index += desc.count;
+    }
+    if ((shader_hash == 0x276ece633cf8e70eULL || shader_hash == 0xef0e9ae2318883f1ULL ||
+         shader_hash == 0x0f019630a6497149ULL) &&
+        !info.texture_buffer_descriptors.empty() && !logged_grid_views) {
+        logged_grid_views = true;
+        for (const auto& binding : views) {
+            const auto& view = texture_cache.GetImageView(binding.id);
+            LOG_INFO(Render_Vulkan, "Pikmin lighting {:016x} TIC {} type {} format {} bytes {}",
+                     shader_hash, binding.index, static_cast<u32>(view.type),
+                     static_cast<u32>(view.format), view.IsBuffer() ? view.BufferSize() : 0U);
+        }
+    }
+    if (shader_hash == 0xf64cf7bd9e54f57eULL && views.size() == 2 &&
+        info.texture_buffer_descriptors.size() == 1 &&
+        info.texture_buffer_descriptors.front().is_integer) {
+        const auto& dst = texture_cache.GetImageView(views[1].id);
+        if (dst.type != VideoCommon::ImageViewType::e3D || dst.format != PixelFormat::A8B8G8R8_UINT) {
+            LOG_ERROR(Render_Vulkan, "Unexpected brick scatter views, skipping invalid dispatch");
+            return ConfigureResult::Skipped;
+        }
+    }
     if (auto& trace{GetUpscalerTrace()}; trace.enabled && kepler_compute.IsNativeMode()) {
         const u64 frame{trace.frame.load(std::memory_order_relaxed)};
         if (!trace.armed && frame >= trace.first_frame && info.uses_subgroup_shuffles) {
@@ -796,7 +833,7 @@ ComputePipeline::ConfigureResult ComputePipeline::Configure(
             }
             buffer_cache.BindComputeTextureBuffer(index, image_view.GpuAddr(),
                                                   image_view.BufferSize(), format,
-                                                  is_written, is_image);
+                                                  is_written, is_image, !is_image && desc.is_integer);
             ++index;
         }
     }};

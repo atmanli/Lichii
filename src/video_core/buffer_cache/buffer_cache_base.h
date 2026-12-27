@@ -36,6 +36,7 @@
 #include "common/slot_vector.h"
 #include "shader_recompiler/shader_info.h"
 #include "video_core/buffer_cache/buffer_base.h"
+#include "video_core/buffer_cache/buffer_keep.h"
 #include "video_core/buffer_cache/read_trap_tracker.h"
 #include "video_core/buffer_cache/uniform_stream_reuse.h"
 #include "video_core/buffer_cache/virtual_range_cache.h"
@@ -344,6 +345,11 @@ public:
     ~BufferCache();
 
     void TickFrame();
+    /// TextureCache::BuffersHint: packed budget and expected threshold for Switch 2
+    /// buffer retention. Call before TickFrame and NeedsFullFrameTick.
+    void SetTexturesHint(u64 hint) noexcept {
+        textures_hint = hint;
+    }
     /// Lightweight per-frame tick on GPUBack when GPURender composited unlent: updates per-frame
     /// tracking state without freeing buffers or touching the Vulkan scheduler.
     void TickFrameLight();
@@ -1068,6 +1074,15 @@ private:
     /// Deletes buffers unused for idle_frames frames (when not 0) or else 120 (60 if aggressive_gc).
     /// Unless aggressive_gc, buffers holding GPU-written data stay.
     void RunGarbageCollector(bool aggressive_gc, u64 idle_frames = 0);
+
+    /// Resume the bounded clean scan without touching the ages of skipped GPU-written buffers.
+    void CollectCleanBuffers(u64 idle_frames, size_t max_evicted, size_t max_looked_at);
+
+    /// Deletes buffers, after their GPU-written data went to guest memory.
+    void EvictBuffers(std::span<const BufferId> evicted);
+
+    /// Whether the device has room for buffers unused for longer (Switch 2 titles).
+    void UpdateBufferKeep();
 
     void BindHostIndexBuffer();
 
@@ -2001,6 +2016,8 @@ private:
     u64 buffer_bytes = 0; ///< The buffers' allocated size (total_used_memory may be the device's)
     u64 minimum_memory = 0;
     u64 critical_memory = 0;
+    BufferKeep buffer_keep; ///< The collector's limits for Switch 2 titles
+    u64 textures_hint = BufferKeep::NoRoom; ///< SetTexturesHint
     BufferId inline_buffer_id;
 #ifdef LICHII_LEGACY
     bool immediately_free = false;

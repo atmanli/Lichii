@@ -4,6 +4,38 @@ Graphical enhancements and visual quality improvments. This doesn't cover textur
 
 ## Visual Enhancements
 
+### LSFG 4.0
+
+In [builds with LSFG 4.0 enabled](../Build.md#optional-lsfg-40-backend), you can choose it
+separately from the original **Lossless Scaling (LSFG)**. Existing profiles keep their selection.
+
+1. Install or update your copy of Lossless Scaling in Steam. Stop emulation, select
+   **Vulkan** in Graphics and turn **HDR output** off.
+2. In **Graphics → Frame rate**, enable **Frame generation** and choose
+   **Lossless Scaling (LSFG 4.0)**. Lichii checks your Steam libraries automatically.
+3. Click **Import from Steam**. If Lichii cannot find it, open Lossless Scaling in your
+   Steam library, choose **Manage → Browse local files**, then use **Browse…** in Lichii
+   to select `Lossless.dll`. If the model is already ready, skip this step.
+4. Set **Target frame rate** to **0** and start with **Multiplier** at **2×**.
+
+Lichii reads the model from the file without loading the DLL as executable code. Importing
+updates `lossless/Lossless.dll` in the user directory immediately, even in per-game settings.
+All games and the original LSFG share this file. When you confirm a replacement, Lichii saves
+the previous file beside it as `Lossless.dll.bak` or a numbered backup. To restore it, close
+Lichii and copy the backup back to `Lossless.dll`.
+
+Before using a build that predates LSFG 4.0, back up your settings. Older builds may save
+a different frame generator automatically on exit. When you upgrade again, restore your
+settings or select **LSFG 4.0** again.
+
+Fixed 3× and 4× are available if the GPU and display can keep up. Target Frame Rate mode
+adds at most one midpoint per game frame. If the game or display stalls, Lichii can skip
+intermediate frames. It never substitutes a one-third sample for a midpoint.
+
+Check the status bar during play. **Optical Flow** means the built-in backend took over.
+Check the log for model or GPU errors and make sure HDR is off. If the presentation format
+also prevents Optical Flow, the status bar shows **Unavailable**.
+
 ### Native HDR output
 
 **HDR output is Off by default.** Set Graphics > HDR output to Auto to present the native HDR
@@ -31,7 +63,7 @@ the peak.
 While HDR is active, anti-aliasing, post-processing and FSR/SGSR/FSR 3 upscaling are off, and
 the window is scaled bilinearly. Upscalers that replace a game's own network (DLSS, FSR 3.1 in
 Ocarina of Time) run inside the game's frame and keep working. Frame generation (Lichii Optical
-Flow and LSFG) keeps working: it interpolates the HDR10 or scRGB frame as presented. It needs the
+Flow and the original LSFG) keeps working: it interpolates the HDR10 or scRGB frame as presented. It needs the
 GPU to write that format from a compute shader; where it can't, the status bar shows FG UNAVAILABLE
 and the log says why.
 

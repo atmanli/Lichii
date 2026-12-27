@@ -622,7 +622,7 @@ target_link_libraries(texture_conversion_oom_tests PRIVATE common stb Catch2::Ca
     ${PLATFORM_LIBRARIES} Threads::Threads)
 add_test(NAME texture_conversion_oom_tests COMMAND texture_conversion_oom_tests)
 
-add_executable(web_service_tests web_service/room_list_parse.cpp
+add_executable(web_service_tests web_service/room_list_parse.cpp web_service/server_origin.cpp
     ../web_service/announce_room_json.cpp ../web_service/web_backend.cpp
     ../web_service/verify_login.cpp)
 target_link_libraries(web_service_tests PRIVATE common OpenSSL::SSL nlohmann_json::nlohmann_json

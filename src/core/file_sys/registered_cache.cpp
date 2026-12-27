@@ -1192,24 +1192,42 @@ bool RegisteredCache::RawInstallMeta(const CNMT& cnmt) {
     }) != raw_meta.end();
 }
 
+ContentProviderUnion::ContentProviderUnion() = default;
+
 ContentProviderUnion::~ContentProviderUnion() = default;
+
+void ContentProviderUnion::SetSlot(ContentProviderUnionSlot slot,
+                                   std::shared_ptr<ContentProvider> provider) {
+    ASSERT(provider.get() != this);
+    std::shared_ptr<ContentProvider> old;
+    {
+        std::unique_lock lock(mutex);
+        old = std::move(providers[size_t(slot)]);
+        providers[size_t(slot)] = std::move(provider);
+    }
+}
 
 void ContentProviderUnion::SetSlot(ContentProviderUnionSlot slot, ContentProvider* provider) {
     ASSERT(provider != this);
-    std::unique_lock lock(mutex);
-    providers[size_t(slot)] = provider;
+    SetSlot(slot, provider != nullptr
+                      ? std::shared_ptr<ContentProvider>{std::shared_ptr<void>{}, provider}
+                      : std::shared_ptr<ContentProvider>{});
+}
+
+void ContentProviderUnion::SetSlot(ContentProviderUnionSlot slot, std::nullptr_t) {
+    SetSlot(slot, std::shared_ptr<ContentProvider>{});
 }
 
 void ContentProviderUnion::Refresh() {
     std::shared_lock lock(mutex);
-    for (auto e : providers)
+    for (const auto& e : providers)
         if (e != nullptr)
             e->Refresh();
 }
 
 bool ContentProviderUnion::HasEntry(u64 title_id, ContentRecordType type) const {
     std::shared_lock lock(mutex);
-    for (auto const e : providers)
+    for (const auto& e : providers)
         if (e && e->HasEntry(title_id, type))
             return true;
     return false;
@@ -1217,7 +1235,7 @@ bool ContentProviderUnion::HasEntry(u64 title_id, ContentRecordType type) const 
 
 std::optional<u32> ContentProviderUnion::GetEntryVersion(u64 title_id) const {
     std::shared_lock lock(mutex);
-    for (auto const e : providers) {
+    for (const auto& e : providers) {
         if (e == nullptr)
             continue;
         if (auto const res = e->GetEntryVersion(title_id); res != std::nullopt)
@@ -1228,7 +1246,7 @@ std::optional<u32> ContentProviderUnion::GetEntryVersion(u64 title_id) const {
 
 VirtualFile ContentProviderUnion::GetEntryUnparsed(u64 title_id, ContentRecordType type) const {
     std::shared_lock lock(mutex);
-    for (auto const e : providers) {
+    for (const auto& e : providers) {
         if (e == nullptr)
             continue;
         if (auto const res = e->GetEntryUnparsed(title_id, type); res != nullptr)
@@ -1239,7 +1257,7 @@ VirtualFile ContentProviderUnion::GetEntryUnparsed(u64 title_id, ContentRecordTy
 
 VirtualFile ContentProviderUnion::GetEntryRaw(u64 title_id, ContentRecordType type) const {
     std::shared_lock lock(mutex);
-    for (auto const e : providers) {
+    for (const auto& e : providers) {
         if (e == nullptr)
             continue;
         if (auto const res = e->GetEntryRaw(title_id, type); res != nullptr)
@@ -1250,7 +1268,7 @@ VirtualFile ContentProviderUnion::GetEntryRaw(u64 title_id, ContentRecordType ty
 
 std::unique_ptr<NCA> ContentProviderUnion::GetEntry(u64 title_id, ContentRecordType type) const {
     std::shared_lock lock(mutex);
-    for (auto const e : providers) {
+    for (const auto& e : providers) {
         if (e == nullptr)
             continue;
         if (auto res = e->GetEntry(title_id, type); res != nullptr)
@@ -1308,12 +1326,14 @@ std::optional<ContentProviderUnionSlot> ContentProviderUnion::GetSlotForEntry(u6
     return std::nullopt;
 }
 
-const ExternalContentProvider* ContentProviderUnion::GetExternalProvider() const {
+std::shared_ptr<const ExternalContentProvider> ContentProviderUnion::GetExternalProvider() const {
     std::shared_lock lock(mutex);
-    return static_cast<const ExternalContentProvider*>(providers[size_t(ContentProviderUnionSlot::External)]);
+    return std::static_pointer_cast<const ExternalContentProvider>(
+        providers[size_t(ContentProviderUnionSlot::External)]);
 }
 
-const ContentProvider* ContentProviderUnion::GetSlotProvider(ContentProviderUnionSlot slot) const {
+std::shared_ptr<const ContentProvider> ContentProviderUnion::GetSlotProvider(
+    ContentProviderUnionSlot slot) const {
     std::shared_lock lock(mutex);
     return providers[size_t(slot)];
 }

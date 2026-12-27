@@ -68,6 +68,7 @@
 #include "video_core/renderer_vulkan/pipeline_eviction_policy.h"
 #include "video_core/renderer_vulkan/pipeline_helper.h"
 #include "video_core/renderer_vulkan/legends_za_padding.h"
+#include "video_core/renderer_vulkan/pikmin_indirection.h"
 #include "video_core/renderer_vulkan/pipeline_shader_emission.h"
 #include "video_core/renderer_vulkan/pipeline_statistics.h"
 #include "video_core/renderer_vulkan/vertex_repack.h"
@@ -5150,7 +5151,7 @@ ComputePipelineCacheEntry PipelineCache::CreateComputePipeline(
     if (defer_local_memory && depends_on_local_memory_layout) {
         return {.depends_on_local_memory_layout = true};
     }
-    const u64 binary_key =
+    u64 binary_key =
         TranslatedComputeKey(lookup, depends_on_local_memory_layout).DriverBinaryKey();
 
     // Dump it before error.
@@ -5160,6 +5161,18 @@ ComputePipelineCacheEntry PipelineCache::CreateComputePipeline(
 
     auto program{TranslateProgram(pools.inst, pools.block, env, cfg, host_info)};
     MaskLegendsZAPadding(program, Settings::GetCurrentProgramID(), key.unique_hash);
+    if (FixPikminIndirection(program, Settings::GetCurrentProgramID(), key.unique_hash)) {
+        binary_key ^= 0x50494b3442524943ULL;
+        LOG_INFO(Render_Vulkan, "Pikmin 4 brick scatter uses unsigned texel buffer");
+    }
+    if (FixPikminLightGrid(program, Settings::GetCurrentProgramID(), key.unique_hash)) {
+        binary_key ^= 0x50494b3447524944ULL;
+        LOG_INFO(Render_Vulkan, "Pikmin light grid {:016x} uses linear buffers", key.unique_hash);
+    }
+    if (FixPikminCapsules(program, Settings::GetCurrentProgramID(), key.unique_hash)) {
+        binary_key ^= 0x50494b3443415053ULL;
+        LOG_INFO(Render_Vulkan, "Pikmin capsule shadows use linear buffers");
+    }
     // Compute has eight constant buffers. The Ampere lowering reads NVN2's root tables (banks
     // 24-31) from bank 17, which only the 3D engine provides.
     if (program.info.constant_buffer_mask >> Tegra::Engines::KeplerCompute::NumConstBuffers) {

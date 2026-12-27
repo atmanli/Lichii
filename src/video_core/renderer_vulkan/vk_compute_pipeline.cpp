@@ -669,6 +669,34 @@ ComputePipeline::ConfigureResult ComputePipeline::Configure(
         add_image(desc, desc.is_written);
     }
     texture_cache.FillImageViews(std::span(views.data(), views.size()), true);
+    if ((shader_hash == 0x276ece633cf8e70eULL || shader_hash == 0xef0e9ae2318883f1ULL ||
+         shader_hash == 0x0f019630a6497149ULL) &&
+        !info.texture_buffer_descriptors.empty() && !logged_grid_views) {
+        logged_grid_views = true;
+        for (const auto& binding : views) {
+            const auto& view = texture_cache.GetImageView(binding.id);
+            LOG_INFO(Render_Vulkan, "Pikmin lighting {:016x} TIC {} type {} format {} bytes {}",
+                     shader_hash, binding.index, static_cast<u32>(view.type),
+                     static_cast<u32>(view.format), view.IsBuffer() ? view.BufferSize() : 0U);
+        }
+    }
+    if (shader_hash == 0xf64cf7bd9e54f57eULL && views.size() == 2 &&
+        info.texture_buffer_descriptors.size() == 1 &&
+        info.texture_buffer_descriptors.front().is_integer) {
+        const auto& src = texture_cache.GetImageView(views[0].id);
+        const auto& dst = texture_cache.GetImageView(views[1].id);
+        LOG_INFO(Render_Vulkan, "Brick scatter TIC {} type {} format {} bytes {} -> TIC {} "
+                                "format {} volume {}x{}x{} grid {}",
+                 views[0].index, static_cast<u32>(src.type), static_cast<u32>(src.format),
+                 src.IsBuffer() ? src.BufferSize() : 0U, views[1].index, static_cast<u32>(dst.format),
+                 dst.size.width, dst.size.height, dst.size.depth, qmd.grid_dim_x);
+        if (!src.IsBuffer() || !VideoCore::Surface::IsPixelFormatInteger(src.format) ||
+            VideoCore::Surface::IsPixelFormatSignedInteger(src.format) ||
+            dst.type != VideoCommon::ImageViewType::e3D || dst.format != PixelFormat::A8B8G8R8_UINT) {
+            LOG_ERROR(Render_Vulkan, "Unexpected brick scatter views, skipping invalid dispatch");
+            return ConfigureResult::Skipped;
+        }
+    }
     if (auto& trace{GetUpscalerTrace()}; trace.enabled && kepler_compute.IsNativeMode()) {
         const u64 frame{trace.frame.load(std::memory_order_relaxed)};
         if (!trace.armed && frame >= trace.first_frame && info.uses_subgroup_shuffles) {

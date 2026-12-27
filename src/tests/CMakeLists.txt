@@ -100,6 +100,7 @@ add_executable(tests
     core/nvdrv_file_descriptors.cpp
     core/nvdrv_syncpoint_complete.cpp
     core/nvhost_ctrl_escalated_wait.cpp
+    core/nvhost_map_bounds.cpp
     core/nvmap_device_share.cpp
     core/nx2_closed_session_mappings.cpp
     core/nx2_copyright_picture.cpp

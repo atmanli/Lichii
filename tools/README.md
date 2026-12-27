@@ -18,6 +18,7 @@ They read the program words only. The program header is all zero, which is not a
 
 ## Scripts
 
+- `dev-build.sh`: Installs the build dependencies on Ubuntu 24.04 and builds Lichii with a compiler cache that all checkouts share.
 - `generate_converters.py`: Generates converters for given formats of textures (C++ helper).
 - `svc_generator.py`: Generates the files `src/core/hle/kernel/svc.cpp` and `src/core/hle/kernel/svc.h` based off prototypes.
 - `shellcheck.sh`: Ensure POSIX compliance (and syntax sanity) for all tools in this directory and subdirectories.

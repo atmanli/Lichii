@@ -16,6 +16,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 #include <catch2/catch_test_macros.hpp>
@@ -196,7 +197,13 @@ struct TestRuntime {
     void TickFrame() {}
     u64 CurrentTick() const { return current_tick; }
     bool IsFree(u64 tick) const { return completed_tick >= tick; }
-    void FlushDeferredClear() {}
+    void FlushDeferredClear() {
+        deferred_clear_thread = std::this_thread::get_id();
+        ++deferred_clear_flushes;
+    }
+    std::thread::id deferred_clear_thread{};
+    u32 deferred_clear_flushes{};
+    bool allow_framebuffers{};
     void Finish() {
         if (!allow_finish) {
             FAIL("A texture lookup must not wait for the GPU");
@@ -474,8 +481,10 @@ struct TestImageAlloc {
 
 struct TestFramebuffer {
     TestFramebuffer() = default;
-    TestFramebuffer(TestRuntime&, auto, auto, auto) {
-        FAIL("Unexpected framebuffer");
+    TestFramebuffer(TestRuntime& runtime, auto, auto, auto) {
+        if (!runtime.allow_framebuffers) {
+            FAIL("Unexpected framebuffer");
+        }
     }
 };
 
@@ -790,6 +799,12 @@ struct TextureCacheTestAccess {
         return cache.FindOrEmplaceImageView(id, ImageViewInfo{type, info.format});
     }
     template <class C>
+    static void MakeFramebuffer(C& cache, const std::array<ImageViewId, NUM_RT>& colors) {
+        RenderTargets key{};
+        key.color_buffer_ids = colors;
+        (void)cache.GetFramebufferId(key);
+    }
+    template <class C>
     static auto& Regs(C& cache) {
         return cache.maxwell3d->regs;
     }
@@ -947,7 +962,7 @@ struct Fixture {
 };
 
 struct RemapRasterizer final : NullRasterizer {
-    explicit RemapRasterizer(Cache& cache_) : cache{cache_} {}
+    explicit RemapRasterizer(Cache& cache_, Tegra::GPU& gpu_) : cache{cache_}, gpu{gpu_} {}
     void ModifyGPUMemory(size_t as_id, GPUVAddr addr, u64 size) override {
         if (!Access::TryUnmap(cache, as_id, addr, size, false)) {
             ++handoffs;
@@ -955,9 +970,10 @@ struct RemapRasterizer final : NullRasterizer {
         }
     }
     void UnmapMemory(DAddr addr, u64 size) override {
-        cache.UnmapMemory(addr, size);
+        cache.UnmapMemory(gpu, addr, size);
     }
     Cache& cache;
+    Tegra::GPU& gpu;
     u32 handoffs{};
 };
 
@@ -1046,7 +1062,7 @@ TEST_CASE("Partial GMMU remaps preserve GPU-written texture tiles",
     constexpr DAddr old = 0x10000;
     DAddr replacement = old + 3 * tile;
     Fixture f{5 * tile};
-    RemapRasterizer rasterizer{*f.cache};
+    RemapRasterizer rasterizer{*f.cache, f.gpu};
     f.memory->BindRasterizer(&rasterizer);
     f.runtime.immediate_downloads = true;
     f.runtime.allow_finish = true;
@@ -1200,7 +1216,7 @@ TEST_CASE("A descriptor finds the image made over a remapped one",
     constexpr DAddr before = 0x10000 + tile;
     constexpr DAddr after = before + tile;
     Fixture f{3 * tile};
-    RemapRasterizer rasterizer{*f.cache};
+    RemapRasterizer rasterizer{*f.cache, f.gpu};
     f.memory->BindRasterizer(&rasterizer);
     f.runtime.allow_cpu_uploads = true;
     f.memory->Map(base, before, tile, Tegra::PTEKind::PITCH, true);
@@ -1657,7 +1673,7 @@ TEST_CASE("Deleting an image with refused sparse layers forgets them",
     f.Image().refused_layer_binds = 1;
     Access::PrepareRead(*f.cache, f.id);
     REQUIRE(Access::RetriesRefusedLayers(*f.cache, f.id));
-    f.cache->UnmapMemory(f.cpu_addr, f.stride * 3);
+    f.cache->UnmapMemory(f.gpu, f.cpu_addr, f.stride * 3);
     CHECK_FALSE(Access::RetriesRefusedLayers(*f.cache, f.id));
     f.Frames(120);
 }
@@ -2421,6 +2437,45 @@ TEST_CASE("A guest write ends the draw history that lets a draw into a target be
     CHECK_FALSE(cache.ColorTargetWrittenBeforeThisFrame(0));
     Access::NextFrame(cache);
     CHECK(cache.ColorTargetWrittenBeforeThisFrame(0));
+}
+
+TEST_CASE("An unmap off the GPU thread leaves images in a framebuffer to the GPU thread",
+          "[video_core][texture_cache][memory_manager]") {
+    Fixture f;
+    auto& cache = *f.cache;
+    Tegra::GPU gpu{f.system, true, false};
+    constexpr GPUVAddr gpu_addr = 0x100000;
+    constexpr DAddr cpu_addr = 0x10000;
+    const auto info = MakeInfo();
+    const auto id = Access::Insert(cache, info, gpu_addr, cpu_addr);
+    Access::RegisterAllocation(cache, id);
+    std::array<VideoCommon::ImageViewId, VideoCommon::NUM_RT> colors{};
+    colors[0] = Access::View(cache, id);
+    const bool in_framebuffer = GENERATE(false, true);
+    CAPTURE(in_framebuffer);
+    if (in_framebuffer) {
+        f.runtime.allow_framebuffers = true;
+        Access::MakeFramebuffer(cache, colors);
+    }
+    f.runtime.deferred_clear_flushes = 0;
+
+    std::jthread gpu_thread{[&](std::stop_token stop) {
+        VideoCommon::GpuSplit::MarkGpuThread();
+        while (!stop.stop_requested()) {
+            gpu.TickWork();
+            std::this_thread::yield();
+        }
+    }};
+    const auto gpu_thread_id = gpu_thread.get_id();
+    std::thread{[&] { cache.UnmapMemory(gpu, cpu_addr, 0x4000); }}.join();
+    gpu_thread.request_stop();
+    gpu_thread.join();
+
+    CHECK_FALSE(Access::Find(cache, info, gpu_addr));
+    CHECK((f.runtime.deferred_clear_flushes != 0) == in_framebuffer);
+    if (in_framebuffer) {
+        CHECK(f.runtime.deferred_clear_thread == gpu_thread_id);
+    }
 }
 
 TEST_CASE("A clear refreshes a target bound at a slot it does not name and a 3D target",
@@ -5534,6 +5589,60 @@ TEST_CASE("Aliases that get memory for their scaled copies are copied at the lar
     CHECK(IsScaled(Access::Image(cache, alias)));
     REQUIRE(f.runtime.image_copies->size() == 1);
     CHECK(f.runtime.image_copies->front().extent == VideoCommon::Extent3D{128, 128, 1});
+}
+
+TEST_CASE("A descriptor whose first read rescales its image samples the image's new scale",
+          "[video_core][texture_cache][rescaling]") {
+    using namespace Tegra::Texture;
+    using VideoCommon::ImageViewInOut;
+    const DoubleResolution scaling;
+    Fixture f;
+    auto& cache = *f.cache;
+    f.runtime.allow_cpu_uploads = true;
+    f.runtime.image_copies.emplace();
+    TICEntry tic{};
+    tic.address_low = 0x102000;
+    tic.format.Assign(TextureFormat::R32);
+    tic.r_type.Assign(ComponentType::UINT);
+    tic.g_type.Assign(ComponentType::UINT);
+    tic.b_type.Assign(ComponentType::UINT);
+    tic.a_type.Assign(ComponentType::UINT);
+    tic.texture_type.Assign(TextureType::Texture2D);
+    tic.header_version.Assign(TICHeaderVersion::BlockLinear);
+    tic.width_minus_one.Assign(63);
+    tic.height_minus_1.Assign(7);
+    // Two descriptors of one image.
+    for (u32 index = 0; index < 2; ++index) {
+        std::memcpy(f.bytes + 0xC000 + index * sizeof(tic), &tic, sizeof(tic));
+    }
+    Access::ImageTable(cache).Refresh(0x10C000, 1);
+
+    const auto read = [&](u32 index) {
+        std::array views{ImageViewInOut{.index = index}};
+        cache.FillImageViews(views, false, false);
+        return views[0].id;
+    };
+    const auto id = cache.GetImageView(read(0)).image_id;
+    Access::Image(cache, id).info.rescaleable = true;
+
+    // A render target over the same memory is drawn at the larger size.
+    const auto target = Access::Insert(cache, MakeScalableInfo(), 0x104000, 0x14000);
+    Access::PrepareRead(cache, target);
+    Access::Alias(cache, id, target);
+    REQUIRE(Access::ScaleUp(cache, target));
+    Access::MarkWritten(cache, target);
+
+    const auto& image = Access::Image(cache, id);
+    // The second descriptor's first read copies it, which scales the image up.
+    for (u32 pass = 0; pass < 2; ++pass) {
+        CAPTURE(pass);
+        for (const u32 index : {1U, 0U}) {
+            CAPTURE(index);
+            const auto view = read(index);
+            CHECK(IsScaled(image));
+            CHECK(std::ranges::find(image.image_view_ids, view) != image.image_view_ids.end());
+        }
+    }
 }
 
 TEST_CASE("An image made over others is copied at one scale when a scaled copy gets no memory",

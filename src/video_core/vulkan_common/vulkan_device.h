@@ -1,6 +1,10 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eglantine Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+// SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #pragma once
@@ -19,16 +23,37 @@
 
 #include "common/common_types.h"
 #include "common/logging.h"
-#include "common/settings.h"
 #include "video_core/fsr4_support.h"
 #include "video_core/vulkan_common/descriptor_limits.h"
 #include "video_core/vulkan_common/device_buffer_pool.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
-#include <vulkan/vulkan_beta.h>
+// VK_KHR_portability_subset was permanently disabled and removed from Vulkan-Headers 1.4.370.
+constexpr const char* PORTABILITY_SUBSET_EXTENSION_NAME = "VK_KHR_portability_subset";
+
+struct PortabilitySubsetFeatures {
+    VkStructureType sType;
+    void* pNext;
+    VkBool32 constantAlphaColorBlendFactors;
+    VkBool32 events;
+    VkBool32 imageViewFormatReinterpretation;
+    VkBool32 imageViewFormatSwizzle;
+    VkBool32 imageView2DOn3DImage;
+    VkBool32 multisampleArrayImage;
+    VkBool32 mutableComparisonSamplers;
+    VkBool32 pointPolygons;
+    VkBool32 samplerMipLodBias;
+    VkBool32 separateStencilMaskRef;
+    VkBool32 shaderSampleRateInterpolationFunctions;
+    VkBool32 tessellationIsolines;
+    VkBool32 tessellationPointMode;
+    VkBool32 triangleFans;
+    VkBool32 vertexAttributeAccessBeyondStride;
+};
 
 VK_DEFINE_HANDLE(VmaAllocator)
 VK_DEFINE_HANDLE(VmaPool)
+struct VmaBudget;
 
 // Define all features which may be used by the implementation here.
 // Vulkan version in the macro describes the minimum version required for feature availability.
@@ -265,6 +290,39 @@ constexpr u32 MoltenVKMaxPushDescriptors = 16;
     return reported;
 }
 
+struct QueueFamilies {
+    std::optional<u32> graphics;
+    std::optional<u32> present;
+};
+
+// Draws and compute dispatches share the main command pool. Prefer a family that can also
+// present, but allow a separate presentation queue when the surface requires it.
+template <typename SupportsPresent>
+[[nodiscard]] QueueFamilies SelectQueueFamilies(std::span<const VkQueueFamilyProperties> families,
+                                                bool has_surface, SupportsPresent supports_present) {
+    QueueFamilies result;
+    constexpr VkQueueFlags required = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+    for (u32 index = 0; index < families.size(); ++index) {
+        const auto& family = families[index];
+        if (family.queueCount == 0) {
+            continue;
+        }
+        const bool main = (family.queueFlags & required) == required;
+        const bool present = has_surface && supports_present(index);
+        if (main && (!has_surface || present)) {
+            return {index, index};
+        }
+        // With separate presentation, leave room for extra queues such as Streamline's.
+        if (main && (!result.graphics || family.queueCount > families[*result.graphics].queueCount)) {
+            result.graphics = index;
+        }
+        if (present && !result.present) {
+            result.present = index;
+        }
+    }
+    return result;
+}
+
 enum class NvidiaArchitecture {
     Arch_KeplerOrOlder,
     Arch_Maxwell,
@@ -332,6 +390,8 @@ public:
     VmaAllocator GetAllocator() const {
         return allocator;
     }
+
+    [[nodiscard]] VmaAllocator CreateThreadSafeAllocator() const;
 
     /// Allocations kept out of the default blocks, which then hold images only: churned buffers
     /// and long-lived sparse pages left holes the texture cache's collector couldn't drain.
@@ -429,6 +489,12 @@ public:
     /// 2D images whose memory can be bound in parts, on the graphics queue.
     bool IsSparseResidencyImage2DSupported() const {
         return IsSparseBindingSupported() && features.features.sparseResidencyImage2D;
+    }
+
+    bool IsSparseResidencyImageSupported(VkImageType type) const {
+        return type == VK_IMAGE_TYPE_2D ? IsSparseResidencyImage2DSupported()
+                                        : type == VK_IMAGE_TYPE_3D && IsSparseBindingSupported() &&
+                                              features.features.sparseResidencyImage3D;
     }
 
     /// Whether a sparse image may bind the same memory to several of its blocks.
@@ -577,6 +643,10 @@ FN_MAX_LIMIT_LIST
 
     bool IsSampledImageArrayNonUniformIndexingSupported() const {
         return features.descriptor_indexing.shaderSampledImageArrayNonUniformIndexing;
+    }
+
+    bool IsStorageBufferArrayNonUniformIndexingSupported() const {
+        return features.descriptor_indexing.shaderStorageBufferArrayNonUniformIndexing;
     }
 
     bool IsStorageImageArrayNonUniformIndexingSupported() const {
@@ -1481,7 +1551,7 @@ FN_MAX_LIMIT_LIST
 
     /// Samplers may use a nonzero mipLodBias (false on portability subset devices without it).
     bool SupportsSamplerMipLodBias() const {
-        return !loaded_extensions.contains(VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME) ||
+        return !loaded_extensions.contains(PORTABILITY_SUBSET_EXTENSION_NAME) ||
                portability_subset_features.samplerMipLodBias == VK_TRUE;
     }
 
@@ -1539,6 +1609,9 @@ private:
     void SaveStaticPipelineCache() const;
 
 private:
+    u64 HeapMemoryBudget(const VkPhysicalDeviceMemoryBudgetPropertiesEXT& budget,
+                         std::span<const VmaBudget> heap_budgets) const;
+
     VkInstance instance;         ///< Vulkan instance.
     VmaAllocator allocator{};    ///< VMA allocator.
     mutable std::mutex separate_pools_mutex;
@@ -1623,7 +1696,7 @@ private:
     VkPhysicalDevicePresentId2FeaturesKHR present_id2_features{};
     VkPhysicalDevicePresentWait2FeaturesKHR present_wait2_features{};
     /// Enabled as the driver reports them (VK_KHR_portability_subset devices only).
-    VkPhysicalDevicePortabilitySubsetFeaturesKHR portability_subset_features{};
+    PortabilitySubsetFeatures portability_subset_features{};
     VkPhysicalDeviceProperties2 properties2{};
 
     // Misc features

@@ -894,6 +894,38 @@ TEST_CASE("A native address's search reads only the operands its completeness de
     CHECK(skipping_steps <= chain);
 }
 
+TEST_CASE("A native address's search counts the identities before each value of a select",
+          "[shader][storage_buffer][storage_buffer_word_reach]") {
+    // Both values of the select are behind a chain of Identity instructions. The chains differ in
+    // length, so the count shows which of them was followed without counting it, or twice.
+    constexpr u32 first_chain{300};
+    constexpr u32 second_chain{500};
+    const auto run = [&] {
+        namespace IR = Shader::IR;
+        const NativeStore store{[&](IR::IREmitter& ir, const IR::U32&) {
+            const auto behind = [&](IR::Value value, u32 length) {
+                for (u32 i = 0; i < length; ++i) {
+                    ir.block->AppendNewInst(IR::Opcode::Identity, {value});
+                    value = IR::Value{&ir.block->back()};
+                }
+                return IR::U32{value};
+            };
+            const IR::U32 first{behind(Word(ir, 0x100), first_chain)};
+            const IR::U32 second{behind(Word(ir, 0x108), second_chain)};
+            return IR::U32{ir.Select(Flag(ir, 0x200), first, second)};
+        }};
+        return std::pair{store.routed, Shader::Optimization::LastIdentitySteps()};
+    };
+    const auto [walked, walked_steps] = run();
+    const SkipAfter skip{0};
+    const auto [skipping, skipping_steps] = run();
+    CHECK(walked == std::vector<u32>{0x100, 0x108});
+    CHECK(skipping == walked);
+    // The search looks through each chain once, and so does the universe's build.
+    CHECK(walked_steps == first_chain + second_chain);
+    CHECK(skipping_steps == 2 * (first_chain + second_chain));
+}
+
 namespace {
 
 /// CheckBothWays, and the same program as a non-native one, whose answers come from the other

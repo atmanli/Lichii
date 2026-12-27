@@ -332,10 +332,12 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
         }
         RegisterPressure pressure{insn};
         bool requires_shadow = false;
+        const bool no_register_fields =
+            opcode == 0x81c || opcode == 0x918 || opcode == 0x941 || opcode == 0x942 ||
+            opcode == 0x945 || opcode == 0x947 || opcode == 0x948 || opcode == 0x348 ||
+            opcode == 0x94d || opcode == 0xf55 || opcode == 0xf56;
         for (u32 bit : {16U, 24U, 32U, 64U}) {
-            if (opcode == 0x81c || opcode == 0x918 || opcode == 0x941 || opcode == 0x942 ||
-                opcode == 0x945 || opcode == 0x947 || opcode == 0x948 || opcode == 0x348 ||
-                opcode == 0x94d || opcode == 0xf55 || opcode == 0xf56)
+            if (no_register_fields)
                 break;
             // Bits 32-39 name a register in register forms and in these opcodes: TEX/TLD, TXD's
             // gradients, and the data operand of the stores, ISBEWR (0x927), the global atomic
@@ -349,7 +351,7 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
         // writes them too (LDS.128 R212 with UR28 at R214). Shadowing lowers again with their
         // base rounded down to a multiple of four, which no aligned pair or quad then crosses.
         // Without the uniform bank, wide values may end in R246 and R247 (spills do on purpose).
-        if (uses_uniform_bank && opcode != 0x81c) {
+        if (uses_uniform_bank && !no_register_fields) {
             u32 written = write_count(insn).value_or(1);
             std::vector<RegisterOperand> register_operands;
             if (RegisterOperands(insn, register_operands)) {

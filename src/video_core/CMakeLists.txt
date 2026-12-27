@@ -497,6 +497,22 @@ if (ENABLE_LSFG)
     target_compile_definitions(video_core PUBLIC HAS_LSFG)
 endif()
 
+if (ENABLE_LSFG4)
+    target_sources(video_core PRIVATE
+        renderer_vulkan/present/lsfg4_frame_gen.cpp
+        renderer_vulkan/present/lsfg4_frame_gen.h
+    )
+    target_link_libraries(video_core PRIVATE LSFG4::Vulkan)
+    # Reuse the translator already built into LSFG4-VK for Steam's LSFG 3.1 shaders.
+    get_target_property(LSFG4_SOURCE_DIR lsfg4 SOURCE_DIR)
+    target_include_directories(video_core SYSTEM PRIVATE "${LSFG4_SOURCE_DIR}/third_party/picosha2")
+    foreach(dir dxbc spirv util dxvk)
+        target_include_directories(video_core SYSTEM PRIVATE
+            "${LSFG4_SOURCE_DIR}/third_party/dxbc/include/${dir}")
+    endforeach()
+    target_compile_definitions(video_core PUBLIC HAS_LSFG4)
+endif()
+
 if (ENABLE_RESHADE)
     set(BUNDLED_FX_DIR ${CMAKE_SOURCE_DIR}/dist/post_shaders)
     set(BUNDLED_FX_HEADER ${CMAKE_CURRENT_BINARY_DIR}/bundled_fx_effects.h)

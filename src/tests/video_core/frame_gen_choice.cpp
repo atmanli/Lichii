@@ -52,4 +52,25 @@ TEST_CASE("DLSS Frame Generation runs only for a game with inputs, else optical 
     REQUIRE(ActiveFrameGenType(FrameGenType::Lsfg, DlssgBlock::NotLoaded) == FrameGenType::Lsfg);
     REQUIRE(ActiveFrameGenType(FrameGenType::OpticalFlow, DlssgBlock::None) ==
             FrameGenType::OpticalFlow);
+    REQUIRE(ActiveFrameGenType(FrameGenType::Lsfg4, DlssgBlock::NotLoaded) == FrameGenType::Lsfg4);
+}
+
+TEST_CASE("LSFG 4.0 keeps fixed sample times when present buffers run short", "[video_core]") {
+    using VideoCore::Lsfg4OutputCount;
+    for (u32 multiplier : {2U, 3U, 4U}) {
+        REQUIRE(VideoCore::Lsfg4Multiplier(multiplier, 0) == multiplier);
+        REQUIRE(VideoCore::Lsfg4Multiplier(multiplier, 120) == 2);
+        for (size_t slots = 0; slots <= 4; ++slots) {
+            const size_t count = Lsfg4OutputCount(multiplier, slots);
+            REQUIRE(count <= slots);
+            REQUIRE(count < multiplier);
+            REQUIRE(multiplier % (count + 1) == 0);
+        }
+        REQUIRE(Lsfg4OutputCount(multiplier, multiplier - 1) == multiplier - 1);
+    }
+    REQUIRE(Lsfg4OutputCount(3, 1) == 0);
+    REQUIRE(Lsfg4OutputCount(4, 2) == 1);
+    REQUIRE(Lsfg4OutputCount(4, 1) == 1);
+    REQUIRE(Lsfg4OutputCount(4, 0) == 0);
+    REQUIRE(Lsfg4OutputCount(4, 3) == 3);
 }

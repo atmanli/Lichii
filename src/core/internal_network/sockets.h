@@ -74,8 +74,8 @@ public:
     // A receive or send given FLAG_MSG_DONTWAIT in flags does not wait, whatever the mode
     // SetNonBlock gave the socket, and leaves that mode alone: calls on the socket from other
     // threads still wait or not as it has it. On Windows, and on macOS for the sends of a stream,
-    // the host socket is nonblocking meanwhile, so another thread's blocking send can end with
-    // part of its data sent and its connect can return early.
+    // the host socket is nonblocking meanwhile, so another thread's connect can return early. On
+    // Windows its blocking send can also end with part of its data sent.
 
     virtual std::pair<s32, Errno> Recv(int flags, std::span<u8> message) = 0;
 
@@ -243,27 +243,33 @@ private:
 
     enum class Direction { Receive, Send };
     /// Runs operation, a host receive or send given the host flags to add to its own: those that
-    /// keep it from waiting if flags holds FLAG_MSG_DONTWAIT, none otherwise.
-    template <typename Operation>
-    std::pair<s32, Errno> Transfer(Direction direction, int flags, Operation operation);
+    /// keep it from waiting if flags holds FLAG_MSG_DONTWAIT, none otherwise. Sends are also given
+    /// the part of message still to send.
+    template <typename Byte, typename Operation>
+    std::pair<s32, Errno> Transfer(Direction direction, int flags, std::span<Byte> message,
+                                   Operation operation);
 
 #if defined(_WIN32) || defined(__APPLE__)
     // Winsock has no MSG_DONTWAIT, and on macOS a stream's send given it still waits for space, so
     // such a call given FLAG_MSG_DONTWAIT makes the host socket nonblocking while it runs. It stays
     // nonblocking while any such call or the socket's mode needs it, so that no such call ever
-    // waits and none undoes SetNonBlock. A blocking call that failed with EAGAIN only because such
-    // a call ran meanwhile is retried once none runs.
+    // waits and none undoes SetNonBlock. A blocking call may fail with EAGAIN only because such a
+    // call ran meanwhile. On Windows it is then retried once none runs. On macOS, where a send may
+    // also stop after a part of its data, it goes on with calls that don't wait.
 
     /// Makes the host socket nonblocking for a call given FLAG_MSG_DONTWAIT
     Errno BeginDontWait();
     /// Gives the host socket back the socket's mode once no call given FLAG_MSG_DONTWAIT runs
     void EndDontWait();
+#ifdef _WIN32
     /// Whether a blocking call that failed with EAGAIN, having started at dont_wait_epoch epoch,
     /// only did because calls given FLAG_MSG_DONTWAIT made the host socket nonblocking; if so,
     /// waits for the host socket to block again, for the call to be retried.
     bool WaitOutDontWait(u64 epoch);
+#endif
 
-    /// Guards the host socket's mode, is_non_blocking and dont_wait_calls.
+    /// Guards the host socket's mode, is_non_blocking and dont_wait_calls, and fd as Close resets
+    /// it.
     std::mutex mode_mutex;
     /// Notified when the host socket stops being nonblocking for calls given FLAG_MSG_DONTWAIT
     /// alone, or the socket becomes nonblocking.
@@ -276,8 +282,13 @@ private:
 #endif
 
 #ifdef __APPLE__
+    /// Whether calls given FLAG_MSG_DONTWAIT made the host socket nonblocking while a blocking call
+    /// ran that started at dont_wait_epoch epoch.
+    bool RanBesideDontWait(u64 epoch);
     /// How long a blocking call waits before it fails with EAGAIN, or zero if it always waits.
     std::chrono::microseconds HostTimeout(Direction direction);
+    /// Waits until the host socket has one of the poll events or is closed. False at deadline.
+    bool WaitUntilReady(short events, std::chrono::steady_clock::time_point deadline);
 #endif
 
 #ifdef _WIN32

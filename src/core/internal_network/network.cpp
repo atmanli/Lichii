@@ -1246,47 +1246,68 @@ Errno Socket::Shutdown(ShutdownHow how) {
     return ForDomain(socket_domain, GetAndLogLastError());
 }
 
-template <typename Operation>
+template <typename Byte, typename Operation>
 std::pair<s32, Errno> Socket::Transfer([[maybe_unused]] Direction direction, int flags,
-                                       Operation operation) {
+                                       std::span<Byte> message, Operation operation) {
 #if defined(_WIN32) || defined(__APPLE__)
 #ifdef __APPLE__
     // Receives follow MSG_DONTWAIT. Sends of datagrams were never seen to wait for space.
     if ((flags & FLAG_MSG_DONTWAIT) != 0 &&
         (direction == Direction::Receive || socket_type == Type::DGRAM)) {
-        return operation(MSG_DONTWAIT);
+        return operation(MSG_DONTWAIT, message);
     }
 #endif
     if ((flags & FLAG_MSG_DONTWAIT) != 0) {
         if (const Errno begin_errno = BeginDontWait(); begin_errno != Errno::SUCCESS) {
             return {-1, begin_errno};
         }
-        const std::pair<s32, Errno> result = operation(0);
+        const std::pair<s32, Errno> result = operation(0, message);
         EndDontWait();
         return result;
     }
 #ifdef __APPLE__
     const auto start = std::chrono::steady_clock::now();
-#endif
+    const u64 epoch = dont_wait_epoch;
+    const std::pair<s32, Errno> result = operation(0, message);
+    // A send that stops waiting after it sent some of the message doesn't fail.
+    const bool cut_short = direction == Direction::Send && result.second == Errno::SUCCESS &&
+                           static_cast<size_t>(result.first) < message.size();
+    if ((result.second != Errno::AGAIN && !cut_short) || !RanBesideDontWait(epoch)) {
+        return result;
+    }
+    // Another blocking call could be cut short too, and would start the socket's timeout anew. Go
+    // on with calls that don't wait, until this one's timeout ends if it has one.
+    const auto timeout = HostTimeout(direction);
+    const auto deadline =
+        timeout.count() != 0 ? start + timeout : std::chrono::steady_clock::time_point::max();
+    size_t done = cut_short ? static_cast<size_t>(result.first) : 0;
+    while (WaitUntilReady(direction == Direction::Receive ? POLLIN : POLLOUT, deadline)) {
+        const std::pair<s32, Errno> next =
+            Transfer(direction, flags | FLAG_MSG_DONTWAIT, message.subspan(done), operation);
+        if (next.second == Errno::AGAIN) {
+            continue;
+        }
+        if (next.second != Errno::SUCCESS) {
+            // As a send that wasn't cut short fails, even if it had sent some of its data
+            return next;
+        }
+        done += static_cast<size_t>(next.first);
+        if (direction == Direction::Receive || done == message.size()) {
+            return {static_cast<s32>(done), Errno::SUCCESS};
+        }
+    }
+    return done != 0 ? std::pair{static_cast<s32>(done), Errno::SUCCESS} : result;
+#else
     while (true) {
         const u64 epoch = dont_wait_epoch;
-        const std::pair<s32, Errno> result = operation(0);
-        if (result.second != Errno::AGAIN || is_non_blocking) {
-            return result;
-        }
-#ifdef __APPLE__
-        // A call that reaches the socket's timeout fails with EAGAIN too, and isn't retried.
-        if (const auto timeout = HostTimeout(direction);
-            timeout.count() != 0 && std::chrono::steady_clock::now() - start >= timeout) {
-            return result;
-        }
-#endif
-        if (!WaitOutDontWait(epoch)) {
+        const std::pair<s32, Errno> result = operation(0, message);
+        if (result.second != Errno::AGAIN || is_non_blocking || !WaitOutDontWait(epoch)) {
             return result;
         }
     }
+#endif
 #else
-    return operation((flags & FLAG_MSG_DONTWAIT) != 0 ? MSG_DONTWAIT : 0);
+    return operation((flags & FLAG_MSG_DONTWAIT) != 0 ? MSG_DONTWAIT : 0, message);
 #endif
 }
 
@@ -1308,7 +1329,8 @@ void Socket::EndDontWait() {
     if (--dont_wait_calls != 0 || is_non_blocking) {
         return;
     }
-    if (!EnableNonBlock(fd, false)) {
+    // Close may have closed the host socket meanwhile.
+    if (fd != INVALID_SOCKET && !EnableNonBlock(fd, false)) {
         // Blocking calls then fail with EAGAIN as their own, rather than wait for a change.
         GetAndLogLastError();
     }
@@ -1316,6 +1338,7 @@ void Socket::EndDontWait() {
     dont_wait_ended.notify_all();
 }
 
+#ifdef _WIN32
 bool Socket::WaitOutDontWait(u64 epoch) {
     std::unique_lock lock{mode_mutex};
     // Unless calls given FLAG_MSG_DONTWAIT made the host socket nonblocking while the call ran,
@@ -1327,8 +1350,14 @@ bool Socket::WaitOutDontWait(u64 epoch) {
     return !is_non_blocking;
 }
 #endif
+#endif
 
 #ifdef __APPLE__
+bool Socket::RanBesideDontWait(u64 epoch) {
+    std::scoped_lock lock{mode_mutex};
+    return !is_non_blocking && (epoch % 2 != 0 || dont_wait_epoch != epoch);
+}
+
 std::chrono::microseconds Socket::HostTimeout(Direction direction) {
     const int option = direction == Direction::Send ? SO_SNDTIMEO : SO_RCVTIMEO;
     const auto [value, error] = GetSockOpt<timeval>(fd, SOL_SOCKET, option);
@@ -1336,6 +1365,24 @@ std::chrono::microseconds Socket::HostTimeout(Direction direction) {
         return {};
     }
     return std::chrono::seconds{value.tv_sec} + std::chrono::microseconds{value.tv_usec};
+}
+
+bool Socket::WaitUntilReady(short events, std::chrono::steady_clock::time_point deadline) {
+    using namespace std::chrono_literals;
+    while (fd != INVALID_SOCKET) {
+        const auto left = std::chrono::ceil<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now());
+        if (left <= 0ms) {
+            return false;
+        }
+        // Closing the socket doesn't end a poll on macOS, so look at it again now and then.
+        WSAPOLLFD host_pollfd{fd, events, 0};
+        if (WSAPoll(&host_pollfd, 1, static_cast<int>((std::min)(left, 50ms).count())) > 0) {
+            return true;
+        }
+    }
+    // Closed: the call reports it.
+    return true;
 }
 #endif
 
@@ -1346,7 +1393,7 @@ std::pair<s32, Errno> Socket::Recv(int flags, std::span<u8> message) {
     ASSERT((flags & ~FLAG_MSG_DONTWAIT) == 0);
     ASSERT(message.size() < static_cast<size_t>((std::numeric_limits<int>::max)()));
 
-    return Transfer(Direction::Receive, flags, [&](int host_flags) -> std::pair<s32, Errno> {
+    const auto operation = [&](int host_flags, std::span<u8>) -> std::pair<s32, Errno> {
         const auto result = recv(fd, reinterpret_cast<char*>(message.data()),
                                  static_cast<int>(message.size()), host_flags);
         if (result != SOCKET_ERROR) {
@@ -1357,14 +1404,15 @@ std::pair<s32, Errno> Socket::Recv(int flags, std::span<u8> message) {
         const auto error = ForDomain(socket_domain, GetAndLogLastError());
         TrackStreamEnd(error);
         return {-1, error};
-    });
+    };
+    return Transfer(Direction::Receive, flags, message, operation);
 }
 
 std::pair<s32, Errno> Socket::RecvFrom(int flags, std::span<u8> message, SockAddrIn* addr) {
     ASSERT((flags & ~FLAG_MSG_DONTWAIT) == 0);
     ASSERT(message.size() < static_cast<size_t>((std::numeric_limits<int>::max)()));
 
-    return Transfer(Direction::Receive, flags, [&](int host_flags) -> std::pair<s32, Errno> {
+    const auto operation = [&](int host_flags, std::span<u8>) -> std::pair<s32, Errno> {
         sockaddr_storage addr_in{};
         socklen_t addrlen = sizeof(addr_in);
         const bool read_address = addr || (socket_type == Type::DGRAM && nextendo_connection);
@@ -1389,7 +1437,8 @@ std::pair<s32, Errno> Socket::RecvFrom(int flags, std::span<u8> message, SockAdd
         const auto error = ForDomain(socket_domain, GetAndLogLastError());
         TrackStreamEnd(error);
         return {-1, error};
-    });
+    };
+    return Transfer(Direction::Receive, flags, message, operation);
 }
 
 std::pair<s32, Errno> Socket::RecvMsg(int flags, std::span<u8> message, SockAddrIn* addr,
@@ -1399,7 +1448,7 @@ std::pair<s32, Errno> Socket::RecvMsg(int flags, std::span<u8> message, SockAddr
 
     msg_flags = 0;
     const int peek_flags = (flags & FLAG_MSG_PEEK) != 0 ? MSG_PEEK : 0;
-    return Transfer(Direction::Receive, flags, [&](int host_flags) -> std::pair<s32, Errno> {
+    const auto operation = [&](int host_flags, std::span<u8>) -> std::pair<s32, Errno> {
         const int native_flags = peek_flags | host_flags;
         sockaddr_storage addr_in{};
         const bool read_address = addr || (socket_type == Type::DGRAM && nextendo_connection);
@@ -1450,7 +1499,8 @@ std::pair<s32, Errno> Socket::RecvMsg(int flags, std::span<u8> message, SockAddr
         }
         TrackStreamEnd(Errno::SUCCESS, received == 0 && !message.empty());
         return {received, Errno::SUCCESS};
-    });
+    };
+    return Transfer(Direction::Receive, flags, message, operation);
 }
 
 std::pair<s32, Errno> Socket::Send(std::span<const u8> message, int flags) {
@@ -1462,9 +1512,10 @@ std::pair<s32, Errno> Socket::Send(std::span<const u8> message, int flags) {
 #ifdef __unix__
     native_flags |= MSG_NOSIGNAL; // do not send us SIGPIPE
 #endif
-    return Transfer(Direction::Send, flags, [&](int host_flags) -> std::pair<s32, Errno> {
-        const auto result = send(fd, reinterpret_cast<const char*>(message.data()),
-                                 static_cast<int>(message.size()), native_flags | host_flags);
+    const auto operation = [&](int host_flags,
+                               std::span<const u8> unsent) -> std::pair<s32, Errno> {
+        const auto result = send(fd, reinterpret_cast<const char*>(unsent.data()),
+                                 static_cast<int>(unsent.size()), native_flags | host_flags);
         if (result != SOCKET_ERROR) {
             return {static_cast<s32>(result), Errno::SUCCESS};
         }
@@ -1472,7 +1523,8 @@ std::pair<s32, Errno> Socket::Send(std::span<const u8> message, int flags) {
         const auto error = ForDomain(socket_domain, GetAndLogLastError(CallType::Send));
         TrackStreamEnd(error);
         return {-1, error};
-    });
+    };
+    return Transfer(Direction::Send, flags, message, operation);
 }
 
 std::pair<s32, Errno> Socket::SendTo(u32 flags, std::span<const u8> message,
@@ -1493,9 +1545,10 @@ std::pair<s32, Errno> Socket::SendTo(u32 flags, std::span<const u8> message,
     TrackDatagram(addr, true);
 
     const int guest_flags = static_cast<int>(flags);
-    return Transfer(Direction::Send, guest_flags, [&](int host_flags) -> std::pair<s32, Errno> {
-        const auto result = sendto(fd, reinterpret_cast<const char*>(message.data()),
-                                   static_cast<int>(message.size()), host_flags, to, to_len);
+    const auto operation = [&](int host_flags,
+                               std::span<const u8> unsent) -> std::pair<s32, Errno> {
+        const auto result = sendto(fd, reinterpret_cast<const char*>(unsent.data()),
+                                   static_cast<int>(unsent.size()), host_flags, to, to_len);
         if (result != SOCKET_ERROR) {
             return {static_cast<s32>(result), Errno::SUCCESS};
         }
@@ -1503,15 +1556,24 @@ std::pair<s32, Errno> Socket::SendTo(u32 flags, std::span<const u8> message,
         const auto error = ForDomain(socket_domain, GetAndLogLastError(CallType::Send));
         TrackStreamEnd(error);
         return {-1, error};
-    });
+    };
+    return Transfer(Direction::Send, guest_flags, message, operation);
 }
 
 Errno Socket::Close() {
-    [[maybe_unused]] const int result = closesocket(fd);
+    SOCKET closed_fd;
+    {
+#if defined(_WIN32) || defined(__APPLE__)
+        // A call given FLAG_MSG_DONTWAIT then finds no socket to change the mode of, rather than
+        // one that took the number. Closing can wait for SO_LINGER, so it isn't done in here.
+        std::scoped_lock lock{mode_mutex};
+#endif
+        closed_fd = std::exchange(fd, INVALID_SOCKET);
+    }
+    [[maybe_unused]] const int result = closesocket(closed_fd);
     if (result != 0) {
         LOG_WARNING(Network, "closesocket failed, socket may already be closed");
     }
-    fd = INVALID_SOCKET;
     if (nextendo_connection) {
         nextendo_connection->Disconnect();
     }

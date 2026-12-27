@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -164,8 +165,9 @@ TEST_CASE("Network::PerCallNonblockingSend", "[core][sockets]") {
     CHECK(blocking.get() == std::pair{static_cast<s32>(data.size()), Network::Errno::SUCCESS});
 }
 
-// Not on Windows, where Accept doesn't clear the mode a socket may take from its listener.
-#ifndef _WIN32
+// Not on Windows and the BSDs, where Accept doesn't clear the mode a socket may take from its
+// listener.
+#if defined(__linux__) || defined(__APPLE__)
 TEST_CASE("Network::AcceptedSocketsWait", "[core][sockets]") {
     // Whatever the mode of the listener
     using namespace std::chrono_literals;
@@ -239,6 +241,210 @@ TEST_CASE("Network::BlockingReceivesBesideNonblockingSends", "[core][sockets]") 
     }
     CHECK(sent > 0);
 }
+
+// Only macOS goes on with such calls itself. Elsewhere this would test the host, or on Windows a
+// wait without a limit.
+#ifdef __APPLE__
+TEST_CASE("Network::TimeoutsBesideOverlappingNonblockingSends", "[core][sockets]") {
+    using namespace std::chrono_literals;
+    Connection connection;
+    Network::Socket& socket = connection.local;
+    // There is no space left, so these sends fail and one of them runs at nearly any time.
+    const std::vector<u8> piece(0x1000);
+    for (int full = 0; full < 20; ++full) {
+        while (socket.Send(piece, Network::FLAG_MSG_DONTWAIT).first > 0) {
+            full = 0;
+        }
+        // The host may still move data to the peer's side.
+        std::this_thread::sleep_for(5ms);
+    }
+    std::atomic_bool stop = false;
+    std::vector<std::jthread> senders;
+    const auto start_senders = [&] {
+        stop = false;
+        for (int i = 0; i < 4; ++i) {
+            senders.emplace_back([&] {
+                while (!stop) {
+                    socket.Send(piece, Network::FLAG_MSG_DONTWAIT);
+                }
+            });
+        }
+    };
+    start_senders();
+    SCOPE_EXIT {
+        stop = true;
+    };
+    std::vector<u8> buffer(0x1000);
+
+    SECTION("A receive ends at its timeout") {
+        REQUIRE(socket.SetRcvTimeo(500) == Network::Errno::SUCCESS);
+        for (int i = 0; i < 4; ++i) {
+            const auto start = std::chrono::steady_clock::now();
+            CHECK(socket.Recv(0, buffer) == std::pair{-1, Network::Errno::AGAIN});
+            const auto waited = std::chrono::steady_clock::now() - start;
+            CHECK(waited >= 490ms);
+            CHECK(waited < 900ms);
+        }
+    }
+    SECTION("A send ends at its timeout") {
+        REQUIRE(socket.SetSndTimeo(500) == Network::Errno::SUCCESS);
+        for (int i = 0; i < 4; ++i) {
+            const auto start = std::chrono::steady_clock::now();
+            CHECK(socket.Send(piece, 0) == std::pair{-1, Network::Errno::AGAIN});
+            const auto waited = std::chrono::steady_clock::now() - start;
+            CHECK(waited >= 490ms);
+            CHECK(waited < 900ms);
+        }
+    }
+    SECTION("A send that gets some space ends at its timeout") {
+        REQUIRE(socket.SetSndTimeo(1000) == Network::Errno::SUCCESS);
+        const std::vector<u8> data(32'000'000);
+        const auto start = std::chrono::steady_clock::now();
+        auto send = std::async(std::launch::async, [&] { return socket.Send(data, 0); });
+        std::this_thread::sleep_for(600ms);
+        // Far less than the message. The other sends end once there is space, so that the message
+        // gets some of it.
+        for (size_t read = 0;
+             read < 2'000'000 && std::chrono::steady_clock::now() - start < 900ms;) {
+            const auto [size, error] = connection.peer->Recv(Network::FLAG_MSG_DONTWAIT, buffer);
+            read += size > 0 ? static_cast<size_t>(size) : 0;
+            stop = stop || read > 500'000;
+        }
+        stop = true;
+        const auto [sent, send_error] = send.get();
+        const auto waited = std::chrono::steady_clock::now() - start;
+        CHECK(send_error == Network::Errno::SUCCESS);
+        CHECK(sent > 0);
+        CHECK(sent < static_cast<s32>(data.size()));
+        CHECK(waited >= 990ms);
+        CHECK(waited < 1400ms);
+    }
+    SECTION("A send goes on with the rest of its data") {
+        REQUIRE(socket.SetSndTimeo(10'000) == Network::Errno::SUCCESS);
+        REQUIRE(connection.peer->SetRcvTimeo(5000) == Network::Errno::SUCCESS);
+        // No zeros, unlike what the other sends have sent
+        std::vector<u8> data(16'000'000);
+        for (size_t i = 0; i < data.size(); ++i) {
+            data[i] = static_cast<u8>(i % 251 + 1);
+        }
+        auto send = std::async(std::launch::async, [&] { return socket.Send(data, 0); });
+        std::this_thread::sleep_for(100ms);
+        stop = true;
+        senders.clear();
+        std::vector<u8> received;
+        received.reserve(data.size() + buffer.size());
+        while (received.size() < data.size()) {
+            const auto [size, error] = connection.peer->Recv(0, buffer);
+            if (size <= 0) {
+                break;
+            }
+            std::copy_if(buffer.begin(), buffer.begin() + size, std::back_inserter(received),
+                         [](u8 value) { return value != 0; });
+        }
+        CHECK(send.get() == std::pair{static_cast<s32>(data.size()), Network::Errno::SUCCESS});
+        const bool same = received == data;
+        CHECK(same);
+    }
+    SECTION("A send without a timeout sends everything") {
+        // While the other sends go on, and to a peer that reads slowly
+        std::vector<u8> data(8'000'000);
+        for (size_t i = 0; i < data.size(); ++i) {
+            data[i] = static_cast<u8>(i % 251 + 1);
+        }
+        for (int i = 0; i < 8; ++i) {
+            CAPTURE(i);
+            const bool send_to = i >= 4;
+            if (i % 2 != 0) {
+                // The other sends start once this one has sent some of its data
+                stop = true;
+                senders.clear();
+            }
+            auto send = std::async(std::launch::async, [&] {
+                return send_to ? socket.SendTo(0, data, nullptr) : socket.Send(data, 0);
+            });
+            std::vector<u8> received;
+            received.reserve(data.size() + 0x10000);
+            std::vector<u8> part(0x10000);
+            const auto start = std::chrono::steady_clock::now();
+            while (received.size() < data.size() &&
+                   std::chrono::steady_clock::now() - start < 10s) {
+                // The send can end before all its data is on the peer's side, so go on reading.
+                std::this_thread::sleep_for(1ms);
+                if (senders.empty() && received.size() > 1'000'000) {
+                    start_senders();
+                }
+                const auto [size, error] = connection.peer->Recv(Network::FLAG_MSG_DONTWAIT, part);
+                if (size > 0) {
+                    std::copy_if(part.begin(), part.begin() + size, std::back_inserter(received),
+                                 [](u8 value) { return value != 0; });
+                }
+            }
+            const bool same = received == data;
+            CHECK(same);
+            if (!same) {
+                // Lets a send that still waits end
+                socket.Shutdown(Network::ShutdownHow::RDWR);
+            }
+            CHECK(send.get() == std::pair{static_cast<s32>(data.size()), Network::Errno::SUCCESS});
+            if (!same) {
+                break;
+            }
+        }
+    }
+    SECTION("A send without a timeout ends when the connection does") {
+        const bool closes = GENERATE(false, true);
+        // It fails even if it has sent some of its data
+        const bool sends_some = GENERATE(false, true);
+        CAPTURE(closes, sends_some);
+        REQUIRE(connection.peer->SetRcvTimeo(5000) == Network::Errno::SUCCESS);
+        const std::vector<u8> data(sends_some ? 32'000'000 : 0x1000, 'x');
+        auto send = std::async(std::launch::async, [&] { return socket.Send(data, 0); });
+        std::this_thread::sleep_for(100ms);
+        if (sends_some) {
+            // The other sends' data keeps coming, whatever this one does
+            const auto start = std::chrono::steady_clock::now();
+            std::ptrdiff_t read = 0;
+            while (read < 100'000 && std::chrono::steady_clock::now() - start < 10s) {
+                const s32 size = connection.peer->Recv(0, buffer).first;
+                if (size <= 0) {
+                    break;
+                }
+                read += std::count(buffer.begin(), buffer.begin() + size, u8{'x'});
+            }
+            CHECK(read >= 100'000);
+        }
+        stop = true;
+        senders.clear();
+        CHECK(send.wait_for(0ms) == std::future_status::timeout);
+        const auto start = std::chrono::steady_clock::now();
+        CHECK((closes ? socket.Close() : socket.Shutdown(Network::ShutdownHow::RDWR)) ==
+              Network::Errno::SUCCESS);
+        CHECK(send.get().first == -1);
+        CHECK(std::chrono::steady_clock::now() - start < 2s);
+    }
+    SECTION("A receive gets data that comes before its timeout, if it has one") {
+        REQUIRE(socket.SetRcvTimeo(GENERATE(0, 5000)) == Network::Errno::SUCCESS);
+        const std::array<u8, 1> data{'y'};
+        for (int i = 0; i < 4; ++i) {
+            auto receive = std::async(std::launch::async, [&] { return socket.Recv(0, buffer); });
+            std::this_thread::sleep_for(50ms);
+            CHECK(connection.peer->Send(data, 0).first == 1);
+            CHECK(receive.get() == std::pair{1, Network::Errno::SUCCESS});
+        }
+    }
+    SECTION("A receive ends when the socket closes") {
+        REQUIRE(socket.SetRcvTimeo(GENERATE(0, 5000)) == Network::Errno::SUCCESS);
+        const auto start = std::chrono::steady_clock::now();
+        auto receive = std::async(std::launch::async, [&] { return socket.Recv(0, buffer); });
+        std::this_thread::sleep_for(50ms);
+        stop = true;
+        senders.clear();
+        CHECK(socket.Close() == Network::Errno::SUCCESS);
+        CHECK(receive.get().first == -1);
+        CHECK(std::chrono::steady_clock::now() - start < 2s);
+    }
+}
+#endif
 
 TEST_CASE("Network::ReusePortSharesUdpPort", "[core][sockets]") {
     Network::NetworkInstance network_instance;

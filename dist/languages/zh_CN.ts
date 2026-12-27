@@ -2930,6 +2930,10 @@ Off (accurate): the game waits for every shader, so nothing is ever missing, but
         <translation>端口：</translation>
     </message>
     <message>
+        <source>Allow connections from the network</source>
+        <translation>允许来自网络的连接</translation>
+    </message>
+    <message>
         <location filename="../../src/lichii/configuration/configure_debug.ui" line="157"/>
         <source>Logging</source>
         <translation>日志</translation>
@@ -4743,6 +4747,14 @@ Off (accurate): the game waits for every shader, so nothing is ever missing, but
     <message>
         <source>Port</source>
         <translation>端口</translation>
+    </message>
+    <message>
+        <source>Allow connections from the network</source>
+        <translation>允许来自网络的连接</translation>
+    </message>
+    <message>
+        <source>Anyone on your network can then read and change the game&apos;s memory</source>
+        <translation>同一网络中的任何人都将能够读取和修改游戏内存</translation>
     </message>
     <message>
         <source>Homebrew</source>
@@ -11873,8 +11885,8 @@ This setup isn't supported, so please don't open issues or ask for help about cr
     </message>
     <message>
         <location line="-2673"/>
-        <source>Wait for the NX metadata edit to finish before starting a game.</source>
-        <translation>请等 NX 元数据编辑完成后再启动游戏。</translation>
+        <source>Wait for the NX archive edit to finish before starting a game.</source>
+        <translation>请等待 NX 归档编辑完成后再启动游戏。</translation>
     </message>
     <message>
         <location line="+5"/>
@@ -12816,8 +12828,24 @@ Install them anyway?</source>
         <translation>Mod 商店</translation>
     </message>
     <message>
-        <source>Wait for the NX metadata edit to finish before browsing mods.</source>
-        <translation>请等待 NX 元数据编辑完成后再浏览 Mod。</translation>
+        <source>Wait for the NX archive edit to finish before browsing mods.</source>
+        <translation>请等待 NX 归档编辑完成后再浏览 Mod。</translation>
+    </message>
+    <message>
+        <source>Restart Lichii to start a game</source>
+        <translation>重启 Lichii 以启动游戏</translation>
+    </message>
+    <message>
+        <source>The last game didn&apos;t close completely. Restart Lichii, then start the game again.</source>
+        <translation>上一个游戏未能完全关闭。请重启 Lichii 后再次启动游戏。</translation>
+    </message>
+    <message>
+        <source>Windows is out of memory</source>
+        <translation>Windows 内存不足</translation>
+    </message>
+    <message>
+        <source>The game asked for more memory, and Windows had none left. The game may freeze or close. Close other programs or make the Windows page file larger, then start the game again.</source>
+        <translation>游戏请求了更多内存，但 Windows 已无可用内存。游戏可能会卡死或关闭。请关闭其他程序或增大 Windows 页面文件后重新启动游戏。</translation>
     </message>
     <message>
         <source>Wait for the game library to finish loading before browsing mods.</source>
@@ -19182,6 +19210,60 @@ Try again without the recipe? The game still runs from the NX archive, but the o
     <message>
         <source>List view</source>
         <translation>列表视图</translation>
+    </message>
+</context>
+<context>
+    <name>AutomaticReportsNotice</name>
+    <message>
+        <source>OK</source>
+        <translation>确定</translation>
+    </message>
+    <message>
+        <source>Automatic reports now say more</source>
+        <translation>自动报告现已包含更多信息</translation>
+    </message>
+    <message>
+        <source>When something goes wrong, they now also say how much memory was used and left, and the size of a request for more that was refused. If graphics can’t start, they also say the name of the error and the number of graphics cards. They are still anonymous.</source>
+        <translation>发生问题时，报告现在还会包含已用与剩余内存量，以及被拒绝的内存请求大小。如果图形系统无法启动，还会包含错误名称和显卡数量。所有报告仍保持匿名。</translation>
+    </message>
+    <message>
+        <source>Change in Settings</source>
+        <translation>在设置中更改</translation>
+    </message>
+</context>
+<context>
+    <name>BugReportCard</name>
+    <message>
+        <source>Try again</source>
+        <translation>重试</translation>
+    </message>
+    <message>
+        <source>Open folder</source>
+        <translation>打开文件夹</translation>
+    </message>
+    <message>
+        <source>View report</source>
+        <translation>查看报告</translation>
+    </message>
+    <message>
+        <source>Report a Bug</source>
+        <translation>报告问题</translation>
+    </message>
+    <message>
+        <source>Cancel</source>
+        <translation>取消</translation>
+    </message>
+    <message>
+        <source>Still happens</source>
+        <translation>仍然发生</translation>
+    </message>
+    <message>
+        <source>See report</source>
+        <translation>查看报告</translation>
+    </message>
+    <message>
+        <source>OK</source>
+        <translation>确定</translation>
     </message>
 </context>
 </TS>

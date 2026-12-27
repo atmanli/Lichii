@@ -50,6 +50,7 @@ add_executable(tests
     video_core/depth_image_reuse.cpp
     video_core/back_idle_trace.cpp
     video_core/list_macro_trace.cpp
+    video_core/line_stipple_factor.cpp
     video_core/host_mip_limits.cpp
     video_core/writeback_ranges.cpp
     video_core/writeback_switches.cpp
@@ -59,6 +60,7 @@ add_executable(tests
     video_core/host_vsync.cpp
     video_core/wait_stall.cpp
     video_core/present_recovery.cpp
+    video_core/present_submitted.cpp
     core/mii_model.cpp
     core/news_msgpack.cpp
     core/mii_ver3_tables.cpp
@@ -74,6 +76,7 @@ add_executable(tests
     core/home_menu.cpp
     core/window_system.cpp
     core/applet_system_data.cpp
+    core/applet_window_replies.cpp
     core/native_home_bootstrap.cpp
     core/guest_memory_commit.cpp
     core/kernel_core_threads.cpp
@@ -92,6 +95,7 @@ add_executable(tests
     core/nx2_present_pacer.cpp
     core/nx2_present_queue.cpp
     core/nx2_syncpoint_allocator.cpp
+    core/nvdrv_file_descriptors.cpp
     core/nvdrv_syncpoint_complete.cpp
     core/nvhost_ctrl_escalated_wait.cpp
     core/nvmap_device_share.cpp
@@ -209,6 +213,7 @@ add_executable(tests
     core/lm_log_reader.cpp
     core/placeholder_cache_write.cpp
     core/vfs_file_flush.cpp
+    core/parcel_bounds.cpp
     core/kip_ini.cpp
     core/sf_path_terminated.cpp
     core/add_on_application_id.cpp
@@ -357,6 +362,7 @@ add_executable(tests
     video_core/vulkan_pipeline_binaries.cpp
     video_core/vulkan_push_descriptor_limit.cpp
     video_core/vulkan_queue_families.cpp
+    video_core/vulkan_allocation_spills.cpp
     video_core/vulkan_buffer_oom.cpp
     video_core/vulkan_instance_extensions.cpp
     video_core/vk_opaque_astc_usage.cpp
@@ -401,6 +407,7 @@ add_executable(tests
     video_core/virtual_range_cache.cpp
     video_core/ocarina_upscale.cpp
     video_core/ocarina_camera.cpp
+    video_core/front_sleep.cpp
     video_core/fsr4_support.cpp
     common/bit_field.cpp
     common/bit_util.cpp
@@ -542,6 +549,10 @@ add_executable(tests
     input_common/joycon2link_direct_senders.cpp
 )
 
+if (LICHII_ENABLE_VTX_HLE)
+    target_sources(tests PRIVATE core/page_tracker.cpp)
+endif()
+
 create_target_directory_groups(tests)
 
 target_link_libraries(tests PRIVATE common core audio_core input_common video_core frontend_common tz ZLIB::ZLIB)
@@ -558,6 +569,17 @@ add_test(NAME room_enet_tests COMMAND room_enet_tests)
 add_executable(network_tests network/packet.cpp ../network/packet.cpp)
 target_link_libraries(network_tests PRIVATE Catch2::Catch2WithMain ${PLATFORM_LIBRARIES})
 add_test(NAME network_tests COMMAND network_tests)
+
+add_executable(room_packet_tests network/room_packets.cpp)
+target_link_libraries(room_packet_tests PRIVATE common network enet::enet Catch2::Catch2WithMain
+    ${PLATFORM_LIBRARIES} Threads::Threads)
+if (ENABLE_WEB_SERVICE)
+    target_sources(room_packet_tests PRIVATE web_service/player_token.cpp
+        web_service/room_announcement.cpp)
+    target_link_libraries(room_packet_tests PRIVATE web_service OpenSSL::SSL OpenSSL::Crypto
+        nlohmann_json::nlohmann_json httplib::httplib cpp-jwt::cpp-jwt)
+endif()
+add_test(NAME room_packet_tests COMMAND room_packet_tests)
 
 add_executable(ncz_tests
     core/ncz_cache.cpp
@@ -601,7 +623,7 @@ target_link_libraries(texture_conversion_oom_tests PRIVATE common stb Catch2::Ca
     ${PLATFORM_LIBRARIES} Threads::Threads)
 add_test(NAME texture_conversion_oom_tests COMMAND texture_conversion_oom_tests)
 
-add_executable(web_service_tests web_service/room_list_parse.cpp
+add_executable(web_service_tests web_service/room_list_parse.cpp web_service/server_origin.cpp
     ../web_service/announce_room_json.cpp ../web_service/web_backend.cpp
     ../web_service/verify_login.cpp)
 target_link_libraries(web_service_tests PRIVATE common OpenSSL::SSL nlohmann_json::nlohmann_json
@@ -804,6 +826,17 @@ add_executable(update_checker_tests
     ../frontend_common/update_installer.cpp)
 target_link_libraries(update_checker_tests PRIVATE common Catch2::Catch2WithMain)
 add_test(NAME update_checker_tests COMMAND update_checker_tests)
+
+# Has its own Common::Net::GetReleasesBody, so the refresh can be held without a network.
+add_executable(news_refresh_tests
+    core/news_refresh.cpp
+    ../core/hle/service/bcat/news/builtin_news.cpp
+    ../core/hle/service/bcat/news/msgpack.cpp
+    ../core/hle/service/bcat/news/news_storage.cpp)
+target_link_libraries(news_refresh_tests PRIVATE common fmt::fmt
+    nlohmann_json::nlohmann_json Catch2::Catch2WithMain
+    ${PLATFORM_LIBRARIES} Threads::Threads)
+add_test(NAME news_refresh_tests COMMAND news_refresh_tests)
 
 # A libFuzzer target for the shader cache v2 reader, where the compiler has libFuzzer. Built on
 # request: ninja shader_cache_v2_fuzzer, then shader_cache_v2_fuzzer <corpus directory>

@@ -937,14 +937,17 @@ void Room::RoomImpl::HandleProxyPacket(const ENetEvent* event) {
     in_packet.IgnoreBytes(sizeof(u16));         // Port
 
     in_packet.IgnoreBytes(sizeof(u8)); // Domain
-    IPv4Address remote_ip;
+    IPv4Address remote_ip{};
     in_packet.Read(remote_ip);          // IP
     in_packet.IgnoreBytes(sizeof(u16)); // Port
 
     in_packet.IgnoreBytes(sizeof(u8)); // Protocol
 
-    bool broadcast;
+    bool broadcast{};
     in_packet.Read(broadcast); // Broadcast
+    if (!in_packet) {
+        return;
+    }
 
     Packet out_packet;
     out_packet.Append(event->packet->data, event->packet->dataLength);
@@ -987,11 +990,14 @@ void Room::RoomImpl::HandleLdnPacket(const ENetEvent* event) {
     in_packet.IgnoreBytes(sizeof(u8));          // LAN packet type
     in_packet.IgnoreBytes(sizeof(IPv4Address)); // Local IP
 
-    IPv4Address remote_ip;
+    IPv4Address remote_ip{};
     in_packet.Read(remote_ip); // Remote IP
 
-    bool broadcast;
+    bool broadcast{};
     in_packet.Read(broadcast); // Broadcast
+    if (!in_packet) {
+        return;
+    }
 
     Packet out_packet;
     out_packet.Append(event->packet->data, event->packet->dataLength);

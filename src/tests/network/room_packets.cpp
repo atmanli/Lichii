@@ -203,6 +203,16 @@ Network::Packet ProxyPacket(const Network::IPv4Address& source,
     return packet;
 }
 
+/// What LdnPacket and ProxyPacket have after the header: a size and three bytes
+constexpr std::size_t DataSize = sizeof(u32) + 3;
+
+/// The first bytes of a packet
+Network::Packet Cut(const Network::Packet& packet, std::size_t size) {
+    Network::Packet cut;
+    cut.Append(packet.GetData(), size);
+    return cut;
+}
+
 Network::Packet GameInfo(const std::string& name) {
     Network::Packet packet;
     packet.Write(static_cast<u8>(Network::IdSetGameInfo));
@@ -430,6 +440,30 @@ TEST_CASE("A room drops packets too short for an address", "[network][room]") {
     }
     CHECK(player.Ldn().empty());
     CHECK(player.Proxy().empty());
+    CHECK(room.Nicknames().size() == 2);
+}
+
+TEST_CASE("A room drops packets whose header is not whole", "[network][room]") {
+    const LocalRoom room;
+    Player player{room};
+    const auto address = player.member->GetFakeIpAddress();
+    Client client{room.port};
+    Send(client.peer, JoinRequest("client"));
+    REQUIRE(client.WaitFor([&] { return client.Got(Network::IdJoinSuccess); }));
+    for (const bool broadcast : {false, true}) {
+        for (const auto& packet : {LdnPacket(OtherAddress, address, broadcast),
+                                   ProxyPacket(OtherAddress, address, broadcast)}) {
+            for (std::size_t size = 1; size < packet.GetDataSize() - DataSize; ++size) {
+                Send(client.peer, Cut(packet, size));
+            }
+        }
+    }
+    // These are whole, and arrive after the others
+    client.SendAndSettle(LdnPacket(OtherAddress, address, false));
+    client.SendAndSettle(ProxyPacket(OtherAddress, address, false));
+    CHECK(WaitUntil([&] { return !player.Ldn().empty() && !player.Proxy().empty(); }));
+    CHECK(player.Ldn().size() == 1);
+    CHECK(player.Proxy().size() == 1);
     CHECK(room.Nicknames().size() == 2);
 }
 

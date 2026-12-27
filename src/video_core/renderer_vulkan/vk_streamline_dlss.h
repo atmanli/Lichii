@@ -12,6 +12,7 @@
 
 #include "common/common_types.h"
 #include "common/settings_enums.h"
+#include "video_core/dlss_mode.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
 namespace VideoCore {
@@ -66,9 +67,22 @@ public:
                                     MemoryAllocator& memory_allocator);
     ~StreamlineDlssUpscaler();
 
+    struct OcarinaMode {
+        Settings::NvidiaDlssQuality requested;
+        Settings::NvidiaDlssPreset preset;
+        VideoCommon::DlssMode::Selection selection;
+    };
+
+    /// Decide before recording motion or claiming frame-generation inputs. An unsupported
+    /// dynamic size leaves this frame's upscale to the game.
+    [[nodiscard]] std::optional<OcarinaMode> SelectOcarinaMode(VkExtent2D render,
+                                                               VkExtent2D output);
+
     /// Records one evaluation into the output image (RGBA16F at the upscale size, GENERAL
     /// layout). Returns false when DLSS can't run, so the caller can fall back to FSR 3.1.
-    bool Upscale(const Inputs& inputs);
+    /// On success, history_reset reports the frame's effective reset for the writeback trace.
+    bool Upscale(const Inputs& inputs, std::optional<OcarinaMode> ocarina = std::nullopt,
+                 bool* history_reset = nullptr);
 
     [[nodiscard]] bool Failed() const noexcept {
         return failed.load();
@@ -106,6 +120,9 @@ private:
     Settings::NvidiaDlssQuality quality_mode{};
     Settings::NvidiaDlssPreset model_preset{};
     Settings::NvidiaDlssQuality evaluated_mode{}; ///< Recorded on the scheduler's worker
+    VideoCommon::DlssMode::OcarinaRanges ocarina_ranges;
+    std::optional<Settings::NvidiaDlssQuality> ocarina_mode;
+    bool ocarina_size_rejected{};
     u32 frame_index{};
     vk::Image output_image;
     vk::ImageView output_view;

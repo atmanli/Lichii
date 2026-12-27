@@ -65,6 +65,7 @@ add_executable(tests
     core/news_msgpack.cpp
     core/mii_ver3_tables.cpp
     core/address_space.cpp
+    core/am_event_observer.cpp
     core/nx2_streamplay.cpp
     core/steady_clock_base_time.cpp
     core/nx2_gpu_only_regions.cpp
@@ -72,6 +73,7 @@ add_executable(tests
     core/nx2_hdr_notifications.cpp
     core/nx2_video_ready.cpp
     core/general_channel.cpp
+    core/hle_reply_address.cpp
     core/home_menu.cpp
     core/window_system.cpp
     core/applet_system_data.cpp
@@ -159,6 +161,7 @@ add_executable(tests
     core/memory_acquire.cpp
     core/kip_load.cpp
     core/memory_read_traps.cpp
+    core/nx2_protect_stats.cpp
     core/kip_sections.cpp
     core/memory_span.cpp
     core/kip_blz.cpp
@@ -169,6 +172,7 @@ add_executable(tests
     core/parser_regressions.cpp
     core/error_applet_code.cpp
     core/applet_argument_sizes.cpp
+    core/async_ipc_buffer.cpp
     core/frontend_applet_launch.cpp
     core/guest_service_stop.cpp
     core/nx2_web_applet.cpp
@@ -313,12 +317,14 @@ add_executable(tests
     video_core/rasterizer_lend_hooks.cpp
     video_core/safe_command_reads.cpp
     video_core/pending_maps.cpp
+    video_core/maxwell_entry_point.cpp
     video_core/maxwell_fast_method.cpp
     video_core/dma_copy_split.cpp
     video_core/dma_line_tail.cpp
     video_core/minecraft_visual_fixes.cpp
     video_core/maxwell_dma_const_a.cpp
     video_core/nx2_fast_draw_landing.cpp
+    hid_core/capture_button.cpp
     hid_core/emulated_controller_config.cpp
     hid_core/emulated_controller_devices.cpp
     hid_core/gesture_sampling.cpp
@@ -338,6 +344,7 @@ add_executable(tests
     common/range_set_move.cpp
     common/range_set_subtract.cpp
     video_core/uniform_cache_history.cpp
+    video_core/format_lookup_table.cpp
     video_core/x8d24_conversion.cpp
     video_core/vulkan_depth_stencil_download.cpp
     video_core/ampere_ported_half_compare.cpp
@@ -357,6 +364,7 @@ add_executable(tests
     video_core/evicted_pointer_slots.cpp
     video_core/shader_cache_v2_programs.cpp
     video_core/shader_cache_v2_driver.cpp
+    video_core/vk_scale_draw.cpp
     video_core/vulkan_physical_device_enumeration.cpp
     video_core/vulkan_pipeline_binaries.cpp
     video_core/vulkan_push_descriptor_limit.cpp
@@ -373,6 +381,7 @@ add_executable(tests
     video_core/vk_typeless_storage_view.cpp
     video_core/vk_depth_stencil_transfer.cpp
     video_core/vk_framebuffer_clear.cpp
+    video_core/vk_alpha_coverage_state.cpp
     video_core/vk_rasterizer_clear.cpp
     video_core/window_filters.cpp
     video_core/vk_depth_reinterpret.cpp
@@ -635,10 +644,12 @@ if (TARGET dynarmic::dynarmic)
     target_sources(tests PRIVATE core/host_cpu_features.cpp core/jit_block_links.cpp
         core/jit_codegen_options.cpp
         core/jit_recip_estimate.cpp
+        core/jit_vector_fp_arith.cpp
         core/jit_fp_memory.cpp
         core/jit_fp_to_fixed.cpp
         core/jit_ordered_loads.cpp core/jit_round_int.cpp core/jit_scalar_ops.cpp
         core/jit_vector_round_int16.cpp
+        core/jit_vector_forwarding.cpp
         core/window_trace.cpp)
     target_sources(tests PRIVATE core/jit_vector_insert.cpp)
     target_link_libraries(tests PRIVATE dynarmic::dynarmic)
@@ -904,10 +915,18 @@ target_link_libraries(shader_translation_tests PRIVATE common shader_recompiler
     Catch2::Catch2WithMain Threads::Threads)
 target_sources(shader_translation_tests PRIVATE video_core/storage_image_sampled_type.cpp)
 target_sources(shader_translation_tests PRIVATE video_core/shader_call_recursion.cpp)
+target_sources(shader_translation_tests PRIVATE video_core/shader_goto_statement_limit.cpp)
 target_compile_definitions(shader_translation_tests PRIVATE
     SHADER_SWEEP_FIXTURES="${PROJECT_SOURCE_DIR}/tools/shader-sweep/fixtures")
 target_sources(shader_translation_tests PRIVATE video_core/isberd_unhandled_fields.cpp)
 add_test(NAME shader_translation_tests COMMAND shader_translation_tests)
+
+if (TARGET vtx_shader_recompiler)
+    add_executable(vtx_shader_tests video_core/vtx_shader.cpp)
+    target_link_libraries(vtx_shader_tests PRIVATE vtx_shader_recompiler Catch2::Catch2WithMain)
+    add_test(NAME vtx_shader_tests COMMAND vtx_shader_tests)
+endif()
+
 target_sources(shader_translation_tests PRIVATE video_core/shader_brx_track.cpp)
 target_sources(shader_translation_tests PRIVATE video_core/shared_memory_outside_compute.cpp)
 
@@ -1012,3 +1031,67 @@ endif()
 target_sources(shader_translation_tests PRIVATE video_core/membar_cta_scope.cpp)
 target_sources(shader_translation_tests PRIVATE video_core/texture_track_loop.cpp)
 target_sources(shader_translation_tests PRIVATE video_core/texture_track_failure_cache.cpp)
+
+if (LICHII_ENABLE_VTX_HLE)
+    target_sources(tests PRIVATE
+        nvn/ampere_direct_exec.cpp
+        nvn/ampere_exec.cpp
+        nvn/ampere_exec.h
+        nvn/astc_gpu.cpp
+        nvn/barrier_track.cpp
+        nvn/bc_copy.cpp
+        nvn/binding_repeats.cpp
+        nvn/bridge.cpp
+        nvn/command_stream.cpp
+        nvn/compile_claims.cpp
+        nvn/completion.cpp
+        nvn/compute.cpp
+        nvn/compute_legacy.cpp
+        nvn/condition_lookahead.cpp
+        nvn/condition_prefetch.cpp
+        nvn/draw.cpp
+        nvn/gpu_conversions.cpp
+        nvn/gpu_writes.cpp
+        nvn/handle_storage_memo.cpp
+        nvn/hle_cmdbuf.cpp
+        nvn/hle_cmdbuf_bind.cpp
+        nvn/hle_core.cpp
+        nvn/hle_device.cpp
+        nvn/hle_dlss.cpp
+        nvn/hle_native_image.cpp
+        nvn/hle_queue.cpp
+        nvn/hle_resources.cpp
+        nvn/hle_rig.h
+        nvn/hle_state.cpp
+        nvn/hle_texture.cpp
+        nvn/hle_window.cpp
+        nvn/input_use.cpp
+        nvn/lifecycle.cpp
+        nvn/line_guard.cpp
+        nvn/pass_state.cpp
+        nvn/pending_write_index.cpp
+        nvn/pipeline_cache.cpp
+        nvn/pool_mirror.cpp
+        nvn/present_pacing.cpp
+        nvn/queue_sync.cpp
+        nvn/recorder.cpp
+        nvn/sampler_aniso.cpp
+        nvn/screenshot.cpp
+        nvn/sdk_device_info.cpp
+        nvn/sdk_dlss_layout.cpp
+        nvn/sdk_impl_table.cpp
+        nvn/shaders.cpp
+        nvn/shaders_position.cpp
+        nvn/sparse_layout.cpp
+        nvn/sparse_writes.cpp
+        nvn/timestamps.cpp
+        nvn/types.cpp
+        nvn/uniform_snapshot.cpp
+        nvn/untile_gpu.cpp
+        nvn/upscale.cpp
+        nvn/vulkan_fixture.h
+        nvn/write_back.cpp
+        video_core/vtx_device.cpp
+    )
+    target_link_libraries(tests PRIVATE vtx_shader_recompiler)
+endif()

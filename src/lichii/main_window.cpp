@@ -298,6 +298,7 @@ static void KeepOnScreen(QWidget* window) {
 
 // Video Core //
 #include "video_core/gpu.h"
+#include "video_core/hdr_tuning_settings.h"
 #include "video_core/renderer_base.h"
 #include "video_core/shader_notify.h"
 #ifdef EGLANTINE_STREAMLINE
@@ -3496,8 +3497,15 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
     game_list->SetScanEnabled(false);
     QElapsedTimer boot_timer;
     boot_timer.start();
+    bool own_settings_loaded = false;
     SCOPE_EXIT {
         boot_in_progress = false;
+        if (own_settings_loaded && !emulation_running && !QtCommon::system->IsPoweredOn()) {
+            // The launch was given up after the game's own settings were loaded: the settings
+            // for all games are in use again, as after a game stops.
+            Settings::RestoreGlobalState(false);
+            QtCommon::system->HIDCore().ReloadInputDevices();
+        }
         LOG_INFO(Frontend, "Launch finished: elapsed_ms={} running={}", boot_timer.elapsed(),
                  emulation_running);
         if (!emulation_running && !close_pending) {
@@ -3557,6 +3565,7 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
         const auto config_file_name = title_id == 0
                                           ? Common::FS::PathToUTF8String(file_path.filename())
                                           : fmt::format("{:016X}", title_id);
+        own_settings_loaded = true;
         QtConfig per_game_config(config_file_name, Config::ConfigType::PerGameConfig);
         per_game_auto_preset = per_game_config.IsAutoGraphicsPreset();
         QtCommon::system->HIDCore().ReloadInputDevices();
@@ -4097,6 +4106,8 @@ void MainWindow::OnEmulationStopped() {
     if (QtCommon::emu_thread && QtCommon::emu_thread->isRunning()) {
         return;
     }
+    // No settings window from here until the settings for all games are back in use below.
+    restoring_global_settings = true;
     UndoSessionSpeedChanges();
     shutdown_timer.stop();
     emu_terminate_timer.stop();
@@ -4195,6 +4206,7 @@ void MainWindow::OnEmulationStopped() {
 
     Settings::RestoreGlobalState(QtCommon::system->IsPoweredOn());
     QtCommon::system->HIDCore().ReloadInputDevices();
+    restoring_global_settings = false;
     UpdateStatusButtons();
     LOG_INFO(Frontend, "Emulation cleanup completed");
     UpdateBigPictureGameplayGuard();
@@ -6172,8 +6184,29 @@ void MainWindow::OnConfigure() {
     OpenGlobalConfiguration(false);
 }
 
+bool MainWindow::SettingsEntryClosed() const {
+    // A session counts as ending from the stop request (the interface's, or the emulation
+    // thread's own teardown after the game asked to exit) or from the moment the core no
+    // longer holds its program, until OnEmulationStopped has put the settings for all games
+    // back. After that the core's flag stays set until the next launch and counts no more.
+    return SettingsEntry::Closed({
+        .launch_in_progress = boot_in_progress,
+        .open = emulation_running,
+        .shutting_down = QtCommon::system->IsShuttingDown(),
+        .powered_on = QtCommon::system->IsPoweredOn(),
+        .restoring = restoring_global_settings,
+    });
+}
+
 void MainWindow::OpenGlobalConfiguration(bool profiles, bool get_started, bool bug_reports) {
     if (PcTrial::SettingsLocked()) {
+        return;
+    }
+    // One settings window at a time, and none while a game session is being started or ended:
+    // a request that arrives inside the open window's event loop, the launch's or the stop's
+    // is dropped. Held until the window below is destroyed.
+    const SettingsEntry::Hold settings_hold{settings_entry, SettingsEntryClosed()};
+    if (!settings_hold) {
         return;
     }
     const auto old_theme = UISettings::values.theme;
@@ -6205,9 +6238,17 @@ void MainWindow::OpenGlobalConfiguration(bool profiles, bool get_started, bool b
     }
     const auto selected = game_list->SelectedGame();
     if (emulation_running) {
-        configure_dialog.SetGameScope(tr("Running game"), [this] {
-            QTimer::singleShot(0, this, &MainWindow::OnConfigurePerGame);
-        });
+        // The offer is for this session. The window can outlive it: then there is no running
+        // game to hand over to, or another one.
+        configure_dialog.SetGameScope(
+            tr("Running game"), [this, session = QPointer{QtCommon::emu_thread.get()}] {
+                QTimer::singleShot(0, this, [this, session] {
+                    if (SettingsEntry::SameSession(emulation_running, session.data(),
+                                                   QtCommon::emu_thread.get())) {
+                        OnConfigurePerGame();
+                    }
+                });
+            });
     } else if (selected.isValid()) {
         const auto file = selected.data(GameListItemPath::FullPathRole).toString();
         const auto id = selected.data(GameListItemPath::ProgramIdRole).toULongLong();
@@ -6581,6 +6622,11 @@ void MainWindow::OnToggleAdaptingFilter() {
 }
 
 void MainWindow::OnConfigurePerGame() {
+    // Only for a running game, and asked before the running program is looked up: no session,
+    // or one that is ending, may have none.
+    if (!emulation_running || SettingsEntryClosed()) {
+        return;
+    }
     const u64 title_id = QtCommon::system->GetApplicationProcessProgramID();
     OpenPerGameConfiguration(title_id, current_game_path.toStdString());
 }
@@ -6745,7 +6791,17 @@ void MainWindow::OpenPerGameConfiguration(u64 title_id, const std::string& file_
     if (PcTrial::SettingsLocked()) {
         return;
     }
+    // One settings window at a time, and none while a game session is being started or ended:
+    // a request that arrives inside the open window's event loop, the launch's or the stop's
+    // is dropped. Held until the window below is destroyed.
+    const SettingsEntry::Hold settings_hold{settings_entry, SettingsEntryClosed()};
+    if (!settings_hold) {
+        return;
+    }
     Settings::SetConfiguringGlobal(false);
+    SCOPE_EXIT {
+        VideoCommon::HdrTuning::RestoreActiveTuning();
+    };
     ConfigurePerGame dialog(this, title_id, file_name, vk_device_records, *QtCommon::system);
     dialog.LoadFromFile(Core::GetGameFileFromPath(QtCommon::vfs, file_name));
     connect(&dialog, &ConfigurePerGame::GlobalSettingsRequested, this, [this](bool profiles) {

@@ -1,6 +1,10 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
+#include <cstddef>
+#include <mutex>
+
 #include "common/common_types.h"
 
 #include "video_core/host_shaders/fxaa_vert_spv.h"
@@ -26,9 +30,39 @@ struct PushConstants {
     u32 premultiplied;
     u32 destination_size[2]; // pixels
     f32 source_crop[4]; // offset, size
+    VideoCommon::HdrTuning::Params tuning; // the shader's tune, tune_exposure ... tune_sdr_boost
 };
+static_assert(offsetof(PushConstants, tuning) == 48);
+static_assert(sizeof(PushConstants) == 96); // Vulkan guarantees 128 bytes of push constants
 
 } // Anonymous namespace
+
+void HdrPresent::ReadTuning(std::span<const Tegra::FramebufferConfig> layers, bool capture) {
+    namespace Hdr = VideoCommon::HdrTuning;
+    other_producers.clear();
+    if (layers.empty()) {
+        tuning = {};
+        return;
+    }
+    // A cached layer can be composed alongside the next program's first buffer.
+    // Snapshot all owners together so edits cannot split the controls of one frame.
+    const auto first = layers.front().tuning_program;
+    std::scoped_lock lock{Hdr::Detail::published_mutex};
+    tuning = Hdr::Detail::ForFrameLocked(first, capture);
+    for (const auto& layer : layers.subspan(1)) {
+        const auto owner = layer.tuning_program;
+        if (owner != first &&
+            std::ranges::find(other_producers, owner, &LayerTuning::owner) == other_producers.end()) {
+            other_producers.push_back({owner, Hdr::Detail::ForFrameLocked(owner, capture)});
+        }
+    }
+}
+
+const VideoCommon::HdrTuning::Controls& HdrPresent::TuningFor(
+    VideoCommon::HdrTuning::FrameProgram owner) const {
+    const auto it = std::ranges::find(other_producers, owner, &LayerTuning::owner);
+    return it == other_producers.end() ? tuning : it->controls;
+}
 
 HdrEncoding EncodingOf(Tegra::ColorSpace color_space) {
     switch (color_space) {
@@ -55,20 +89,33 @@ HdrEncoding EncodingOf(VkColorSpaceKHR color_space) {
 
 HdrConvertParams MakeHdrConvertParams(const Tegra::FramebufferConfig& framebuffer,
                                       const HdrPresent& output) {
-    return {
-        .input = EncodingOf(framebuffer.color_space),
-        .output = EncodingOf(output.color_space),
+    const HdrEncoding input = EncodingOf(framebuffer.color_space);
+    const HdrEncoding encoding = EncodingOf(output.color_space);
+    // The game's own picture is on the recording stack; system layers (applets) are not, as
+    // Layer::ConfigureDraw tells them apart.
+    const bool game_layer =
+        (framebuffer.layer_stack_mask &
+         Service::Nvnflinger::LayerStackBit(Service::Nvnflinger::LayerStackId::Recording)) != 0;
+    HdrConvertParams params{
+        .input = input,
+        .output = encoding,
         .reference_white = output.reference_white,
         .peak = output.peak,
         .nits_per_unit = framebuffer.linear_unit_luminance != 0
                              ? static_cast<f32>(framebuffer.linear_unit_luminance)
                              : ScrgbNits,
         .premultiplied = framebuffer.blending == Tegra::BlendMode::Premultiplied,
+        .tuning = VideoCommon::HdrTuning::MakeParams(
+            output.TuningFor(framebuffer.tuning_program), game_layer, input == HdrEncoding::Srgb,
+            encoding != HdrEncoding::Srgb),
     };
+    VideoCommon::HdrTuning::ResolveWhiteClip(params.tuning, input == HdrEncoding::Srgb,
+                                             output.reference_white, output.peak);
+    return params;
 }
 
 bool NeedsHdrConvert(const HdrConvertParams& params) {
-    if (params.input != params.output) {
+    if (params.input != params.output || params.tuning.flags != 0) {
         return true;
     }
     return params.input == HdrEncoding::Scrgb && params.nits_per_unit != ScrgbNits;
@@ -131,6 +178,7 @@ void HdrConvertPass::Record(const Device& device, Scheduler& scheduler, size_t i
         .premultiplied = params.premultiplied ? 1U : 0U,
         .destination_size = {},
         .source_crop = {0.0f, 0.0f, 1.0f, 1.0f},
+        .tuning = params.tuning,
     };
     if (region) {
         const auto& [left, top, right, bottom] = region->source;

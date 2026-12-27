@@ -42,6 +42,7 @@
 #include "video_core/nx2_debug_control.h"
 #include "video_core/nx2_fast_draw.h"
 #include "video_core/engines/maxwell_dma.h"
+#include "video_core/framebuffer_config.h"
 #include "video_core/gpu_trace/recorder.h"
 #include "video_core/gpu.h"
 #include "video_core/gpu_split.h"
@@ -553,6 +554,7 @@ struct GPU::Impl {
         if (sync_request_failed.load(std::memory_order_acquire)) {
             return;
         }
+        Tegra::SetMissingTuningOwners(layers);
         VideoCommon::GpuTrace::NotePresent(layers, fences);
         const size_t num_fences{fences.size()};
         size_t current_request_counter{};

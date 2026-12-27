@@ -113,6 +113,7 @@
 #include "qt_common/util/game.h"
 #include "qt_common/util/vk.h"
 #include "ui_configure_per_game.h"
+#include "video_core/hdr_tuning.h"
 
 namespace {
 
@@ -555,6 +556,11 @@ ConfigurePerGame::ConfigurePerGame(QWidget* parent, u64 title_id_, const std::st
     const auto config_file_name = title_id == 0 ? Common::FS::PathToUTF8String(file_path.filename())
                                                 : fmt::format("{:016X}", title_id);
     game_config = std::make_unique<QtConfig>(config_file_name, Config::ConfigType::PerGameConfig);
+    // The dialog can outlive a change of active program. Subsequent applies read
+    // the configuration loaded here, even when another title is presenting.
+    if (system.IsPoweredOn()) {
+        VideoCommon::HdrTuning::SettingsLoaded(title_id);
+    }
     auto_preset = game_config->IsAutoGraphicsPreset();
     addons_tab = std::make_unique<ConfigurePerGameAddons>(system_, this);
     connect(addons_tab.get(), &ConfigurePerGameAddons::BrowseModsRequested, this,
@@ -1024,7 +1030,25 @@ void ConfigurePerGame::BuildSettings() {
          {},
          {row("hdr_mode", tr("HDR output")), row(">hdr_swapchain", tr("HDR format")),
           row(">hdr_reference_white", tr("Reference white")),
-          row(">hdr_peak_luminance", tr("Peak brightness"))},
+          row(">hdr_peak_luminance", tr("Peak brightness")),
+          row("hdr_tuning", tr("Picture tuning"),
+              tr("Brightness and colour controls while HDR is active. Changes apply when this "
+                 "window closes")),
+          row(">hdr_profile", tr("Profile"), tr("Custom uses the controls below")),
+          row(">hdr_tone_mapper", tr("Tone mapper"), tr("Lichii's own and RenoDX's")),
+          row(">hdr_tone_scaling", tr("Scaling")),
+          row(">hdr_working_space", tr("Working colour space")),
+          row(">hdr_hue_processor", tr("Hue processor")),
+          row(">hdr_white_clip", tr("White clip")),
+          row(">hdr_hue_correction", tr("Hue correction")),
+          row(">hdr_gamma_correction", tr("Gamma correction"), tr("For games without HDR")),
+          row(">hdr_sdr_to_hdr", tr("SDR to HDR method"), tr("For games without HDR")),
+          row(">hdr_sdr_boost", tr("SDR highlight boost"), tr("For games without HDR")),
+          row(">hdr_exposure", tr("Exposure")), row(">hdr_highlights", tr("Highlights")),
+          row(">hdr_shadows", tr("Shadows")), row(">hdr_contrast", tr("Contrast")),
+          row(">hdr_saturation", tr("Saturation")),
+          row(">hdr_highlight_saturation", tr("Highlight saturation")),
+          row(">hdr_blowout", tr("Blowout")), row(">hdr_flare", tr("Flare"))},
          effects},
         {tr("Post-processing"),
          {},

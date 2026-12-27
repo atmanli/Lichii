@@ -5,11 +5,13 @@
 
 #include <array>
 #include <optional>
+#include <span>
 
 #include <vector>
 
 #include "common/common_types.h"
 #include "video_core/framebuffer_config.h"
+#include "video_core/hdr_tuning.h"
 #include "video_core/vulkan_common/vulkan_memory_allocator.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
@@ -30,10 +32,22 @@ struct HdrPresent {
     VkColorSpaceKHR color_space{VK_COLOR_SPACE_SRGB_NONLINEAR_KHR};
     f32 reference_white{203.0f};
     f32 peak{1000.0f};
+    /// The first producer's controls. A single producer needs no extra storage.
+    VideoCommon::HdrTuning::Controls tuning{};
 
     [[nodiscard]] bool IsHdr() const {
         return color_space != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
     }
+
+    struct LayerTuning {
+        VideoCommon::HdrTuning::FrameProgram owner;
+        VideoCommon::HdrTuning::Controls controls;
+    };
+    std::vector<LayerTuning> other_producers{};
+
+    void ReadTuning(std::span<const Tegra::FramebufferConfig> layers, bool capture);
+    [[nodiscard]] const VideoCommon::HdrTuning::Controls& TuningFor(
+        VideoCommon::HdrTuning::FrameProgram owner) const;
 };
 
 struct HdrConvertParams {
@@ -43,16 +57,22 @@ struct HdrConvertParams {
     f32 peak{};
     f32 nits_per_unit{};
     bool premultiplied{}; ///< colour is premultiplied by alpha (kept so across the conversion)
+    /// The picture tuning of this layer (the settings "Picture tuning" and below). All zero, as
+    /// here, is none: the conversion then is what it was without the tuning.
+    VideoCommon::HdrTuning::Params tuning{};
 };
 
 [[nodiscard]] HdrEncoding EncodingOf(Tegra::ColorSpace color_space);
 [[nodiscard]] HdrEncoding EncodingOf(VkColorSpaceKHR color_space);
 
-/// The conversion of a layer with framebuffer's encoding into a frame presented as output.
+/// The conversion of a layer with framebuffer's encoding into a frame presented as output, with
+/// the picture tuning output carries. The tuning is part of the layer's conversion, so each
+/// pixel gets it once: the game's layers in full, system layers (applets) only the gamma
+/// correction.
 [[nodiscard]] HdrConvertParams MakeHdrConvertParams(const Tegra::FramebufferConfig& framebuffer,
                                                     const HdrPresent& output);
 
-/// False when the layer's values already are what the frame needs.
+/// False when the layer's values already are what the frame needs and it is not tuned.
 [[nodiscard]] bool NeedsHdrConvert(const HdrConvertParams& params);
 
 /// vulkan_hdr_convert.frag drawing into framebuffers of one format (Eglantine #557's passes, one

@@ -199,9 +199,14 @@ struct ImageBase {
     /// The GPU wrote this image (MarkModification). Unlike GpuModified, a flush back to guest
     /// memory keeps it: those bytes stay in this image's GOB order.
     bool gpu_written = false;
+    /// Promotion restored the allocation excluded by a driver usage refresh.
+    bool charged_allocation = false;
     /// Levels whose every layer a shader last wrote through a storage view. Any other GPU write
     /// (render pass, clear, copy, alias copy) and an upload from guest memory clear them.
     u32 storage_written_levels = 0;
+    /// Its place in the list of images made ahead that no draw has used, plus one
+    /// (TextureAhead::Prepared); 0 = not in it.
+    u32 ahead_index = 0;
     size_t lru_index = SIZE_MAX;
     u64 last_lru_tick = ~u64{0};
 

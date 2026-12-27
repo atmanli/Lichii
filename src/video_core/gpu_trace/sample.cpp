@@ -267,10 +267,12 @@ Commands DrawSetup() {
                     {(1u << 12) | (2 * sizeof(f32)), static_cast<u32>(vertices >> 32),
                      static_cast<u32>(vertices)});
     const u64 indices = GpuBase + IndexOffset;
-    const u64 indices_end = indices + sizeof(Indices);
+    const u64 indices_limit = indices + sizeof(Indices) - 1;
+    commands.Method(Maxwell3D::Regs::NativeIndexBufferSizeMethod,
+                    {0, static_cast<u32>(sizeof(Indices))});
     commands.Method(MAXWELL3D_REG_INDEX(index_buffer),
                     {static_cast<u32>(indices >> 32), static_cast<u32>(indices),
-                     static_cast<u32>(indices_end >> 32), static_cast<u32>(indices_end),
+                     static_cast<u32>(indices_limit >> 32), static_cast<u32>(indices_limit),
                      static_cast<u32>(Maxwell3D::Regs::IndexFormat::UnsignedShort)});
 
     commands.Method(MAXWELL3D_REG_INDEX(viewport_scale_offset_enabled), {1});

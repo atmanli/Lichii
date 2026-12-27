@@ -20,6 +20,10 @@ double Ms(u64 ns) {
     return static_cast<double>(ns) / 1'000'000.0;
 }
 
+bool IsTransientAllocationFailure(VkResult result) noexcept {
+    return result == VK_ERROR_OUT_OF_HOST_MEMORY || result == VK_ERROR_OUT_OF_DEVICE_MEMORY;
+}
+
 constexpr std::array<const char*, static_cast<size_t>(GplPart::Count)> PART_NAMES{
     "pre-rasterization",
     "fragment",
@@ -57,6 +61,7 @@ std::shared_ptr<const GplLibrary> GraphicsPipelineLibraryCache::GetOrCreate(
     const auto begin = std::chrono::steady_clock::now();
     std::shared_ptr<const GplLibrary> library;
     bool is_device_lost = false;
+    bool is_transient_oom = false;
     try {
         library = std::make_shared<const GplLibrary>(build());
         if (!library->pipeline) {
@@ -64,6 +69,12 @@ std::shared_ptr<const GplLibrary> GraphicsPipelineLibraryCache::GetOrCreate(
         }
     } catch (const vk::Exception& exception) {
         is_device_lost = exception.GetResult() == VK_ERROR_DEVICE_LOST;
+        is_transient_oom = IsTransientAllocationFailure(exception.GetResult());
+        LOG_ERROR(Render_Vulkan, "GPL {} library {:016x} failed: {}", PART_NAMES[index], name,
+                  exception.what());
+        library.reset();
+    } catch (const std::bad_alloc& exception) {
+        is_transient_oom = true;
         LOG_ERROR(Render_Vulkan, "GPL {} library {:016x} failed: {}", PART_NAMES[index], name,
                   exception.what());
         library.reset();
@@ -89,6 +100,12 @@ std::shared_ptr<const GplLibrary> GraphicsPipelineLibraryCache::GetOrCreate(
         }
     } else {
         failed[index].fetch_add(1, std::memory_order_relaxed);
+    }
+    if (is_transient_oom) {
+        std::scoped_lock lock{mutex};
+        if (const auto it = entries.find(key); it != entries.end() && it->second == entry) {
+            entries.erase(it);
+        }
     }
     {
         std::scoped_lock lock{entry->mutex};

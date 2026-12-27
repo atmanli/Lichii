@@ -73,8 +73,12 @@ public:
     using Builder = std::function<GplLibrary()>;
 
     /// The library for `key`: built with `build` on this thread when nobody has built it yet,
-    /// waited for when another thread is building it. Null when its build failed (a failed key
-    /// is not retried). `name` (a shader hash) is only for the log.
+    /// waited for when another thread is building it. Null when its build failed: ordinary build
+    /// failures are cached and not retried, while transient host/device allocation failures
+    /// (`VK_ERROR_OUT_OF_HOST_MEMORY`, `VK_ERROR_OUT_OF_DEVICE_MEMORY`, or `std::bad_alloc`)
+    /// notify current waiters with null and remove the entry so the next request retries.
+    /// `VK_ERROR_DEVICE_LOST` is propagated to the owner, waiters, and subsequent callers.
+    /// `name` (a shader hash) is only for the log.
     std::shared_ptr<const GplLibrary> GetOrCreate(GplPart part, const std::string& key,
                                                   const Builder& build, u64 name);
 

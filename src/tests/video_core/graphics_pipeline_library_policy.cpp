@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <latch>
+#include <new>
 #include <string>
 #include <thread>
 
@@ -276,4 +277,124 @@ TEST_CASE("GraphicsPipelineLibraryCache propagates VK_ERROR_DEVICE_LOST to owner
 
     CHECK(owner_device_lost.load());
     CHECK(waiter_device_lost.load());
+
+    // Subsequent calls on the same key must still propagate device loss without rebuilding.
+    bool subsequent_device_lost = false;
+    bool rebuilt = false;
+    try {
+        (void)cache.GetOrCreate(
+            Vulkan::GplPart::VertexInput, "device-lost-key",
+            [&]() -> Vulkan::GplLibrary {
+                rebuilt = true;
+                return {};
+            },
+            0ULL);
+    } catch (const Vulkan::vk::Exception& ex) {
+        subsequent_device_lost = ex.GetResult() == VK_ERROR_DEVICE_LOST;
+    }
+    CHECK(subsequent_device_lost);
+    CHECK_FALSE(rebuilt);
+}
+
+namespace {
+void VKAPI_CALL NoOpDestroyPipeline(VkDevice, VkPipeline, const VkAllocationCallbacks*) {}
+
+Vulkan::GplLibrary MakeDummyLibrary() {
+    static const Vulkan::vk::DeviceDispatch dispatch{
+        .vkDestroyPipeline = &NoOpDestroyPipeline,
+    };
+    return Vulkan::GplLibrary{
+        .pipeline = Vulkan::vk::Pipeline{reinterpret_cast<VkPipeline>(uintptr_t{1}),
+                                         reinterpret_cast<VkDevice>(uintptr_t{1}), dispatch},
+    };
+}
+} // Anonymous namespace
+
+TEST_CASE("GraphicsPipelineLibraryCache retries transient allocation failures on next request",
+          "[video_core][gpl]") {
+    const auto check_retry = [](const char* key, auto throw_oom) {
+        Vulkan::GraphicsPipelineLibraryCache cache;
+        std::atomic<int> calls{};
+        std::latch entered{1};
+        std::latch release{1};
+
+        std::shared_ptr<const Vulkan::GplLibrary> first;
+        std::shared_ptr<const Vulkan::GplLibrary> waiter;
+        std::atomic<bool> owner_threw{};
+        std::atomic<bool> waiter_threw{};
+
+        std::jthread t1([&] {
+            try {
+                first = cache.GetOrCreate(
+                    Vulkan::GplPart::VertexInput, key,
+                    [&]() -> Vulkan::GplLibrary {
+                        calls.fetch_add(1, std::memory_order_relaxed);
+                        entered.count_down();
+                        release.wait();
+                        throw_oom();
+                        return {};
+                    },
+                    0ULL);
+            } catch (...) {
+                owner_threw.store(true);
+            }
+        });
+        entered.wait();
+        std::jthread t2([&] {
+            try {
+                waiter = cache.GetOrCreate(
+                    Vulkan::GplPart::VertexInput, key,
+                    [&]() -> Vulkan::GplLibrary {
+                        calls.fetch_add(1, std::memory_order_relaxed);
+                        return MakeDummyLibrary();
+                    },
+                    0ULL);
+            } catch (...) {
+                waiter_threw.store(true);
+            }
+        });
+        release.count_down();
+        t1.join();
+        t2.join();
+
+        CHECK_FALSE(owner_threw.load());
+        CHECK_FALSE(waiter_threw.load());
+        CHECK(calls.load() == 1);
+        CHECK(first == nullptr);
+        CHECK(waiter == nullptr);
+
+        // Next request retries the same key and succeeds.
+        const auto second = cache.GetOrCreate(
+            Vulkan::GplPart::VertexInput, key,
+            [&]() -> Vulkan::GplLibrary {
+                calls.fetch_add(1, std::memory_order_relaxed);
+                return MakeDummyLibrary();
+            },
+            0ULL);
+        CHECK(calls.load() == 2);
+        REQUIRE(second != nullptr);
+
+        // Subsequent request hits the cached library.
+        const auto third = cache.GetOrCreate(
+            Vulkan::GplPart::VertexInput, key,
+            [&]() -> Vulkan::GplLibrary {
+                calls.fetch_add(1, std::memory_order_relaxed);
+                return MakeDummyLibrary();
+            },
+            0ULL);
+        CHECK(calls.load() == 2);
+        CHECK(third == second);
+    };
+
+    SECTION("VK_ERROR_OUT_OF_DEVICE_MEMORY") {
+        check_retry("oom-device-key",
+                    [] { throw Vulkan::vk::Exception{VK_ERROR_OUT_OF_DEVICE_MEMORY}; });
+    }
+    SECTION("VK_ERROR_OUT_OF_HOST_MEMORY") {
+        check_retry("oom-host-key",
+                    [] { throw Vulkan::vk::Exception{VK_ERROR_OUT_OF_HOST_MEMORY}; });
+    }
+    SECTION("std::bad_alloc") {
+        check_retry("oom-bad-alloc-key", [] { throw std::bad_alloc{}; });
+    }
 }

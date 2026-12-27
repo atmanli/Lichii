@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -235,4 +236,43 @@ TEST_CASE("Locking a memory's images starts over when they change, and outlives 
         image.decoder_mutex = std::make_shared<std::mutex>();
     }
     busy.unlock();
+}
+
+// The last reference to the mutex of an image that went must not go while the mutex is locked. Its
+// owner here is told when that happens, and tries the lock from a thread that can't hold it.
+TEST_CASE("The mutex of an image that goes while it is locked outlives its lock", "[nx2_gsv]") {
+    std::mutex gone;
+    std::atomic<int> released{};
+    std::atomic<int> released_locked{};
+    Objects objects;
+    Setup(objects).decoder_mutex = std::shared_ptr<std::mutex>{
+        &gone, [&](std::mutex* mutex) {
+            std::thread{[&] {
+                if (std::unique_lock lock{*mutex, std::try_to_lock}; !lock.owns_lock()) {
+                    ++released_locked;
+                }
+            }}.join();
+            ++released;
+        }};
+    // Locked after image 7's, so the binder waits here with that one already locked.
+    auto& later = objects.images[9];
+    later.memory = 1;
+    later.decoder_mutex = std::make_shared<std::mutex>();
+    const auto busy_mutex = later.decoder_mutex;
+    std::unique_lock busy{*busy_mutex};
+    size_t held_images{};
+    std::thread binder{[&] { held_images = objects.LockDecoderImagesOf(1).images.size(); }};
+    // The image's reference, this thread's and, once it has collected the mutexes, the binder's
+    while (busy_mutex.use_count() < 3) {
+        std::this_thread::yield();
+    }
+    {
+        std::scoped_lock lk{objects.mutex};
+        objects.images.erase(7);
+    }
+    busy.unlock();
+    binder.join();
+    CHECK(held_images == 1);
+    CHECK(released == 1);
+    CHECK(released_locked == 0);
 }

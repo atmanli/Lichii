@@ -2,6 +2,7 @@
 
 #pragma once
 
+
 #include "common/common_funcs.h"
 #include "common/common_types.h"
 
@@ -20,11 +21,26 @@ enum class QueryFlagBits : u32 {
 };
 DECLARE_ENUM_FLAG_OPERATORS(QueryFlagBits)
 
+/// What writes a report to guest memory once its value is known.
+struct QueryReport {
+    u64 timestamp;
+    GPUVAddr addr;
+    u32 stream_id;
+    u32 query_id;
+    u32 asid;
+    u8 counter_type;
+    bool mirrored : 1;
+    bool wide : 1;
+    bool noted : 1;
+    bool timestamp_captured : 1;
+};
+
 class QueryBase {
 public:
     DAddr guest_address{};
     QueryFlagBits flags{};
     u64 value{};
+    QueryReport report{}; ///< Set before its operation is queued
 
 protected:
     // Default constructor

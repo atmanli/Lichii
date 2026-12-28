@@ -179,9 +179,9 @@ NetPlayStatus AndroidMultiplayer::NetPlayCreateRoom(const std::string &ipaddress
 
     port = (port == 0) ? Network::DefaultRoomPort : static_cast<u16>(port);
 
-    // The last room's announcement may still be waiting: it would list this room, public or not.
-    // Leaving a room doesn't stop it. This can wait for a request in flight, so don't call it from
-    // the UI thread.
+    // The last room may still be announced, if we lost the connection to it and didn't leave: that
+    // would list this room, public or not. This can wait for a request in flight, so don't call it
+    // from the UI thread.
     if (auto session = announce_multiplayer_session.lock()) {
         session->Stop();
     }
@@ -245,6 +245,9 @@ NetPlayStatus AndroidMultiplayer::NetPlayCreateRoom(const std::string &ipaddress
 
     // If join failed while room is created, clean up the room
     room->Destroy();
+    if (auto session = announce_multiplayer_session.lock()) {
+        session->Stop();
+    }
     return NetPlayStatus::CREATE_ROOM_ERROR;
 }
 
@@ -372,6 +375,12 @@ void AndroidMultiplayer::NetPlayLeaveRoom() {
         if (room->GetState() == Network::Room::State::Open) {
             room->Destroy();
         }
+    }
+
+    // Take it off the public list, once it is closed: this can wait for a request in flight, so
+    // don't call it from the UI thread. It does nothing for a room of someone else.
+    if (auto session = announce_multiplayer_session.lock()) {
+        session->Stop();
     }
 }
 

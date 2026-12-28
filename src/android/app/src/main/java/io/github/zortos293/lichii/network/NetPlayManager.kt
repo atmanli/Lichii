@@ -170,15 +170,17 @@ object NetPlayManager {
     private val chatMessages = mutableListOf<ChatMessage>()
     private var isChatOpen = false
 
+    // The network's thread adds messages, the one that leaves a room clears them, and the chat
+    // shows them from the main thread
     fun addChatMessage(message: ChatMessage) {
-        chatMessages.add(message)
+        synchronized(chatMessages) { chatMessages.add(message) }
     }
 
-    fun getChatMessages(): List<ChatMessage> = chatMessages
+    /** A copy: later messages are not added to it. */
+    fun getChatMessages(): List<ChatMessage> = synchronized(chatMessages) { chatMessages.toList() }
 
     fun clearChat() {
-        // Leaving a room calls this from another thread, and the chat's list shows these
-        Handler(Looper.getMainLooper()).post { chatMessages.clear() }
+        synchronized(chatMessages) { chatMessages.clear() }
     }
 
     fun setChatOpen(isOpen: Boolean) {

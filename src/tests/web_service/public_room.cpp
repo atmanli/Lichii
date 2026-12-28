@@ -32,6 +32,7 @@
 #include "common/settings.h"
 #include "network/announce_multiplayer_session.h"
 #include "network/network.h"
+#include "web_service/announce_room_json.h"
 #include "web_service/verify_user_jwt.h"
 
 namespace {
@@ -331,28 +332,65 @@ TEST_CASE("Closing a room ends a retry whose reply trickles in", "[web_service]"
     stop = true;
 }
 
-TEST_CASE("A key that can't be read is asked for again", "[web_service]") {
+TEST_CASE("Closing a room ends a retry whose reply never pauses", "[web_service]") {
+    std::atomic<int> requests{};
+    LocalService service;
+    service.server.Get(
+        "/jwt/external/key.pem", [&](const httplib::Request&, httplib::Response& response) {
+            if (++requests == 1) {
+                response.status = 503;
+                return;
+            }
+            // Chunks of one byte with a long extension, which take longer to read than to send:
+            // there is always more to read, and the body stays far from the size limit
+            std::string chunks;
+            for (int i = 0; i < 64; ++i) {
+                chunks += "1;" + std::string(1000, 'x') + "\r\nx\r\n";
+            }
+            response.set_header("Transfer-Encoding", "chunked");
+            response.set_content_provider(
+                "text/plain", [chunks, end = std::chrono::steady_clock::now() + 30s](
+                                  std::size_t, httplib::DataSink& sink) {
+                    return std::chrono::steady_clock::now() < end &&
+                           sink.write(chunks.data(), chunks.size());
+                });
+        });
+    service.Start();
+    auto verify = std::make_unique<WebService::VerifyUserJWT>(service.url, 5ms);
+    CHECK(WaitUntil([&] { return requests >= 2; }));
+    const auto start = std::chrono::steady_clock::now();
+    verify.reset();
+    CHECK(std::chrono::steady_clock::now() - start < 15s);
+}
+
+TEST_CASE("A key that can't be used is asked for again", "[web_service]") {
     const std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key{EVP_RSA_gen(2048),
                                                                   &EVP_PKEY_free};
     REQUIRE(key);
     const std::string token{PlayerToken(Pem(key.get(), true))};
     const std::string public_key{Pem(key.get(), false)};
+    // A public key too, but not for RS256
+    const std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> ec_key{EVP_EC_gen("P-256"),
+                                                                     &EVP_PKEY_free};
+    REQUIRE(ec_key);
+    const std::string ec_public_key{Pem(ec_key.get(), false)};
 
     std::atomic<int> requests{};
     LocalService service;
     service.server.Get("/jwt/external/key.pem",
                        [&](const httplib::Request&, httplib::Response& response) {
                            const int request = ++requests;
-                           // The first one is what the constructor asks for, the second a retry's
+                           // The first one is what the constructor asks for, the others a retry's
                            response.set_content(request == 1   ? "maintenance"
                                                 : request == 2 ? public_key.substr(0, 100)
+                                                : request == 3 ? ec_public_key
                                                                : public_key,
                                                 "text/plain");
                        });
     service.Start();
     WebService::VerifyUserJWT verify{service.url, 5ms};
     CHECK(WaitUntil([&] { return verify.LoadUserData("uid", token).username == "player"; }));
-    CHECK(requests == 3);
+    CHECK(requests == 4);
 }
 
 TEST_CASE("A room is listed while other requests are in flight", "[web_service]") {
@@ -443,8 +481,60 @@ TEST_CASE("A room is listed while other requests are in flight", "[web_service]"
     CHECK(deleted == 1);
 }
 
+TEST_CASE("A room closed while it is being listed is taken off the list", "[web_service]") {
+    // As Android does: leaving a room closes it first and stops its announcement next
+    std::atomic<bool> hold{true};
+    std::atomic<int> registers{};
+    std::atomic<int> updates{};
+    std::atomic<int> deletes{};
+    LocalService service;
+    service.server.Post("/jwt/internal", [](const httplib::Request&, httplib::Response& response) {
+        response.set_content("jwt", "text/html");
+    });
+    service.server.Post("/lobby", [&](const httplib::Request&, httplib::Response& response) {
+        if (++registers == 1) {
+            response.status = 503;
+            return;
+        }
+        // The retry
+        hold.wait(true);
+        response.set_content(R"({"id":"late","externalGuid":"uid","address":"127.0.0.1",
+            "name":"room","owner":"player","port":1,"preferredGameName":"","preferredGameId":0,
+            "maxPlayers":4,"netVersion":1,"hasPassword":false})",
+                             "application/json");
+    });
+    service.server.Post("/lobby/late", [&](const httplib::Request&, httplib::Response& response) {
+        ++updates;
+        response.set_content("{}", "application/json");
+    });
+    service.server.Delete("/lobby/late", [&](const httplib::Request&, httplib::Response& response) {
+        ++deletes;
+        response.set_content("{}", "application/json");
+    });
+    service.Start();
+
+    OpenRoom open_room;
+    {
+        Core::AnnounceMultiplayerSession session{
+            std::make_unique<WebService::RoomJson>(service.url, "late-user", "token"), 5ms};
+        session.Start();
+        CHECK(WaitUntil([&] { return registers == 2; }));
+        Network::GetRoom().lock()->Destroy();
+        std::jthread leave{[&] { session.Stop(); }};
+        std::this_thread::sleep_for(100ms);
+        hold = false;
+        hold.notify_all();
+        leave.join();
+        // Now, not when the session ends or the next room is created
+        CHECK(WaitUntil([&] { return deletes == 1; }));
+    }
+    CHECK(registers == 2);
+    CHECK(updates == 0);
+    CHECK(deletes == 1);
+}
+
 TEST_CASE("An unlisted room is not announced when it follows a public one", "[web_service]") {
-    // As Android does: leaving a room doesn't stop its announcement, creating the next one does
+    // As Android does: leaving a room stops its announcement, and so does creating the next one
     struct Service {
         std::atomic<bool> hold{true}; ///< Whether updates wait for their answer
         std::atomic<int> updating{};

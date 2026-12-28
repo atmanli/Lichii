@@ -26,14 +26,14 @@
 
 namespace WebService {
 
-// Whether tokens can be checked with it, read as cpp-jwt does
-static bool IsPublicKey(const std::string& pem) {
+// Whether tokens can be checked with it: read as cpp-jwt does, and RSA as RS256 needs
+static bool IsRsaPublicKey(const std::string& pem) {
     const jwt::BIO_uptr bio{BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size())),
                             jwt::bio_deletor};
     const jwt::EC_PKEY_uptr key{PEM_read_bio_PUBKEY(bio.get(), nullptr, nullptr, nullptr),
                                 jwt::ev_pkey_deletor};
     ERR_clear_error();
-    return key != nullptr;
+    return key != nullptr && EVP_PKEY_id(key.get()) == EVP_PKEY_RSA;
 }
 
 // The key, or the error in place of it
@@ -50,8 +50,8 @@ static WebResult GetPublicKey(const std::string& host, std::chrono::seconds time
     }
     Client client(host, "", "", timeout, reply_timeout); // no need for credentials here
     WebResult result = client.GetPlain("/jwt/external/key.pem", true);
-    if (result.result_code == WebResult::Code::Success && !IsPublicKey(result.returned_data)) {
-        result = WebResult{WebResult::Code::WrongContent, "Not a public key", ""};
+    if (result.result_code == WebResult::Code::Success && !IsRsaPublicKey(result.returned_data)) {
+        result = WebResult{WebResult::Code::WrongContent, "Not an RSA public key", ""};
     }
     if (result.result_code == WebResult::Code::Success) {
         LOG_INFO(WebService, "Fetched external JWT public key (size={})",

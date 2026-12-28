@@ -106,6 +106,8 @@ struct Client::Impl {
                 cli->set_read_timeout(timeout);
                 cli->set_write_timeout(timeout);
                 cli->set_max_timeout(reply_timeout);
+                // The default, which httplib drops when it is given a receiver
+                cli->set_payload_max_length(CPPHTTPLIB_PAYLOAD_MAX_LENGTH);
                 Common::Net::ConfigureCaStore(*cli);
             }
         }
@@ -146,6 +148,18 @@ struct Client::Impl {
         // Only httplib's own Get, Post and so on set it, and the reply's limit counts from it.
         request.start_time_ = std::chrono::steady_clock::now();
 
+        std::string body;
+        if (reply_timeout > std::chrono::seconds::zero()) {
+            // Past the limit httplib only stops waiting: it reads on while there is data. Its
+            // progress callback isn't called for a reply without a length.
+            request.content_receiver = [&body, end = request.start_time_ + reply_timeout](
+                                           const char* part, std::size_t size, std::size_t,
+                                           std::size_t) {
+                body.append(part, size);
+                return std::chrono::steady_clock::now() < end;
+            };
+        }
+
         httplib::Result result = cli->send(request);
 
         if (!result) {
@@ -155,6 +169,9 @@ struct Client::Impl {
         }
 
         httplib::Response response = result.value();
+        if (request.content_receiver) {
+            response.body = std::move(body);
+        }
 
         // A redirect is not followed: its page is no answer
         if (response.status >= 300) {

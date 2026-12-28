@@ -76,6 +76,7 @@
 #include "video_core/host1x/host1x.h"
 #include "video_core/host1x/nx2_video_decoder.h"
 #include "video_core/nx2.h"
+#include "video_core/nx2_stutter_trace.h"
 #include "video_core/textures/decoders.h"
 #include "video_core/textures/texture.h"
 #include "core/hle/service/hle_ipc.h"
@@ -3110,6 +3111,8 @@ private:
             VideoCommon::g_nx2_render_progress.built.load(std::memory_order_relaxed);
         Nx2FrameWaitLimit limit{m_patient_waits, m_present_start, start, activity()};
         if (!syncpoints.IsReadyGuest(fence_id, fence_value)) {
+            const VideoCommon::StutterTrace::SiteScope site{
+                VideoCommon::StutterTrace::Site::GuestFenceWait};
             // Fixed waits suspend the guest service thread so its core can run other work.
             // Adaptive waits retain their semaphore escape path below.
             if (!unless_gpu_waits && EnsureFrameWaitEvent()) {

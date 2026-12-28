@@ -550,8 +550,8 @@ TEST_CASE("DrawTexture leaves its source in the layout it found it in",
     const auto draw = [&](Vulkan::ImageView& from, const auto& target_view) {
         std::array<Vulkan::ImageView*, VideoCommon::NUM_RT> color_buffers{target_view.get()};
         framebuffers.emplace_back(h.runtime, color_buffers, nullptr, key);
-        h.blit.BlitColor(&framebuffers.back(), from.RenderTarget(), *sampler, region, region,
-                         {Size, Size, 1});
+        h.blit.BlitColor(&framebuffers.back(), Vulkan::DrawTextureSource(from), *sampler, region,
+                         region, {Size, Size, 1});
     };
     draw(*source_view, target_views[0]);
     draw(*source_view, target_views[1]);
@@ -574,4 +574,63 @@ TEST_CASE("DrawTexture leaves its source in the layout it found it in",
     check(*targets[1], 0);
     check(*targets[2], 0);
     CHECK(h.watch.wrong_layouts == 0);
+}
+
+TEST_CASE("DrawTexture samples a 2D view of a texture that can have one",
+          "[video_core][vulkan][scale_draw][draw_texture]") {
+    using VideoCommon::ImageType;
+    using VideoCommon::ImageViewType;
+    struct Case {
+        ImageType image;
+        ImageViewType view;
+        s32 layers;
+        u32 samples;
+        bool plain;
+    };
+    const Case c = GENERATE(Case{ImageType::e2D, ImageViewType::e2D, 1, 1, true},
+                            Case{ImageType::e2D, ImageViewType::Rect, 1, 1, true},
+                            Case{ImageType::e2D, ImageViewType::e2DArray, 3, 1, true},
+                            Case{ImageType::e2D, ImageViewType::e2D, 1, 4, true},
+                            Case{ImageType::e3D, ImageViewType::e3D, 1, 1, false},
+                            Case{ImageType::e1D, ImageViewType::e1D, 1, 1, false});
+    CAPTURE(c.view, c.layers, c.samples);
+    Harness h;
+    VideoCommon::ImageInfo info;
+    info.format = PixelFormat::A8B8G8R8_UNORM;
+    info.type = c.image;
+    info.size = {Size, c.image == ImageType::e1D ? 1 : Size, c.image == ImageType::e3D ? 4U : 1U};
+    info.resources = {1, c.layers};
+    info.num_samples = c.samples;
+    Vulkan::Image image(h.runtime, info, 0x10000000, 0);
+    REQUIRE_FALSE(image.OutOfMemory());
+    const Vulkan::ImageView view(
+        h.runtime, VideoCommon::ImageViewInfo(c.view, info.format, {{0, 0}, {1, c.layers}}),
+        VideoCommon::ImageId{}, image);
+    const VkImageView source = Vulkan::DrawTextureSource(view);
+    REQUIRE(source != VK_NULL_HANDLE);
+    CHECK((source == view.Handle(Shader::TextureType::Color2D)) == c.plain);
+    // The others keep the view they had
+    CHECK((source == view.RenderTarget()) != c.plain);
+    h.Finish();
+}
+
+TEST_CASE("DrawTexture has no view for a cube or an unbound texture",
+          "[video_core][vulkan][scale_draw][draw_texture]") {
+    Harness h;
+    VideoCommon::ImageInfo info;
+    info.format = PixelFormat::A8B8G8R8_UNORM;
+    info.type = VideoCommon::ImageType::e2D;
+    info.size = {Size, Size, 1};
+    info.resources = {1, 6};
+    Vulkan::Image image(h.runtime, info, 0x10000000, 0);
+    REQUIRE_FALSE(image.OutOfMemory());
+    const Vulkan::ImageView cube(
+        h.runtime,
+        VideoCommon::ImageViewInfo(VideoCommon::ImageViewType::Cube, info.format, {{0, 0}, {1, 6}}),
+        VideoCommon::ImageId{}, image);
+    CHECK(Vulkan::DrawTextureSource(cube) == VK_NULL_HANDLE);
+    // It has views of zeros on a device without nullDescriptor
+    const Vulkan::ImageView unbound(h.runtime, VideoCommon::NullImageViewParams{});
+    CHECK(Vulkan::DrawTextureSource(unbound) == VK_NULL_HANDLE);
+    h.Finish();
 }

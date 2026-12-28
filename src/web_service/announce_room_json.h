@@ -41,10 +41,10 @@ public:
     void Delete() override;
 
 private:
-    std::vector<std::jthread> detached_tasks;
     AnnounceMultiplayerRoom::Room room;
     Client client;
     std::string room_id;
+    std::vector<std::jthread> detached_tasks; ///< Last: they use the client
 };
 
 } // namespace WebService

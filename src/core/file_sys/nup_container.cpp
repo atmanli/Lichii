@@ -47,8 +47,8 @@
 #include "core/file_sys/common_funcs.h"
 #include "core/file_sys/content_archive.h"
 #include "core/file_sys/control_metadata.h"
-#include "core/file_sys/patch_manager.h"
 #include "core/file_sys/program_metadata.h"
+#include "core/file_sys/update_switch.h"
 #include "core/file_sys/vfs/vfs_offset.h"
 
 namespace FileSys {

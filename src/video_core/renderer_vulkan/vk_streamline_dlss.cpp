@@ -88,6 +88,39 @@ sl::DLSSPreset PresetFor(Settings::NvidiaDlssPreset preset) {
     return sl::DLSSPreset::ePresetM;
 }
 
+sl::DLSSOptions OptionsFor(VkExtent2D output, bool hdr, Settings::NvidiaDlssPreset model) {
+    sl::DLSSOptions options{};
+    options.outputWidth = output.width;
+    options.outputHeight = output.height;
+    // Tonemapped input such as Ocarina's already has its exposure applied.
+    options.colorBuffersHDR = hdr && EnvInt("EDEN_NX2_DLSS_HDR", 1) != 0 ? sl::eTrue : sl::eFalse;
+    options.useAutoExposure =
+        hdr && EnvInt("EDEN_NX2_DLSS_AUTO_EXPOSURE", 1) != 0 ? sl::eTrue : sl::eFalse;
+    const sl::DLSSPreset preset = PresetFor(model);
+    options.dlaaPreset = preset;
+    options.qualityPreset = preset;
+    options.balancedPreset = preset;
+    options.performancePreset = preset;
+    options.ultraPerformancePreset = preset;
+    options.ultraQualityPreset = preset;
+    return options;
+}
+
+std::optional<VideoCommon::DlssMode::Range> QueryRange(void* get_optimal_settings,
+                                                       sl::DLSSOptions options,
+                                                       Settings::NvidiaDlssQuality mode,
+                                                       sl::Result& result) {
+    options.mode = ModeFor(mode);
+    sl::DLSSOptimalSettings optimal{};
+    const auto query = reinterpret_cast<PFun_slDLSSGetOptimalSettings*>(get_optimal_settings);
+    result = query(options, optimal);
+    if (result != sl::Result::eOk) {
+        return std::nullopt;
+    }
+    return VideoCommon::DlssMode::Range{{optimal.renderWidthMin, optimal.renderHeightMin},
+                                        {optimal.renderWidthMax, optimal.renderHeightMax}};
+}
+
 sl::float4x4 Identity() {
     sl::float4x4 matrix;
     matrix.setRow(0, {1.0f, 0.0f, 0.0f, 0.0f});
@@ -475,49 +508,75 @@ void StreamlineDlssUpscaler::CreateOutput(VkExtent2D upscale_size) {
     });
 }
 
-bool StreamlineDlssUpscaler::Upscale(const Inputs& in) {
+std::optional<StreamlineDlssUpscaler::OcarinaMode> StreamlineDlssUpscaler::SelectOcarinaMode(
+    VkExtent2D render, VkExtent2D output) {
+    const auto settings = Settings::GetNvidiaDlssRuntimeSettings();
+    std::unique_lock<std::mutex> lock;
+    sl::Result query_error = sl::Result::eOk;
+    const auto selection = ocarina_ranges.Choose(
+        settings.quality, settings.preset, {render.width, render.height},
+        {output.width, output.height}, [&](Settings::NvidiaDlssQuality mode) {
+            if (!lock) {
+                lock = Streamline::LockStreamline();
+            }
+            sl::Result result{};
+            const auto range = QueryRange(get_optimal_settings,
+                                          OptionsFor(output, false, settings.preset), mode, result);
+            if (!range) {
+                query_error = result;
+            }
+            return range;
+        });
+    if (!selection.mode) {
+        if (!ocarina_size_rejected) {
+            LOG_INFO(Render_Vulkan,
+                     "Ocarina: no DLSS mode for {}x{} -> {}x{} (query result {}), "
+                     "keeping the game's upscale this frame",
+                     render.width, render.height, output.width, output.height,
+                     static_cast<int>(query_error));
+            ocarina_size_rejected = true;
+        }
+        return std::nullopt;
+    }
+    ocarina_size_rejected = false;
+    return OcarinaMode{settings.quality, settings.preset, selection};
+}
+
+bool StreamlineDlssUpscaler::Upscale(const Inputs& in, std::optional<OcarinaMode> ocarina,
+                                     bool* history_reset) {
     if (failed) {
         return false;
     }
-    const bool extent_changed = !output_image || in.render_size.width != render_extent.width ||
-                                in.render_size.height != render_extent.height ||
+    const bool render_changed = in.render_size.width != render_extent.width ||
+                                in.render_size.height != render_extent.height;
+    const bool extent_changed = !output_image || (!ocarina && render_changed) ||
                                 in.upscale_size.width != upscale_extent.width ||
                                 in.upscale_size.height != upscale_extent.height;
-    const auto settings = Settings::GetNvidiaDlssRuntimeSettings();
+    const auto settings =
+        ocarina ? Settings::NvidiaDlssRuntimeSettings{ocarina->requested, ocarina->preset}
+                : Settings::GetNvidiaDlssRuntimeSettings();
+    const auto selected = ocarina ? ocarina->selection.mode : std::nullopt;
     const bool options_changed = extent_changed || in.hdr != hdr_input ||
                                  in.depth_inverted != depth_inverted ||
                                  quality_mode != settings.quality ||
-                                 model_preset != settings.preset;
-    const bool reset = in.reset || options_changed;
+                                 model_preset != settings.preset || ocarina_mode != selected;
+    // Reset DLSS history even when Ocarina reuses the output image across render sizes.
+    const bool reset = in.reset || render_changed || options_changed;
     if (options_changed && !extent_changed) {
         scheduler.Finish();
     }
     if (extent_changed) {
         CreateOutput(in.upscale_size);
-        render_extent = in.render_size;
         upscale_extent = in.upscale_size;
     }
+    render_extent = in.render_size;
+    ocarina_mode = selected;
     hdr_input = in.hdr;
     depth_inverted = in.depth_inverted;
     quality_mode = settings.quality;
     model_preset = settings.preset;
 
-    // Keep the existing HDR controls for linear input such as Fortune's Weave. Tonemapped
-    // input such as Ocarina's already has its exposure applied.
-    sl::DLSSOptions options{};
-    options.outputWidth = in.upscale_size.width;
-    options.outputHeight = in.upscale_size.height;
-    options.colorBuffersHDR =
-        in.hdr && EnvInt("EDEN_NX2_DLSS_HDR", 1) != 0 ? sl::eTrue : sl::eFalse;
-    options.useAutoExposure =
-        in.hdr && EnvInt("EDEN_NX2_DLSS_AUTO_EXPOSURE", 1) != 0 ? sl::eTrue : sl::eFalse;
-    const sl::DLSSPreset preset = PresetFor(settings.preset);
-    options.dlaaPreset = preset;
-    options.qualityPreset = preset;
-    options.balancedPreset = preset;
-    options.performancePreset = preset;
-    options.ultraPerformancePreset = preset;
-    options.ultraQualityPreset = preset;
+    const auto options = OptionsFor(in.upscale_size, in.hdr, settings.preset);
 
     // DLSS super resolution only reads the jitter, motion and depth conventions; the camera
     // fields are for frame generation.
@@ -556,15 +615,18 @@ bool StreamlineDlssUpscaler::Upscale(const Inputs& in) {
     }
     const u32 index = frame_gen ? Streamline::FrameGenIndex() : frame_index++;
     const bool set_constants = !frame_gen || Streamline::ClaimFrameConstants(index, constants);
+    if (history_reset) {
+        *history_reset = set_constants ? reset : Streamline::FrameHistoryReset(index);
+    }
     if (frame_gen_inputs) {
         Streamline::NoteFrameGenInputs(index, in.render_size, in.depth.format,
                                        in.motion_vectors.format);
     }
 
     scheduler.RequestOutsideRenderPassOperationContext();
-    scheduler.Record([this, in, options, options_changed, requested = settings.quality,
-                      preset_setting = settings.preset, index, constants, set_constants,
-                      frame_gen, frame_gen_inputs, output_image_handle = *output_image,
+    scheduler.Record([this, in, options, options_changed, ocarina, requested = settings.quality,
+                      preset_setting = settings.preset, index, constants, set_constants, frame_gen,
+                      frame_gen_inputs, output_image_handle = *output_image,
                       output_view_handle = *output_view](vk::CommandBuffer cmdbuf) {
         const Streamline::Api& api = Streamline::GetApi();
         const sl::ViewportHandle viewport{0u};
@@ -668,21 +730,14 @@ bool StreamlineDlssUpscaler::Upscale(const Inputs& in) {
                 }
                 namespace Mode = VideoCommon::DlssMode;
                 auto validated = options;
-                const auto selection = Mode::Select(
-                    requested, {in.render_size.width, in.render_size.height},
-                    {in.upscale_size.width, in.upscale_size.height},
-                    [&](Settings::NvidiaDlssQuality mode) -> std::optional<Mode::Range> {
-                        validated.mode = ModeFor(mode);
-                        sl::DLSSOptimalSettings optimal{};
-                        const auto query =
-                            reinterpret_cast<PFun_slDLSSGetOptimalSettings*>(get_optimal_settings);
-                        api_result = query(validated, optimal);
-                        if (api_result != sl::Result::eOk) {
-                            return std::nullopt;
-                        }
-                        return Mode::Range{{optimal.renderWidthMin, optimal.renderHeightMin},
-                                           {optimal.renderWidthMax, optimal.renderHeightMax}};
-                    });
+                const auto selection =
+                    ocarina ? ocarina->selection
+                            : Mode::Select(requested, {in.render_size.width, in.render_size.height},
+                                           {in.upscale_size.width, in.upscale_size.height},
+                                           [&](Settings::NvidiaDlssQuality mode) {
+                                               return QueryRange(get_optimal_settings, options,
+                                                                 mode, api_result);
+                                           });
                 if (selection.fallback) {
                     const Mode::Range range = selection.requested_range.value_or(Mode::Range{});
                     LOG_WARNING(

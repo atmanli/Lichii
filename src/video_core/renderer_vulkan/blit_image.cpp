@@ -587,6 +587,25 @@ void DrawTextureBarrier(vk::CommandBuffer& cmdbuf) {
                            attachment_stages | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, barrier);
 }
 
+// After a render pass that the scheduler doesn't end: what Scheduler::EndRenderPass lets use the
+// attachments then.
+void AttachmentWriteBarrier(vk::CommandBuffer& cmdbuf) {
+    static constexpr VkAccessFlags attachment_writes =
+        VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    static constexpr VkMemoryBarrier barrier{
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .pNext = nullptr,
+        .srcAccessMask = attachment_writes,
+        .dstAccessMask = attachment_writes | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                         VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_SHADER_READ_BIT |
+                         VK_ACCESS_SHADER_WRITE_BIT,
+    };
+    cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                               VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                               VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                           vk::PIPELINE_STAGE_GRAPHICS_COMPUTE, 0, barrier);
+}
+
 void RecordShaderReadBarrier(Scheduler& scheduler, const ImageView& image_view) {
     const VkImage image = image_view.ImageHandle();
     const VkImageSubresourceRange subresource_range = SubresourceRangeFromView(image_view);
@@ -880,6 +899,7 @@ void BlitImageHelper::BlitColor(const Framebuffer* dst_framebuffer, VkImageView 
         }
         cmdbuf.Draw(3, 1, 0, 0);
         cmdbuf.EndRenderPass();
+        AttachmentWriteBarrier(cmdbuf);
     });
     // The blit replaced the bound pipeline and its static state, the color write mask among it.
     scheduler.InvalidateState();

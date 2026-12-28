@@ -526,9 +526,11 @@ TEST_CASE("DrawTexture leaves its source in the layout it found it in",
         return whole;
     };
     const auto source = make(0x10000000, level + 1);
-    const std::array targets{make(0x20000000, 1), make(0x30000000, 1), make(0x40000000, 1)};
+    const std::array targets{make(0x20000000, 1), make(0x30000000, 1), make(0x40000000, 1),
+                             make(0x50000000, 1)};
     const auto source_view = view(*source, level);
-    const std::array target_views{view(*targets[0], 0), view(*targets[1], 0), view(*targets[2], 0)};
+    const std::array target_views{view(*targets[0], 0), view(*targets[1], 0), view(*targets[2], 0),
+                                  view(*targets[3], 0)};
 
     const auto map = h.runtime.UploadStagingBuffer(Size * Size * sizeof(u32));
     for (size_t i = 0; i < map.mapped_span.size(); ++i) {
@@ -547,11 +549,13 @@ TEST_CASE("DrawTexture leaves its source in the layout it found it in",
     std::vector<Vulkan::Framebuffer> framebuffers;
     framebuffers.reserve(targets.size());
     const Vulkan::Region2D region{{0, 0}, {static_cast<s32>(Size), static_cast<s32>(Size)}};
-    const auto draw = [&](Vulkan::ImageView& from, const auto& target_view) {
+    const auto framebuffer = [&](const auto& target_view) {
         std::array<Vulkan::ImageView*, VideoCommon::NUM_RT> color_buffers{target_view.get()};
-        framebuffers.emplace_back(h.runtime, color_buffers, nullptr, key);
-        h.blit.BlitColor(&framebuffers.back(), Vulkan::DrawTextureSource(from), *sampler, region,
-                         region, {Size, Size, 1});
+        return &framebuffers.emplace_back(h.runtime, color_buffers, nullptr, key);
+    };
+    const auto draw = [&](Vulkan::ImageView& from, const auto& target_view) {
+        h.blit.BlitColor(framebuffer(target_view), Vulkan::DrawTextureSource(from), *sampler,
+                         region, region, {Size, Size, 1});
     };
     draw(*source_view, target_views[0]);
     draw(*source_view, target_views[1]);
@@ -560,7 +564,11 @@ TEST_CASE("DrawTexture leaves its source in the layout it found it in",
     const u32 draw_reads = h.watch.draw_reads;
     draw(*target_views[0], target_views[2]);
     h.scheduler.WaitWorker();
-    CHECK(h.watch.draw_reads > draw_reads);
+    // Before its pass and after it
+    CHECK(h.watch.draw_reads == draw_reads + 2);
+    // A draw in the scheduler's own pass, which adds no barrier for what it samples
+    h.blit.TemporalSharpen(framebuffer(target_views[3]),
+                           target_views[2]->Handle(Shader::TextureType::Color2D), region, 0.0f);
     // Then a copy from the source, and what the draws wrote
     const auto check = [&](Vulkan::Image& image, s32 of_level) {
         const auto download = h.runtime.DownloadStagingBuffer(map.mapped_span.size(), true);

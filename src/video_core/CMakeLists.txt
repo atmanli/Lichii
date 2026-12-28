@@ -581,6 +581,7 @@ file(GLOB_RECURSE emission_sources CONFIGURE_DEPENDS RELATIVE "${lowering_source
 list(FILTER emission_sources EXCLUDE REGEX "^shader_recompiler/vtx/")
 list(APPEND emission_sources ${lowering_sources}
      video_core/legends_za_upscale.h video_core/renderer_vulkan/legends_za_padding.h
+     video_core/renderer_vulkan/pikmin_indirection.h
      video_core/renderer_vulkan/pipeline_shader_emission.h video_core/shader_environment.cpp
      video_core/shader_environment.h)
 list(REMOVE_DUPLICATES emission_sources)

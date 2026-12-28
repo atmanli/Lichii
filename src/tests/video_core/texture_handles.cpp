@@ -362,6 +362,50 @@ TEST_CASE("Texture arrays reserve the final static and buffer resources",
     }
 }
 
+TEST_CASE("Texture buffer arrays only tighten a stage cap that still exceeds the limits",
+          "[video_core][texture_handles]") {
+    for (const u32 second_count : {2U, 3U, 8U}) {
+        CAPTURE(second_count);
+        HandleProgram shader;
+        const Value offset{shader.Emit(Opcode::ShiftLeftLogical32, {shader.Storage(0), Value{4U}})};
+        auto& sample{shader.Sample(shader.Emit(Opcode::GetCbufU32, {Value{0U}, offset}))};
+        shader.Run();
+        auto& info = shader.program.info;
+        REQUIRE(info.texture_descriptors.size() == 1);
+        info.texture_descriptors.front().count = 8;
+        const auto descriptor = info.texture_descriptors.front();
+        auto other = descriptor;
+        other.count = second_count;
+        other.cbuf_offset = 0x100;
+        info.texture_descriptors.push_back(other);
+        for (u32 i = 0; i < 4; ++i) {
+            auto fixed = descriptor;
+            fixed.count = 1;
+            fixed.is_descriptor_array = false;
+            fixed.cbuf_offset = 0x400 + 8 * i;
+            info.texture_descriptors.push_back(fixed);
+        }
+        info.texture_buffer_descriptors.push_back({.count = 4});
+        Shader::HostTranslateInfo host;
+        host.ApplyDescriptorLimitPolicy();
+        host.max_per_stage_resources = 64;
+        host.max_per_stage_descriptor_sampled_images = 16;
+        host.max_descriptor_set_sampled_images = 16;
+        host.max_per_stage_descriptor_samplers = 16;
+        host.max_descriptor_set_samplers = 16;
+        Shader::Optimization::LimitSampledTextureArrays(shader.program, host);
+        const u32 expected = second_count == 2 ? 6 : second_count == 3 ? 5 : 4;
+        REQUIRE(info.texture_descriptors.size() == 6);
+        CHECK(info.texture_descriptors[0].count == expected);
+        CHECK(info.texture_descriptors[1].count == (std::min)(second_count, expected));
+        CHECK(Shader::NumDescriptors(info.texture_descriptors) +
+                  Shader::NumDescriptors(info.texture_buffer_descriptors) == 16);
+        CHECK(sample.Arg(0).InstRecursive()->Arg(1).U32() == expected - 1);
+        host.max_per_stage_descriptor_sampled_images = 9;
+        REQUIRE_THROWS(Shader::Optimization::LimitSampledTextureArrays(shader.program, host));
+    }
+}
+
 TEST_CASE("Texture arrays fit the sampler limits of their stage and pipeline",
           "[video_core][texture_handles]") {
     std::array<HandleProgram, 2> stages;

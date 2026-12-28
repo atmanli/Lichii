@@ -152,6 +152,8 @@ TEST_CASE("A crash report has the memory numbers of its record",
     CHECK(memory("memory refused_pc 0x10000\n") == json{{"refused_pc_kib", 64}});
     CHECK(memory("memory pc_left 0x0\n") == json{{"pc_left_mib", 0}});
     CHECK(memory("") == json{});
+    // Can be too high: only for who opens the record.
+    CHECK(memory("memory pc_lichii_most 0x300000000\n") == json{});
     // The server would refuse these.
     CHECK(memory("memory\nmemory pc_left\nmemory pc_left 12\nmemory pc_left 0x\n"
                  "memory pc_left 0x1g\nmemory pc_left -0x1\nmemory pc_left 0x1 \n"

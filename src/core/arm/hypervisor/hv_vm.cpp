@@ -10,6 +10,7 @@
 
 #include "common/alignment.h"
 #include "common/assert.h"
+#include "common/host_memory.h"
 #include "common/logging.h"
 #include "core/arm/hypervisor/hv_vm.h"
 #include "core/core.h"
@@ -113,6 +114,9 @@ std::shared_ptr<HvVm> HvVm::Create(System& system) {
 
 HvVm::~HvVm() {
     hv_vm_destroy();
+    if (m_has_dram) {
+        Common::HostMemory::NoteMappedInVm(false);
+    }
     if (m_tables != nullptr) {
         munmap(m_tables, TableRegionSize);
     }
@@ -131,6 +135,8 @@ bool HvVm::Initialize(System& system) {
         LOG_ERROR(Core_ARM, "Hypervisor: failed to map {:#x} bytes of DRAM", m_dram_size);
         return false;
     }
+    m_has_dram = true;
+    Common::HostMemory::NoteMappedInVm(true);
 
     const auto tables = mmap(nullptr, TableRegionSize, PROT_READ | PROT_WRITE,
                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);

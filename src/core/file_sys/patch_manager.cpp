@@ -1511,6 +1511,7 @@ std::vector<u8> PatchManager::PatchNSO(const std::vector<u8>& nso, const std::st
                                        bool* frame_rate_unlocked) const {
     if (name == "main") {
         Settings::SetAppliedOcarinaRenderScale(std::nullopt);
+        Settings::SetOcarinaFullSizeHandheld(false);
     }
     if (nso.size() < sizeof(Loader::NSOHeader)) {
         return nso;
@@ -1790,6 +1791,9 @@ std::vector<u8> PatchManager::PatchNSO(const std::vector<u8>& nso, const std::st
         }
         if (patch.dlss_quality) {
             Settings::SetAppliedOcarinaRenderScale(patch.dlss_quality);
+        }
+        if (patch.name == MAX_RESOLUTION_NAME) {
+            Settings::SetOcarinaFullSizeHandheld(!Settings::IsDockedMode());
         }
         if (!patch.group.empty()) {
             applied_groups.push_back(patch.group);

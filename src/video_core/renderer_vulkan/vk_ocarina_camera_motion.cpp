@@ -1115,15 +1115,21 @@ bool OcarinaUpscaler::Record(VkImageView color, VkImageView depth, VkImageView t
 VideoCommon::OcarinaUpscaleBackend ResolveOcarinaUpscaler(const Device& device) {
     const char* value = std::getenv("EDEN_NX2_DLSS_REPLACEMENT");
     bool dlss_available = false;
+    bool full_size_handheld =
+        Settings::OcarinaFullSizeHandheld() && Fsr3Upscaler::IsSupported(device);
 #ifdef EGLANTINE_STREAMLINE
     dlss_available = Streamline::IsDlssAvailable();
+    // DLSS Frame Generation gets its inputs from DLSS, so without DLSS it would generate nothing
+    // after docking.
+    full_size_handheld = full_size_handheld && !Streamline::FrameGenSession();
 #endif
     // Balanced's scene is padded, which only DLSS takes.
     const auto scale = Settings::AppliedOcarinaRenderScale();
     const bool render_scaled = scale && *scale != Settings::NvidiaDlssQuality::Balanced;
     const auto backend = VideoCommon::SelectOcarinaUpscaler(
         Settings::values.ocarina_fsr.GetValue(), Settings::values.nvidia_dlss.GetValue(),
-        dlss_available, render_scaled, value ? value : "", Settings::values.resolution_info.active);
+        dlss_available, render_scaled, value ? value : "", Settings::values.resolution_info.active,
+        full_size_handheld);
     if (backend == VideoCommon::OcarinaUpscaleBackend::Fsr && !Fsr3Upscaler::IsSupported(device)) {
         return VideoCommon::OcarinaUpscaleBackend::Native;
     }

@@ -10,10 +10,6 @@
 #include <string>
 #include <string_view>
 #include <vector>
-#ifdef _WIN32
-#include <windows.h>
-#include <cfgmgr32.h>
-#endif
 #ifdef __linux__
 #include <cerrno>
 #include <cstring>
@@ -31,6 +27,9 @@
 #include "input_common/drivers/sdl_driver.h"
 #include "input_common/helpers/dualsense_haptics.h"
 #include "input_common/helpers/rumble_mapping.h"
+#ifdef _WIN32
+#include "input_common/helpers/windows_usb_pnp.h"
+#endif
 #ifdef HAVE_RENHDRUM
 #include "input_common/drivers/renhdrum_api.h"
 #include "input_common/drivers/renhdrum_pad.h"
@@ -43,42 +42,6 @@ namespace InputCommon {
 
 namespace {
 thread_local bool dispatching_gamepad_input{};
-#ifdef _WIN32
-bool HasXInput360UsbDevice() {
-    constexpr wchar_t enumerator[] = L"USB";
-    constexpr ULONG flags = CM_GETIDLIST_FILTER_ENUMERATOR | CM_GETIDLIST_FILTER_PRESENT;
-    constexpr std::wstring_view device_id = L"USB\\VID_045E&PID_028E";
-
-    for (int attempt = 0; attempt < 2; ++attempt) {
-        ULONG size{};
-        if (CM_Get_Device_ID_List_SizeW(&size, enumerator, flags) != CR_SUCCESS || size == 0) {
-            return false;
-        }
-
-        std::vector<wchar_t> ids(size);
-        const auto result = CM_Get_Device_ID_ListW(enumerator, ids.data(), size, flags);
-        if (result == CR_BUFFER_SMALL) {
-            continue;
-        }
-        if (result != CR_SUCCESS) {
-            return false;
-        }
-
-        for (auto* id = ids.data(); *id != L'\0';) {
-            const std::wstring_view instance_id{id};
-            if (instance_id.size() > device_id.size() &&
-                (instance_id[device_id.size()] == L'\\' || instance_id[device_id.size()] == L'&') &&
-                CompareStringOrdinal(id, static_cast<int>(device_id.size()), device_id.data(),
-                                     static_cast<int>(device_id.size()), TRUE) == CSTR_EQUAL) {
-                return true;
-            }
-            id += instance_id.size() + 1;
-        }
-        return false;
-    }
-    return false;
-}
-#endif
 
 Common::UUID GetGUID(SDL_Joystick* joystick) {
     const SDL_GUID guid = SDL_GetJoystickGUID(joystick);
@@ -1480,9 +1443,11 @@ SDLDriver::SDLDriver(std::string input_engine_) : InputEngine(std::move(input_en
     start_thread = SDL_WasInit(SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD) == 0;
     if (start_thread) {
 #ifdef _WIN32
-        if (HasXInput360UsbDevice() &&
-            SDL_SetHintWithPriority(SDL_HINT_HIDAPI_LIBUSB, "0", SDL_HINT_OVERRIDE)) {
-            LOG_INFO(Input, "SDL libusb disabled for this launch: USB device 045E:028E is present");
+        if (SDL_GetHint(SDL_HINT_HIDAPI_LIBUSB) == nullptr &&
+            WindowsUsbPnp::HasXInput360UsbDevice() &&
+            SDL_SetHintWithPriority(SDL_HINT_HIDAPI_LIBUSB, "0", SDL_HINT_NORMAL)) {
+            LOG_INFO(Input,
+                     "SDL libusb disabled for this launch: XInput 360 USB device is present");
         }
 #endif
         LOG_INFO(Input, "Starting SDL joystick/gamepad initialization");

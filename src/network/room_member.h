@@ -215,7 +215,8 @@ public:
     /**
      * Binds a function to an event that will be triggered every time the State of the member
      * changed. The function will be called every time the event is triggered. The callback function
-     * must not bind or unbind a function. Doing so will cause a deadlock
+     * must not bind or unbind a function. Doing so will cause a deadlock. It can run on the
+     * member's own thread, so it must not call Join or Leave either: they wait for that thread
      * @param callback The function to call
      * @return A handle used for removing the function from the registered list
      */
@@ -224,7 +225,8 @@ public:
     /**
      * Binds a function to an event that will be triggered every time an error happened. The
      * function will be called every time the event is triggered. The callback function must not
-     * bind or unbind a function. Doing so will cause a deadlock
+     * bind or unbind a function. Doing so will cause a deadlock. It can run on the member's own
+     * thread, so it must not call Join or Leave either: they wait for that thread
      * @param callback The function to call
      * @return A handle used for removing the function from the registered list
      */

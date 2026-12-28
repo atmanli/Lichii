@@ -3112,6 +3112,16 @@ void SetDrawTextureBlend(DrawTextureState& state, const Maxwell& regs, bool inte
     state.blend_attachment = blend.raw;
 }
 
+VkImageView DrawTextureSource(const ImageView& texture) {
+    if (texture.image_id == VideoCommon::NULL_IMAGE_ID) {
+        // Without nullDescriptor an unbound texture has views, but there's nothing to draw from it
+        return VK_NULL_HANDLE;
+    }
+    // The shaders have a sampler2D: a layered texture gives its first layer
+    const VkImageView plain = texture.Handle(Shader::TextureType::Color2D);
+    return plain != VK_NULL_HANDLE ? plain : texture.RenderTarget();
+}
+
 void RasterizerVulkan::DrawTexture() {
     if (VideoCommon::GpuSplit::Unlends()) {
         VideoCommon::GpuSplit::Get().NoteLent(VideoCommon::GpuSplit::UnlendReason::Texture);
@@ -3162,7 +3172,8 @@ void RasterizerVulkan::DrawTexture() {
                                     .y = ScaleSrc(draw_texture_state.src_y1)}};
     Extent3D src_size = {static_cast<u32>(ScaleSrc(texture.size.width)),
                          static_cast<u32>(ScaleSrc(texture.size.height)), texture.size.depth};
-    if (texture.RenderTarget() == VK_NULL_HANDLE || texture.ImageHandle() == VK_NULL_HANDLE) {
+    const VkImageView source = DrawTextureSource(texture);
+    if (source == VK_NULL_HANDLE) {
         // A source view whose creation failed has no handle: the blit would write a null image
         // into its combined image sampler.
         static std::atomic<u32> logged{};
@@ -3184,8 +3195,8 @@ void RasterizerVulkan::DrawTexture() {
     }
     SetDrawTextureBlend(state, regs,
                         IsPixelFormatInteger(framebuffer->RenderPassKeyBase().color_formats[0]));
-    blit_image.BlitColor(framebuffer, texture.RenderTarget(), texture.ImageHandle(),
-                         sampler->Handle(), dst_region, src_region, src_size, state);
+    blit_image.BlitColor(framebuffer, source, sampler->Handle(), dst_region, src_region, src_size,
+                         state);
 }
 
 // A 1-layer depth target bound with a 3D color target limits the framebuffer to one layer, so

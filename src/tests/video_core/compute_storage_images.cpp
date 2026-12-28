@@ -41,6 +41,7 @@
 #include "video_core/nx2_fast_draw.h"
 #include "video_core/pte_kind.h"
 #include "video_core/texture_cache/samples_helper.h"
+#include "video_core/textures/texture.h"
 
 // Last: Vulkan's headers bring X11's macros, which break enumerators in the headers above
 #include "tests/video_core/vulkan_test_device.h"
@@ -207,6 +208,28 @@ public:
         pass_widths.clear();
         dispatches = 0;
         dispatches_in_pass = 0;
+        view_types.clear();
+        sampled_types.clear();
+        dispatch.vkCreateImageView = [](VkDevice logical, const VkImageViewCreateInfo* info,
+                                        const VkAllocationCallbacks* callbacks, VkImageView* view) {
+            const VkResult result = original.vkCreateImageView(logical, info, callbacks, view);
+            if (result == VK_SUCCESS) {
+                std::scoped_lock lock{mutex};
+                view_types[*view] = info->viewType;
+            }
+            return result;
+        };
+        dispatch.vkUpdateDescriptorSets = [](VkDevice logical, u32 num_writes,
+                                             const VkWriteDescriptorSet* writes, u32 num_copies,
+                                             const VkCopyDescriptorSet* copies) {
+            for (const VkWriteDescriptorSet& write : std::span{writes, num_writes}) {
+                if (write.descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
+                    std::scoped_lock lock{mutex};
+                    sampled_types.push_back(view_types.at(write.pImageInfo->imageView));
+                }
+            }
+            original.vkUpdateDescriptorSets(logical, num_writes, writes, num_copies, copies);
+        };
         dispatch.vkCmdBeginRenderPass = [](VkCommandBuffer cmdbuf,
                                            const VkRenderPassBeginInfo* begin,
                                            VkSubpassContents contents) {
@@ -242,6 +265,9 @@ public:
     static inline std::vector<u32> pass_widths;
     static inline u32 dispatches{};
     static inline u32 dispatches_in_pass{};
+    static inline std::map<VkImageView, VkImageViewType> view_types;
+    /// Of the views written to descriptor sets as textures, in order. Update templates don't count.
+    static inline std::vector<VkImageViewType> sampled_types;
 
 private:
     static inline Vulkan::vk::DeviceDispatch original;
@@ -1256,4 +1282,66 @@ TEST_CASE("A dispatch leaves a target it can't take scaled",
     CHECK(f.watch.pass_widths == cleared);
     CHECK(f.watch.dispatches != 0);
     CHECK(f.watch.dispatches_in_pass == 0);
+}
+
+TEST_CASE("DrawTexture draws a texture from a 2D view and skips an unbound one",
+          "[video_core][vulkan][draw_texture]") {
+    using namespace Tegra::Texture;
+    const auto fixture = std::make_unique<Fixture>();
+    constexpr GPUVAddr Headers = Constants + 0x1000;
+    constexpr GPUVAddr Samplers = Constants + 0x2000;
+    // The second header is an empty one
+    std::array<TICEntry, 2> headers{};
+    TICEntry& header = headers[0];
+    header.format.Assign(TextureFormat::A8B8G8R8);
+    header.r_type.Assign(ComponentType::UNORM);
+    header.g_type.Assign(ComponentType::UNORM);
+    header.b_type.Assign(ComponentType::UNORM);
+    header.a_type.Assign(ComponentType::UNORM);
+    header.x_source.Assign(SwizzleSource::R);
+    header.y_source.Assign(SwizzleSource::G);
+    header.z_source.Assign(SwizzleSource::B);
+    header.w_source.Assign(SwizzleSource::A);
+    header.address_low = static_cast<u32>(Lines);
+    header.address_high.Assign(static_cast<u32>(Lines >> 32));
+    header.header_version.Assign(TICHeaderVersion::BlockLinear);
+    header.block_height.Assign(1); // Two GOBs, as ClearColour's
+    header.width_minus_one.Assign(ImageWidth - 1);
+    header.height_minus_1.Assign(ImageHeight - 1);
+    header.texture_type.Assign(TextureType::Texture2D);
+    header.normalized_coords.Assign(1);
+    TSCEntry sampler{};
+    sampler.mag_filter.Assign(TextureFilter::Nearest);
+    sampler.min_filter.Assign(TextureFilter::Nearest);
+    fixture->memory->WriteBlock(Headers, headers.data(), sizeof(headers));
+    fixture->memory->WriteBlock(Samplers, &sampler, sizeof(sampler));
+    std::vector<u32> texels(ImageWords);
+    for (u32 i = 0; i < ImageWords; ++i) {
+        texels[i] = 0x01020304 * (i % 61) + i;
+    }
+    fixture->memory->WriteBlock(Lines, texels.data(), ImageBytes);
+
+    fixture->ClearColour(Copies);
+    auto& maxwell = fixture->channel.payload->maxwell_3d;
+    auto& regs = maxwell.regs;
+    regs.tex_header = {static_cast<u32>(Headers >> 32), static_cast<u32>(Headers), 1};
+    regs.tex_sampler = {static_cast<u32>(Samplers >> 32), static_cast<u32>(Samplers), 0};
+    for (auto& mask : regs.color_mask) {
+        mask.raw = 0x1111;
+    }
+    auto& state = maxwell.draw_manager.draw_texture_state;
+    state = {};
+    state.dst_x1 = state.src_x1 = static_cast<f32>(ImageWidth);
+    state.dst_y1 = state.src_y1 = static_cast<f32>(ImageHeight);
+    maxwell.dirty.flags.set();
+    const auto draw = [&](u32 texture) {
+        state.src_texture = texture;
+        CommandWatch::sampled_types.clear();
+        fixture->rasterizer->DrawTexture();
+        fixture->scheduler.Finish();
+        return CommandWatch::sampled_types;
+    };
+    CHECK(draw(0) == std::vector{VK_IMAGE_VIEW_TYPE_2D});
+    CHECK(draw(1).empty());
+    CHECK(fixture->Read(Copies) == texels);
 }

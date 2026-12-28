@@ -66,6 +66,10 @@ struct FramebufferTextureInfo;
 
 class StateTracker;
 
+/// The view DrawTexture samples: a 2D one, or what there is for a texture that has none (1D and
+/// 3D). Null for a cube, a buffer or an unbound texture, which it doesn't draw.
+[[nodiscard]] VkImageView DrawTextureSource(const ImageView& texture);
+
 /// Limits a DrawTexture to the guest scissor and the target's top left. False when nothing is left.
 [[nodiscard]] bool ClipDrawTexture(DrawTextureState& state, const Region2D& dst,
                                    const Tegra::Engines::Maxwell3D::Regs& regs, bool rescaled);

@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <span>
@@ -55,6 +57,9 @@ public:
         original = dispatch;
         old_layouts.clear();
         aspects.clear();
+        layouts.clear();
+        wrong_layouts = 0;
+        draw_reads = 0;
         framebuffers.clear();
         zeta_clears = 0;
         no_framebuffers = false;
@@ -64,6 +69,7 @@ public:
                                            u32 num_buffers, const VkBufferMemoryBarrier* buffers,
                                            u32 num_images, const VkImageMemoryBarrier* images) {
             Note(std::span{images, num_images});
+            Note(std::span{memory, num_memory});
             original.vkCmdPipelineBarrier(cmdbuf, src, dst, flags, num_memory, memory, num_buffers,
                                           buffers, num_images, images);
         };
@@ -71,6 +77,7 @@ public:
             dispatch.vkCmdPipelineBarrier2 = [](VkCommandBuffer cmdbuf,
                                                 const VkDependencyInfo* info) {
                 Note(std::span{info->pImageMemoryBarriers, info->imageMemoryBarrierCount});
+                Note(std::span{info->pMemoryBarriers, info->memoryBarrierCount});
                 original.vkCmdPipelineBarrier2(cmdbuf, info);
             };
         }
@@ -122,6 +129,10 @@ public:
         return framebuffers;
     }
 
+    /// How many barriers took an image from another layout than the last one left it in.
+    static inline std::atomic<u32> wrong_layouts;
+    /// How many barriers let shaders read what draws wrote.
+    static inline std::atomic<u32> draw_reads;
     static inline std::atomic<u32> zeta_clears;
     static inline std::atomic<bool> no_framebuffers;
 
@@ -130,14 +141,32 @@ private:
     static void Note(std::span<const Barrier> barriers) {
         std::scoped_lock lock{mutex};
         for (const Barrier& barrier : barriers) {
-            old_layouts[barrier.image].push_back(barrier.oldLayout);
-            aspects[barrier.image].push_back(barrier.subresourceRange.aspectMask);
+            if ((barrier.srcAccessMask & VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT) != 0 &&
+                (barrier.dstAccessMask & VK_ACCESS_SHADER_READ_BIT) != 0) {
+                ++draw_reads;
+            }
+            if constexpr (requires { barrier.image; }) {
+                NoteImage(barrier);
+            }
         }
+    }
+
+    template <typename Barrier>
+    static void NoteImage(const Barrier& barrier) {
+        old_layouts[barrier.image].push_back(barrier.oldLayout);
+        aspects[barrier.image].push_back(barrier.subresourceRange.aspectMask);
+        const auto it = layouts.find(barrier.image);
+        if (it != layouts.end() && barrier.oldLayout != VK_IMAGE_LAYOUT_UNDEFINED &&
+            barrier.oldLayout != it->second) {
+            ++wrong_layouts;
+        }
+        layouts[barrier.image] = barrier.newLayout;
     }
 
     static inline std::mutex mutex;
     static inline std::map<VkImage, std::vector<VkImageLayout>> old_layouts;
     static inline std::map<VkImage, std::vector<VkImageAspectFlags>> aspects;
+    static inline std::map<VkImage, VkImageLayout> layouts;
     static inline std::vector<std::pair<u32, u32>> framebuffers;
     static inline Vulkan::vk::DeviceDispatch original;
     Vulkan::vk::DeviceDispatch& dispatch;
@@ -468,4 +497,148 @@ TEST_CASE("Images are scaled into framebuffers of their size", "[video_core][vul
     REQUIRE(sizes.size() == 2);
     CHECK(sizes[0] == std::pair{scaled, scaled});
     CHECK(sizes[1] == std::pair{Size / 2, Size / 2});
+}
+
+TEST_CASE("DrawTexture leaves its source in the layout it found it in",
+          "[video_core][vulkan][scale_draw][draw_texture]") {
+    // The level of the source that is drawn: its view names that one alone
+    const s32 level = GENERATE(0, 1);
+    Harness h;
+    const auto make = [&](GPUVAddr address, s32 levels) {
+        VideoCommon::ImageInfo info;
+        info.format = PixelFormat::A8B8G8R8_UNORM;
+        info.type = VideoCommon::ImageType::e2D;
+        info.size = {Size << (levels - 1), Size << (levels - 1), 1};
+        info.resources = {levels, 1};
+        auto image = std::make_unique<Vulkan::Image>(h.runtime, info, address, 0);
+        REQUIRE_FALSE(image->OutOfMemory());
+        h.runtime.TransitionImageLayout(*image);
+        return image;
+    };
+    const auto view = [&](Vulkan::Image& image, s32 base_level) {
+        const VideoCommon::ImageViewInfo info(VideoCommon::ImageViewType::e2D, image.info.format,
+                                              {{base_level, 0}, {1, 1}});
+        return std::make_unique<Vulkan::ImageView>(h.runtime, info, VideoCommon::ImageId{}, image);
+    };
+    const auto copies = [](s32 of_level) {
+        auto whole = WholeCopy();
+        whole[0].image_subresource.base_level = of_level;
+        return whole;
+    };
+    const auto source = make(0x10000000, level + 1);
+    const std::array targets{make(0x20000000, 1), make(0x30000000, 1), make(0x40000000, 1),
+                             make(0x50000000, 1)};
+    const auto source_view = view(*source, level);
+    const std::array target_views{view(*targets[0], 0), view(*targets[1], 0), view(*targets[2], 0),
+                                  view(*targets[3], 0)};
+
+    const auto map = h.runtime.UploadStagingBuffer(Size * Size * sizeof(u32));
+    for (size_t i = 0; i < map.mapped_span.size(); ++i) {
+        map.mapped_span[i] = static_cast<u8>(i * 7 + i / 251);
+    }
+    source->UploadMemory(map, copies(level));
+
+    const auto sampler = h.test.device->GetLogical().CreateSampler({
+        .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+        .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+    });
+    VideoCommon::RenderTargets key{};
+    key.size = {Size, Size};
+    std::vector<Vulkan::Framebuffer> framebuffers;
+    framebuffers.reserve(targets.size());
+    const Vulkan::Region2D region{{0, 0}, {static_cast<s32>(Size), static_cast<s32>(Size)}};
+    const auto framebuffer = [&](const auto& target_view) {
+        std::array<Vulkan::ImageView*, VideoCommon::NUM_RT> color_buffers{target_view.get()};
+        return &framebuffers.emplace_back(h.runtime, color_buffers, nullptr, key);
+    };
+    const auto draw = [&](Vulkan::ImageView& from, const auto& target_view) {
+        h.blit.BlitColor(framebuffer(target_view), Vulkan::DrawTextureSource(from), *sampler,
+                         region, region, {Size, Size, 1});
+    };
+    draw(*source_view, target_views[0]);
+    draw(*source_view, target_views[1]);
+    // One from an image that a draw has just written
+    h.scheduler.WaitWorker();
+    const u32 draw_reads = h.watch.draw_reads;
+    draw(*target_views[0], target_views[2]);
+    h.scheduler.WaitWorker();
+    // Before its pass and after it
+    CHECK(h.watch.draw_reads == draw_reads + 2);
+    // A draw in the scheduler's own pass, which adds no barrier for what it samples
+    h.blit.TemporalSharpen(framebuffer(target_views[3]),
+                           target_views[2]->Handle(Shader::TextureType::Color2D), region, 0.0f);
+    // Then a copy from the source, and what the draws wrote
+    const auto check = [&](Vulkan::Image& image, s32 of_level) {
+        const auto download = h.runtime.DownloadStagingBuffer(map.mapped_span.size(), true);
+        image.DownloadMemory(download.buffer, download.offset, copies(of_level));
+        h.Finish();
+        CHECK(std::ranges::equal(download.mapped_span.first(Size * Size * sizeof(u32)),
+                                 map.mapped_span.first(Size * Size * sizeof(u32))));
+    };
+    check(*source, level);
+    check(*targets[0], 0);
+    check(*targets[1], 0);
+    check(*targets[2], 0);
+    CHECK(h.watch.wrong_layouts == 0);
+}
+
+TEST_CASE("DrawTexture samples a 2D view of a texture that can have one",
+          "[video_core][vulkan][scale_draw][draw_texture]") {
+    using VideoCommon::ImageType;
+    using VideoCommon::ImageViewType;
+    struct Case {
+        ImageType image;
+        ImageViewType view;
+        s32 layers;
+        u32 samples;
+        bool plain;
+    };
+    const Case c = GENERATE(Case{ImageType::e2D, ImageViewType::e2D, 1, 1, true},
+                            Case{ImageType::e2D, ImageViewType::Rect, 1, 1, true},
+                            Case{ImageType::e2D, ImageViewType::e2DArray, 3, 1, true},
+                            Case{ImageType::e2D, ImageViewType::e2D, 1, 4, true},
+                            Case{ImageType::e3D, ImageViewType::e3D, 1, 1, false},
+                            Case{ImageType::e1D, ImageViewType::e1D, 1, 1, false});
+    CAPTURE(c.view, c.layers, c.samples);
+    Harness h;
+    VideoCommon::ImageInfo info;
+    info.format = PixelFormat::A8B8G8R8_UNORM;
+    info.type = c.image;
+    info.size = {Size, c.image == ImageType::e1D ? 1 : Size, c.image == ImageType::e3D ? 4U : 1U};
+    info.resources = {1, c.layers};
+    info.num_samples = c.samples;
+    Vulkan::Image image(h.runtime, info, 0x10000000, 0);
+    REQUIRE_FALSE(image.OutOfMemory());
+    const Vulkan::ImageView view(
+        h.runtime, VideoCommon::ImageViewInfo(c.view, info.format, {{0, 0}, {1, c.layers}}),
+        VideoCommon::ImageId{}, image);
+    const VkImageView source = Vulkan::DrawTextureSource(view);
+    REQUIRE(source != VK_NULL_HANDLE);
+    CHECK((source == view.Handle(Shader::TextureType::Color2D)) == c.plain);
+    // The others keep the view they had
+    CHECK((source == view.RenderTarget()) != c.plain);
+    h.Finish();
+}
+
+TEST_CASE("DrawTexture has no view for a cube or an unbound texture",
+          "[video_core][vulkan][scale_draw][draw_texture]") {
+    Harness h;
+    VideoCommon::ImageInfo info;
+    info.format = PixelFormat::A8B8G8R8_UNORM;
+    info.type = VideoCommon::ImageType::e2D;
+    info.size = {Size, Size, 1};
+    info.resources = {1, 6};
+    Vulkan::Image image(h.runtime, info, 0x10000000, 0);
+    REQUIRE_FALSE(image.OutOfMemory());
+    const Vulkan::ImageView cube(
+        h.runtime,
+        VideoCommon::ImageViewInfo(VideoCommon::ImageViewType::Cube, info.format, {{0, 0}, {1, 6}}),
+        VideoCommon::ImageId{}, image);
+    CHECK(Vulkan::DrawTextureSource(cube) == VK_NULL_HANDLE);
+    // It has views of zeros on a device without nullDescriptor
+    const Vulkan::ImageView unbound(h.runtime, VideoCommon::NullImageViewParams{});
+    CHECK(Vulkan::DrawTextureSource(unbound) == VK_NULL_HANDLE);
+    h.Finish();
 }

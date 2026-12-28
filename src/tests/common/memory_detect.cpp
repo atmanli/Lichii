@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <optional>
 #include <string_view>
 
 #include <catch2/catch_test_macros.hpp>
@@ -8,10 +9,15 @@
 #include "common/memory_detect.h"
 
 using namespace Common::Literals;
+using Common::HeapTrimResult;
 using Common::HostRam;
 using Common::HostRamFromUdev;
 using Common::InstalledRamFromUdev;
 using Common::IsBelowSwitch2RamMinimum;
+using Common::IsLowOnMemory;
+using Common::SetsMallocTunables;
+using Common::TrimHeapIfLowOnMemory;
+using Common::TrimmedBytes;
 
 TEST_CASE("Switch 2 RAM minimum: installed RAM below 16 GiB", "[common]") {
     CHECK(IsBelowSwitch2RamMinimum(HostRam{8_GiB, true}));
@@ -95,4 +101,35 @@ TEST_CASE("Host RAM takes udev's total only when it covers managed memory", "[co
     const HostRam none = HostRamFromUdev("", 15_GiB);
     CHECK(none.bytes == 15_GiB);
     CHECK_FALSE(none.installed);
+}
+
+TEST_CASE("Malloc tunables are spotted in GLIBC_TUNABLES", "[common]") {
+    CHECK(SetsMallocTunables("glibc.malloc.arena_max=2"));
+    CHECK(SetsMallocTunables("glibc.rtld.optional_static_tls=4096:glibc.malloc.trim_threshold=0"));
+    CHECK_FALSE(SetsMallocTunables(""));
+    CHECK_FALSE(SetsMallocTunables("glibc.rtld.optional_static_tls=4096"));
+    CHECK_FALSE(SetsMallocTunables("glibc.pthread.rseq=0:glibc.mem.tagging=0"));
+}
+
+TEST_CASE("Heap trim passes only run when the host is low on memory", "[common]") {
+    CHECK_FALSE(TrimHeapIfLowOnMemory(IsLowOnMemory(12_GiB, 16_GiB)).has_value());
+    CHECK_FALSE(TrimHeapIfLowOnMemory(IsLowOnMemory(std::nullopt, 16_GiB)).has_value());
+
+    const std::optional<HeapTrimResult> pass = TrimHeapIfLowOnMemory(IsLowOnMemory(2_GiB, 16_GiB));
+    REQUIRE(pass.has_value());
+#if defined(__linux__) && defined(__GLIBC__)
+    CHECK(pass->before.has_value());
+    CHECK(pass->after.has_value());
+#else
+    CHECK_FALSE(pass->before.has_value());
+    CHECK_FALSE(pass->after.has_value());
+#endif
+}
+
+TEST_CASE("Heap trims count handed back memory only when both readings succeeded", "[common]") {
+    CHECK(TrimmedBytes(HeapTrimResult{3_GiB, 2_GiB}) == 1_GiB);
+    CHECK(TrimmedBytes(HeapTrimResult{2_GiB, 3_GiB}) == u64{0});
+    CHECK_FALSE(TrimmedBytes(HeapTrimResult{3_GiB, std::nullopt}).has_value());
+    CHECK_FALSE(TrimmedBytes(HeapTrimResult{std::nullopt, 2_GiB}).has_value());
+    CHECK_FALSE(TrimmedBytes(HeapTrimResult{}).has_value());
 }

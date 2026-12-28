@@ -13,6 +13,7 @@
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <sirit/sirit.h>
 
 #include "video_core/texture_cache/image_base.h"
@@ -194,7 +195,9 @@ PFN_vkGetDeviceProcAddr get_device_proc_addr{};
 PFN_vkCreateImageView create_image_view{};
 PFN_vkCmdClearColorImage clear_color_image{};
 PFN_vkGetPhysicalDeviceFeatures2 get_features{};
+PFN_vkGetPhysicalDeviceProperties2 get_properties{};
 bool without_cube_arrays{};
+bool with_broken_cubes{};
 
 VKAPI_ATTR VkResult VKAPI_CALL CreateImageView(VkDevice device, const VkImageViewCreateInfo* info,
                                                const VkAllocationCallbacks* callbacks,
@@ -237,6 +240,11 @@ VKAPI_ATTR void VKAPI_CALL FeaturesWithoutNullDescriptor(VkPhysicalDevice physic
         features->features.imageCubeArray = VK_FALSE;
     }
     for (auto* next = static_cast<VkBaseOutStructure*>(features->pNext); next; next = next->pNext) {
+        if (with_broken_cubes &&
+            next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES) {
+            reinterpret_cast<VkPhysicalDeviceShaderFloat16Int8Features*>(next)->shaderFloat16 =
+                VK_FALSE;
+        }
         if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT) {
             reinterpret_cast<VkPhysicalDeviceRobustness2FeaturesEXT*>(next)->nullDescriptor =
                 VK_FALSE;
@@ -244,9 +252,24 @@ VKAPI_ATTR void VKAPI_CALL FeaturesWithoutNullDescriptor(VkPhysicalDevice physic
     }
 }
 
+/// AMD's driver without 16-bit floats is how the device knows GCN 4 and older, which have broken
+/// cube images.
+VKAPI_ATTR void VKAPI_CALL PropertiesOfAmd(VkPhysicalDevice physical,
+                                           VkPhysicalDeviceProperties2* properties) {
+    get_properties(physical, properties);
+    for (auto* next = static_cast<VkBaseOutStructure*>(properties->pNext); next;
+         next = next->pNext) {
+        if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES) {
+            reinterpret_cast<VkPhysicalDeviceDriverProperties*>(next)->driverID =
+                VK_DRIVER_ID_AMD_PROPRIETARY;
+        }
+    }
+}
+
 struct TestDevice : VideoCore::Tests::VulkanTestDevice {
-    explicit TestDevice(bool without_null_descriptor, bool cube_arrays) {
+    explicit TestDevice(bool without_null_descriptor, bool cube_arrays, bool broken_cubes) {
         without_cube_arrays = !cube_arrays;
+        with_broken_cubes = broken_cubes;
         views.clear();
         cleared.clear();
         const VkPhysicalDevice physical = device->GetPhysical();
@@ -255,6 +278,10 @@ struct TestDevice : VideoCore::Tests::VulkanTestDevice {
         if (without_null_descriptor) {
             get_features = dld.vkGetPhysicalDeviceFeatures2;
             changed.vkGetPhysicalDeviceFeatures2 = &FeaturesWithoutNullDescriptor;
+        }
+        if (broken_cubes) {
+            get_properties = dld.vkGetPhysicalDeviceProperties2;
+            changed.vkGetPhysicalDeviceProperties2 = &PropertiesOfAmd;
         }
         device.emplace(**instance, Vulkan::vk::PhysicalDevice(physical, changed), VK_NULL_HANDLE,
                        changed);
@@ -267,8 +294,9 @@ struct TestDevice : VideoCore::Tests::VulkanTestDevice {
 
 // Made on the heap: Windows' main stack is 1 MiB.
 struct Harness {
-    explicit Harness(bool without_null_descriptor, bool cube_arrays = true)
-        : test{without_null_descriptor, cube_arrays} {}
+    explicit Harness(bool without_null_descriptor, bool cube_arrays = true,
+                     bool broken_cubes = false)
+        : test{without_null_descriptor, cube_arrays, broken_cubes} {}
     ~Harness() {
         // The placeholder's commands may not have run yet.
         scheduler.Finish();
@@ -395,12 +423,24 @@ struct Harness {
 
 constexpr std::array<u32, 4> Zeros{};
 
+/// Whether the emulator avoids cube images on this device. The placeholder has a 2D array's view
+/// instead, which a shader that declares a cube can't read.
+bool LacksCubeView(const Harness& harness, const Dimension& dimension) {
+    return dimension.dim == spv::Dim::Cube &&
+           harness.test.device->HasBrokenCubeImageCompatibility();
+}
+
 } // Anonymous namespace
 
 TEST_CASE("An unbound texture reads as zeros whatever type the shader declares",
           "[video_core][vulkan][texture_cache][null_views]") {
-    const auto harness = std::make_unique<Harness>(true);
+    const bool broken_cubes = GENERATE(false, true);
+    CAPTURE(broken_cubes);
+    const auto harness = std::make_unique<Harness>(true, true, broken_cubes);
     REQUIRE_FALSE(harness->test.device->HasNullDescriptor());
+    if (broken_cubes) {
+        REQUIRE(harness->test.device->HasBrokenCubeImageCompatibility());
+    }
     for (const Dimension& dimension : Dimensions) {
         if (dimension.type == TextureType::ColorArrayCube &&
             !harness->test.device->IsImageCubeArraySupported()) {
@@ -409,18 +449,30 @@ TEST_CASE("An unbound texture reads as zeros whatever type the shader declares",
         INFO(dimension.name);
         const VkImageView view = harness->null_view.Handle(dimension.type);
         REQUIRE(view != VK_NULL_HANDLE);
+        if (LacksCubeView(*harness, dimension)) {
+            CHECK(views.at(view).viewType == VK_IMAGE_VIEW_TYPE_2D_ARRAY);
+            CHECK(views.at(view).subresourceRange.layerCount == 1);
+            continue;
+        }
         CHECK(views.at(view).viewType == dimension.view_type);
         CHECK(harness->Run({Access::Sample, dimension}, view) == Zeros);
         CHECK(cleared.contains(views.at(view).image));
     }
 }
 
-TEST_CASE("Without cube arrays an unbound one gets a cube's view",
+TEST_CASE("Without cube arrays an unbound one gets no cube array's view",
           "[video_core][vulkan][texture_cache][null_views]") {
-    const auto harness = std::make_unique<Harness>(true, false);
+    const bool broken_cubes = GENERATE(false, true);
+    CAPTURE(broken_cubes);
+    const auto harness = std::make_unique<Harness>(true, false, broken_cubes);
     const VkImageView view = harness->null_view.Handle(TextureType::ColorArrayCube);
     REQUIRE(view != VK_NULL_HANDLE);
-    CHECK(views.at(view).viewType == VK_IMAGE_VIEW_TYPE_CUBE);
+    const bool broken = harness->test.device->HasBrokenCubeImageCompatibility();
+    if (broken_cubes) {
+        REQUIRE(broken);
+    }
+    CHECK(views.at(view).viewType ==
+          (broken ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_CUBE));
     for (const auto& [handle, info] : views) {
         CHECK(info.viewType != VK_IMAGE_VIEW_TYPE_CUBE_ARRAY);
     }

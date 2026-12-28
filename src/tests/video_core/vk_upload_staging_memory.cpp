@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
+#include <cmath>
 #include <cstring>
 #include <memory>
 #include <new>
@@ -161,12 +163,15 @@ constexpr u32 TargetSize = 512;
 std::atomic<VkFormat> no_scaled_copies{};
 // And the images a multisampled one is copied through. Not the sparse ones: those need no memory.
 std::atomic<bool> no_msaa_scratch{};
+// Or there is no memory to record the draw that copies it.
+std::atomic<bool> no_framebuffers{};
 PFN_vkGetDeviceProcAddr get_device_proc_addr{};
 PFN_vkAllocateMemory allocate_memory{};
 // Image views destroyed: a decode image's go with it.
 std::atomic<u32> views_destroyed{};
 PFN_vkCreateBuffer create_buffer{};
 PFN_vkCreateImage create_image{};
+PFN_vkCreateFramebuffer create_framebuffer{};
 PFN_vkDestroyImageView destroy_image_view{};
 PFN_vkCmdPipelineBarrier pipeline_barrier{};
 PFN_vkCmdCopyBufferToImage copy_buffer_to_image{};
@@ -226,6 +231,17 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateImage(VkDevice device, const VkImageCreateI
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
     return create_image(device, info, callbacks, image);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL CreateFramebuffer(VkDevice device,
+                                                 const VkFramebufferCreateInfo* info,
+                                                 const VkAllocationCallbacks* callbacks,
+                                                 VkFramebuffer* framebuffer) {
+    if (no_framebuffers) {
+        ++refusals;
+        throw std::bad_alloc{};
+    }
+    return create_framebuffer(device, info, callbacks, framebuffer);
 }
 
 VKAPI_ATTR void VKAPI_CALL DestroyImageView(VkDevice device, VkImageView view,
@@ -301,6 +317,10 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GetDeviceProcAddr(VkDevice device, cons
         create_image = reinterpret_cast<PFN_vkCreateImage>(function);
         return reinterpret_cast<PFN_vkVoidFunction>(&CreateImage);
     }
+    if (std::strcmp(name, "vkCreateFramebuffer") == 0) {
+        create_framebuffer = reinterpret_cast<PFN_vkCreateFramebuffer>(function);
+        return reinterpret_cast<PFN_vkVoidFunction>(&CreateFramebuffer);
+    }
     if (std::strcmp(name, "vkDestroyImageView") == 0) {
         destroy_image_view = reinterpret_cast<PFN_vkDestroyImageView>(function);
         return reinterpret_cast<PFN_vkVoidFunction>(&DestroyImageView);
@@ -345,6 +365,7 @@ struct Harness {
         no_storage_images = false;
         no_scaled_copies = VK_FORMAT_UNDEFINED;
         no_msaa_scratch = false;
+        no_framebuffers = false;
         watch = {};
     }
 
@@ -520,15 +541,20 @@ struct GuestTextures {
     Tegra::Control::ChannelState state{0};
 };
 
-// Images at twice the guest's size.
-struct TwiceTheSize {
-    explicit TwiceTheSize(bool on) {
+// Images at another size than the guest's: twice it, unless asked.
+struct ScaledImages {
+    explicit ScaledImages(bool on, u32 up_scale = 2, u32 down_shift = 0) {
         if (on) {
-            Settings::values.resolution_info = {.up_scale = 2, .up_factor = 2.0f,
-                                                .down_factor = 0.5f, .active = true};
+            const f32 factor = static_cast<f32>(up_scale) / static_cast<f32>(1U << down_shift);
+            Settings::values.resolution_info = {.up_scale = up_scale,
+                                                .down_shift = down_shift,
+                                                .up_factor = factor,
+                                                .down_factor = 1.0f / factor,
+                                                .active = true,
+                                                .downscale = factor < 1.0f};
         }
     }
-    ~TwiceTheSize() {
+    ~ScaledImages() {
         Settings::values.resolution_info = info;
     }
     const Settings::ResolutionScalingInfo info = Settings::values.resolution_info;
@@ -599,13 +625,26 @@ struct DrawnDepthStencil {
     /// The words of a texel as the guest has them.
     const std::vector<u32> texel;
     const size_t guest_bytes;
-    const TwiceTheSize scale;
+    const ScaledImages scale;
     Harness h;
     GuestTextures guest{h, std::vector<u8>(guest_bytes)};
     VideoCommon::ImageId id{};
 };
 
-// A multisampled image the GPU cleared, in a texture cache. Made on the heap, as Harness.
+// An image was just scaled by a render pass, which leaves the wait to whoever uses it next.
+void WaitForPasses(Vulkan::vk::CommandBuffer cmdbuf) {
+    static constexpr VkMemoryBarrier barrier{
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .pNext = nullptr,
+        .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+    };
+    cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                           0, barrier);
+}
+
+// An image the GPU cleared, multisampled unless asked, in a texture cache. Made on the heap, as
+// Harness.
 struct DrawnMultisampled {
     using PixelFormat = VideoCore::Surface::PixelFormat;
     using Access = VideoCommon::UploadMemoryTestAccess;
@@ -613,14 +652,15 @@ struct DrawnMultisampled {
     static constexpr size_t GuestBytes = size_t{Size} * Size * 4;
     static constexpr u32 OldWord = 0x11223344;
 
-    DrawnMultisampled(PixelFormat format, bool scaled)
+    DrawnMultisampled(PixelFormat format, bool scaled, u32 samples = 4, u32 up_scale = 2,
+                      u32 down_shift = 0)
         : word{format == PixelFormat::D32_FLOAT ? std::bit_cast<u32>(0.5f) : 0xFF0000FF},
-          scale{scaled} {
+          scale{scaled, up_scale, down_shift} {
         VideoCommon::ImageInfo info;
         info.format = format;
         info.type = VideoCommon::ImageType::e2D;
         info.size = {Size, Size, 1};
-        info.num_samples = 4;
+        info.num_samples = samples;
         info.block = {0, 4, 0};
         info.layer_stride = VideoCommon::CalculateLayerStride(info);
         info.maybe_unaligned_layer_stride = VideoCommon::CalculateLayerSize(info);
@@ -636,6 +676,7 @@ struct DrawnMultisampled {
         h.scheduler->RequestOutsideRenderPassOperationContext();
         h.scheduler->Record([handle = image.Handle(), depth = format == PixelFormat::D32_FLOAT](
                                 Vulkan::vk::CommandBuffer cmdbuf) {
+            WaitForPasses(cmdbuf);
             if (depth) {
                 cmdbuf.ClearDepthStencilImage(
                     handle, VK_IMAGE_LAYOUT_GENERAL, {.depth = 0.5f, .stencil = 0},
@@ -665,13 +706,26 @@ struct DrawnMultisampled {
     bool Cached() const {
         return Access::Contains(*guest.cache, id);
     }
+    /// The image of the guest's size holds something older than the scaled one.
+    void ClearOriginal() {
+        REQUIRE(Image().ScaleDown(true));
+        h.scheduler->RequestOutsideRenderPassOperationContext();
+        h.scheduler->Record([handle = Image().Handle()](Vulkan::vk::CommandBuffer cmdbuf) {
+            WaitForPasses(cmdbuf);
+            cmdbuf.ClearColorImage(handle, VK_IMAGE_LAYOUT_GENERAL,
+                                   VkClearColorValue{.float32 = {0.0f, 1.0f, 0.0f, 1.0f}},
+                                   VkImageSubresourceRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1});
+        });
+        REQUIRE(Image().ScaleUp(true));
+        h.scheduler->Finish();
+    }
     void RefuseScratch() {
         refusals = 0;
         no_msaa_scratch = true;
     }
 
     const u32 word;
-    const TwiceTheSize scale;
+    const ScaledImages scale;
     Harness h;
     // The image, and as many bytes after it to copy from.
     GuestTextures guest{h, std::vector<u8>(GuestBytes * 2)};
@@ -741,6 +795,140 @@ struct DmaToDrawn {
     Vulkan::BufferCacheRuntime runtime;
     std::unique_ptr<Vulkan::BufferCache> buffers;
     Vulkan::AccelerateDMA dma;
+};
+
+// The scaled image of a drawn one in RGBA8, bit by bit. The samples of a multisampled one are the
+// texels of an image they are drawn from and to.
+struct ScaledTexels {
+    using Drawn = DrawnMultisampled;
+    explicit ScaledTexels(Drawn& drawn_)
+        : drawn{drawn_},
+          texels{drawn.h.allocator->CreateImage(VkImageCreateInfo{
+              .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+              .pNext = nullptr,
+              .flags = 0,
+              .imageType = VK_IMAGE_TYPE_2D,
+              .format = VK_FORMAT_A8B8G8R8_UNORM_PACK32,
+              .extent = {size, size, 1},
+              .mipLevels = 1,
+              .arrayLayers = 1,
+              .samples = VK_SAMPLE_COUNT_1_BIT,
+              .tiling = VK_IMAGE_TILING_OPTIMAL,
+              .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                       VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+              .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+              .queueFamilyIndexCount = 0,
+              .pQueueFamilyIndices = nullptr,
+              .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+          })} {
+        Record([image = *texels](Vulkan::vk::CommandBuffer cmdbuf) {
+            cmdbuf.PipelineBarrier(
+                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
+                VkImageMemoryBarrier{
+                    .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                    .pNext = nullptr,
+                    .srcAccessMask = 0,
+                    .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+                    .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                    .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .image = image,
+                    .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+                });
+        });
+    }
+
+    void Write(const std::vector<u32>& words) {
+        auto map = drawn.h.runtime->UploadStagingBuffer(bytes, true);
+        std::memcpy(map.mapped_span.data(), words.data(), bytes);
+        Record([buffer = map.buffer, region = Region(map.offset),
+                image = *texels](Vulkan::vk::CommandBuffer cmdbuf) {
+            cmdbuf.CopyBufferToImage(buffer, image, VK_IMAGE_LAYOUT_GENERAL, region);
+        });
+        Copy(false);
+        drawn.h.scheduler->Finish();
+        drawn.h.runtime->FreeDeferredStagingBuffer(map);
+    }
+
+    std::vector<u32> Read() {
+        auto map = drawn.h.runtime->DownloadStagingBuffer(bytes, true);
+        Copy(true);
+        Record([buffer = map.buffer, region = Region(map.offset),
+                image = *texels](Vulkan::vk::CommandBuffer cmdbuf) {
+            cmdbuf.CopyImageToBuffer(image, VK_IMAGE_LAYOUT_GENERAL, buffer, region);
+        });
+        drawn.h.scheduler->Finish();
+        std::vector<u32> words(bytes / sizeof(u32));
+        std::memcpy(words.data(), map.mapped_span.data(), bytes);
+        drawn.h.runtime->FreeDeferredStagingBuffer(map);
+        return words;
+    }
+
+    const u32 size = Settings::values.resolution_info.ScaleUp(Drawn::Size);
+    const size_t bytes = size_t{size} * size * sizeof(u32);
+
+private:
+    VkBufferImageCopy Region(VkDeviceSize offset) const {
+        return {.bufferOffset = offset,
+                .bufferRowLength = 0,
+                .bufferImageHeight = 0,
+                .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                .imageOffset = {0, 0, 0},
+                .imageExtent = {size, size, 1}};
+    }
+
+    /// Everything before is done and seen, and what comes next waits for it.
+    template <typename Func>
+    void Record(Func func) {
+        drawn.h.scheduler->RequestOutsideRenderPassOperationContext();
+        drawn.h.scheduler->Record([func](Vulkan::vk::CommandBuffer cmdbuf) {
+            static constexpr VkMemoryBarrier barrier{
+                .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                .pNext = nullptr,
+                .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT |
+                                 VK_ACCESS_HOST_READ_BIT,
+            };
+            constexpr VkPipelineStageFlags all =
+                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT;
+            cmdbuf.PipelineBarrier(all, all, 0, barrier);
+            func(cmdbuf);
+            cmdbuf.PipelineBarrier(all, all, 0, barrier);
+        });
+    }
+
+    void Copy(bool from_image) {
+        REQUIRE(drawn.Image().IsRescaled());
+        const VkImage image = drawn.Image().Handle();
+        const VkImage src = from_image ? image : *texels;
+        const VkImage dst = from_image ? *texels : image;
+        const u32 samples = drawn.Image().info.num_samples;
+        if (samples == 1) {
+            Record([src, dst, size = size](Vulkan::vk::CommandBuffer cmdbuf) {
+                cmdbuf.CopyImage(src, VK_IMAGE_LAYOUT_GENERAL, dst, VK_IMAGE_LAYOUT_GENERAL,
+                                 VkImageCopy{.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                             .srcOffset = {0, 0, 0},
+                                             .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                             .dstOffset = {0, 0, 0},
+                                             .extent = {size, size, 1}});
+            });
+            return;
+        }
+        // In pixels of the image that is drawn into.
+        const u32 extent = from_image ? size : size / 2;
+        const VideoCommon::ImageCopy copy{.src_subresource = {},
+                                          .dst_subresource = {},
+                                          .src_offset = {},
+                                          .dst_offset = {},
+                                          .extent = {extent, extent, 1}};
+        const auto format = Drawn::PixelFormat::A8B8G8R8_UNORM;
+        drawn.h.blit->CopyMSAA(*drawn.h.render_passes, dst, format, src, format, samples,
+                               std::span{&copy, 1}, from_image);
+    }
+
+    Drawn& drawn;
+    Vulkan::vk::Image texels;
 };
 
 // The errors logged while it is there.
@@ -1456,6 +1644,172 @@ TEST_CASE("A DMA copy out of a multisampled image without memory writes nothing"
     CHECK(std::ranges::all_of(words, [&](u32 texel) { return texel == drawn->word; }));
 }
 
+TEST_CASE("A DMA copy into part of a scaled image leaves the rest of it as it was drawn",
+          "[video_core][vulkan][scaled_partial_upload]") {
+    using Drawn = DrawnMultisampled;
+    struct Square {
+        u32 origin; ///< In both directions
+        u32 size;
+    };
+    const u32 samples = GENERATE(1U, 4U);
+    const auto copies =
+        GENERATE(std::vector<Square>{{0, 128}}, std::vector<Square>{{128, 128}},
+                 std::vector<Square>{{0, 32}, {32, 32}, {80, 16}, {120, 8}, {192, 64}, {4, 8}},
+                 std::vector<Square>{{0, Drawn::Size}});
+    const bool whole = copies.front().size == Drawn::Size;
+    CAPTURE(samples, copies.size(), copies.front().origin, copies.front().size);
+    const auto drawn = std::make_unique<Drawn>(Drawn::PixelFormat::A8B8G8R8_UNORM, true, samples);
+    DmaToDrawn dma{*drawn};
+    // What the copies take: other words for each texel, but not where all of the image is scaled
+    // with a filter.
+    std::vector<u32> source(Drawn::Size * Drawn::Size, DmaToDrawn::Word);
+    if (!whole) {
+        std::ranges::generate(source, [word = 0x80000000U]() mutable { return word++; });
+    }
+    drawn->guest.device.WriteBlockUnsafe(GuestTextures::CpuAddr + Drawn::GuestBytes, source.data(),
+                                         Drawn::GuestBytes);
+    drawn->ClearOriginal();
+    ScaledTexels scaled{*drawn};
+    std::vector<u32> expected(size_t{scaled.size} * scaled.size);
+    std::ranges::generate(expected, [word = 0x40000000U]() mutable { return word++; });
+    scaled.Write(expected);
+    REQUIRE((scaled.Read() == expected));
+
+    // The guest's sample that one of the scaled image shows.
+    const u32 pixel = samples == 4 ? 2 : 1;
+    const auto guest_of = [pixel](u32 at) { return at / pixel / 2 * pixel + at % pixel; };
+    std::vector<bool> copied(expected.size());
+    for (const Square& copy : copies) {
+        REQUIRE(dma.CopyIn(copy.origin, copy.size));
+        for (u32 i = 0; i < expected.size(); ++i) {
+            const u32 x = guest_of(i % scaled.size) - copy.origin;
+            const u32 y = guest_of(i / scaled.size) - copy.origin;
+            if (x < copy.size && y < copy.size) {
+                expected[i] = source[y * copy.size + x];
+                copied[i] = true;
+            }
+        }
+    }
+    REQUIRE(drawn->Image().IsRescaled());
+    const std::vector<u32> actual = scaled.Read();
+    u32 wrong = 0;
+    u32 wrong_around = 0;
+    u32 older_around = 0;
+    for (size_t i = 0; i < actual.size(); ++i) {
+        if (copied[i]) {
+            wrong += actual[i] != expected[i];
+        } else {
+            wrong_around += actual[i] != expected[i];
+            older_around += actual[i] == 0xFF00FF00;
+        }
+    }
+    INFO(fmt::format("Around the copies, {} samples hold what was there before the draw",
+                     older_around));
+    CHECK(wrong == 0);
+    CHECK(wrong_around == 0);
+    drawn->h.scheduler->Finish();
+}
+
+TEST_CASE("DMA copies side by side into a scaled image leave no gap between them",
+          "[video_core][vulkan][scaled_partial_upload]") {
+    using Drawn = DrawnMultisampled;
+    const u32 samples = GENERATE(1U, 4U);
+    const u32 down_shift = GENERATE(2U, 1U); // 0.75x and 1.5x
+    CAPTURE(samples, down_shift);
+    const auto drawn =
+        std::make_unique<Drawn>(Drawn::PixelFormat::A8B8G8R8_UNORM, true, samples, 3, down_shift);
+    DmaToDrawn dma{*drawn};
+    std::vector<u32> source(Drawn::Size * Drawn::Size);
+    std::ranges::generate(source, [word = 0x80000000U]() mutable { return word++; });
+    drawn->guest.device.WriteBlockUnsafe(GuestTextures::CpuAddr + Drawn::GuestBytes, source.data(),
+                                         Drawn::GuestBytes);
+    drawn->ClearOriginal();
+    ScaledTexels scaled{*drawn};
+    std::vector<u32> before(size_t{scaled.size} * scaled.size);
+    std::ranges::generate(before, [word = 0x40000000U]() mutable { return word++; });
+    scaled.Write(before);
+
+    // In pixels. No edge but the last one is at a whole pixel of the scaled image at both scales.
+    constexpr std::array<u32, 3> columns{5, 51, 84};
+    constexpr std::array<u32, 2> rows{3, 49};
+    const u32 pixel = samples == 4 ? 2 : 1;
+    for (size_t i = 0; i < 2; ++i) {
+        REQUIRE(dma.CopyIn(
+            VkRect2D{{static_cast<s32>(columns[i] * pixel), static_cast<s32>(rows[0] * pixel)},
+                     {(columns[i + 1] - columns[i]) * pixel, (rows[1] - rows[0]) * pixel}}));
+    }
+    REQUIRE(drawn->Image().IsRescaled());
+    const std::vector<u32> actual = scaled.Read();
+    const auto scale = [](u32 at) { return Settings::values.resolution_info.ScaleUp(at); };
+    const f32 factor = Settings::values.resolution_info.up_factor;
+    // Whether a pixel of the scaled image, on one axis, shows one of the guest's next to its place.
+    const auto is_near = [factor](u32 at, u32 guest) {
+        return std::abs((static_cast<f32>(at) + 0.5f) / factor - (static_cast<f32>(guest) + 0.5f)) <
+               2.0f;
+    };
+    u32 wrong = 0;
+    u32 wrong_around = 0;
+    for (u32 i = 0; i < actual.size(); ++i) {
+        const u32 x = i % scaled.size;
+        const u32 y = i / scaled.size;
+        const u32 column = x / pixel;
+        const u32 row = y / pixel;
+        if (column < scale(columns[0]) || column >= scale(columns[2]) || row < scale(rows[0]) ||
+            row >= scale(rows[1])) {
+            wrong_around += actual[i] != before[i];
+            continue;
+        }
+        const size_t copy = column < scale(columns[1]) ? 0 : 1;
+        const u32 width = (columns[copy + 1] - columns[copy]) * pixel;
+        const u32 word = actual[i] - source[0];
+        const u32 guest_x = columns[copy] * pixel + word % width;
+        const u32 guest_y = rows[0] * pixel + word / width;
+        wrong += word >= width * (rows[1] - rows[0]) * pixel || guest_x % pixel != x % pixel ||
+                 guest_y % pixel != y % pixel || !is_near(column, guest_x / pixel) ||
+                 !is_near(row, guest_y / pixel);
+    }
+    CHECK(wrong == 0);
+    CHECK(wrong_around == 0);
+    drawn->h.scheduler->Finish();
+}
+
+TEST_CASE("A DMA copy into a scaled image without memory leaves it as it was drawn",
+          "[video_core][vulkan][scaled_partial_upload]") {
+    using Drawn = DrawnMultisampled;
+    const bool whole = GENERATE(false, true);
+    // Refused before the image is touched, or with the one of the guest's size in use.
+    const bool scratch = GENERATE(true, false);
+    CAPTURE(whole, scratch);
+    const auto drawn = std::make_unique<Drawn>(Drawn::PixelFormat::A8B8G8R8_UNORM, true);
+    DmaToDrawn dma{*drawn};
+    drawn->ClearOriginal();
+    ScaledTexels scaled{*drawn};
+    std::vector<u32> words(size_t{scaled.size} * scaled.size);
+    std::ranges::generate(words, [word = 0x40000000U]() mutable { return word++; });
+    scaled.Write(words);
+
+    const u32 origin = whole ? 0 : Drawn::Size / 2;
+    refusals = 0;
+    (scratch ? no_msaa_scratch : no_framebuffers) = true;
+    bool copied = false;
+    REQUIRE_NOTHROW(copied = dma.CopyIn(origin, Drawn::Size - origin));
+    CHECK(refusals != 0);
+    // The engine makes the whole one.
+    CHECK(copied == !whole);
+    no_msaa_scratch = false;
+    no_framebuffers = false;
+    REQUIRE(drawn->Image().IsRescaled());
+    CHECK((scaled.Read() == words));
+
+    if (whole) {
+        REQUIRE(dma.CopyIn(0, Drawn::Size));
+        REQUIRE(drawn->Image().IsRescaled());
+        CHECK(std::ranges::all_of(scaled.Read(),
+                                  [](u32 texel) { return texel == DmaToDrawn::Word; }));
+    }
+    drawn->h.scheduler->Finish();
+}
+
 // A compute shader that stores into an R16 image by bytes writes to an R32 copy of it, and the copy
 // is copied back over the image.
 TEST_CASE("An R16 image without memory for its R32 copy keeps its contents",
@@ -1702,7 +2056,7 @@ TEST_CASE("Render targets keep the guest's size with stencil that can't be scale
     // stencil alone.
     constexpr u32 Pixels = TargetSize / 2;
     constexpr u32 ColorBytes = TargetSize * TargetSize * 4;
-    const TwiceTheSize scale{true};
+    const ScaledImages scale{true};
     const auto h = std::make_unique<Harness>();
     const auto textures = std::make_unique<GuestTextures>(*h, std::vector<u8>(ColorBytes * 2));
     auto& cache = *textures->cache;

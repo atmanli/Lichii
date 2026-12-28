@@ -180,7 +180,8 @@ NetPlayStatus AndroidMultiplayer::NetPlayCreateRoom(const std::string &ipaddress
     port = (port == 0) ? Network::DefaultRoomPort : static_cast<u16>(port);
 
     // The last room's announcement may still be waiting: it would list this room, public or not.
-    // Leaving a room doesn't stop it, since that would block the interface.
+    // Leaving a room doesn't stop it. This can wait for a request in flight, so don't call it from
+    // the UI thread.
     if (auto session = announce_multiplayer_session.lock()) {
         session->Stop();
     }
@@ -294,7 +295,7 @@ void AndroidMultiplayer::NetPlaySendMessage(const std::string &msg) {
 
 void AndroidMultiplayer::NetPlayKickUser(const std::string &username) {
     if (auto room = Network::GetRoomMember().lock()) {
-        auto members = room->GetMemberInformation();
+        auto members = room->GetMemberInformationSnapshot();
         auto it = std::find_if(members.begin(), members.end(),
                                [&username](const Network::RoomMember::MemberInformation &member) {
                                    return member.nickname == username;
@@ -307,7 +308,7 @@ void AndroidMultiplayer::NetPlayKickUser(const std::string &username) {
 
 void AndroidMultiplayer::NetPlayBanUser(const std::string &username) {
     if (auto room = Network::GetRoomMember().lock()) {
-        auto members = room->GetMemberInformation();
+        auto members = room->GetMemberInformationSnapshot();
         auto it = std::find_if(members.begin(), members.end(),
                                [&username](const Network::RoomMember::MemberInformation &member) {
                                    return member.nickname == username;
@@ -327,10 +328,10 @@ void AndroidMultiplayer::NetPlayUnbanUser(const std::string &username) {
 std::vector<std::string> AndroidMultiplayer::NetPlayRoomInfo() {
     std::vector<std::string> info_list;
     if (auto room = Network::GetRoomMember().lock()) {
-        auto members = room->GetMemberInformation();
+        auto members = room->GetMemberInformationSnapshot();
         if (!members.empty()) {
             // name and max players
-            auto room_info = room->GetRoomInformation();
+            auto room_info = room->GetRoomInformationSnapshot();
             info_list.push_back(room_info.name + "|" + std::to_string(room_info.member_slots));
             // all members
             for (const auto &member: members) {

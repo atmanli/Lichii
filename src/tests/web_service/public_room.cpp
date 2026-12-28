@@ -442,3 +442,83 @@ TEST_CASE("A room is listed while other requests are in flight", "[web_service]"
     CHECK_FALSE(delete_alone);
     CHECK(deleted == 1);
 }
+
+TEST_CASE("An unlisted room is not announced when it follows a public one", "[web_service]") {
+    // As Android does: leaving a room doesn't stop its announcement, creating the next one does
+    struct Service {
+        std::atomic<bool> hold{true}; ///< Whether updates wait for their answer
+        std::atomic<int> updating{};
+        std::atomic<int> requests{};
+        std::atomic<int> deleted{};
+        std::atomic<bool> listed_other{};
+
+        void Release() {
+            hold = false;
+            hold.notify_all();
+        }
+    };
+    class HeldBackend final : public AnnounceMultiplayerRoom::Backend {
+    public:
+        explicit HeldBackend(Service& service_) : service{service_} {}
+
+        void SetRoomInformation(const std::string& name, const std::string&, const u16, const u32,
+                                const u32, const bool,
+                                const AnnounceMultiplayerRoom::GameInfo&) override {
+            if (name != "room") {
+                service.listed_other = true;
+            }
+        }
+        void AddPlayer(const AnnounceMultiplayerRoom::Member&) override {}
+        WebResult Update() override {
+            ++service.requests;
+            ++service.updating;
+            service.hold.wait(true);
+            return Success;
+        }
+        WebResult Register() override {
+            ++service.requests;
+            return Success;
+        }
+        void ClearPlayers() override {}
+        AnnounceMultiplayerRoom::RoomList GetRoomList() override {
+            return {};
+        }
+        void Delete() override {
+            ++service.deleted;
+        }
+
+    private:
+        Service& service;
+    };
+
+    OpenRoom open_room;
+    const auto room = Network::GetRoom().lock();
+    Service service;
+    Core::AnnounceMultiplayerSession session{std::make_unique<HeldBackend>(service), 5ms};
+    REQUIRE(session.Register().result_code == Code::Success);
+    session.Start();
+    const bool is_updating = WaitUntil([&] { return service.updating == 1; });
+
+    // Leave while the update waits for its answer, then create the unlisted room in the background
+    room->Destroy();
+    std::atomic<bool> is_created{};
+    std::jthread change{[&] {
+        session.Stop();
+        is_created = room->Create("unlisted", "", "127.0.0.1", 0, "", 4, "host", {}, nullptr, {});
+    }};
+    std::this_thread::sleep_for(100ms);
+    const bool waited = !is_created;
+    service.Release();
+    change.join();
+
+    CHECK(is_updating);
+    CHECK(waited);
+    REQUIRE(is_created);
+    // Long enough for many updates, had the announcement gone on
+    std::this_thread::sleep_for(200ms);
+    CHECK(room->GetState() == Network::Room::State::Open);
+    CHECK_FALSE(session.IsRunning());
+    CHECK(service.requests == 2);
+    CHECK(service.deleted == 1);
+    CHECK_FALSE(service.listed_other);
+}

@@ -104,9 +104,8 @@ public:
                    Tegra::Engines::Fermi2D::Operation operation);
 
     void BlitColor(const Framebuffer* dst_framebuffer, VkImageView src_image_view,
-                   VkImage src_image, VkSampler src_sampler, const Region2D& dst_region,
-                   const Region2D& src_region, const Extent3D& src_size,
-                   const DrawTextureState& state = {});
+                   VkSampler src_sampler, const Region2D& dst_region, const Region2D& src_region,
+                   const Extent3D& src_size, const DrawTextureState& state = {});
 
     /// Temporal upscale (temporal_upscale.frag) into dst_framebuffer: the jittered input colour,
     /// accumulated with the history image reprojected along the motion vectors. The result is also

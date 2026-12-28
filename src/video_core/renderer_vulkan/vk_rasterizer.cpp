@@ -3183,8 +3183,8 @@ void RasterizerVulkan::DrawTexture() {
     }
     SetDrawTextureBlend(state, regs,
                         IsPixelFormatInteger(framebuffer->RenderPassKeyBase().color_formats[0]));
-    blit_image.BlitColor(framebuffer, texture.RenderTarget(), texture.ImageHandle(),
-                         sampler->Handle(), dst_region, src_region, src_size, state);
+    blit_image.BlitColor(framebuffer, texture.RenderTarget(), sampler->Handle(), dst_region,
+                         src_region, src_size, state);
 }
 
 // A 1-layer depth target bound with a 3D color target limits the framebuffer to one layer, so

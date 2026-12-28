@@ -247,6 +247,9 @@ private:
     MemoryAllocator& memory_allocator;
     u32 queued_decodes{};
     size_t queued_bytes{};
+    /// Scheduler tick the queued decodes were recorded into. A later tick means another path
+    /// already submitted them.
+    u64 queued_tick{};
 };
 
 /// Compresses an RGBA8 image level to BC1 or BC3 blocks in a buffer (bc_encoder.comp).

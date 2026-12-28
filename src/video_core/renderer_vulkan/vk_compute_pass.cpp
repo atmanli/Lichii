@@ -1099,6 +1099,25 @@ void ASTCDecoderPass::AssembleInto(const VideoCommon::ImageInfo& info, u32 skip,
     if (!target.wait) {
         return;
     }
+    // Read after the last Record: another path may have submitted the tick that owns the
+    // queued decodes (Scheduler::Flush or Finish). Those decodes no longer count toward the
+    // batch, otherwise the next decode could submit a batch of one.
+    const u64 current_tick = scheduler.CurrentTick();
+    if (queued_decodes > 0 && queued_tick != current_tick) {
+        const u64 submitted_tick = queued_tick;
+        queued_decodes = 0;
+        queued_bytes = 0;
+        queued_tick = 0;
+        if (!AstcFlushOnly()) {
+            // Finish mode: keep the completion wait FlushPending would have done.
+            const auto start = std::chrono::steady_clock::now();
+            scheduler.Wait(submitted_tick);
+            AccountQueuedDecode(false, std::chrono::steady_clock::now() - start);
+        }
+    }
+    if (queued_decodes == 0) {
+        queued_tick = current_tick;
+    }
     ++queued_decodes;
     queued_bytes += map.mapped_span.size();
     AccountQueuedDecode(true, std::chrono::nanoseconds::zero());
@@ -1113,16 +1132,23 @@ void ASTCDecoderPass::FlushPending() {
     }
     // Present already called Scheduler::Flush on this command buffer. Another Flush would be
     // empty. Finish mode still waits: the decode was asked to idle the host GPU.
-    if (!scheduler.RecordedSinceSubmit()) {
+    // Another path may also have submitted the tick that owns the queued decodes, and unrelated
+    // commands recorded since then make RecordedSinceSubmit() true: the tick tells them apart.
+    const u64 current_tick = scheduler.CurrentTick();
+    const bool submitted_elsewhere = current_tick != queued_tick;
+    if (submitted_elsewhere || !scheduler.RecordedSinceSubmit()) {
+        // SubmitExecution advances CurrentTick, so the owning tick is queued_tick when it moved.
+        const u64 wait_tick = submitted_elsewhere ? queued_tick
+                                                  : (current_tick > 0 ? current_tick - 1 : 0);
         queued_decodes = 0;
         queued_bytes = 0;
+        queued_tick = 0;
         if (!AstcFlushOnly()) {
             const auto start = std::chrono::steady_clock::now();
-            // Wait for the tick Present already submitted; Finish() would SubmitExecution an
+            // Wait for the tick already submitted; Finish() would SubmitExecution an
             // empty buffer first. Wait(tick) with tick < CurrentTick does not Flush.
-            const u64 current_tick = scheduler.CurrentTick();
-            if (current_tick > 0) {
-                scheduler.Wait(current_tick - 1);
+            if (wait_tick > 0) {
+                scheduler.Wait(wait_tick);
             }
             AccountQueuedDecode(false, std::chrono::steady_clock::now() - start);
         }
@@ -1134,6 +1160,7 @@ void ASTCDecoderPass::FlushPending() {
 void ASTCDecoderPass::SubmitQueuedDecodes() {
     queued_decodes = 0;
     queued_bytes = 0;
+    queued_tick = 0;
     const auto start = std::chrono::steady_clock::now();
     if (AstcFlushOnly()) {
         scheduler.Flush();

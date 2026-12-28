@@ -292,3 +292,59 @@ TEST_CASE("ASTC batch: a burst of 25 decodes matches one submit per texture with
         }
     }
 }
+
+// CodeRabbit review of #3707: another path (Scheduler::Flush or Finish) can submit the tick that
+// owns queued decodes. The batch counters must not keep counting those submitted decodes, and
+// FlushPending() must not take unrelated commands recorded since then for pending ASTC work.
+TEST_CASE("ASTC batch: decodes submitted by another path leave the batch counters",
+          "[astc_batch_staging]") {
+    const VideoCore::Tests::VulkanTestDevice test;
+    if (test.device->IsOptimalAstcSupported()) {
+        SKIP("Device supports native optimal ASTC; accelerated decode path is not used");
+    }
+    RuntimeFixture f(*test.device);
+    const VideoCommon::ImageInfo info = MakeAstcInfo(64, 64);
+    const auto swizzles = VideoCommon::FullUploadSwizzles(info);
+    std::mt19937 rng{5};
+    std::vector<Vulkan::Image> images;
+    std::vector<Vulkan::StagingBufferRef> inputs;
+    for (u32 i = 0; i < 9; ++i) {
+        images.emplace_back(f.runtime, info, 0x10000 + i * 0x10000, 0x10000 + i * 0x10000);
+        REQUIRE_FALSE(images.back().OutOfMemory());
+        inputs.push_back(f.runtime.UploadStagingBuffer(info.layer_stride, true));
+        for (size_t b = 0; b < info.layer_stride; ++b) {
+            inputs.back().mapped_span[b] = static_cast<u8>(rng());
+        }
+    }
+    f.scheduler.Finish();
+
+    // Seven decodes, fewer than 8: recorded in the open tick.
+    const u64 tick_before = f.scheduler.CurrentTick();
+    for (u32 i = 0; i < 7; ++i) {
+        f.runtime.AccelerateImageUpload(images[i], inputs[i], swizzles, 0, 0);
+    }
+    REQUIRE(f.scheduler.CurrentTick() == tick_before);
+
+    // Another path submits them, then records unrelated work.
+    f.scheduler.Flush();
+    const u64 tick_after_flush = f.scheduler.CurrentTick();
+    REQUIRE(tick_after_flush == tick_before + 1);
+    f.scheduler.Record([](Vulkan::vk::CommandBuffer) {});
+
+    // Nothing of the ASTC batch is pending: TickFrame must not submit the unrelated command.
+    f.runtime.TickFrame();
+    CHECK(f.scheduler.CurrentTick() == tick_after_flush);
+
+    // The eighth decode overall is the first of a new batch: it must not submit.
+    f.runtime.AccelerateImageUpload(images[7], inputs[7], swizzles, 0, 0);
+    CHECK(f.scheduler.CurrentTick() == tick_after_flush);
+
+    // Left pending, that decode is submitted by the next TickFrame.
+    f.runtime.TickFrame();
+    CHECK(f.scheduler.CurrentTick() == tick_after_flush + 1);
+
+    for (auto& input : inputs) {
+        f.runtime.FreeDeferredStagingBuffer(input);
+    }
+    f.scheduler.Finish();
+}

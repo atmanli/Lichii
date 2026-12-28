@@ -379,6 +379,7 @@ add_executable(tests
     video_core/vulkan_allocation_spills.cpp
     video_core/vulkan_buffer_oom.cpp
     video_core/vulkan_instance_extensions.cpp
+    video_core/vk_null_views.cpp
     video_core/vk_opaque_astc_usage.cpp
     video_core/vk_staging_buffer_entries.cpp
     video_core/vk_staging_buffer_pool.cpp

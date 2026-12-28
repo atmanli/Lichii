@@ -4610,13 +4610,19 @@ void Image::UploadMemory(VkBuffer buffer, VkDeviceSize offset,
         image_copies.reserve(copies.size());
         for (const auto& copy : copies) {
             VideoCommon::ImageCopy image_copy{};
-            image_copy.src_offset = {0, 0, 0};
             image_copy.dst_offset = {copy.image_offset.x >> samples_x,
                                      copy.image_offset.y >> samples_y, copy.image_offset.z};
+            // In samples: the scratch image has one texel for each. From the first one of the
+            // pixel, or a copy that starts inside of it would move.
+            image_copy.src_offset = {image_copy.dst_offset.x << samples_x,
+                                     image_copy.dst_offset.y << samples_y, copy.image_offset.z};
             image_copy.src_subresource = copy.image_subresource;
             image_copy.dst_subresource = copy.image_subresource;
             image_copy.extent = {copy.image_extent.width >> samples_x,
                                  copy.image_extent.height >> samples_y, copy.image_extent.depth};
+            if (image_copy.extent.width == 0 || image_copy.extent.height == 0) {
+                continue; // Less than a pixel
+            }
             image_copies.push_back(image_copy);
         }
 

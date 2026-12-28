@@ -700,6 +700,15 @@ struct DmaToDrawn {
     bool CopyIn(u32 origin, u32 size) {
         return dma.BufferToImage({.length_x = size, .length_y = size}, Buffer(size), Image(origin));
     }
+    bool CopyIn(VkRect2D area) {
+        auto image = Image(0);
+        image.params.origin.x.Assign(static_cast<u32>(area.offset.x));
+        image.params.origin.y.Assign(static_cast<u32>(area.offset.y));
+        auto buffer = Buffer(area.extent.width);
+        buffer.height = area.extent.height;
+        return dma.BufferToImage({.length_x = area.extent.width, .length_y = area.extent.height},
+                                 buffer, image);
+    }
     bool CopyOut() {
         return dma.ImageToBuffer({.length_x = Drawn::Size, .length_y = Drawn::Size}, Image(0),
                                  Buffer(Drawn::Size));
@@ -1367,6 +1376,57 @@ TEST_CASE("A DMA copy into part of a multisampled image without memory is skippe
         CHECK_FALSE(copied);
         CHECK(True(drawn->Image().flags & ImageFlagBits::CpuModified));
     }
+    drawn->h.scheduler->Finish();
+}
+
+TEST_CASE("A DMA copy into part of a multisampled image writes its own samples there",
+          "[video_core][vulkan][msaa_partial_upload]") {
+    using Drawn = DrawnMultisampled;
+    const auto drawn = std::make_unique<Drawn>(Drawn::PixelFormat::A8B8G8R8_UNORM, false);
+    auto& cache = *drawn->guest.cache;
+    DmaToDrawn dma{*drawn};
+    // Whole pixels, then ones that start inside of a pixel, and less than one.
+    const VkRect2D area = GENERATE(VkRect2D{{0, 0}, {128, 128}}, VkRect2D{{128, 128}, {128, 128}},
+                                   VkRect2D{{1, 0}, {64, 64}}, VkRect2D{{0, 1}, {64, 64}},
+                                   VkRect2D{{0, 0}, {1, 64}}, VkRect2D{{0, 0}, {64, 1}});
+    const u32 left = static_cast<u32>(area.offset.x);
+    const u32 top = static_cast<u32>(area.offset.y);
+    const auto [width, height] = area.extent;
+    CAPTURE(left, top, width, height);
+    std::vector<u32> source(size_t{width} * height);
+    std::ranges::generate(source, [word = 0x80000000U]() mutable { return word++; });
+    drawn->guest.device.WriteBlockUnsafe(GuestTextures::CpuAddr + Drawn::GuestBytes, source.data(),
+                                         source.size() * sizeof(u32));
+    REQUIRE(dma.CopyIn(area));
+
+    cache.DownloadMemory(GuestTextures::CpuAddr, Drawn::GuestBytes);
+    std::vector<u8> swizzled(Drawn::GuestBytes);
+    drawn->guest.device.ReadBlockUnsafe(GuestTextures::CpuAddr, swizzled.data(), swizzled.size());
+    std::vector<u32> texels(Drawn::Size * Drawn::Size);
+    static_cast<void>(VideoCommon::UnswizzleImage(
+        *drawn->guest.memory, GuestTextures::GpuAddr, drawn->Image().info, swizzled,
+        std::span{reinterpret_cast<u8*>(texels.data()), texels.size() * sizeof(u32)}));
+    // How many samples of the pixel of (x, y) the copy has. Only whole pixels are drawn, so one
+    // with some of them can hold anything.
+    const auto samples_in_copy = [&](u32 x, u32 y) {
+        const auto in = [](u32 at, u32 begin, u32 size) { return at - begin < size ? 1U : 0U; };
+        const u32 columns = in(x & ~1U, left, width) + in(x | 1U, left, width);
+        return columns * (in(y & ~1U, top, height) + in(y | 1U, top, height));
+    };
+    u32 wrong = 0;
+    u32 wrong_around = 0;
+    for (u32 i = 0; i < texels.size(); ++i) {
+        const u32 x = i % Drawn::Size;
+        const u32 y = i / Drawn::Size;
+        const u32 copied = samples_in_copy(x, y);
+        if (copied == 4) {
+            wrong += texels[i] != source[(y - top) * width + (x - left)];
+        } else if (copied == 0) {
+            wrong_around += texels[i] != drawn->word;
+        }
+    }
+    CHECK(wrong == 0);
+    CHECK(wrong_around == 0);
     drawn->h.scheduler->Finish();
 }
 

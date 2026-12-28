@@ -152,8 +152,9 @@ void DeviceMemory::TrimZeroPages(std::stop_token stop) {
 #if defined(__linux__) && defined(__GLIBC__)
 // glibc keeps memory freed in the middle of an arena (pipeline and shader builds leave plenty)
 // until malloc_trim, and on a host short of RAM it gets swapped out instead, which with zram still
-// takes RAM. The thread keeps normal priority: a pass holds each arena's lock, and starving it
-// would stall the threads allocating from that arena.
+// takes RAM. A pass holds each arena's lock and stalls the threads allocating from it meanwhile, so
+// it only runs while the host is low on memory. The thread keeps normal priority, since starving it
+// mid-pass would stall those threads longer.
 void DeviceMemory::TrimHeap(std::stop_token stop) {
     using namespace std::chrono_literals;
     Common::SetCurrentThreadName("HeapTrim");
@@ -168,16 +169,24 @@ void DeviceMemory::TrimHeap(std::stop_token stop) {
             return;
         }
         const auto start = std::chrono::steady_clock::now();
-        const Common::HeapTrimResult result = Common::TrimHeap();
+        const std::optional<Common::HeapTrimResult> result =
+            Common::TrimHeapIfLowOnMemory(Common::IsHostLowOnMemory());
+        if (!result) {
+            continue;
+        }
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                             std::chrono::steady_clock::now() - start)
                             .count();
-        const u64 trimmed = result.before > result.after ? result.before - result.after : 0;
-        if (trimmed >= (u64{32} << 20) || ms >= 20) {
+        const std::optional<u64> trimmed = Common::TrimmedBytes(*result);
+        if (!trimmed) {
+            if (ms >= 20) {
+                LOG_INFO(HW_Memory, "Trimmed the heap in {} ms; private memory is unknown", ms);
+            }
+        } else if (*trimmed >= (u64{32} << 20) || ms >= 20) {
             LOG_INFO(HW_Memory,
                      "Handed {} MiB of freed heap memory back to the host in {} ms; private memory "
                      "is {} MiB",
-                     trimmed >> 20, ms, result.after >> 20);
+                     *trimmed >> 20, ms, *result->after >> 20);
         }
     }
 }

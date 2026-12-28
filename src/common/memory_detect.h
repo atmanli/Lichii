@@ -82,15 +82,28 @@ struct ProcessMemoryUsage {
 /// Call before starting threads.
 void LimitHeapArenas();
 
-/// This process's private memory, resident and swapped out, before and after a trim, in bytes.
+/// This process's private memory, resident and swapped out, before and after a trim, in bytes. No
+/// value where it could not be read.
 struct HeapTrimResult {
-    u64 before{};
-    u64 after{};
+    std::optional<u64> before;
+    std::optional<u64> after;
 };
+
+/// Bytes a trim handed back, or no value unless both readings succeeded.
+[[nodiscard]] constexpr std::optional<u64> TrimmedBytes(const HeapTrimResult& result) {
+    if (!result.before || !result.after) {
+        return std::nullopt;
+    }
+    return *result.before > *result.after ? *result.before - *result.after : 0;
+}
 
 /// Hands the free memory malloc holds back to the host (glibc's malloc_trim). By itself glibc only
 /// returns free memory at the top of an arena. It holds each arena's lock while it works, so call
-/// it from a thread that can wait. Zero on other hosts.
+/// it from a thread that can wait. No readings on other hosts.
 HeapTrimResult TrimHeap();
+
+/// TrimHeap when the host is low on memory, else nothing. A trim stalls every thread allocating
+/// from the arena it holds, so a host with RAM to spare skips the pass.
+std::optional<HeapTrimResult> TrimHeapIfLowOnMemory(bool low_on_memory);
 
 } // namespace Common

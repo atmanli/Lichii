@@ -304,23 +304,29 @@ void LimitHeapArenas() {
 #if defined(__linux__) && defined(__GLIBC__)
 namespace {
 // stdio rather than a stream: this runs on the trim thread when RAM is short, and a stream's
-// buffer allocation throwing there would terminate the emulator. A failed read counts as 0.
-u64 PrivateMemory() {
+// buffer allocation throwing there would terminate the emulator. VmSwap may be missing (a kernel
+// without swap support), so only RssAnon is required.
+std::optional<u64> PrivateMemory() {
     std::FILE* const file = std::fopen("/proc/self/status", "r");
     if (file == nullptr) {
-        return 0;
+        return std::nullopt;
     }
-    u64 kib = 0;
+    std::optional<u64> rss_kib;
+    u64 swap_kib = 0;
     char line[128];
     while (std::fgets(line, sizeof(line), file) != nullptr) {
         unsigned long long value = 0;
-        if (std::sscanf(line, "RssAnon: %llu kB", &value) == 1 ||
-            std::sscanf(line, "VmSwap: %llu kB", &value) == 1) {
-            kib += value;
+        if (std::sscanf(line, "RssAnon: %llu kB", &value) == 1) {
+            rss_kib = value;
+        } else if (std::sscanf(line, "VmSwap: %llu kB", &value) == 1) {
+            swap_kib = value;
         }
     }
     std::fclose(file);
-    return kib * 1024;
+    if (!rss_kib) {
+        return std::nullopt;
+    }
+    return (*rss_kib + swap_kib) * 1024;
 }
 } // namespace
 #endif
@@ -333,6 +339,13 @@ HeapTrimResult TrimHeap() {
     result.after = PrivateMemory();
 #endif
     return result;
+}
+
+std::optional<HeapTrimResult> TrimHeapIfLowOnMemory(bool low_on_memory) {
+    if (!low_on_memory) {
+        return std::nullopt;
+    }
+    return TrimHeap();
 }
 
 } // namespace Common

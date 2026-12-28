@@ -143,6 +143,19 @@ void Dump(const std::vector<u32>& code, std::string_view name) {
     REQUIRE(file.good());
 }
 
+// The constant buffer, in words. The registers get different values, so that one can't pass for
+// another.
+constexpr std::array<u32, 12> Cbuf{0, 0, 0, 0, 100, 200, 300, 0, 5, 0xE3, 6, 0};
+constexpr u32 R0 = Cbuf[4];
+constexpr u32 R1 = Cbuf[5];
+constexpr u32 R2 = Cbuf[6];
+constexpr u32 R8 = Cbuf[8];
+constexpr u32 R9 = Cbuf[9];
+constexpr u32 R10 = Cbuf[10];
+// R9 as offsets: 4 bits each, with sign
+constexpr u32 OffsetX = 3;
+constexpr u32 OffsetY = static_cast<u32>(-2);
+
 // Translates a compute program that loads R0-R2 (coordinates) and R8-R10 (level of detail, offsets
 // or sample index) from a constant buffer, runs two texture instructions with results in R12-R15
 // and R16-R19, and stores a component of each.
@@ -173,10 +186,15 @@ std::vector<u32> Translate(u64 first, u64 second, Shader::TextureType texture_ty
 struct Module {
     // OpTypeImage's MS operand, for the one image type
     std::vector<u32> multisampled;
-    // Each fetch's image operands: the mask, then the ids
-    std::vector<std::vector<u32>> fetches;
+    struct FetchIds {
+        u32 coordinates;
+        // The mask, then the ids
+        std::vector<u32> image_operands;
+    };
+    std::vector<FetchIds> fetches;
     std::vector<spv::Op> queries;
-    std::map<u32, u32> constants;
+    // The words of the instructions that Evaluate knows, by result id
+    std::map<u32, std::vector<u32>> values;
 };
 
 Module Read(const std::vector<u32>& words) {
@@ -190,16 +208,73 @@ Module Read(const std::vector<u32>& words) {
         if (opcode == spv::Op::OpTypeImage) {
             module.multisampled.push_back(operand(6));
         } else if (opcode == spv::Op::OpImageFetch) {
-            module.fetches.emplace_back(words.begin() + at + 5, words.begin() + at + count);
+            module.fetches.push_back(
+                {operand(4), {words.begin() + at + 5, words.begin() + at + count}});
         } else if (opcode == spv::Op::OpImageQuerySize || opcode == spv::Op::OpImageQuerySizeLod ||
                    opcode == spv::Op::OpImageQueryLevels) {
             module.queries.push_back(opcode);
-        } else if (opcode == spv::Op::OpConstant && count == 4) {
-            module.constants[operand(2)] = operand(3);
+        } else if (opcode == spv::Op::OpConstant || opcode == spv::Op::OpAccessChain ||
+                   opcode == spv::Op::OpLoad || opcode == spv::Op::OpCompositeExtract ||
+                   opcode == spv::Op::OpCompositeConstruct ||
+                   opcode == spv::Op::OpBitFieldSExtract || opcode == spv::Op::OpBitFieldUExtract ||
+                   opcode == spv::Op::OpIAdd) {
+            module.values[operand(2)] = {words.begin() + at, words.begin() + at + count};
         }
         at += count;
     }
     return module;
+}
+
+// The components of a value that is computed from constants and the constant buffer
+std::vector<u32> Evaluate(const Module& module, u32 id) {
+    INFO("%" << id);
+    REQUIRE(module.values.contains(id));
+    const std::vector<u32>& words = module.values.at(id);
+    const auto scalar = [&](u32 index) { return Evaluate(module, words.at(index)).at(0); };
+    switch (static_cast<spv::Op>(words[0] & 0xFFFF)) {
+    case spv::Op::OpConstant:
+        return {words.at(3)};
+    case spv::Op::OpAccessChain: {
+        // Four words of the constant buffer: its variable, its only member and the index
+        REQUIRE(words.size() == 6);
+        const std::size_t first = std::size_t{scalar(5)} * 4;
+        REQUIRE(first + 4 <= Cbuf.size());
+        return {Cbuf.begin() + first, Cbuf.begin() + first + 4};
+    }
+    case spv::Op::OpLoad:
+        return Evaluate(module, words.at(3));
+    case spv::Op::OpCompositeExtract:
+        return {Evaluate(module, words.at(3)).at(words.at(4))};
+    case spv::Op::OpCompositeConstruct: {
+        std::vector<u32> result;
+        for (u32 index = 3; index < words.size(); ++index) {
+            result.push_back(scalar(index));
+        }
+        return result;
+    }
+    case spv::Op::OpBitFieldSExtract:
+    case spv::Op::OpBitFieldUExtract: {
+        const u32 count = scalar(5);
+        REQUIRE((count > 0 && count < 32));
+        const u32 field = (scalar(3) >> scalar(4)) & ((u32{1} << count) - 1);
+        const u32 sign = u32{1} << (count - 1);
+        const bool is_signed =
+            static_cast<spv::Op>(words[0] & 0xFFFF) == spv::Op::OpBitFieldSExtract;
+        return {is_signed ? (field ^ sign) - sign : field};
+    }
+    case spv::Op::OpIAdd: {
+        std::vector<u32> result = Evaluate(module, words.at(3));
+        const std::vector<u32> other = Evaluate(module, words.at(4));
+        REQUIRE(result.size() == other.size());
+        for (std::size_t index = 0; index < result.size(); ++index) {
+            result[index] += other[index];
+        }
+        return result;
+    }
+    default:
+        FAIL("Not a value that this evaluates");
+        return {};
+    }
 }
 
 constexpr u32 LodMask = static_cast<u32>(spv::ImageOperandsLodMask);
@@ -214,6 +289,25 @@ constexpr std::array ImageCases{
     ImageCase{"2d", Type2D, Shader::TextureType::Color2D},
     ImageCase{"array_2d", TypeArray2D, Shader::TextureType::ColorArray2D},
 };
+
+// Where a fetch reads: x, y and the layer, which comes first in the registers
+std::vector<u32> Coordinates(const ImageCase& image, bool aoffi) {
+    const bool is_array = image.type == TypeArray2D;
+    std::vector<u32> result{is_array ? R1 : R0, is_array ? R2 : R1};
+    if (aoffi) {
+        result[0] += OffsetX;
+        result[1] += OffsetY;
+    }
+    if (is_array) {
+        result.push_back(R0);
+    }
+    return result;
+}
+
+// The register with the sample index is the one after the level of detail and the offsets.
+constexpr u32 SampleIndex(bool aoffi) {
+    return aoffi ? R10 : R9;
+}
 
 } // Anonymous namespace
 
@@ -231,16 +325,16 @@ TEST_CASE("A fetch without a sample index reads sample 0 of a multisampled slot"
                                    image.texture_type, name))};
                 CHECK(module.multisampled == std::vector<u32>{1});
                 REQUIRE(module.fetches.size() == 2);
-                for (const std::vector<u32>& operands : module.fetches) {
+                for (const auto& [coordinates, operands] : module.fetches) {
                     REQUIRE(operands.size() == 2);
                     CHECK(operands[0] == SampleMask);
+                    CHECK(Evaluate(module, coordinates) == Coordinates(image, aoffi));
                 }
                 // The plain fetch reads sample 0, the other the index in its register
-                const u32 plain{module.fetches[indexed_first ? 1 : 0][1]};
-                const u32 indexed{module.fetches[indexed_first ? 0 : 1][1]};
-                REQUIRE(module.constants.contains(plain));
-                CHECK(module.constants.at(plain) == 0);
-                CHECK(!module.constants.contains(indexed));
+                const u32 plain{module.fetches[indexed_first ? 1 : 0].image_operands[1]};
+                const u32 indexed{module.fetches[indexed_first ? 0 : 1].image_operands[1]};
+                CHECK(Evaluate(module, plain) == std::vector<u32>{0});
+                CHECK(Evaluate(module, indexed) == std::vector<u32>{SampleIndex(aoffi)});
             }
         }
     }
@@ -257,10 +351,13 @@ TEST_CASE("Fetches that agree on the sample index keep their operands",
                                                image.texture_type, name))};
             CHECK(module.multisampled == std::vector<u32>{ms ? 1U : 0U});
             REQUIRE(module.fetches.size() == 2);
-            for (const std::vector<u32>& operands : module.fetches) {
+            for (const bool aoffi : {false, true}) {
+                const auto& [coordinates, operands] = module.fetches[aoffi ? 1 : 0];
                 REQUIRE(operands.size() == 2);
                 CHECK(operands[0] == (ms ? SampleMask : LodMask));
-                CHECK(!module.constants.contains(operands[1]));
+                CHECK(Evaluate(module, operands[1]) ==
+                      std::vector<u32>{ms ? SampleIndex(aoffi) : R8});
+                CHECK(Evaluate(module, coordinates) == Coordinates(image, aoffi));
             }
         }
     }

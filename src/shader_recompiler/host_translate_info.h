@@ -22,6 +22,8 @@ struct HostTranslateInfo {
     u32 max_per_stage_descriptor_sampled_images{}; ///< maximum sampled descriptors per stage
     u32 max_per_stage_resources{};                 ///< maximum resources per stage
     u32 max_per_stage_descriptor_storage_buffers{}; ///< maximum storage buffers per stage
+    /// Maximum storage images per stage, which a storage texel buffer counts against too
+    u32 max_per_stage_descriptor_storage_images{};
     /// Maximum samplers per stage, which a combined image sampler (a texture) counts against too
     u32 max_per_stage_descriptor_samplers{};
     u32 max_descriptor_set_samplers{};
@@ -50,6 +52,7 @@ struct HostTranslateInfo {
     /// array of the table's entries (not OpenGL: its pipelines bind at most 64 textures; Vulkan
     /// only with nonuniform sampled image array indexing)
     bool support_handle_table_arrays{};
+    bool support_storage_image_arrays{}; ///< True when storage image arrays can be indexed
     bool needs_lrz_disable{}; ///< True when fragment shaders must write depth to turn off LRZ
     /// True when typeless image reads must declare a format (no formatless storage image reads)
     bool needs_typeless_read_formats{};
@@ -86,6 +89,7 @@ struct HostTranslateInfo {
         ApplyDescriptorLimitFallback(max_per_stage_descriptor_sampled_images);
         ApplyDescriptorLimitFallback(max_per_stage_resources);
         ApplyDescriptorLimitFallback(max_per_stage_descriptor_storage_buffers);
+        ApplyDescriptorLimitFallback(max_per_stage_descriptor_storage_images);
         ApplyDescriptorLimitFallback(max_per_stage_descriptor_samplers);
         ApplyDescriptorLimitFallback(max_descriptor_set_samplers);
         ApplyDescriptorLimitFallback(max_descriptor_set_uniform_buffers);

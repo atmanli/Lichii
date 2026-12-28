@@ -58,6 +58,7 @@ constexpr u64 ImageBuffer = u64{1} << 33;
 constexpr u64 Bindless = (u64{5} << 39) | Always;
 constexpr u64 SuldD = 0xEB00000000000000ULL | (u64{1} << 52) | Bindless | (u64{4} << 20) | 4;
 constexpr u64 SustD = 0xEB20000000000000ULL | (u64{1} << 52) | Bindless | (u64{4} << 20) | 4;
+constexpr u64 SustP = 0xEB20000000000000ULL | Bindless | (u64{0xF} << 20) | 4;
 constexpr u64 SuldP = 0xEB00000000000000ULL | Bindless | (u64{0xF} << 20) | 4;
 constexpr u64 SuatomAdd = 0xEA00000000000000ULL | (u64{1} << 54) | Bindless | (u64{2} << 20) | 4;
 
@@ -68,8 +69,10 @@ constexpr u64 StsB32(u32 data) {
 
 class HandWrittenEnvironment final : public Shader::Environment {
 public:
-    explicit HandWrittenEnvironment(const std::vector<u64>& instructions,
-                                    Shader::Stage stage_ = Shader::Stage::Compute) {
+    explicit HandWrittenEnvironment(
+        const std::vector<u64>& instructions, Shader::Stage stage_ = Shader::Stage::Compute,
+        Shader::TexturePixelFormat format_ = Shader::TexturePixelFormat::R32_UINT)
+        : format{format_} {
         stage = stage_;
         start_address = 0;
         u32 address = 0;
@@ -90,10 +93,10 @@ public:
         return Shader::TextureType::Color2D;
     }
     Shader::TexturePixelFormat ReadTexturePixelFormat(u32) override {
-        return Shader::TexturePixelFormat::R32_UINT;
+        return format;
     }
     bool IsTexturePixelFormatInteger(u32) override {
-        return true;
+        return format == Shader::TexturePixelFormat::R32_UINT;
     }
     u32 ReadViewportTransformState() override {
         return 0;
@@ -120,6 +123,7 @@ public:
 
 private:
     std::vector<u64> code;
+    Shader::TexturePixelFormat format;
 };
 
 // EDEN_STORAGE_IMAGE_TEST_OUTPUT=<dir>: write the modules for spirv-val.
@@ -145,10 +149,9 @@ Shader::HostTranslateInfo Host() {
     return host;
 }
 
-std::vector<u32> Emit(u64 access, const Shader::HostTranslateInfo& host, u64 table = ShortTable,
-                      bool store_result = true) {
-    HandWrittenEnvironment env{{S2rWorkgroupX, ShiftIndex, LoadHandle(table), StsB32(5), access,
-                                store_result ? StsB32(4) : Exit, Exit}};
+std::vector<u32> Emit(const std::vector<u64>& instructions, const Shader::HostTranslateInfo& host,
+                      Shader::TexturePixelFormat format) {
+    HandWrittenEnvironment env{instructions, Shader::Stage::Compute, format};
     Shader::ObjectPool<IR::Inst> inst_pool{8192};
     Shader::ObjectPool<IR::Block> block_pool{32};
     Shader::ObjectPool<Shader::Maxwell::Flow::Block> flow_pool{32};
@@ -160,6 +163,13 @@ std::vector<u32> Emit(u64 access, const Shader::HostTranslateInfo& host, u64 tab
     profile.support_storage_image_array_nonuniform_indexing = true;
     Shader::Backend::Bindings bindings;
     return Shader::Backend::SPIRV::EmitSPIRV(profile, {}, program, bindings);
+}
+
+std::vector<u32> Emit(u64 access, const Shader::HostTranslateInfo& host, u64 table = ShortTable,
+                      bool store_result = true) {
+    return Emit({S2rWorkgroupX, ShiftIndex, LoadHandle(table), StsB32(5), access,
+                 store_result ? StsB32(4) : Exit, Exit},
+                host, Shader::TexturePixelFormat::R32_UINT);
 }
 
 struct Instruction {
@@ -298,6 +308,58 @@ TEST_CASE("An array only a dropped read used becomes a single storage image",
         }
         CHECK(images == 1);
     }
+}
+
+TEST_CASE("An array read as zeros for want of a format becomes a single storage image",
+          "[shader][spirv][image_arrays]") {
+    // No reads without a format, no room for an array, and no indexing
+    Shader::HostTranslateInfo host{Host()};
+    host.needs_typeless_read_formats = true;
+    host.support_storage_image_arrays = false;
+    host.max_per_stage_descriptor_storage_images = 1;
+    const auto emit = [&](u64 first, u64 second, Shader::TexturePixelFormat format) {
+        return Emit({S2rWorkgroupX, ShiftIndex, LoadHandle(ShortTable), StsB32(5), first, StsB32(4),
+                     second, Exit},
+                    host, format);
+    };
+    // The host has a storage format to declare for the first, and none for the second
+    constexpr auto Declared = Shader::TexturePixelFormat::R32_UINT;
+    constexpr auto Undeclared = Shader::TexturePixelFormat::B5G6R5_UNORM;
+    struct Form {
+        const char* name;
+        u64 access;
+        Shader::TexturePixelFormat format;
+    };
+    const Form forms[]{
+        {"zeros_image", SuldP | Image2D, Undeclared},
+        {"zeros_buffer", SuldP | ImageBuffer, Declared},
+    };
+    for (const Form& form : forms) {
+        INFO(form.name);
+        std::vector<u32> words;
+        REQUIRE_NOTHROW(words = emit(form.access, Exit, form.format));
+        Dump(words, form.name);
+        std::size_t images = 0;
+        for (const auto& [opcode, operands] : Instructions(words)) {
+            images += opcode == spv::Op::OpTypeImage && operands[6] == 2 ? 1 : 0;
+            CHECK(opcode != spv::Op::OpImageRead);
+            CHECK((opcode != spv::Op::OpCapability ||
+                   operands[0] != spv::CapabilityStorageImageArrayDynamicIndexing));
+        }
+        CHECK(images == 1);
+    }
+    // Reads with a format, in the instruction or declared for it, and writes do use the array
+    CHECK_THROWS_AS(emit(SuldP | Image2D, Exit, Declared), Shader::NotImplementedException);
+    CHECK_THROWS_AS(emit(SuldD | Image2D, Exit, Undeclared), Shader::NotImplementedException);
+    CHECK_THROWS_AS(emit(SuldD | ImageBuffer, Exit, Declared), Shader::NotImplementedException);
+    CHECK_THROWS_AS(emit(SuldP | Image2D, SustP | Image2D, Undeclared),
+                    Shader::NotImplementedException);
+    CHECK_THROWS_AS(emit(SuldP | ImageBuffer, SustP | ImageBuffer, Declared),
+                    Shader::NotImplementedException);
+    // A host that reads without a format does use it too
+    host.needs_typeless_read_formats = false;
+    CHECK_THROWS_AS(emit(SuldP | Image2D, Exit, Undeclared), Shader::NotImplementedException);
+    CHECK_THROWS_AS(emit(SuldP | ImageBuffer, Exit, Declared), Shader::NotImplementedException);
 }
 
 TEST_CASE("The storage image arrays of joined vertex programs count together",

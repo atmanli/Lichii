@@ -2542,13 +2542,24 @@ void CheckStorageImageArrays(IR::Program& program, const HostTranslateInfo& host
         std::ranges::none_of(info.image_buffer_descriptors, is_array)) {
         return;
     }
-    // Dead code elimination drops a read nothing uses, but not its descriptor
+    // Dead code elimination drops a read nothing uses, but not its descriptor. The backend reads
+    // zeros, and no image, where the host needs a format and there is none to declare.
+    const auto reads_zeros = [&](const IR::Inst& inst, const IR::TextureInstInfo& flags) {
+        return host_info.needs_typeless_read_formats &&
+               inst.GetOpcode() == IR::Opcode::ImageRead &&
+               flags.image_format == ImageFormat::Typeless &&
+               (flags.type == TextureType::Buffer ||
+                !info.image_descriptors[flags.descriptor_index].read_format);
+    };
     std::vector<bool> used_images(info.image_descriptors.size());
     std::vector<bool> used_buffers(info.image_buffer_descriptors.size());
     for (const IR::Block* const block : program.blocks) {
         for (const IR::Inst& inst : block->Instructions()) {
             if (IsStorageImageOpcode(inst.GetOpcode())) {
                 const auto flags{inst.Flags<IR::TextureInstInfo>()};
+                if (reads_zeros(inst, flags)) {
+                    continue;
+                }
                 (flags.type == TextureType::Buffer ? used_buffers
                                                    : used_images)[flags.descriptor_index] = true;
             }

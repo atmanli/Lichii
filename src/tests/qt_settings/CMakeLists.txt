@@ -16,6 +16,7 @@ add_executable(qt_settings_tests
     ../../lichii/configuration/configure_touch_from_button.cpp
     ../../lichii/configuration/configure_touch_widget.h
     ../../lichii/configuration/input_profiles.cpp
+    ../../lichii/configuration/nvidia_dlss_panel_linux.cpp
     ../../lichii/configuration/shared_widget.cpp
     ../../lichii/game/artwork_image.cpp
     ../../lichii/game/search_field.cpp

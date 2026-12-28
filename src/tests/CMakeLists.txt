@@ -441,6 +441,7 @@ add_executable(tests
     frontend_common/bug_report_upload.cpp
     frontend_common/install_keys.cpp
     frontend_common/play_time.cpp
+    frontend_common/save_move.cpp
     common/game_presets.cpp
     common/host_memory.cpp
     common/host_memory_failure.cpp
@@ -994,6 +995,7 @@ if (NOT ANDROID)
         frontend_common/data_manager.cpp
         frontend_common/settings_transfer.cpp
         ../frontend_common/data_manager.cpp
+        ../frontend_common/save_move.cpp
         ../frontend_common/profile_import.cpp
         ../frontend_common/config.cpp
         ../frontend_common/recommended_settings.cpp

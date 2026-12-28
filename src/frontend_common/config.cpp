@@ -513,7 +513,9 @@ void Config::ReadDataStorageValues() {
     if (save_dir_setting.empty()) {
         SetEdenPath(EdenPath::SaveDir, GetEdenPathString(EdenPath::NANDDir));
     } else {
-        SetEdenPath(EdenPath::SaveDir, save_dir_setting);
+        // Reload immediately saves these values. Falling back to NAND here would
+        // erase the selection before the user could reconnect the drive.
+        LoadSaveDirectory(std::filesystem::path{ToU8String(save_dir_setting)});
     }
 
     ReadCategory(Settings::Category::DataStorage);
@@ -807,6 +809,39 @@ void Config::SaveCoreValues() {
     WriteCategory(Settings::Category::Core);
 
     EndGroup();
+}
+
+bool Config::CommitSaveDirectory(const std::filesystem::path& path, bool* rollback_failed) {
+    using Common::FS::EdenPath;
+    if (rollback_failed) {
+        *rollback_failed = false;
+    }
+    if (!global || !Common::FS::IsDir(path)) {
+        return false;
+    }
+    // Keep the previous live location until the checked write has completed. Write the
+    // explicit path even if the NAND setting is also changing in this dialog.
+    BeginGroup(Settings::TranslateCategory(Settings::Category::DataStorage));
+    WriteStringSetting(std::string("save_directory"), Common::FS::PathToUTF8String(path),
+                       std::make_optional(std::string("")));
+    EndGroup();
+    if (!WriteToIni()) {
+        SaveDataStorageValues();
+        return false;
+    }
+    Common::FS::SetEdenPath(EdenPath::SaveDir, path);
+    if (Common::FS::GetEdenPath(EdenPath::SaveDir) != path) {
+        // The destination disappeared during the write. Put the old setting back too.
+        SaveDataStorageValues();
+        if (!WriteToIni()) {
+            LOG_ERROR(Config, "Could not write back the previous save directory");
+            if (rollback_failed) {
+                *rollback_failed = true;
+            }
+        }
+        return false;
+    }
+    return true;
 }
 
 void Config::SaveDataStorageValues() {

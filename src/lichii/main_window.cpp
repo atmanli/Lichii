@@ -234,6 +234,7 @@ static void KeepOnScreen(QWidget* window) {
 // Frontend //
 #include "frontend_common/play_time_manager.h"
 #include "frontend_common/recommended_settings.h"
+#include "frontend_common/save_move.h"
 #include "frontend_common/settings_transfer.h"
 
 #ifdef ENABLE_UPDATE_CHECKER
@@ -604,6 +605,30 @@ bool WriteNextendoProfile(Service::Account::ProfileManager& manager, const Commo
     return true;
 }
 
+// A reload after Reset or Import can select a different location too. Keep
+// the old registration until the new one is held, as on Apply.
+std::unique_ptr<QtConfig> ReadWindowConfig(QWidget* window, bool startup = false) {
+    using Common::FS::EdenPath;
+    auto loaded = std::make_unique<QtConfig>();
+    const auto& selected = Common::FS::GetEdenPath(EdenPath::SaveDir);
+    bool busy = false;
+    if (!FrontendCommon::SaveTreeMark::Active().Acquire(selected, &busy)) {
+        if (startup && busy) {
+            throw std::runtime_error("Another Lichii is moving saves. Try again when it finishes.");
+        }
+        // Keep the selection even if another profile is moving saves. A later
+        // settings save would otherwise persist the old path over the restored one.
+        // Let the caller replace the config and restore its lists before
+        // the dialog runs its own event loop.
+        QTimer::singleShot(0, window, [window] {
+            QMessageBox::warning(window, QObject::tr("Save Data Directory"),
+                                 QObject::tr("Could not lock the save directory. "
+                                             "Check the location before playing."));
+        });
+    }
+    return loaded;
+}
+
 } // namespace
 
 MainWindow::MainWindow(bool has_broken_vulkan)
@@ -612,7 +637,19 @@ MainWindow::MainWindow(bool has_broken_vulkan)
     QtCommon::Init(this);
 
     Common::FS::CreateEdenPaths();
-    this->config = std::make_unique<QtConfig>();
+    // Before the settings are read: another window must not change the save folder after that.
+    if (!FrontendCommon::RunningMark::OfLichii().Registered() ||
+        FrontendCommon::RunningMark::MigrationPending()) {
+#ifdef _WIN32
+        throw std::runtime_error("Could not check the save location or a move is in progress. "
+                                 "Close the other settings window and try again.");
+#else
+        throw std::runtime_error("A save move is in progress or registration failed. "
+                                 "Close the other settings window and check permissions "
+                                 "on the config directory and its .lichii-locks folder.");
+#endif
+    }
+    this->config = ReadWindowConfig(this, true);
     if (!PcTrial::Check(PcTrial::Stage::Global)) {
         throw std::runtime_error("PC trial refused: check the isolated profile and package.");
     }
@@ -3157,10 +3194,20 @@ FirmwareSource AskFirmwareSource(QWidget* parent) {
 } // namespace
 
 bool MainWindow::LoadROM(const QString& filename, Service::AM::FrontendAppletParameters params) {
-    // Shutdown previous session if the emu thread is still active...
+    // Keep the old save registration until the previous game has stopped.
     if (QtCommon::emu_thread != nullptr)
         ShutdownGame(tr("The next game starts when this finishes"));
 
+    // Refresh the registration if a drive returned or settings were reloaded.
+    const auto& location = Common::FS::GetEdenPath(Common::FS::EdenPath::SaveDir);
+    if (!FrontendCommon::SaveTreeMark::Active().PrepareForWrite(location)) {
+        QMessageBox::warning(
+            this, tr("Save Data Directory"),
+            tr("The selected save directory is unavailable or in use:\n%1\n\n"
+               "Reconnect the drive or close any Lichii moving saves, then try again.")
+                .arg(QString::fromStdString(Common::FS::PathToUTF8String(location))));
+        return false;
+    }
     if (!render_window->InitRenderTarget())
         return false;
 
@@ -4365,8 +4412,16 @@ void MainWindow::OnGameListOpenFolder(u64 program_id, GameListOpenTarget target,
 
         // Only create the folder for games that are known to need it; otherwise an empty
         // directory would be left behind in the wrong place.
-        if ((user_save_size > 0 || device_save_size > 0) && !Common::FS::CreateDirs(path)) {
-            LOG_ERROR(Frontend, "Unable to create the directories for save data");
+        if (user_save_size > 0 || device_save_size > 0) {
+            if (!FrontendCommon::SaveTreeMark::Active().PrepareForWrite(save_dir)) {
+                QMessageBox::warning(this, tr("Save Data Directory"),
+                                     tr("Could not lock the save directory. Check the location "
+                                        "and close any Lichii moving saves."));
+                return;
+            }
+            if (!Common::FS::CreateDirs(path)) {
+                LOG_ERROR(Frontend, "Unable to create the directories for save data");
+            }
         }
 
         break;
@@ -4974,6 +5029,12 @@ void MainWindow::OnLinkToRyujinx(const u64& program_id) {
     const auto type = device ? FileSys::SaveDataType::Device : FileSys::SaveDataType::Account;
     const auto user = device ? u128{} : profile->AsU128();
     const auto save_root = Common::FS::GetEdenPath(Common::FS::EdenPath::SaveDir);
+    if (!FrontendCommon::SaveTreeMark::Active().PrepareForWrite(save_root)) {
+        QMessageBox::warning(this, tr("Save Data Directory"),
+                             tr("Could not lock the save directory. Check the location "
+                                "and close any Lichii moving saves."));
+        return;
+    }
     const auto vfs_root = QtCommon::vfs->OpenDirectory(Common::FS::PathToUTF8String(save_root),
                                                        FileSys::OpenMode::Read);
     const auto lichii_dir = Common::FS::ConcatPathSafe(
@@ -6311,7 +6372,7 @@ void MainWindow::OpenGlobalConfiguration(bool profiles, bool get_started, bool b
 
         Settings::values.disabled_addons.clear();
 
-        config = std::make_unique<QtConfig>();
+        config = ReadWindowConfig(this);
         UISettings::values.reset_to_defaults = false;
 
         UISettings::values.game_dirs = std::move(old_game_dirs);
@@ -7254,7 +7315,7 @@ bool MainWindow::ReplaceSettingsFiles(const std::function<bool()>& replace) {
     UISettings::values.shortcuts.clear();
     Settings::values.external_content_dirs.clear();
     Settings::values.disabled_addons.clear();
-    config = std::make_unique<QtConfig>();
+    config = ReadWindowConfig(this);
 
     Settings::UpdateGPUAccuracy();
     QtCommon::system->ApplySettings();

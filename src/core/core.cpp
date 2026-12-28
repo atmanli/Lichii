@@ -18,6 +18,7 @@
 #include "common/cpu_features.h"
 #include "audio_core/audio_core.h"
 #include "common/fs/fs.h"
+#include "common/fs/path_util.h"
 #include "common/literals.h"
 #include "common/logging.h"
 #include "common/memory_detect.h"
@@ -604,6 +605,12 @@ struct System::Impl {
 
     SystemResultStatus Load(System& system, Frontend::EmuWindow& emu_window, const std::string& filepath, Service::AM::FrontendAppletParameters& params) {
         if (profile_manager->IsScratch()) {
+            return SystemResultStatus::ErrorSystemFiles;
+        }
+        // All frontends must check before InitTempStorage opens the root for writing.
+        if (!Common::FS::CanUseSaveDirectory()) {
+            LOG_ERROR(Core, "Selected save directory unavailable: {}",
+                      Common::FS::GetEdenPathString(Common::FS::EdenPath::SaveDir));
             return SystemResultStatus::ErrorSystemFiles;
         }
 

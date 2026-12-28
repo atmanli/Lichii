@@ -761,7 +761,7 @@ struct BufferCacheTestAccess {
         UseChannel(cache, channel);
         if (compute) {
             cache.UnbindComputeTextureBuffers();
-            cache.BindComputeTextureBuffer(0, gpu_addr, size, format, written, written);
+            cache.BindComputeTextureBuffer(0, gpu_addr, size, format, written, written, !written);
             cache.UpdateComputeBuffers();
             cache.BindHostComputeTextureBuffers();
         } else {
@@ -1115,6 +1115,15 @@ TEST_CASE("A texture buffer reads zero from unmapped pages and keeps the mapped 
             CHECK(f.runtime.format == VideoCore::Surface::PixelFormat::R32_UINT);
         }
     }
+}
+
+TEST_CASE("An unmapped unsigned compute texel buffer keeps its type for the zero buffer",
+          "[buffer_ports][texture_buffer_holes]") {
+    TexelFixture f;
+    f.Bind(true, TexelFixture::Page);
+    REQUIRE(f.runtime.plain_binds == 1);
+    CHECK(f.runtime.format == VideoCore::Surface::PixelFormat::R32_UINT);
+    CHECK(f.runtime.Read(0) == 0);
 }
 
 TEST_CASE("A texture buffer without holes is bound in place",

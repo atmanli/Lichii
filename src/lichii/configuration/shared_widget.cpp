@@ -183,20 +183,18 @@ QWidget* Widget::CreateCombobox(std::function<std::string()>& serializer,
                 setting.Id() != Settings::values.controller_applet_mode.Id()) {
                 continue;
             }
+            if (type == Settings::EnumMetadata<Settings::AppletMode>::Index() &&
+                id == static_cast<u32>(Settings::AppletMode::SystemIme) &&
+                setting.Id() != Settings::values.swkbd_applet_mode.Id()) {
+                continue;
+            }
             combobox->addItem(name, id);
         }
     } else {
         return combobox;
     }
 
-    const auto find_index = [=](u32 value) -> int {
-        for (u32 i = 0; i < enumeration->size(); i++) {
-            if (enumeration->at(i).first == value) {
-                return i;
-            }
-        }
-        return -1;
-    };
+    const auto find_index = [this](u32 value) { return combobox->findData(value); };
 
     const u32 setting_value = std::strtoul(setting.ToString().c_str(), nullptr, 0);
     int index = find_index(setting_value);

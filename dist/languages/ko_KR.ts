@@ -1209,6 +1209,10 @@ Enabling it bypasses such prompts and directly exits the emulation.</source>
         <translation>실제 애플릿</translation>
     </message>
     <message>
+        <source>Custom frontend (system IME)</source>
+        <translation>사용자 정의 프론트엔드 (시스템 IME)</translation>
+    </message>
+    <message>
         <location filename="../../src/qt_common/config/shared_translation.cpp" line="382"/>
         <location filename="../../src/qt_common/config/shared_translation.cpp" line="681"/>
         <source>Disabled</source>

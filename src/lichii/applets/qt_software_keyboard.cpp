@@ -5,7 +5,10 @@
 #include <algorithm>
 #include <cmath>
 #include <QCursor>
+#include <QInputMethod>
 #include <QKeyEvent>
+#include <QLocale>
+#include <QSignalBlocker>
 #include <QStyle>
 
 #include "common/logging.h"
@@ -17,6 +20,7 @@
 #include "hid_core/hid_core.h"
 #include "hid_core/hid_types.h"
 #include "ui_qt_software_keyboard.h"
+#include "lichii/applets/keyboard_layouts.h"
 #include "lichii/applets/qt_software_keyboard.h"
 #include "lichii/main_window.h"
 #include "lichii/spotlight/big_picture.h"
@@ -34,7 +38,10 @@ QtSoftwareKeyboardDialog::QtSoftwareKeyboardDialog(
     QWidget* parent, Core::System& system_, bool is_inline_,
     Core::Frontend::KeyboardInitializeParameters initialize_parameters_)
     : QDialog(parent), ui{std::make_unique<Ui::QtSoftwareKeyboardDialog>()}, system{system_},
-      is_inline{is_inline_}, initialize_parameters{std::move(initialize_parameters_)} {
+      is_inline{is_inline_},
+      inline_ime{is_inline_ &&
+                 Settings::values.swkbd_applet_mode.GetValue() == Settings::AppletMode::SystemIme},
+      initialize_parameters{std::move(initialize_parameters_)} {
     ui->setupUi(this);
 
     if (Spotlight::IsBigPictureActive()) {
@@ -109,8 +116,8 @@ QtSoftwareKeyboardDialog::QtSoftwareKeyboardDialog(
             {
                 ui->button_shift,
                 ui->button_shift,
-                ui->button_space,
-                ui->button_space,
+                ui->button_language,
+                ui->button_language,
                 ui->button_space,
                 ui->button_space,
                 ui->button_space,
@@ -181,8 +188,8 @@ QtSoftwareKeyboardDialog::QtSoftwareKeyboardDialog(
             {
                 ui->button_shift_shift,
                 ui->button_shift_shift,
-                ui->button_space_shift,
-                ui->button_space_shift,
+                ui->button_language_shift,
+                ui->button_language_shift,
                 ui->button_space_shift,
                 ui->button_space_shift,
                 ui->button_space_shift,
@@ -271,6 +278,7 @@ QtSoftwareKeyboardDialog::QtSoftwareKeyboardDialog(
         ui->button_exclamation,
         ui->button_ok,
         ui->button_shift,
+        ui->button_language,
         ui->button_space,
         ui->button_hash,
         ui->button_left_bracket,
@@ -320,6 +328,7 @@ QtSoftwareKeyboardDialog::QtSoftwareKeyboardDialog(
         ui->button_equal,
         ui->button_ok_shift,
         ui->button_shift_shift,
+        ui->button_language_shift,
         ui->button_space_shift,
         ui->button_1_num,
         ui->button_2_num,
@@ -375,7 +384,15 @@ QtSoftwareKeyboardDialog::QtSoftwareKeyboardDialog(
     current_text = initialize_parameters.initial_text;
     cursor_position = initialize_parameters.initial_cursor_position;
 
+    if (picked_language_index == KeyboardLayouts::LATIN) {
+        picked_language_index =
+            KeyboardLayouts::LayoutForLocale(QLocale::system().name().toStdString());
+    }
+
     SetTextDrawType();
+    if (inline_ime) {
+        SetupInlineTextField();
+    }
 
     for (auto* button : all_buttons) {
         connect(button, &QPushButton::clicked, this, [this, button](bool) {
@@ -464,15 +481,16 @@ void QtSoftwareKeyboardDialog::ShowInlineKeyboard(
     Core::Frontend::InlineAppearParameters appear_parameters, QPoint pos, QSize size) {
     MoveAndResizeWindow(pos, size);
 
-    ui->topOSK->setStyleSheet(QStringLiteral("background: rgba(0, 0, 0, 0);"));
-
     ui->titleOSK->hide();
     ui->headerBlock->hide();
-    ui->topOSK->hide();
     ui->headerOSK->hide();
     ui->subOSK->hide();
-    ui->inputOSK->hide();
-    ui->charactersOSK->hide();
+    if (!inline_ime) {
+        ui->topOSK->setStyleSheet(QStringLiteral("background: rgba(0, 0, 0, 0);"));
+        ui->topOSK->hide();
+        ui->inputOSK->hide();
+        ui->charactersOSK->hide();
+    }
     ui->inputBoxOSK->hide();
     ui->charactersBoxOSK->hide();
 
@@ -490,23 +508,59 @@ void QtSoftwareKeyboardDialog::ShowInlineKeyboard(
     SetBackspaceOkEnabled();
 
     open();
+
+    if (inline_ime) {
+        ui->line_edit_osk->setFocus();
+        ui->line_edit_osk->setMaxLength(static_cast<int>(initialize_parameters.max_text_length));
+        // The dialog selects the whole text when it opens, and typing would replace it.
+        ui->line_edit_osk->deselect();
+        composing_text.clear();
+        ignored_text.reset();
+        ShowInlineText();
+        SetBackspaceOkEnabled();
+        ui->line_edit_osk->blockSignals(false);
+    }
 }
 
 void QtSoftwareKeyboardDialog::HideInlineKeyboard() {
     StopInputPolling();
+    // Losing the focus can commit a composition, which the game no longer expects.
+    ui->line_edit_osk->blockSignals(true);
+    if (ignored_text) {
+        current_text = ignored_text->input_text;
+        cursor_position = ignored_text->cursor_position;
+        ignored_text.reset();
+    }
     QDialog::hide();
 }
 
 void QtSoftwareKeyboardDialog::InlineTextChanged(
     Core::Frontend::InlineTextParameters text_parameters) {
+    if (inline_ime) {
+        SendInlineTextField();
+    }
+
+    // Some games answer every change with the text they got. The answer can be a key behind, and
+    // setting it would end the composition.
+    if (isVisible() && !composing_text.empty()) {
+        ignored_text = std::move(text_parameters);
+        return;
+    }
+
     current_text = text_parameters.input_text;
     cursor_position = text_parameters.cursor_position;
+
+    // A hidden keyboard still has the last length limit. ShowInlineKeyboard shows the text then.
+    if (inline_ime && isVisible()) {
+        ShowInlineText();
+    }
 
     SetBackspaceOkEnabled();
 }
 
 void QtSoftwareKeyboardDialog::ExitKeyboard() {
     StopInputPolling();
+    ui->line_edit_osk->blockSignals(true);
     QDialog::done(QDialog::Accepted);
 }
 
@@ -524,7 +578,12 @@ void QtSoftwareKeyboardDialog::HighlightCurrentButton() {
                         ? numberpad_buttons[row][column]
                         : keyboard_buttons[static_cast<std::size_t>(bottom_osk_index)][row][column];
     if (!Spotlight::IsBigPictureActive()) {
-        QCursor::setPos(current->mapToGlobal(current->rect().center()));
+        auto position = current->mapToGlobal(current->rect().center());
+        if (position == QCursor::pos()) {
+            // Another page's button was here. This one is only hovered once the cursor moves.
+            position.rx() += 1;
+        }
+        QCursor::setPos(position);
         return;
     }
     if (highlighted_button) {
@@ -610,6 +669,7 @@ void QtSoftwareKeyboardDialog::keyPressEvent(QKeyEvent* event) {
         }
         return;
     case Qt::Key_Return:
+    case Qt::Key_Enter:
         switch (bottom_osk_index) {
         case BottomOSKIndex::LowerCase:
             ui->button_ok->click();
@@ -634,6 +694,11 @@ void QtSoftwareKeyboardDialog::keyPressEvent(QKeyEvent* event) {
         break;
     }
 
+    // The text field already took everything that is text.
+    if (inline_ime) {
+        return;
+    }
+
     const auto entered_text = event->text();
 
     if (entered_text.isEmpty()) {
@@ -641,6 +706,30 @@ void QtSoftwareKeyboardDialog::keyPressEvent(QKeyEvent* event) {
     }
 
     InlineTextInsertString(Common::U16StringFromBuffer(entered_text.utf16(), entered_text.size()));
+}
+
+bool QtSoftwareKeyboardDialog::eventFilter(QObject* watched, QEvent* event) {
+    if (watched == ui->line_edit_osk && event->type() == QEvent::InputMethod) {
+        composing_text = static_cast<QInputMethodEvent*>(event)->preeditString().toStdU16String();
+        // The text field has no signal for a change of only what is composing.
+        watched->event(event);
+        if (composing_text.empty()) {
+            // Windows ends a composition right before it commits the text. Wait for that, or the
+            // character would disappear from the game for a moment.
+            QTimer::singleShot(0, this, &QtSoftwareKeyboardDialog::SendInlineTextField);
+        } else {
+            SendInlineTextField();
+        }
+        return true;
+    }
+    if (watched == ui->line_edit_osk && event->type() == QEvent::KeyPress &&
+        !initialize_parameters.enable_backspace_button) {
+        const auto key = static_cast<QKeyEvent*>(event)->key();
+        if (key == Qt::Key_Backspace || key == Qt::Key_Delete) {
+            return true;
+        }
+    }
+    return QDialog::eventFilter(watched, event);
 }
 
 void QtSoftwareKeyboardDialog::MoveAndResizeWindow(QPoint pos, QSize size) {
@@ -654,7 +743,8 @@ void QtSoftwareKeyboardDialog::MoveAndResizeWindow(QPoint pos, QSize size) {
 }
 
 void QtSoftwareKeyboardDialog::RescaleKeyboardElements(float width, float height) {
-    const float card_height = is_inline                         ? 340.0f
+    const float card_height = inline_ime                        ? 430.0f
+                              : is_inline                       ? 340.0f
                               : ui->topOSK->currentIndex() == 1 ? 600.0f
                                                                 : 560.0f;
     const float scale =
@@ -760,6 +850,10 @@ void QtSoftwareKeyboardDialog::SetKeyboardType() {
             QSizePolicy::Preferred,
             number_pad_page == number_pad ? QSizePolicy::Preferred : QSizePolicy::Ignored);
     }
+
+    SetLayout(initialize_parameters.type == SwkbdType::Qwerty   ? KeyboardLayouts::LATIN
+              : initialize_parameters.type == SwkbdType::Korean ? KeyboardLayouts::KOREAN
+                                                                : picked_layout_index);
 }
 
 void QtSoftwareKeyboardDialog::SetPasswordMode() {
@@ -785,6 +879,8 @@ void QtSoftwareKeyboardDialog::SetTextDrawType() {
         }
 
         connect(ui->line_edit_osk, &QLineEdit::textChanged, [this](const QString& changed_string) {
+            EndBuildingIfChanged();
+
             const auto is_valid = ValidateInputText(changed_string);
 
             const auto text_length = static_cast<u32>(changed_string.length());
@@ -802,6 +898,8 @@ void QtSoftwareKeyboardDialog::SetTextDrawType() {
 
         connect(ui->line_edit_osk, &QLineEdit::cursorPositionChanged,
                 [this](int old_cursor_position, int new_cursor_position) {
+                    EndBuildingIfChanged();
+
                     ui->button_backspace->setEnabled(
                         initialize_parameters.enable_backspace_button && new_cursor_position > 0);
                     ui->button_backspace_shift->setEnabled(
@@ -836,6 +934,8 @@ void QtSoftwareKeyboardDialog::SetTextDrawType() {
         }
 
         connect(ui->text_edit_osk, &QTextEdit::textChanged, [this] {
+            EndBuildingIfChanged();
+
             if (static_cast<u32>(ui->text_edit_osk->toPlainText().length()) >
                 initialize_parameters.max_text_length) {
                 auto text_cursor = ui->text_edit_osk->textCursor();
@@ -860,6 +960,8 @@ void QtSoftwareKeyboardDialog::SetTextDrawType() {
 
         connect(ui->text_edit_osk, &QTextEdit::cursorPositionChanged, [this] {
             const auto new_cursor_position = ui->text_edit_osk->textCursor().position();
+
+            EndBuildingIfChanged();
 
             ui->button_backspace->setEnabled(initialize_parameters.enable_backspace_button &&
                                              new_cursor_position > 0);
@@ -990,11 +1092,14 @@ void QtSoftwareKeyboardDialog::DisableKeyboardButtons() {
         ui->button_space->setDisabled(key_disable_flags.space);
         ui->button_space_shift->setDisabled(key_disable_flags.space);
 
-        ui->button_at->setDisabled(key_disable_flags.at || key_disable_flags.username);
+        DisableSymbolKeys();
+
+        // A game that asks for this type takes no other language.
+        const bool other_languages = initialize_parameters.type != SwkbdType::Qwerty;
+        ui->button_language->setEnabled(other_languages);
+        ui->button_language_shift->setEnabled(other_languages);
 
         ui->button_percent->setDisabled(key_disable_flags.percent || key_disable_flags.username);
-
-        ui->button_slash->setDisabled(key_disable_flags.slash);
 
         ui->button_1->setDisabled(key_disable_flags.numbers);
         ui->button_2->setDisabled(key_disable_flags.numbers);
@@ -1037,17 +1142,16 @@ void QtSoftwareKeyboardDialog::DisableKeyboardButtons() {
 
 void QtSoftwareKeyboardDialog::SetBackspaceOkEnabled() {
     if (is_inline) {
-        ui->button_ok->setEnabled(current_text.size() >= initialize_parameters.min_text_length);
-        ui->button_ok_shift->setEnabled(current_text.size() >=
-                                        initialize_parameters.min_text_length);
-        ui->button_ok_num->setEnabled(current_text.size() >= initialize_parameters.min_text_length);
+        const bool can_submit = current_text.size() >= initialize_parameters.min_text_length;
+        const bool can_erase = initialize_parameters.enable_backspace_button && cursor_position > 0;
 
-        ui->button_backspace->setEnabled(initialize_parameters.enable_backspace_button &&
-                                         cursor_position > 0);
-        ui->button_backspace_shift->setEnabled(initialize_parameters.enable_backspace_button &&
-                                               cursor_position > 0);
-        ui->button_backspace_num->setEnabled(initialize_parameters.enable_backspace_button &&
-                                             cursor_position > 0);
+        ui->button_ok->setEnabled(can_submit);
+        ui->button_ok_shift->setEnabled(can_submit);
+        ui->button_ok_num->setEnabled(can_submit);
+
+        ui->button_backspace->setEnabled(can_erase);
+        ui->button_backspace_shift->setEnabled(can_erase);
+        ui->button_backspace_num->setEnabled(can_erase);
     } else {
         const auto text_length = [this] {
             if (ui->topOSK->currentIndex() == 1) {
@@ -1165,7 +1269,174 @@ void QtSoftwareKeyboardDialog::SetCapsLockShown(bool locked) {
     ui->button_shift_shift->style()->polish(ui->button_shift_shift);
 }
 
+void QtSoftwareKeyboardDialog::SetLayout(std::size_t index) {
+    using namespace KeyboardLayouts;
+
+    layout_index = index;
+    building_text.clear();
+
+    // The first row has the numbers in every language.
+    for (std::size_t key = 0; key < NUM_ROWS * NUM_COLUMNS; ++key) {
+        const auto key_row = key / NUM_COLUMNS + 1;
+        const auto key_column = key % NUM_COLUMNS;
+        keyboard_buttons[0][key_row][key_column]->setText(QChar{LAYOUTS[index].lower[key]});
+        keyboard_buttons[1][key_row][key_column]->setText(QChar{LAYOUTS[index].upper[key]});
+    }
+
+    // The letters show the current language, and the language key the one it switches to.
+    const auto name = [](std::size_t layout) {
+        const auto text = LAYOUTS[layout].name;
+        return QString::fromUtf16(text.data(), text.size());
+    };
+    const auto language = index == LATIN ? picked_language_index : index;
+    ui->button_language->setText(name(index == LATIN ? language : LATIN));
+    ui->button_language_shift->setText(name(NextLayout(language)));
+}
+
+void QtSoftwareKeyboardDialog::DisableSymbolKeys() {
+    const auto& key_disable_flags = initialize_parameters.key_disable_flags;
+
+    // Some languages have a letter there.
+    ui->button_at->setDisabled((key_disable_flags.at || key_disable_flags.username) &&
+                               ui->button_at->text() == QLatin1Char{'@'});
+    ui->button_slash->setDisabled(key_disable_flags.slash &&
+                                  ui->button_slash->text() == QLatin1Char{'/'});
+}
+
+void QtSoftwareKeyboardDialog::SwitchLayout(bool next_language) {
+    using namespace KeyboardLayouts;
+
+    const bool is_latin = layout_index == LATIN;
+    if (!is_latin) {
+        picked_language_index = layout_index;
+    }
+    if (next_language) {
+        picked_language_index = NextLayout(picked_language_index);
+    }
+    picked_layout_index = next_language || is_latin ? picked_language_index : LATIN;
+    SetLayout(picked_layout_index);
+    DisableSymbolKeys();
+
+    // Shift only lasts for one key, as it does for letters.
+    if (next_language && !caps_lock_enabled) {
+        caps_lock_enabled = true;
+        ChangeBottomOSKIndex();
+    }
+}
+
+std::u16string QtSoftwareKeyboardDialog::EditedText() const {
+    if (is_inline) {
+        return current_text;
+    }
+    return (ui->topOSK->currentIndex() == 1 ? ui->text_edit_osk->toPlainText()
+                                            : ui->line_edit_osk->text())
+        .toStdU16String();
+}
+
+s32 QtSoftwareKeyboardDialog::EditedCursor() const {
+    if (is_inline) {
+        return cursor_position;
+    }
+    return ui->topOSK->currentIndex() == 1 ? ui->text_edit_osk->textCursor().position()
+                                           : ui->line_edit_osk->cursorPosition();
+}
+
+void QtSoftwareKeyboardDialog::ReplaceCharacter(std::u16string_view string) {
+    if (is_inline && !inline_ime) {
+        current_text.replace(cursor_position - 1, 1, string);
+        cursor_position += static_cast<s32>(string.size()) - 1;
+
+        SetBackspaceOkEnabled();
+
+        emit SubmitInlineText(SwkbdReplyType::ChangedString, current_text, cursor_position);
+        return;
+    }
+
+    const auto text = QString::fromUtf16(string.data(), string.size());
+    if (!is_inline && ui->topOSK->currentIndex() == 1) {
+        auto text_cursor = ui->text_edit_osk->textCursor();
+        text_cursor.movePosition(QTextCursor::Left, QTextCursor::KeepAnchor);
+        text_cursor.insertText(text);
+    } else {
+        ui->line_edit_osk->setSelection(ui->line_edit_osk->cursorPosition() - 1, 1);
+        ui->line_edit_osk->insert(text);
+    }
+}
+
+void QtSoftwareKeyboardDialog::TypeKey(const QString& text) {
+    const auto compose = KeyboardLayouts::LAYOUTS[layout_index].compose;
+    const auto before = EditedText();
+    const bool replaces_selection = HasSelection();
+
+    if (compose && IsBuildingCharacter()) {
+        const auto replacement = compose(before[EditedCursor() - 1], text[0].unicode());
+        if (!replacement.empty()) {
+            if (before.size() - 1 + replacement.size() <= initialize_parameters.max_text_length) {
+                ReplaceCharacter(replacement);
+                SetBuildingCharacter();
+            }
+            return;
+        }
+    }
+
+    if (is_inline) {
+        InlineTextInsertString(text.toStdU16String());
+    } else if (ui->topOSK->currentIndex() == 1) {
+        ui->text_edit_osk->insertPlainText(text);
+    } else {
+        ui->line_edit_osk->insert(text);
+    }
+
+    if (compose && (replaces_selection || EditedText() != before)) {
+        SetBuildingCharacter();
+    }
+}
+
+bool QtSoftwareKeyboardDialog::EraseKey() {
+    const auto erase = KeyboardLayouts::LAYOUTS[layout_index].erase;
+    if (!erase || !IsBuildingCharacter()) {
+        return false;
+    }
+
+    const auto left = erase(EditedText()[EditedCursor() - 1]);
+    if (left.empty()) {
+        building_text.clear();
+        return false;
+    }
+
+    ReplaceCharacter(left);
+    SetBuildingCharacter();
+    return true;
+}
+
+bool QtSoftwareKeyboardDialog::HasSelection() const {
+    if (is_inline && !inline_ime) {
+        return false;
+    }
+    return ui->topOSK->currentIndex() == 1 ? ui->text_edit_osk->textCursor().hasSelection()
+                                           : ui->line_edit_osk->hasSelectedText();
+}
+
+bool QtSoftwareKeyboardDialog::IsBuildingCharacter() const {
+    return !building_text.empty() && building_cursor > 0 && building_text == EditedText() &&
+           building_cursor == EditedCursor() && !HasSelection();
+}
+
+void QtSoftwareKeyboardDialog::EndBuildingIfChanged() {
+    // Undoing the change later must not bring the old character back.
+    if (!IsBuildingCharacter()) {
+        building_text.clear();
+    }
+}
+
+void QtSoftwareKeyboardDialog::SetBuildingCharacter() {
+    building_text = EditedText();
+    building_cursor = EditedCursor();
+}
+
 void QtSoftwareKeyboardDialog::NormalKeyboardButtonClicked(QPushButton* button) {
+    CommitComposition();
+
     if (button == ui->button_ampersand) {
         if (ui->topOSK->currentIndex() == 1) {
             ui->text_edit_osk->insertPlainText(QStringLiteral("&"));
@@ -1198,8 +1469,17 @@ void QtSoftwareKeyboardDialog::NormalKeyboardButtonClicked(QPushButton* button) 
         return;
     }
 
+    if (button == ui->button_language || button == ui->button_language_shift) {
+        SwitchLayout(button == ui->button_language_shift);
+        return;
+    }
+
     if (button == ui->button_backspace || button == ui->button_backspace_shift ||
         button == ui->button_backspace_num) {
+        if (EraseKey()) {
+            return;
+        }
+
         if (ui->topOSK->currentIndex() == 1) {
             auto text_cursor = ui->text_edit_osk->textCursor();
             ui->text_edit_osk->setTextCursor(text_cursor);
@@ -1219,11 +1499,7 @@ void QtSoftwareKeyboardDialog::NormalKeyboardButtonClicked(QPushButton* button) 
         return;
     }
 
-    if (ui->topOSK->currentIndex() == 1) {
-        ui->text_edit_osk->insertPlainText(button->text());
-    } else {
-        ui->line_edit_osk->insert(button->text());
-    }
+    TypeKey(button->text());
 
     // Revert the keyboard to lowercase if the shift key is active.
     if (bottom_osk_index == BottomOSKIndex::UpperCase && !caps_lock_enabled) {
@@ -1235,6 +1511,9 @@ void QtSoftwareKeyboardDialog::NormalKeyboardButtonClicked(QPushButton* button) 
 }
 
 void QtSoftwareKeyboardDialog::InlineKeyboardButtonClicked(QPushButton* button) {
+    // Some IMEs drop what they were composing here, which can disable OK and backspace.
+    CommitComposition();
+
     if (!button->isEnabled()) {
         return;
     }
@@ -1259,8 +1538,22 @@ void QtSoftwareKeyboardDialog::InlineKeyboardButtonClicked(QPushButton* button) 
         return;
     }
 
+    if (button == ui->button_language || button == ui->button_language_shift) {
+        SwitchLayout(button == ui->button_language_shift);
+        return;
+    }
+
     if (button == ui->button_backspace || button == ui->button_backspace_shift ||
         button == ui->button_backspace_num) {
+        if (EraseKey()) {
+            return;
+        }
+
+        if (inline_ime) {
+            ui->line_edit_osk->backspace();
+            return;
+        }
+
         if (cursor_position <= 0 || current_text.empty()) {
             cursor_position = 0;
             return;
@@ -1281,8 +1574,7 @@ void QtSoftwareKeyboardDialog::InlineKeyboardButtonClicked(QPushButton* button) 
         return;
     }
 
-    const auto button_text = button->text();
-    InlineTextInsertString(Common::U16StringFromBuffer(button_text.utf16(), button_text.size()));
+    TypeKey(button->text());
 
     // Revert the keyboard to lowercase if the shift key is active.
     if (bottom_osk_index == BottomOSKIndex::UpperCase && !caps_lock_enabled) {
@@ -1294,10 +1586,16 @@ void QtSoftwareKeyboardDialog::InlineKeyboardButtonClicked(QPushButton* button) 
 }
 
 void QtSoftwareKeyboardDialog::InlineTextInsertString(std::u16string_view string) {
+    if (inline_ime) {
+        ui->line_edit_osk->insert(QString::fromUtf16(string.data(), string.size()));
+        return;
+    }
+
     if ((current_text.size() + string.size()) > initialize_parameters.max_text_length) {
         return;
     }
 
+    building_text.clear();
     current_text.insert(cursor_position, string);
 
     cursor_position += static_cast<s32>(string.size());
@@ -1305,6 +1603,85 @@ void QtSoftwareKeyboardDialog::InlineTextInsertString(std::u16string_view string
     SetBackspaceOkEnabled();
 
     emit SubmitInlineText(SwkbdReplyType::ChangedString, current_text, cursor_position);
+}
+
+void QtSoftwareKeyboardDialog::SetupInlineTextField() {
+    ui->topOSK->setCurrentIndex(0);
+    ui->boxOSK->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Ignored);
+    // The game only hears of changes while the keyboard is shown.
+    ui->line_edit_osk->blockSignals(true);
+    ui->line_edit_osk->installEventFilter(this);
+
+    connect(ui->line_edit_osk, &QLineEdit::textChanged, this,
+            &QtSoftwareKeyboardDialog::SendInlineTextField);
+    connect(ui->line_edit_osk, &QLineEdit::cursorPositionChanged, this,
+            &QtSoftwareKeyboardDialog::SendInlineTextField);
+}
+
+void QtSoftwareKeyboardDialog::SendInlineTextField() {
+    if (ui->line_edit_osk->signalsBlocked()) {
+        return;
+    }
+
+    // The game shows what is composing too, as far as the text field will take it.
+    auto text = ui->line_edit_osk->text().toStdU16String();
+    auto position = ui->line_edit_osk->cursorPosition();
+    const auto composing =
+        std::u16string_view{composing_text}.substr(0, ui->line_edit_osk->maxLength() - text.size());
+    text.insert(position, composing);
+    position += static_cast<s32>(composing.size());
+
+    bool text_changed = text != current_text;
+    if (composing_text.empty() && ignored_text) {
+        // If the game had set another text, send this one again so that it can do so now.
+        text_changed |= text != ignored_text->input_text;
+        ignored_text.reset();
+    }
+    if (!text_changed && position == cursor_position) {
+        return;
+    }
+    current_text = std::move(text);
+    cursor_position = position;
+
+    EndBuildingIfChanged();
+    ShowInlineTextLength();
+    SetBackspaceOkEnabled();
+
+    emit SubmitInlineText(text_changed ? SwkbdReplyType::ChangedString
+                                       : SwkbdReplyType::MovedCursor,
+                          current_text, cursor_position);
+}
+
+void QtSoftwareKeyboardDialog::ShowInlineText() {
+    const QSignalBlocker blocker{ui->line_edit_osk};
+    const auto text = QString::fromStdU16String(current_text);
+
+    // Setting the text or the cursor ends a composition, so leave them alone if they are right.
+    if (ui->line_edit_osk->text() != text) {
+        ui->line_edit_osk->setText(text);
+        current_text = ui->line_edit_osk->text().toStdU16String();
+    }
+    if (ui->line_edit_osk->cursorPosition() != cursor_position) {
+        ui->line_edit_osk->setCursorPosition(cursor_position);
+        cursor_position = ui->line_edit_osk->cursorPosition();
+    }
+
+    ShowInlineTextLength();
+}
+
+void QtSoftwareKeyboardDialog::ShowInlineTextLength() {
+    ui->label_characters->setText(QStringLiteral("%1/%2")
+                                      .arg(current_text.size())
+                                      .arg(initialize_parameters.max_text_length));
+}
+
+void QtSoftwareKeyboardDialog::CommitComposition() {
+    // On Windows only reset() commits. commit() is for the platforms that implement it.
+    QGuiApplication::inputMethod()->commit();
+    QGuiApplication::inputMethod()->reset();
+    if (inline_ime) {
+        SendInlineTextField();
+    }
 }
 
 void QtSoftwareKeyboardDialog::SetupMouseHover() {
@@ -1368,6 +1745,8 @@ void QtSoftwareKeyboardDialog::PollInput() {
 }
 
 void QtSoftwareKeyboardDialog::TranslateButtonPress(Core::HID::NpadButton button) {
+    const auto previous_osk_index = bottom_osk_index;
+
     switch (button) {
     case Core::HID::NpadButton::A:
         switch (bottom_osk_index) {
@@ -1482,6 +1861,11 @@ void QtSoftwareKeyboardDialog::TranslateButtonPress(Core::HID::NpadButton button
     default:
         break;
     }
+
+    // Shift shows another page, with its own buttons.
+    if (bottom_osk_index != previous_osk_index) {
+        HighlightCurrentButton();
+    }
 }
 
 void QtSoftwareKeyboardDialog::MoveButtonDirection(Direction direction) {
@@ -1555,6 +1939,15 @@ void QtSoftwareKeyboardDialog::MoveButtonDirection(Direction direction) {
 }
 
 void QtSoftwareKeyboardDialog::MoveTextCursorDirection(Direction direction) {
+    building_text.clear();
+
+    if (inline_ime) {
+        CommitComposition();
+        ui->line_edit_osk->setCursorPosition(ui->line_edit_osk->cursorPosition() +
+                                             (direction == Direction::Left ? -1 : 1));
+        return;
+    }
+
     switch (direction) {
     case Direction::Left:
         if (is_inline) {

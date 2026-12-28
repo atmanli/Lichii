@@ -65,6 +65,7 @@ add_executable(lichii
     applets/qt_error.h
     applets/qt_profile_select.cpp
     applets/qt_profile_select.h
+    applets/keyboard_layouts.h
     applets/qt_software_keyboard.cpp
     applets/qt_software_keyboard.h
     applets/qt_software_keyboard.ui

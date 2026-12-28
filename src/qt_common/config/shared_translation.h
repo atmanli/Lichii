@@ -28,6 +28,9 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent);
 
 std::unique_ptr<ComboboxTranslationMap> ComboboxEnumeration(QObject* parent);
 
+QString NvnFallbackMessage();
+QString GraphicsPathDescription();
+
 /// A text from the maps below, in the UI's language (the language `translator` holds). The maps
 /// hold the English texts, which QT_TRANSLATE_NOOP only marks for lupdate, so they are translated
 /// where they are shown. Many languages translate a setting's name in the settings dialog
@@ -77,14 +80,17 @@ static const std::map<Settings::NvidiaDlssPreset, QString> nvidia_dlss_preset_te
 };
 
 static const std::map<Settings::FrameGenType, QString> frame_gen_type_texts_map = {
+#ifdef HAS_LSFG4
+    {Settings::FrameGenType::Lsfg, QStringLiteral(QT_TRANSLATE_NOOP("MainWindow", "LSFG 3.1"))},
+#else
     {Settings::FrameGenType::Lsfg, QStringLiteral(QT_TRANSLATE_NOOP("MainWindow", "LSFG"))},
+#endif
     {Settings::FrameGenType::OpticalFlow,
      QStringLiteral(QT_TRANSLATE_NOOP("MainWindow", "Optical Flow"))},
     {Settings::FrameGenType::NvidiaDlssG,
      QStringLiteral(QT_TRANSLATE_NOOP("MainWindow", "NVIDIA DLSS Frame Generation"))},
     {Settings::FrameGenType::FlyHigh, QStringLiteral(QT_TRANSLATE_NOOP("MainWindow", "FlyHigh"))},
-    {Settings::FrameGenType::OpticalFlowClassic,
-     QStringLiteral(QT_TRANSLATE_NOOP("MainWindow", "Classic Flow"))},
+    {Settings::FrameGenType::Lsfg4, QStringLiteral(QT_TRANSLATE_NOOP("MainWindow", "LSFG 4.0"))},
 };
 
 static const std::map<Settings::ScalingFilter, QString> scaling_filter_texts_map = {

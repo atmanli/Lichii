@@ -2116,7 +2116,11 @@ QString GlobalValue(const ConfigurationShared::Widget* editor) {
         if (setting == &Settings::values.fps_limit && value.toInt() == 0) {
             return SettingsPage::tr("Auto");
         }
-        return spin->prefix() + value + spin->suffix();
+        // A word suffix ("nits") gets the space BindSpin gives the copy's suffix.
+        const QString suffix = spin->suffix();
+        return spin->prefix() + value +
+               (!suffix.isEmpty() && suffix.front().isLetter() ? QChar::fromLatin1(' ') + suffix
+                                                               : suffix);
     }
     if (value == QStringLiteral("true") || value == QStringLiteral("false")) {
         return value == QStringLiteral("true") ? SettingsPage::tr("On") : SettingsPage::tr("Off");
@@ -2975,6 +2979,18 @@ void SettingsPage::SetBadge(int category, const QString& tab, int count) {
     }
 }
 
+void SettingsPage::SetAdvancedWidgetVisible(int category, QWidget* widget, bool visible) {
+    widget->setProperty("sourceVisible", visible);
+    if (building) {
+        return;
+    }
+    if (search->text().trimmed().isEmpty()) {
+        RefreshCategory(category);
+    } else {
+        UpdateSearch();
+    }
+}
+
 void SettingsPage::AddAdvancedNote(int category, const QString& key, const QString& text,
                                    const QAbstractButton* toggle) {
     auto* note = Note(text);
@@ -2982,12 +2998,7 @@ void SettingsPage::AddAdvancedNote(int category, const QString& key, const QStri
     note->setProperty("sourceVisible", toggle == nullptr || toggle->isChecked());
     if (AddAdvancedWidget(category, key, note, text) && toggle != nullptr) {
         connect(toggle, &QAbstractButton::toggled, note, [this, category, note](bool checked) {
-            note->setProperty("sourceVisible", checked);
-            if (search->text().trimmed().isEmpty()) {
-                RefreshCategory(category);
-            } else {
-                UpdateSearch();
-            }
+            SetAdvancedWidgetVisible(category, note, checked);
         });
     }
 }
@@ -3602,7 +3613,6 @@ void SettingsPage::SetCategory(int category) {
     RefreshCategory(category);
     if (IsBigPictureActive() && entry.parent != -1) {
         if (auto* selector = entry.panel->findChild<SegmentedControl*>()) {
-            window()->setAttribute(Qt::WA_KeyboardFocusChange);
             selector->setFocus(Qt::TabFocusReason);
         }
     }
@@ -3612,6 +3622,22 @@ void SettingsPage::SetCategory(int category) {
 void SettingsPage::SetTab(int category, const QString& tab) {
     categories[category].active_chip = tab;
     SetCategory(category);
+    if (!IsBigPictureActive()) {
+        return;
+    }
+    // The link that was pressed is hidden now, and Qt has moved the focus on to the back button.
+    const auto& entry = categories[category];
+    const auto& top = entry.parent == -1 ? entry : categories[entry.parent];
+    if (entry.tab_scroll == nullptr || entry.tab_scroll->isHidden()) {
+        // A page with a single tab doesn't show it.
+        (top.button->isVisible() ? top.button : top.phone_button)->setFocus(Qt::TabFocusReason);
+        return;
+    }
+    for (auto* chip : static_cast<ChipBar*>(entry.chips)->Chips()) {
+        if (chip->isChecked()) {
+            chip->setFocus(Qt::TabFocusReason);
+        }
+    }
 }
 
 void SettingsPage::SetSearchAliases(const QString& key, const QStringList& aliases) {
@@ -3703,7 +3729,21 @@ bool SettingsPage::RefreshCategory(int index) {
                         return;
                     }
                     SetTab(index, tab);
-                    QTimer::singleShot(0, row, [this, row] { scroll->ensureWidgetVisible(row); });
+                    const QPointer<QWidget> focused = window()->focusWidget();
+                    QTimer::singleShot(0, row, [this, row, focused] {
+                        scroll->ensureWidgetVisible(row);
+                        // A direction pressed since then has moved the focus already.
+                        if (!IsBigPictureActive() || window()->focusWidget() != focused) {
+                            return;
+                        }
+                        for (auto* control : row->findChildren<QWidget*>()) {
+                            if (control->isVisible() && control->isEnabled() &&
+                                control->focusPolicy() != Qt::NoFocus) {
+                                control->setFocus(Qt::TabFocusReason);
+                                break;
+                            }
+                        }
+                    });
                 });
             }
             if (path) {
@@ -4126,15 +4166,19 @@ QString SettingsPage::ClosedSettingLabel(const QComboBox* source, u32 setting_id
     } else if (setting_id == Settings::values.frame_gen_type.Id()) {
         switch (static_cast<Settings::FrameGenType>(value)) {
         case Settings::FrameGenType::Lsfg:
+#ifdef HAS_LSFG4
+            return tr("LSFG 3.1");
+#else
             return tr("LSFG");
+#endif
+        case Settings::FrameGenType::Lsfg4:
+            return tr("LSFG 4.0");
         case Settings::FrameGenType::OpticalFlow:
             return tr("Optical Flow");
         case Settings::FrameGenType::NvidiaDlssG:
             return tr("DLSS FG");
         case Settings::FrameGenType::FlyHigh:
             return tr("FlyHigh");
-        case Settings::FrameGenType::OpticalFlowClassic:
-            return tr("Classic Flow");
         }
     } else if (setting_id == Settings::values.scaling_filter.Id()) {
         switch (static_cast<Settings::ScalingFilter>(value)) {

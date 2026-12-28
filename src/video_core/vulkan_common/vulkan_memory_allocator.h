@@ -14,6 +14,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <span>
 #include <string>
 #include <unordered_map>
@@ -158,7 +159,8 @@ void NoteImageFreed(VmaAllocator allocator, VmaAllocation allocation) noexcept;
                               AllocationKind kind) const;
 
         /// Returns a backed image, or a null image when memory is unavailable.
-        vk::Image TryCreateImage(const VkImageCreateInfo &ci, bool dedicated = false) const;
+        vk::Image TryCreateImage(const VkImageCreateInfo &ci, bool dedicated = false,
+                                 u64 preparation_limit = 0) const;
 
         /// A sparse resident image with nothing bound (reads return zero, writes are dropped), or
         /// a null image when the device can't make one.
@@ -181,6 +183,32 @@ void NoteImageFreed(VmaAllocator allocator, VmaAllocation allocation) noexcept;
         /// texture cache collects aggressively when it grows.
         u32 FailedImages() const noexcept {
             return failed_images.load(std::memory_order_relaxed);
+        }
+
+        /// Actual host or device exhaustion during preparation. A skipped candidate
+        /// does not count, and a failed preparation is not a failed draw.
+        u32 FailedPreparations() const noexcept {
+            return failed_preparations.load(std::memory_order_relaxed);
+        }
+
+        /// Finish a speculative image before the cache registers it. A later mip can
+        /// run out of memory after earlier views have already been created.
+        template <typename CreateViews>
+        void PrepareImageViews(vk::Image& image, std::vector<vk::ImageView>& views,
+                               CreateViews&& create_views) const {
+            try {
+                create_views();
+                return;
+            } catch (const vk::Exception& error) {
+                if (!vk::IsMemoryError(error.GetResult())) {
+                    throw;
+                }
+            } catch (const std::bad_alloc&) {
+                // Allocating the view array can also exhaust host memory.
+            }
+            views.clear();
+            image.reset();
+            failed_preparations.fetch_add(1, std::memory_order_relaxed);
         }
 
         /// Registers a callback that reclaims cached transient images before VMA relaxes
@@ -242,7 +270,8 @@ void NoteImageFreed(VmaAllocator allocator, VmaAllocation allocation) noexcept;
         /// CreateImage's fallbacks; the image is left null when the result is an error.
         /// may_fail: the caller handles out-of-memory errors and only accepts backed images.
         VkResult AllocateImage(const VkImageCreateInfo &ci, bool dedicated, bool may_fail,
-                               vk::Image &image, AllocationKind kind = AllocationKind::Count) const;
+                               vk::Image &image, AllocationKind kind,
+                               u64 preparation_limit = 0) const;
 
         /// CreateBuffer's fallbacks; the buffer is left null when the result is an error.
         /// min_alignment over 1 aligns the allocation and skips the separate buffer pool.
@@ -270,6 +299,7 @@ void NoteImageFreed(VmaAllocator allocator, VmaAllocation allocation) noexcept;
         u32 valid_memory_types{~0u};
         mutable std::atomic<u32> pressure_events{0};
         mutable std::atomic<u32> failed_images{0};
+        mutable std::atomic<u32> failed_preparations{0};
         /// steady_clock time (ns) of the last host placement logged after the first ones.
         mutable std::atomic<s64> last_spill_log{0};
         mutable std::atomic<u64> spilled_bytes{0};   ///< Since the start of the session

@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <QCoreApplication>
 #include <QObject>
 #include <QString>
 #include "frozen/map.h"
@@ -68,7 +69,7 @@ static const constexpr frozen::map<StringKey, frozen::string, 28> strings = {
     {DataManagerSavesTooltip,
      QT_TR_NOOP("Contains game save data. DO NOT REMOVE UNLESS YOU KNOW WHAT YOU'RE DOING!")},
     {DataManagerShadersTooltip,
-     QT_TR_NOOP("Contains Vulkan and OpenGL pipeline caches. Generally safe to remove.")},
+     QT_TR_NOOP("Contains Vulkan pipeline caches. Generally safe to remove.")},
     {DataManagerUserNandTooltip, QT_TR_NOOP("Contains updates and DLC for games.")},
     {DataManagerSysNandTooltip, QT_TR_NOOP("Contains firmware and applet data.")},
     {DataManagerModsTooltip, QT_TR_NOOP("Contains game mods, patches, and cheats.")},
@@ -135,7 +136,7 @@ static const constexpr frozen::map<StringKey, frozen::string, 28> strings = {
 };
 
 static inline const QString Lookup(StringKey key) {
-    return QObject::tr(strings.at(key).data());
+    return QCoreApplication::translate("QtCommon::StringLookup", strings.at(key).data());
 }
 
 } // namespace QtCommon::StringLookup

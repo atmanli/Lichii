@@ -13,7 +13,6 @@
 #include <QComboBox>
 #include <QCoreApplication>
 #include <QDirIterator>
-#include <QFileDialog>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
@@ -33,6 +32,7 @@
 #include "lichii/configuration/iidb_key_dialog.h"
 #include "ui_configure_ui.h"
 
+#include "qt_common/abstract/file_picker.h"
 #include "qt_common/config/uisettings.h"
 #include "qt_common/qt_compat.h"
 
@@ -151,18 +151,26 @@ ConfigureUi::ConfigureUi(Core::System& system_, QWidget* parent)
     ui->setupUi(this);
     connect(ui->iidb_api_key, &QPushButton::clicked, this, [this] { IiDB::ConfigureKey(this); });
 
-    // Optional SteamGridDB artwork lookup for games without artwork; off while the key is empty.
+    // Banners and missing icons from SteamGridDB, through Lichii's proxy unless a key is set.
     {
+        steamgriddb_auto_art = new QCheckBox(tr("Download artwork automatically"), this);
+        steamgriddb_auto_art->setObjectName(QStringLiteral("steamgriddb_auto_art"));
+        steamgriddb_auto_art->setToolTip(
+            tr("Looks up a banner for every game, and an icon for games without one, on "
+               "steamgriddb.com. Art you choose yourself is never replaced, and art already "
+               "downloaded is kept when this is off."));
+        ui->GeneralVerticalLayout->addWidget(steamgriddb_auto_art);
+
         auto* const key_layout = new QHBoxLayout;
         auto* const key_label = new QLabel(tr("SteamGridDB API key:"), this);
         steamgriddb_key_edit = new QLineEdit(this);
+        steamgriddb_key_edit->setObjectName(QStringLiteral("steamgriddb_api_key"));
         steamgriddb_key_edit->setEchoMode(QLineEdit::Password);
-        steamgriddb_key_edit->setPlaceholderText(tr("Empty: no online lookup"));
+        steamgriddb_key_edit->setPlaceholderText(tr("Optional"));
         steamgriddb_key_edit->setClearButtonEnabled(true);
         const QString tooltip =
-            tr("Artwork is looked up on steamgriddb.com only when a key is set, for games that "
-               "have no icon and no custom artwork. The picture is saved as the game's custom "
-               "artwork, so you can still replace it in Configure Game.");
+            tr("Optional. Without a key, artwork comes through a shared proxy that needs none. "
+               "With your own key, Lichii asks steamgriddb.com directly.");
         key_label->setToolTip(tooltip);
         steamgriddb_key_edit->setToolTip(tooltip);
         auto* const key_link = new QLabel(
@@ -199,10 +207,10 @@ ConfigureUi::ConfigureUi(Core::System& system_, QWidget* parent)
 
     // Set screenshot path to user specification.
     connect(ui->screenshot_path_button, &QToolButton::pressed, this, [this] {
-        auto dir =
-            QFileDialog::getExistingDirectory(this, tr("Select Screenshots Path..."),
-                                              QString::fromStdString(Common::FS::GetEdenPathString(
-                                                  Common::FS::EdenPath::ScreenshotsDir)));
+        auto dir = QtCommon::FilePicker::GetExistingDirectory(
+            this, tr("Select Screenshots Path..."),
+            QString::fromStdString(
+                Common::FS::GetEdenPathString(Common::FS::EdenPath::ScreenshotsDir)));
         if (!dir.isEmpty()) {
             if (dir.back() != QChar::fromLatin1('/')) {
                 dir.append(QChar::fromLatin1('/'));
@@ -226,13 +234,18 @@ void ConfigureUi::ApplyConfiguration() {
     UISettings::values.show_size = ui->show_size->isChecked();
     UISettings::values.show_types = ui->show_types->isChecked();
     UISettings::values.show_play_time = ui->show_play_time->isChecked();
+    UISettings::values.show_library_banner = ui->show_library_banner->isChecked();
+    UISettings::values.show_console_badges = ui->show_console_badges->isChecked();
     UISettings::values.folder_icon_size = ui->folder_icon_size_combobox->currentData().toUInt();
     UISettings::values.row_1_text_id = ui->row_1_text_combobox->currentData().toUInt();
     UISettings::values.row_2_text_id = ui->row_2_text_combobox->currentData().toUInt();
     UISettings::values.steamgriddb_api_key =
         steamgriddb_key_edit->text().trimmed().toStdString();
+    UISettings::values.steamgriddb_auto_art = steamgriddb_auto_art->isChecked();
 
     UISettings::values.enable_screenshot_save_as = ui->enable_screenshot_save_as->isChecked();
+    UISettings::values.screenshot_flash = ui->screenshot_flash->isChecked();
+    UISettings::values.screenshot_sound = ui->screenshot_sound->isChecked();
     Common::FS::SetEdenPath(Common::FS::EdenPath::ScreenshotsDir,
                             ui->screenshot_path_edit->text().toStdString());
 
@@ -245,6 +258,7 @@ void ConfigureUi::ApplyConfiguration() {
 void ConfigureUi::SetConfiguration() {
     steamgriddb_key_edit->setText(
         QString::fromStdString(UISettings::values.steamgriddb_api_key.GetValue()));
+    steamgriddb_auto_art->setChecked(UISettings::values.steamgriddb_auto_art.GetValue());
     ui->theme_combobox->setCurrentIndex(
         ui->theme_combobox->findData(QString::fromStdString(UISettings::values.theme)));
     const QString language = QString::fromStdString(UISettings::values.language.GetValue());
@@ -264,11 +278,15 @@ void ConfigureUi::SetConfiguration() {
     ui->show_size->setChecked(UISettings::values.show_size.GetValue());
     ui->show_types->setChecked(UISettings::values.show_types.GetValue());
     ui->show_play_time->setChecked(UISettings::values.show_play_time.GetValue());
+    ui->show_library_banner->setChecked(UISettings::values.show_library_banner.GetValue());
+    ui->show_console_badges->setChecked(UISettings::values.show_console_badges.GetValue());
     ui->folder_icon_size_combobox->setCurrentIndex(
         ui->folder_icon_size_combobox->findData(UISettings::values.folder_icon_size.GetValue()));
 
     ui->enable_screenshot_save_as->setChecked(
         UISettings::values.enable_screenshot_save_as.GetValue());
+    ui->screenshot_flash->setChecked(UISettings::values.screenshot_flash.GetValue());
+    ui->screenshot_sound->setChecked(UISettings::values.screenshot_sound.GetValue());
     ui->screenshot_path_edit->setText(QString::fromStdString(
         Common::FS::GetEdenPathString(Common::FS::EdenPath::ScreenshotsDir)));
 

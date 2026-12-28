@@ -68,6 +68,11 @@ struct Patch {
 // Frontends only need to list what is unchecked.
 [[nodiscard]] std::vector<std::string> StoredDisabledAddons(u64 title_id,
                                                             std::vector<std::string> unchecked);
+
+// Whether a title's disabled_addons turn off its update of this version ("Update@<version>")
+// or all of its updates ("Update").
+[[nodiscard]] bool IsUpdateDisabled(const std::vector<std::string>& disabled, u32 version);
+
 // An enabled cheat that writes code or state of an applied built-in patch. Ranges are main module
 // offsets, end exclusive.
 struct BuiltinCheatOverlap {
@@ -103,6 +108,15 @@ public:
     // - Game Updates, unless apply_update is false
     // - LayeredExeFS
     [[nodiscard]] VirtualDir PatchExeFS(VirtualDir exefs, bool apply_update = true) const;
+
+    // The Switch 2 program the title runs given its base program's (nullopt for Switch 1). An
+    // enabled update replaces the base ExeFS, so its NPDM decides when it has one: a Switch 2
+    // Edition installed as the update of a Switch 1 base runs as Switch 2.
+    [[nodiscard]] std::optional<u64> GetSwitch2ProgramId(std::optional<u64> base) const;
+
+    [[nodiscard]] std::optional<std::string> GetEnabledUpdateDisplayVersion(
+        bool include_revision) const;
+    [[nodiscard]] std::string GetBaseDisplayVersion() const;
 
     // Currently tracked NSO patches:
     // - IPS
@@ -152,6 +166,9 @@ public:
     [[nodiscard]] std::vector<std::string> GetDisabledAddons() const;
 
 private:
+    struct SelectedUpdate;
+    [[nodiscard]] std::optional<SelectedUpdate> SelectUpdate(
+        const std::vector<std::string>& disabled) const;
     [[nodiscard]] VirtualDir GetModificationLoadRoot(bool sdmc = false) const;
     void ApplyLayeredFS(VirtualFile& romfs, ContentRecordType type) const;
     [[nodiscard]] std::vector<VirtualFile> CollectPatches(const std::vector<VirtualDir>& patch_dirs,

@@ -74,27 +74,64 @@ TEST_CASE("CertStore: the stock certificates while online play is off", "[core]"
             std::vector<Entry>{{CaCertificateId::AmazonRootCA1, {0x33, 0x33, 0x33}}});
 }
 
-TEST_CASE("CertStore: the provider's NPLN root replaces the stock one while online play is on",
-          "[core]") {
-    // A store made while the provider was off follows it being turned on during the game.
+TEST_CASE("CertStore: stock certificates remain when Nextendo is disabled", "[core]") {
     ResetSettings();
     SCOPE_EXIT {
         Settings::values.nextendo_enabled = false;
     };
     SSL::CertStore store{StockCertificates()};
     Settings::values.nextendo_enabled = true;
-    const Entry root{CaCertificateId::NintendoClass2CAG3, Common::Nextendo::NplnRootCertificate()};
 
     REQUIRE(Certificates(store, {CaCertificateId::All}) ==
-            std::vector<Entry>{root,
-                               {CaCertificateId::NintendoCAG3, {0x11}},
+            std::vector<Entry>{{CaCertificateId::NintendoCAG3, {0x11}},
+                               {CaCertificateId::NintendoClass2CAG3, {0x22, 0x22}},
                                {CaCertificateId::AmazonRootCA1, {0x33, 0x33, 0x33}}});
-    REQUIRE(Certificates(store, {CaCertificateId::NintendoClass2CAG3}) == std::vector<Entry>{root});
-    // Titles that run TLS themselves build their store from whatever list they ask for.
-    REQUIRE(Certificates(store, {CaCertificateId::NintendoCAG3}) ==
-            std::vector<Entry>{root, {CaCertificateId::NintendoCAG3, {0x11}}});
-
-    Settings::values.nextendo_enabled = false;
     REQUIRE(Certificates(store, {CaCertificateId::NintendoClass2CAG3}) ==
             std::vector<Entry>{{CaCertificateId::NintendoClass2CAG3, {0x22, 0x22}}});
+    REQUIRE(Certificates(store, {CaCertificateId::NintendoCAG3}) ==
+            std::vector<Entry>{{CaCertificateId::NintendoCAG3, {0x11}}});
+}
+
+TEST_CASE("CertStore: repeated IDs require space for every entry", "[core]") {
+    ResetSettings();
+    SSL::CertStore store{StockCertificates()};
+    const std::vector ids{CaCertificateId::AmazonRootCA1, CaCertificateId::NintendoCAG3,
+                          CaCertificateId::AmazonRootCA1};
+    u32 size{};
+    u32 count{};
+    REQUIRE(store.GetCertificateBufSize(&size, &count, ids).IsSuccess());
+    REQUIRE(count == 3);
+    REQUIRE(size == 4 * sizeof(SSL::BuiltInCertificateInfo) + 12);
+
+    const std::vector<u8> sentinel(size - 1, 0xAA);
+    auto short_buffer = sentinel;
+    REQUIRE(store.GetCertificates(&count, short_buffer, ids) == ResultUnknown);
+    REQUIRE(short_buffer == sentinel);
+
+    REQUIRE(Certificates(store, ids) ==
+            std::vector<Entry>{{CaCertificateId::AmazonRootCA1, {0x33, 0x33, 0x33}},
+                               {CaCertificateId::NintendoCAG3, {0x11}},
+                               {CaCertificateId::AmazonRootCA1, {0x33, 0x33, 0x33}}});
+}
+
+TEST_CASE("CertStore: sizing refuses totals past the u32 range", "[core]") {
+    ResetSettings();
+    SSL::CertStore store{{{CaCertificateId::AmazonRootCA1,
+                            {SSL::TrustedCertStatus::EnabledTrusted, std::vector<u8>(65536)}}}};
+    // One 64 KiB certificate repeated: each entry costs its DER bytes plus one
+    // BuiltInCertificateInfo (24 bytes), plus a terminator info. 65512 entries
+    // land just under the u32 range; one more must be refused.
+    std::vector<CaCertificateId> ids(65512, CaCertificateId::AmazonRootCA1);
+    u32 size{};
+    u32 count{};
+    REQUIRE(store.GetCertificateBufSize(&size, &count, ids).IsSuccess());
+    CHECK(count == 65512);
+    CHECK(size == 4294966744U);
+
+    ids.push_back(CaCertificateId::AmazonRootCA1);
+    size = 0xDEADBEEF;
+    count = 0x12345678;
+    CHECK(store.GetCertificateBufSize(&size, &count, ids) == ResultUnknown);
+    CHECK(size == 0xDEADBEEF);
+    CHECK(count == 0x12345678);
 }

@@ -80,6 +80,8 @@ struct TransformFeedbackVarying {
     u32 stride{};
     u32 offset{};
     u32 components{};
+
+    bool operator==(const TransformFeedbackVarying&) const = default;
 };
 
 struct RuntimeInfo {
@@ -93,6 +95,7 @@ struct RuntimeInfo {
     /// Fragment stage after the mesh emulation's vertex shader: PrimitiveId is the flat input at
     /// this generic location, not the built-in. ~0 when the mesh program writes no PrimitiveId.
     u32 primitive_id_location{~0U};
+    bool mesh_primitive_id_base{};
     /// Last pre-rasterization stage: generic outputs the fragment stage reads screen-linear.
     /// They are written times Position.w and the fragment stage reads them perspective-correct
     /// times FragCoord.w, so clipping a primitive close to the camera interpolates them right.
@@ -100,6 +103,9 @@ struct RuntimeInfo {
     /// Fragment stage: the previous stage writes noperspective_outputs (not a mesh program).
     bool scaled_noperspective_inputs{};
     std::map<IR::Attribute, IR::Attribute> previous_stage_legacy_stores_mapping;
+
+    /// The viewport a primitive goes to is added to its layer (needs Profile::support_viewport_mask).
+    bool viewport_relative_layer{};
 
     bool convert_depth_mode{};
     bool force_early_z{};
@@ -119,8 +125,6 @@ struct RuntimeInfo {
 
     /// Static Y negate value
     bool y_negate{};
-    /// Use storage buffers instead of global pointers on GLASM
-    bool glasm_use_storage_buffers{};
 
     /// Transform feedback state for each varying
     std::array<TransformFeedbackVarying, 256> xfb_varyings{};
@@ -147,6 +151,8 @@ struct RuntimeInfo {
     u32 mesh_task_offsets_binding{~0U};
     u32 mesh_task_args_binding{~0U};
     u32 mesh_task_payload_stride{}; ///< payload buffer words per task workgroup
+
+    bool operator==(const RuntimeInfo&) const = default;
 };
 
 } // namespace Shader

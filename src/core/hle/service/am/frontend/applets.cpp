@@ -46,7 +46,7 @@ void FrontendApplet::Initialize() {
     const auto common_data = common->GetData();
 
     ASSERT(common_data.size() >= sizeof(CommonArguments));
-    std::memcpy(&common_args, common_data.data(), sizeof(CommonArguments));
+    ReadArgument(common_args, common_data);
 
     initialized = true;
 }
@@ -72,6 +72,8 @@ void FrontendApplet::PushInteractiveOutData(std::shared_ptr<IStorage> storage) {
 }
 
 void FrontendApplet::Exit() {
+    IgnoreWindowReplies();
+    picture_hold.End();
     auto applet_ = applet.lock();
     {
         std::scoped_lock lk{applet_->lock};
@@ -200,7 +202,9 @@ void FrontendAppletHolder::SetDefaultAppletsIfMissing() {
     }
 
     if (frontend.profile_select == nullptr) {
-        frontend.profile_select = std::make_unique<Core::Frontend::DefaultProfileSelectApplet>();
+        frontend.profile_select =
+            std::make_unique<Core::Frontend::DefaultProfileSelectApplet>(
+                system.GetProfileManager());
     }
 
     if (frontend.software_keyboard == nullptr) {
@@ -245,6 +249,7 @@ std::shared_ptr<FrontendApplet> FrontendAppletHolder::GetApplet(std::shared_ptr<
     case AppletId::LoginShare:
     case AppletId::WebAuth:
     case AppletId::Lhub:
+    case AppletId::Nx2Web:
         return std::make_shared<WebBrowser>(system, applet, mode, *frontend.web_browser);
     case AppletId::PhotoViewer:
         return std::make_shared<PhotoViewer>(system, applet, mode, *frontend.photo_viewer);

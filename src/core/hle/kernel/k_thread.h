@@ -254,16 +254,22 @@ public:
     /// Sets the value of the TPIDR_EL0 Read/Write system register for this thread.
     void SetTpidrEl0(u64 value) {
         m_thread_context.tpidr = value;
+        m_context_gen.fetch_add(1, std::memory_order_release);
     }
 
     void CloneFpuStatus(KernelCore& kernel);
 
     Svc::ThreadContext& GetContext() {
+        m_context_gen.fetch_add(1, std::memory_order_release);
         return m_thread_context;
     }
 
     const Svc::ThreadContext& GetContext() const {
         return m_thread_context;
+    }
+
+    u64 GetContextGen() const noexcept {
+        return m_context_gen.load(std::memory_order_acquire);
     }
 
     std::shared_ptr<Common::Fiber>& GetHostContext();
@@ -374,6 +380,14 @@ public:
     // The starting thread owns these references; Finalize also releases unconsumed entries.
     void RecordStartupThread(KernelCore& kernel, KThread* thread);
     void WaitForStartupThreads(KernelCore& kernel);
+
+    void SetStarvedWorkerOf(u64 creator_id) {
+        m_starved_worker_creator_id = creator_id;
+    }
+
+    bool IsStarvedWorkerOf(u64 creator_id) const {
+        return m_starved_worker_creator_id == creator_id;
+    }
 
     s64 GetYieldScheduleCount() const {
         return m_schedule_count;
@@ -593,6 +607,9 @@ public:
     ThreadWaitReasonForDebugging GetWaitReasonForDebugging() const {
         return m_wait_reason_for_debugging;
     }
+
+    /// The objects the thread waits for the first of. Only valid while the scheduler lock is held.
+    std::span<KSynchronizationObject* const> GetWaitObjectsForDebugging(KernelCore& kernel) const;
 
     ThreadType GetThreadType() const {
         return m_thread_type;
@@ -910,6 +927,7 @@ private:
     s64 m_schedule_count{};
     s64 m_last_scheduled_tick{};
     std::vector<KThread*> m_pending_started_threads;
+    u64 m_starved_worker_creator_id{};
     std::atomic<bool> m_entered_kernel{false};
     std::atomic<Nx2ThreadStats::Counters*> m_nx2_stats{};
     std::array<QueueEntry, Core::Hardware::NUM_CPU_CORES> m_per_core_priority_queue_entry{};
@@ -942,7 +960,8 @@ private:
     bool m_resource_limit_release_hint{};
     bool m_is_kernel_address_key{};
     StackParameters m_stack_parameters{};
-    std::mutex m_context_guard{};
+    std::atomic<bool> m_context_guard{false};
+    std::atomic<u64> m_context_gen{1};
 
     // For emulation
     std::shared_ptr<Common::Fiber> m_host_context{};

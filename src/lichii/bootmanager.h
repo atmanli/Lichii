@@ -8,9 +8,11 @@
 
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <utility>
 
 #include <QByteArray>
+#include <QFuture>
 #include <QImage>
 #include <QObject>
 #include <QPoint>
@@ -116,7 +118,7 @@ public:
 
     bool IsLoadingComplete() const;
 
-    void CaptureScreenshot(const QString& screenshot_path);
+    QFuture<QString> CaptureScreenshot(const QString& screenshot_path);
 
     /**
      * Instructs the window to re-launch the application using the specified program_index.
@@ -140,6 +142,7 @@ signals:
     void TasPlaybackStateChanged();
 
 private:
+    void UpdateMousePosition();
     void TouchBeginEvent(const QTouchEvent* event);
     void TouchUpdateEvent(const QTouchEvent* event);
     void TouchEndEvent();
@@ -151,11 +154,8 @@ private:
 
     void OnMinimalClientAreaChangeRequest(std::pair<u32, u32> minimal_size) override;
 
-    bool InitializeOpenGL();
     bool InitializeVulkan();
     void InitializeNull();
-    bool LoadOpenGL();
-    QStringList GetUnsupportedGLExtensions() const;
 
     std::shared_ptr<InputCommon::InputSubsystem> input_subsystem;
 
@@ -163,9 +163,6 @@ private:
     // If this is used in a shared context setting, then this should not be used directly, but
     // should instead be shared from
     std::shared_ptr<Core::Frontend::GraphicsContext> main_context;
-
-    /// Temporary storage of the screenshot taken
-    QImage screenshot_image;
 
     QByteArray geometry;
 
@@ -185,6 +182,7 @@ private:
 #endif
 
     QTimer mouse_constrain_timer;
+    std::optional<QPoint> joycon2_last_cursor;
     QTimer mouse_update_timer;
 
 protected:

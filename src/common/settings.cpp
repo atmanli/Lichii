@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eglantine Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -12,9 +15,11 @@
 #include <atomic>
 #include <compare>
 #include <cstddef>
+#include <cstdlib>
 #include <deque>
 #include <filesystem>
 #include <functional>
+#include <mutex>
 #include <string_view>
 #include <type_traits>
 #include <fmt/core.h>
@@ -51,6 +56,7 @@ SWITCHABLE(OotAntiAliasing, false);
 SWITCHABLE(NvidiaDlssQuality, false);
 SWITCHABLE(NvidiaDlssPreset, false);
 SWITCHABLE(HdrMode, false);
+SWITCHABLE(GraphicsPath, false);
 SWITCHABLE(HdrSwapchain, false);
 SWITCHABLE(AspectRatio, true);
 SWITCHABLE(AstcDecodeMode, true);
@@ -252,6 +258,20 @@ bool IsNceEnabled() {
     return is_nce_enabled;
 }
 
+static std::optional<u16> gdbstub_launch_port;
+
+void SetGdbStubLaunchPort(std::optional<u16> port) {
+    gdbstub_launch_port = port;
+}
+
+bool IsGdbStubEnabled() {
+    return gdbstub_launch_port.has_value() || values.use_gdbstub.GetValue();
+}
+
+u16 GdbStubPort() {
+    return gdbstub_launch_port.value_or(values.gdbstub_port.GetValue());
+}
+
 static u64 current_program_id = 0;
 
 void SetCurrentProgramID(u64 program_id) {
@@ -278,6 +298,54 @@ bool SkipCpuInnerInvalidation() {
 
 bool CurrentProgramIsSwitch2() {
     return current_program_is_switch2;
+}
+
+NvnHleChoice ChooseNvnHle(const char* environment, GraphicsPath setting, bool switch2_program) {
+    const std::string_view override_value{environment ? environment : ""};
+    if (override_value == "0") {
+        return {false, NvnHleReason::EnvironmentOff};
+    }
+    if (override_value != "1" && setting != GraphicsPath::Hle) {
+        return {false, NvnHleReason::SettingEmulated};
+    }
+    if (!switch2_program) {
+        return {false, NvnHleReason::NotSwitch2};
+    }
+    return {true, override_value == "1" ? NvnHleReason::EnvironmentOn : NvnHleReason::SettingHle};
+}
+
+NvnHleChoice ResolveNvnHle() {
+    return ChooseNvnHle(std::getenv("EDEN_NX2_NVN_HLE"), values.graphics_path.GetValue(),
+                        current_program_is_switch2);
+}
+
+const char* NvnHleReasonText(NvnHleReason reason) {
+    switch (reason) {
+    case NvnHleReason::EnvironmentOn:
+        return "EDEN_NX2_NVN_HLE=1";
+    case NvnHleReason::EnvironmentOff:
+        return "EDEN_NX2_NVN_HLE=0";
+    case NvnHleReason::SettingHle:
+        return "Graphics path setting: NVN (VTX-HLE)";
+    case NvnHleReason::SettingEmulated:
+        return "Graphics path setting: Emulated GPU";
+    case NvnHleReason::NotSwitch2:
+        return "VTX-HLE requires a Switch 2 game";
+    }
+    return "";
+}
+
+static std::mutex nvn_fallback_mutex;
+static std::string nvn_fallback_reason;
+
+void SetNvnFallbackReason(std::string reason) {
+    std::scoped_lock lock{nvn_fallback_mutex};
+    nvn_fallback_reason = std::move(reason);
+}
+
+std::string GetNvnFallbackReason() {
+    std::scoped_lock lock{nvn_fallback_mutex};
+    return nvn_fallback_reason;
 }
 
 static std::optional<AstcRecompression> astc_recompression_override;
@@ -567,27 +635,31 @@ void ToggleSlowMode() {
 }
 
 CpuClock GuestCpuClock() {
-    return Common::Nextendo::GameOnlineEnabled() ? CpuClock::Normal : values.cpu_clock.GetValue();
+    return Common::Nextendo::GameOnlineSupported() ? CpuClock::Normal : values.cpu_clock.GetValue();
 }
 
 bool SyncCoreSpeedEnabled() {
-    return !Common::Nextendo::GameOnlineEnabled() && values.sync_core_speed.GetValue();
+    return !Common::Nextendo::GameOnlineSupported() && values.sync_core_speed.GetValue();
 }
 
 FramePacingMode HostFramePacingMode() {
     return OnlineSpeedLocked() ? FramePacingMode::Target_Auto : values.frame_pacing_mode.GetValue();
 }
 
-bool IsOpenGL() {
-    const auto backend = Settings::values.renderer_backend.GetValue();
-    switch (backend) {
-    case RendererBackend::OpenGL_GLSL:
-    case RendererBackend::OpenGL_GLASM:
-    case RendererBackend::OpenGL_SPIRV:
-        return true;
-    default:
-        return false;
+u32 HostFrameRateCap(bool switch_2) {
+    switch (HostFramePacingMode()) {
+    case FramePacingMode::Target_30:
+        return 30;
+    case FramePacingMode::Target_60:
+        return 60;
+    case FramePacingMode::Target_90:
+        return 90;
+    case FramePacingMode::Target_120:
+        return 120;
+    case FramePacingMode::Target_Auto:
+        break;
     }
+    return switch_2 || OnlineSpeedLocked() ? 0 : values.fps_limit.GetValue();
 }
 
 } // namespace Settings

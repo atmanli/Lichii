@@ -44,6 +44,7 @@ enum class InstallResult {
     ErrorCopyFailed,
     ErrorMetaFailed,
     ErrorBaseInstall,
+    ErrorPartial, ///< Some titles of a container installed before a later one failed.
 };
 
 struct ContentProviderEntry {
@@ -75,9 +76,15 @@ bool operator<(const ContentProviderEntry& lhs, const ContentProviderEntry& rhs)
 bool operator==(const ContentProviderEntry& lhs, const ContentProviderEntry& rhs);
 bool operator!=(const ContentProviderEntry& lhs, const ContentProviderEntry& rhs);
 
+class ContentProviderUnion;
+
 class ContentProvider {
 public:
     virtual ~ContentProvider();
+
+    virtual const ContentProviderUnion* AsUnion() const {
+        return nullptr;
+    }
 
     virtual void Refresh() = 0;
 
@@ -114,6 +121,8 @@ public:
     explicit PlaceholderCache(VirtualDir dir);
 
     bool Create(const NcaID& id, u64 size) const;
+    /// Creates the placeholder, or grows one that is already there but smaller than size
+    bool Prepare(const NcaID& id, u64 size) const;
     bool Delete(const NcaID& id) const;
     bool Exists(const NcaID& id) const;
     bool Write(const NcaID& id, u64 offset, const std::vector<u8>& data) const;
@@ -195,6 +204,10 @@ public:
     bool Delete(const NcaID& id) const;
 
 private:
+    // Installs the title of one metadata NCA in the container and the content it lists.
+    InstallResult InstallMeta(const NSP& nsp, const NCA& meta, bool overwrite_if_exists,
+                              const VfsCopyFunction& copy);
+
     template <typename T>
     void IterateAllMetadata(std::vector<T>& out,
                             std::function<T(const CNMT&, const ContentRecord&)> proc,
@@ -233,6 +246,10 @@ enum class ContentProviderUnionSlot {
 class ContentProviderUnion : public ContentProvider {
 public:
     ~ContentProviderUnion() override;
+
+    const ContentProviderUnion* AsUnion() const override {
+        return this;
+    }
 
     void SetSlot(ContentProviderUnionSlot slot, ContentProvider* provider);
     void Refresh() override;
@@ -284,6 +301,8 @@ public:
 
     /// Publish the paths from the last completed game-list scan, independently of NCA entries.
     void ReplaceApplicationPaths(GameListApplicationPaths paths);
+    /// Adds the paths of programs that have none yet.
+    void AddApplicationPaths(const GameListApplicationPaths& paths);
     std::optional<std::string> GetApplicationPath(u64 program_id) const;
     std::vector<u8> ReadApplicationIcon(u64 program_id) const;
     std::vector<u64> ListApplicationFiles() const;

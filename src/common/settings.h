@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eglantine Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -67,6 +70,7 @@ SWITCHABLE(OotAntiAliasing, false);
 SWITCHABLE(NvidiaDlssQuality, false);
 SWITCHABLE(NvidiaDlssPreset, false);
 SWITCHABLE(HdrMode, false);
+SWITCHABLE(GraphicsPath, false);
 SWITCHABLE(HdrSwapchain, false);
 SWITCHABLE(AspectRatio, true);
 SWITCHABLE(AstcDecodeMode, true);
@@ -298,6 +302,12 @@ struct Values {
                                            true,
                                            &use_custom_cpu_ticks};
 
+    // Give the host core away while a guest thread spins on yields that find nothing to switch to.
+    SwitchableSetting<bool> yield_backoff{linkage, false, "yield_backoff", Category::Cpu};
+#ifdef ARCHITECTURE_x86_64
+    SwitchableSetting<bool> static_cpu{linkage, false, "static_cpu", Category::Cpu};
+#endif
+
     Setting<bool> cpuopt_page_tables{linkage, true, "cpuopt_page_tables", Category::CpuDebug};
     Setting<bool> cpuopt_block_linking{linkage, true, "cpuopt_block_linking", Category::CpuDebug};
     Setting<bool> cpuopt_return_stack_buffer{linkage, true, "cpuopt_return_stack_buffer",
@@ -352,14 +362,18 @@ struct Values {
                                                   Category::Renderer, Specialization::Scalar};
     SwitchableSetting<u16, true> hdr_peak_luminance{linkage, 0, 0, 10000, "hdr_peak_luminance",
                                                  Category::Renderer, Specialization::Scalar};
-    SwitchableSetting<RendererBackend, true> renderer_backend{linkage,
-#if defined(__sun__) || defined(__managarm__)
-        RendererBackend::OpenGL_GLSL,
-#else
-        RendererBackend::Vulkan,
-#endif
-        "backend", Category::Renderer};
+    SwitchableSetting<RendererBackend, true> renderer_backend{linkage, RendererBackend::Vulkan,
+                                                              "backend", Category::Renderer};
     SwitchableSetting<u32> vulkan_device{linkage, 0, "vulkan_device", Category::Renderer, Specialization::RuntimeList};
+    SwitchableSetting<GraphicsPath> graphics_path{linkage, GraphicsPath::Emulated, "graphics_path",
+                                                  Category::Renderer};
+#ifdef LICHII_ENABLE_VTX_HLE
+    SwitchableSetting<bool> nvn_in_pass_queries{linkage, true, "nvn_in_pass_queries", Category::Renderer};
+    SwitchableSetting<bool> nvn_pipeline_library{linkage, true, "nvn_pipeline_library", Category::Renderer};
+    SwitchableSetting<bool> nvn_sync_diet{linkage, true, "nvn_sync_diet", Category::Renderer};
+    SwitchableSetting<bool> nvn_shader_refresh{linkage, false, "nvn_shader_refresh", Category::Renderer};
+    SwitchableSetting<bool> nvn_smart_bc{linkage, true, "nvn_smart_bc", Category::RendererAdvanced};
+#endif
 
     // Graphics Settings
     void UpdateRescalingInfo(u64 program_id);
@@ -560,6 +574,24 @@ struct Values {
                                                           true,
                                                           false,
                                                           &frame_gen};
+
+    SwitchableSetting<bool> frame_gen_flyhigh_precise_motion{linkage,
+                                                             false,
+                                                             "frame_gen_flyhigh_precise_motion",
+                                                             Category::Renderer,
+                                                             Specialization::Default,
+                                                             true,
+                                                             false,
+                                                             &frame_gen};
+
+    SwitchableSetting<bool> frame_gen_flyhigh_gpu_priority{linkage,
+                                                           false,
+                                                           "frame_gen_flyhigh_gpu_priority",
+                                                           Category::Renderer,
+                                                           Specialization::Default,
+                                                           true,
+                                                           false,
+                                                           &frame_gen};
 
     SwitchableSetting<bool> frame_gen_dump_flow{linkage, false, "frame_gen_dump_flow",
                                                 Category::Renderer};
@@ -771,9 +803,9 @@ struct Values {
                                                   true};
 
     // The GPU render thread (video_core/gpu_split.cpp, the render follower): records Vulkan
-    // commands off the GPU back thread. Experimental, so off by default; EDEN_NX2_RENDER_FOLLOWER
-    // overrides it either way.
-    SwitchableSetting<bool> render_thread{linkage, false, "render_thread",
+    // commands off the GPU back thread on supported drivers. On by default;
+    // EDEN_NX2_RENDER_FOLLOWER overrides it either way.
+    SwitchableSetting<bool> render_thread{linkage, true, "render_thread",
                                           Category::RendererAdvanced};
 
 #ifdef __ANDROID__
@@ -876,7 +908,7 @@ struct Values {
     Setting<bool> renderer_debug{linkage, false, "debug", Category::RendererDebug};
     Setting<bool> renderer_shader_feedback{linkage, false, "shader_feedback",
                                            Category::RendererDebug};
-    Setting<bool> use_graphics_pipeline_library{linkage, false, "use_graphics_pipeline_library",
+    Setting<bool> use_graphics_pipeline_library{linkage, true, "use_graphics_pipeline_library",
                                                Category::RendererDebug};
     Setting<bool> enable_nsight_aftermath{linkage, false, "nsight_aftermath",
                                           Category::RendererDebug};
@@ -958,12 +990,15 @@ struct Values {
     };
     Setting<bool> controller_navigation{linkage, true, "controller_navigation", Category::Controls};
     Setting<bool> enable_joycon_driver{linkage, true, "enable_joycon_driver", Category::Controls};
+    Setting<bool> enable_joycon2link_direct{linkage, false, "enable_joycon2link_direct",
+                                          Category::Controls};
     Setting<bool> enable_procon_driver{linkage, false, "enable_procon_driver", Category::Controls};
 
     SwitchableSetting<bool> vibration_enabled{linkage, true, "vibration_enabled",
                                               Category::Controls};
     SwitchableSetting<bool> enable_accurate_vibrations{linkage, false, "enable_accurate_vibrations",
                                                        Category::Controls};
+    Setting<bool> enable_renhdrum{linkage, false, "enable_renhdrum", Category::Controls};
     // Only tested on Windows so far; on Linux (PipeWire) the haptics play through the speaker
     Setting<bool> enable_dualsense_haptics{linkage,
 #ifdef _WIN32
@@ -995,6 +1030,10 @@ struct Values {
     Setting<u8, true> mouse_panning_sensitivity{
                                                 linkage, 50, 1, 100, "mouse_panning_sensitivity", Category::Controls};
     Setting<bool> mouse_enabled{linkage, false, "mouse_enabled", Category::Controls};
+    Setting<bool> joycon2_mouse_left{linkage, false, "joycon2_mouse_left", Category::Controls};
+    // 0: mouse back button, 1: mouse forward button, 2: right mouse button.
+    Setting<u8, true> joycon2_mouse_both_hands_button{
+        linkage, 0, 0, 2, "joycon2_mouse_both_hands_button", Category::Controls};
 
     Setting<u8, true> mouse_panning_x_sensitivity{
                                                   linkage, 50, 1, 100, "mouse_panning_x_sensitivity", Category::Controls};
@@ -1047,6 +1086,8 @@ struct Values {
     bool record_frame_times;
     Setting<bool> use_gdbstub{linkage, false, "use_gdbstub", Category::Debugging};
     Setting<u16> gdbstub_port{linkage, 6543, "gdbstub_port", Category::Debugging};
+    Setting<bool> gdbstub_allow_network{linkage, false, "gdbstub_allow_network",
+                                        Category::Debugging};
     SwitchableSetting<std::string> program_args{linkage,
                                                 std::string(),
                                                 "program_args",
@@ -1113,7 +1154,10 @@ struct Values {
     // Network
     Setting<std::string> network_interface{linkage, std::string(), "network_interface",
                                            Category::Network};
-    SwitchableSetting<bool> airplane_mode{linkage, true, "airplane_mode", Category::Network};
+    SwitchableSetting<bool> airplane_mode{
+        linkage, true, "airplane_mode", Category::Network, Specialization::Default, true, true};
+    SwitchableSetting<bool> block_game_network{linkage, false, "block_game_network",
+                                               Category::Network};
     Setting<bool> lan_play{linkage, false, "lan_play", Category::Network};
     Setting<bool> nextendo_enabled{linkage, false, "nextendo_enabled", Category::Network};
     // Replaces the current user's nickname and icon with the Nextendo account's.
@@ -1204,12 +1248,36 @@ bool IsFastmemEnabled();
 void SetNceEnabled(bool enabled);
 bool IsNceEnabled();
 
+// A GDB stub port given on the command line: enables the stub for this run without changing
+// the saved use_gdbstub and gdbstub_port. No port takes that back.
+void SetGdbStubLaunchPort(std::optional<u16> port);
+bool IsGdbStubEnabled();
+u16 GdbStubPort();
+
 void SetCurrentProgramID(u64 program_id);
 u64 GetCurrentProgramID();
 
 // Whether the program being loaded is a Switch 2 one (set by the core before the GPU starts).
 void SetCurrentProgramIsSwitch2(bool is_switch2);
 bool CurrentProgramIsSwitch2();
+
+enum class NvnHleReason {
+    EnvironmentOn,
+    EnvironmentOff,
+    SettingHle,
+    SettingEmulated,
+    NotSwitch2,
+};
+struct NvnHleChoice {
+    bool hle{};
+    NvnHleReason reason{NvnHleReason::SettingEmulated};
+};
+[[nodiscard]] NvnHleChoice ChooseNvnHle(const char* environment, GraphicsPath setting,
+                                       bool switch2_program);
+[[nodiscard]] NvnHleChoice ResolveNvnHle();
+[[nodiscard]] const char* NvnHleReasonText(NvnHleReason reason);
+void SetNvnFallbackReason(std::string reason);
+[[nodiscard]] std::string GetNvnFallbackReason();
 
 /// Whether GPU-written memory is flushed back when the CPU reads it: the setting, or a title
 /// that requires it.
@@ -1221,7 +1289,6 @@ bool SkipCpuInnerInvalidation();
 AstcRecompression GetAstcRecompression();
 void SetAstcRecompressionOverride(std::optional<AstcRecompression> recompression);
 
-bool IsOpenGL();
 
 bool IsDockedMode();
 
@@ -1240,6 +1307,9 @@ void ToggleSlowMode();
 CpuClock GuestCpuClock();
 bool SyncCoreSpeedEnabled();
 FramePacingMode HostFramePacingMode();
+// Frames per second the Vulkan presenter holds, 0 for none: frame_pacing_mode when it isn't Auto,
+// else fps_limit for a Switch 1 game (a Switch 2 game's present is held to it in nx2:vi2).
+u32 HostFrameRateCap(bool switch_2);
 
 std::string GetTimeZoneString(TimeZone time_zone);
 

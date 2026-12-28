@@ -285,6 +285,11 @@ public:
         }
         return code.at((address - low) / 8);
     }
+    u32 ProgramSizeLimit() const override {
+        // Only the capture is read (ReadInstruction throws outside it), and a lowered native
+        // program may be longer than a Maxwell program's limit, as in the emulator.
+        return std::numeric_limits<u32>::max();
+    }
     u32 TranslateProgramAddress(u32 address) const override {
         if (!IsNativeProgram())
             return address;
@@ -364,6 +369,12 @@ public:
     }
     u32 LocalMemorySize() const override {
         return local_memory;
+    }
+    u32 LocalMemoryHighSize() override {
+        if (!captured) {
+            return 0;
+        }
+        return Lookup(cbuf_values, CbufKey(~0U, 3), "native local memory layout");
     }
     u32 SharedMemorySize() const override {
         return shared_memory;
@@ -657,6 +668,7 @@ Shader::HostTranslateInfo OfflineHost() {
         field("support_float16", &H::support_float16);
         field("support_int64", &H::support_int64);
         field("needs_demote_reorder", &H::needs_demote_reorder);
+        field("needs_merge_leftover_removal", &H::needs_merge_leftover_removal);
         field("support_snorm_render_buffer", &H::support_snorm_render_buffer);
         field("support_viewport_index_layer", &H::support_viewport_index_layer);
         field("support_viewport_mask", &H::support_viewport_mask);
@@ -665,6 +677,7 @@ Shader::HostTranslateInfo OfflineHost() {
         field("single_lane_geometry_subgroups", &H::single_lane_geometry_subgroups);
         field("support_byte_addressed_r16", &H::support_byte_addressed_r16);
         field("support_handle_table_arrays", &H::support_handle_table_arrays);
+        field("index_storage_buffer_array", &H::index_storage_buffer_array);
     });
     host.ApplyDescriptorLimitPolicy();
     return host;
@@ -881,6 +894,7 @@ std::vector<PipelineStage> CompileLegacyPipeline(std::span<OfflineEnvironment> e
         Shader::Maxwell::Flow::CFG cfg{env, flow_pool, Shader::Maxwell::Location{env.EntryPoint()}};
         auto program = Shader::Maxwell::TranslateProgram(inst_pool, block_pool, env, cfg, host);
         diagnostic["phase"] = "spirv";
+        Vulkan::KeepKnownRouting(program, shader_hash);
         stages.push_back({0, Stage::Compute, Vulkan::EmitComputeShader(profile, program, shader_hash)});
         diagnostic.erase("failed_slot");
         return stages;

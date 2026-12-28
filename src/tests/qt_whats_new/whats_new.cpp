@@ -3,13 +3,16 @@
 
 #include <QLabel>
 #include <QPushButton>
+#include <QScopeGuard>
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QSignalSpy>
 #include <QTest>
 #include <QToolButton>
 
+#include "lichii/spotlight/theme.h"
 #include "lichii/whats_new_dialog.h"
+#include "tests/qt_text_contrast.h"
 
 class WhatsNewTest final : public QObject {
     Q_OBJECT
@@ -17,7 +20,10 @@ class WhatsNewTest final : public QObject {
 private slots:
     void startup();
     void navigateAndDismiss();
+    void navigationReadable_data();
+    void navigationReadable();
     void onlyShowSelectedNotes();
+    void currentLabelDoesNotRenameArchivedNotes();
 };
 
 void WhatsNewTest::startup() {
@@ -85,6 +91,32 @@ void WhatsNewTest::navigateAndDismiss() {
     QCOMPARE(dismissed.count(), 1);
 }
 
+void WhatsNewTest::navigationReadable_data() {
+    QTest::addColumn<bool>("light");
+    QTest::newRow("dark") << false;
+    QTest::newRow("light") << true;
+}
+
+void WhatsNewTest::navigationReadable() {
+    QFETCH(bool, light);
+    const bool old_light = Spotlight::IsLight();
+    const auto restore = qScopeGuard([old_light] { Spotlight::SetLight(old_light); });
+    Spotlight::SetLight(light);
+
+    WhatsNewDialog dialog(4000000000u, QDate(2026, 11, 20), true, nullptr);
+    dialog.show();
+    dialog.findChild<QToolButton*>(QStringLiteral("WhatsNewPrevious"))->click();
+    for (const char* name : {"WhatsNewPrevious", "WhatsNewArchive", "WhatsNewNext"}) {
+        auto* const button = dialog.findChild<QToolButton*>(QLatin1String(name));
+        QVERIFY(button && button->isEnabled());
+        // Only the text: the icon has its own colour.
+        button->setIcon({});
+        const double contrast = TextContrast(dialog, *button);
+        QVERIFY2(contrast >= 4.5,
+                 qPrintable(QStringLiteral("%1: %2").arg(QLatin1String(name)).arg(contrast)));
+    }
+}
+
 void WhatsNewTest::onlyShowSelectedNotes() {
     const QDate build_date(2026, 11, 20);
     const auto badge = QStringLiteral("WhatsNewBadge");
@@ -106,6 +138,17 @@ void WhatsNewTest::onlyShowSelectedNotes() {
         archived.findChild<QLabel*>(QStringLiteral("WhatsNewMetadata"));
     QVERIFY(archived_metadata->text().contains(QStringLiteral("316")));
     QVERIFY(!archived.findChild<QToolButton*>(QStringLiteral("WhatsNewNext"))->isEnabled());
+}
+
+void WhatsNewTest::currentLabelDoesNotRenameArchivedNotes() {
+    const auto label = QStringLiteral("Lichii 2026.12.1");
+    WhatsNewDialog dialog(4000000000u, QDate(2026, 12, 15), true, nullptr, label);
+    const auto* metadata = dialog.findChild<QLabel*>(QStringLiteral("WhatsNewMetadata"));
+    QVERIFY(metadata->text().startsWith(label));
+    dialog.findChild<QToolButton*>(QStringLiteral("WhatsNewPrevious"))->click();
+    QVERIFY(metadata->text().startsWith(QStringLiteral("Lichii build ")));
+    dialog.findChild<QToolButton*>(QStringLiteral("WhatsNewNext"))->click();
+    QVERIFY(metadata->text().startsWith(label));
 }
 
 QTEST_MAIN(WhatsNewTest)

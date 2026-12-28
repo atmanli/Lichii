@@ -26,7 +26,9 @@ constexpr inline SystemArchiveDescriptor GetSystemArchive(u64 title_id) {
     switch (title_id) {
     case 0x0100000000000800: return {"CertStore", nullptr};
     case 0x0100000000000801: return {"ErrorMessage", nullptr};
-    case 0x0100000000000802: return {"MiiModel", &MiiModel};
+    case 0x0100000000000802:
+    case 0x0400000000000802:
+    case 0x0400000000000849: return {"MiiModel", &MiiModel};
     case 0x0100000000000803: return {"BrowserDll", nullptr};
     case 0x0100000000000804: return {"Help", nullptr};
     case 0x0100000000000805: return {"SharedFont", nullptr};
@@ -74,6 +76,14 @@ constexpr inline SystemArchiveDescriptor GetSystemArchive(u64 title_id) {
     case 0x010000000000085C: return {"GameCardConfigurationData", nullptr};
     default: return {nullptr, nullptr};
     }
+}
+
+const char* GetSystemArchiveName(u64 title_id) {
+    return GetSystemArchive(title_id).name;
+}
+
+bool HasSystemArchiveSynthesizer(u64 title_id) {
+    return GetSystemArchive(title_id).supplier != nullptr;
 }
 
 VirtualFile SynthesizeSystemArchive(const u64 title_id) {

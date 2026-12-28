@@ -6,6 +6,8 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <vector>
 
 #include "core/file_sys/nup_container.h"
 #include "core/loader/loader.h"
@@ -19,8 +21,8 @@ class NupContainer;
 namespace Loader {
 
 /// Loads a NUP (NX Package) container: loose ExeFS/RomFS trees for a base
-/// program plus its updates in one file. The newest update package is layered
-/// over the base; add-on content packages are served as installed add-ons.
+/// program plus its updates in one file. The newest update package left on in Add-Ons is
+/// layered over the base; add-on content packages are served as installed add-ons.
 class AppLoader_NUP final : public AppLoader {
 public:
     explicit AppLoader_NUP(FileSys::VirtualFile file_);
@@ -47,6 +49,8 @@ public:
     ResultStatus VerifyIntegrity(std::function<bool(size_t, size_t)> progress_callback) override;
 
     ResultStatus ReadRomFS(FileSys::VirtualFile& out_file) override;
+    ResultStatus ReadProgramRomFS(
+        std::unordered_map<u64, FileSys::VirtualFile>& out_files) override;
     bool IsRomFSUpdatable() const override;
     ResultStatus ReadProgramId(u64& out_program_id) override;
     ResultStatus ReadProgramIds(std::vector<u64>& out_program_ids) override;
@@ -58,7 +62,17 @@ public:
     ResultStatus ReadNSOModules(Modules& modules) override;
     ResultStatus ReadMainBuildId(Core::System& system, std::array<u8, 0x20>& build_id) override;
 
-    std::optional<std::string> ReadContainerUpdateVersion() const;
+    /// The display version of the bundled update that boots, if one does.
+    std::optional<std::string> ReadContainerUpdateVersion() const override;
+
+    struct ContainerUpdate {
+        u32 version;
+        std::string display_version;
+    };
+    /// Every update version in the container, newest first, whether or not Add-Ons switch it off.
+    std::vector<ContainerUpdate> ReadContainerUpdates() const;
+    /// The title whose Add-Ons settings switch the container's updates off, if they can be.
+    std::optional<u64> ReadContainerUpdateSettingsId() const;
 
 private:
     std::unique_ptr<FileSys::NupContainer> nup;
@@ -66,7 +80,10 @@ private:
 
     std::unique_ptr<FileSys::NACP> nacp_file;
     FileSys::VirtualFile icon_file;
-    std::optional<std::size_t> embedded_program_package;
+    std::size_t boot_program_package{};
+    std::optional<std::size_t> boot_base_package;
+    std::optional<std::size_t> boot_update_package;
+    std::string_view embedded_program_path;
     u64 base_title_id{};
     u64 upgrade_program_id{};
     std::string display_title;

@@ -6,9 +6,9 @@
 #include <mutex>
 #include <set>
 #include <cstdlib>
-#include "common/assert.h"
 #include "common/logging.h"
 #include "video_core/engines/fermi_2d.h"
+#include "video_core/engines/maxwell_dma.h"
 #include "video_core/engines/sw_blitter/blitter.h"
 #include "video_core/memory_manager.h"
 #include "video_core/rasterizer_interface.h"
@@ -39,7 +39,9 @@ void Fermi2D::BindRasterizer(VideoCore::RasterizerInterface* rasterizer_) {
 }
 
 void Fermi2D::CallMethod(Core::System& system, u32 method, u32 method_argument, bool is_last_call) {
-    ASSERT_MSG(method < Regs::NUM_REGS, "Invalid Fermi2D register, increase the size of the Regs structure");
+    if (method >= Regs::NUM_REGS) {
+        return;
+    }
     regs.reg_array[method] = method_argument;
 
     if (method == FERMI2D_REG_INDEX(pixels_from_memory.src_y0) + 1) {
@@ -55,7 +57,9 @@ void Fermi2D::CallMultiMethod(Core::System& system, u32 method, const u32* base_
 
 void Fermi2D::ConsumeSinkImpl(Core::System& system) {
     for (auto [method, value] : method_sink) {
-        regs.reg_array[method] = value;
+        if (method < Regs::NUM_REGS) {
+            regs.reg_array[method] = value;
+        }
     }
     method_sink.clear();
 }
@@ -114,8 +118,17 @@ void Fermi2D::Blit() {
         return;
     }
     const auto bytes_per_pixel = BytesPerBlock(*src_pixel_format);
+    const auto& dst = regs.dst;
+    if (src.height == 0 || dst.height == 0 ||
+        (src.linear == MemoryLayout::Pitch ? src.pitch < bytes_per_pixel : src.width == 0) ||
+        (dst.linear == MemoryLayout::Pitch
+             ? dst.pitch < BytesPerBlock(PixelFormatFromRenderTargetFormat(dst.format))
+             : dst.width == 0)) {
+        LOG_DEBUG(HW_GPU, "Skipping blit with an empty source or destination surface");
+        return;
+    }
     const bool delegate_to_gpu = src.width > 512 && src.height > 512 && bytes_per_pixel <= 8 &&
-                                 src.format != regs.dst.format;
+                                 src.format != dst.format;
 
     auto srcX = args.src_x0;
     auto srcY = args.src_y0;
@@ -154,7 +167,12 @@ void Fermi2D::Blit() {
 
     memory_manager.FlushCaching();
     if (!rasterizer->AccelerateSurfaceCopy(src, regs.dst, config)) {
-        sw_blitter->Blit(src, regs.dst, config);
+        std::pair<GPUVAddr, size_t> written_native{};
+        if (sw_blitter->Blit(src, regs.dst, config, &written_native) && written_native.second > 0) {
+            memory_manager.FlushCaching();
+            rasterizer->AccessAccelerateDMA().MarkNativeLayout(written_native.first,
+                                                               written_native.second);
+        }
     }
 }
 

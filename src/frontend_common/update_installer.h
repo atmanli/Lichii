@@ -37,8 +37,19 @@ std::filesystem::path StagedPath(const std::filesystem::path& target);
 // Where the replaced file is kept for one rollback.
 std::filesystem::path PreviousPath(const std::filesystem::path& target);
 
+// Whether new files can be created in a folder.
+bool CanWriteFolder(const std::filesystem::path& folder);
+
 // Whether a file can be replaced in place: it exists and its folder accepts new files.
 bool CanReplace(const std::filesystem::path& target);
+
+// The folder of the unpacked Linux package (the release tar.gz) that `exe` runs from: `exe` is
+// <root>/usr/bin/<name> with the qt.conf the package keeps beside it. Empty for any other layout,
+// such as a distribution's /usr/bin.
+std::filesystem::path PackageRoot(const std::filesystem::path& exe);
+
+// The folder an unpacked archive keeps its files in: its only top-level folder, or `dir` itself.
+std::filesystem::path UnpackedRoot(const std::filesystem::path& dir);
 
 // Replace `target` with `staged`, keeping the old file at PreviousPath(target). The new file takes
 // the old file's permissions and is executable. On failure `target` is left as it was.
@@ -54,12 +65,17 @@ inline constexpr std::string_view ManifestName = "install-manifest.txt";
 // Folder in an install folder that keeps what the last update replaced.
 inline constexpr std::string_view BackupName = ".update-backup";
 
+// Where an install in progress collects that backup. It only outlives a failed install when a file
+// could not be put back, and then holds the only copy of it until the next install puts it back.
+inline constexpr std::string_view PendingBackupName = ".update-backup.tmp";
+
 // Install the files under `staging` over `install_dir`. Files the previous update installed that
 // `staging` no longer has are removed. Everything replaced or removed is kept in
 // `install_dir`/BackupName, replacing the older backup, and `staging` is deleted. `staging` may
-// itself be that backup, which restores the previous version. The top-level folder `user`, which
-// holds portable settings and data, is never read, written or removed. When a step fails every
-// file is put back as it was.
+// itself be that backup, which restores the previous version. Anything else in `install_dir` can be
+// the player's and is never read, moved or removed; nor is a folder named `user`, which holds
+// portable settings and data. When a step fails every file is put back as it was, and one that
+// cannot be stays in `install_dir`/PendingBackupName. Errors are reported in `ec`, never thrown.
 bool Install(const std::filesystem::path& staging, const std::filesystem::path& install_dir,
              std::error_code& ec);
 

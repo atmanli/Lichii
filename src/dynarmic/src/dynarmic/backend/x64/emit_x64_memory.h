@@ -18,6 +18,7 @@
 #include "dynarmic/common/spin_lock_x64.h"
 #include "dynarmic/interface/exclusive_monitor.h"
 #include "dynarmic/ir/acc_type.h"
+#include "dynarmic/ir/basic_block.h"
 
 namespace Dynarmic::Backend::X64 {
 
@@ -31,7 +32,7 @@ constexpr size_t page_table_const_mask = (1 << page_table_const_bits) - 1;
 
 /// Where cold deferred code goes: the far region when there is one.
 template<typename Ctx>
-std::vector<std::function<void()>>& ColdEmits(BlockOfCode& code, Ctx& ctx) {
+std::vector<DeferredEmit>& ColdEmits(BlockOfCode& code, Ctx& ctx) {
     return code.HasFarCode() ? ctx.far_deferred_emits : ctx.deferred_emits;
 }
 
@@ -204,15 +205,28 @@ template<>
 }
 
 template<typename EmitContext>
-Xbyak::RegExp EmitFastmemVAddr(BlockOfCode& code, EmitContext& ctx, Xbyak::Label& abort, Xbyak::Reg64 vaddr, bool& require_abort_handling, std::optional<Xbyak::Reg64> tmp = std::nullopt);
+bool NeedsFastmemAbortLabel(const EmitContext& ctx);
 
 template<>
-[[maybe_unused]] Xbyak::RegExp EmitFastmemVAddr<A32EmitContext>(BlockOfCode&, A32EmitContext&, Xbyak::Label&, Xbyak::Reg64 vaddr, bool&, std::optional<Xbyak::Reg64>) {
+[[maybe_unused]] inline bool NeedsFastmemAbortLabel<A32EmitContext>(const A32EmitContext&) {
+    return false;
+}
+
+template<>
+[[maybe_unused]] inline bool NeedsFastmemAbortLabel<A64EmitContext>(const A64EmitContext& ctx) {
+    return ctx.conf.fastmem_address_space_bits < 64 && !ctx.conf.silently_mirror_fastmem;
+}
+
+template<typename EmitContext>
+Xbyak::RegExp EmitFastmemVAddr(BlockOfCode& code, EmitContext& ctx, Xbyak::Label* abort, Xbyak::Reg64 vaddr, bool& require_abort_handling, std::optional<Xbyak::Reg64> tmp = std::nullopt);
+
+template<>
+[[maybe_unused]] Xbyak::RegExp EmitFastmemVAddr<A32EmitContext>(BlockOfCode&, A32EmitContext&, Xbyak::Label*, Xbyak::Reg64 vaddr, bool&, std::optional<Xbyak::Reg64>) {
     return r13 + vaddr;
 }
 
 template<>
-[[maybe_unused]] Xbyak::RegExp EmitFastmemVAddr<A64EmitContext>(BlockOfCode& code, A64EmitContext& ctx, Xbyak::Label& abort, Xbyak::Reg64 vaddr, bool& require_abort_handling, std::optional<Xbyak::Reg64> tmp) {
+[[maybe_unused]] Xbyak::RegExp EmitFastmemVAddr<A64EmitContext>(BlockOfCode& code, A64EmitContext& ctx, Xbyak::Label* abort, Xbyak::Reg64 vaddr, bool& require_abort_handling, std::optional<Xbyak::Reg64> tmp) {
     auto const unused_top_bits = 64 - ctx.conf.fastmem_address_space_bits;
     if (unused_top_bits == 0) {
         return r13 + vaddr;
@@ -232,9 +246,10 @@ template<>
         }
         return r13 + *tmp;
     } else {
+        ASSERT(abort != nullptr);
         if (ctx.conf.fastmem_address_space_bits < 32) {
             code.test(vaddr, u32(-(1 << ctx.conf.fastmem_address_space_bits)));
-            code.jnz(abort, code.T_NEAR);
+            code.jnz(*abort, code.T_NEAR);
             require_abort_handling = true;
         } else {
             // TODO: Consider having TEST as above but coalesce 64-bit constant in register allocator
@@ -243,15 +258,37 @@ template<>
             }
             code.mov(*tmp, vaddr);
             code.shr(*tmp, int(ctx.conf.fastmem_address_space_bits));
-            code.jnz(abort, code.T_NEAR);
+            code.jnz(*abort, code.T_NEAR);
             require_abort_handling = true;
         }
         return r13 + vaddr;
     }
 }
 
+template<typename EmitContext>
+inline Xbyak::RegExp EmitFastmemVAddr(BlockOfCode& code, EmitContext& ctx, Xbyak::Label& abort, Xbyak::Reg64 vaddr, bool& require_abort_handling, std::optional<Xbyak::Reg64> tmp = std::nullopt) {
+    return EmitFastmemVAddr(code, ctx, &abort, vaddr, require_abort_handling, tmp);
+}
+
+/// A scalar FP load (LDR/LDP S or D): the zero-extension to the vector register that follows it is
+/// its only use, so it can load straight into an XMM register, which zeroes the rest.
+template<std::size_t bitsize, typename EmitContext>
+bool LoadsScalarFP(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
+    if constexpr (bitsize == 32 || bitsize == 64) {
+        if (!code.fp_memory_in_xmm || inst->UseCount() != 1 || inst->GetArg(2).GetAccType() != IR::AccType::VEC) {
+            return false;
+        }
+        const auto next = std::next(IR::Block::iterator{*inst});
+        return next != ctx.block.instructions.end() &&
+               next->GetOpcode() == (bitsize == 32 ? IR::Opcode::ZeroExtendWordToLong : IR::Opcode::ZeroExtendLongToQuad) &&
+               !next->GetArg(0).IsImmediate() && next->GetArg(0).GetInst() == inst;
+    } else {
+        return false;
+    }
+}
+
 template<std::size_t bitsize>
-const void* EmitReadMemoryMov(BlockOfCode& code, int value_idx, const Xbyak::RegExp& addr, bool ordered) {
+const void* EmitReadMemoryMov(BlockOfCode& code, int value_idx, const Xbyak::RegExp& addr, bool ordered, bool to_xmm = bitsize == 128) {
     // An x86 load is already ordered before later loads and stores (acquire), and ordered stores
     // are xchg, which drains the store buffer: an ordered or exclusive load of up to 64 bits is a
     // plain mov (from Lichii #161). A locked xadd took the cache line exclusively on every core
@@ -284,10 +321,18 @@ const void* EmitReadMemoryMov(BlockOfCode& code, int value_idx, const Xbyak::Reg
         code.movzx(Xbyak::Reg64(value_idx).cvt32(), word[addr]);
         break;
     case 32:
-        code.mov(Xbyak::Reg64(value_idx).cvt32(), dword[addr]);
+        if (to_xmm) {
+            code.movss(Xbyak::Xmm(value_idx), dword[addr]);
+        } else {
+            code.mov(Xbyak::Reg64(value_idx).cvt32(), dword[addr]);
+        }
         break;
     case 64:
-        code.mov(Xbyak::Reg64(value_idx), qword[addr]);
+        if (to_xmm) {
+            code.movsd(Xbyak::Xmm(value_idx), qword[addr]);
+        } else {
+            code.mov(Xbyak::Reg64(value_idx), qword[addr]);
+        }
         break;
     case 128:
         code.movups(Xbyak::Xmm(value_idx), xword[addr]);
@@ -299,7 +344,7 @@ const void* EmitReadMemoryMov(BlockOfCode& code, int value_idx, const Xbyak::Reg
 }
 
 template<std::size_t bitsize>
-const void* EmitWriteMemoryMov(BlockOfCode& code, const Xbyak::RegExp& addr, int value_idx, bool ordered) {
+const void* EmitWriteMemoryMov(BlockOfCode& code, const Xbyak::RegExp& addr, int value_idx, bool ordered, bool from_xmm = bitsize == 128) {
     if (ordered) {
         if constexpr (bitsize == 128) {
             code.xor_(eax, eax);
@@ -351,10 +396,18 @@ const void* EmitWriteMemoryMov(BlockOfCode& code, const Xbyak::RegExp& addr, int
             code.mov(word[addr], Xbyak::Reg64(value_idx).cvt16());
             break;
         case 32:
-            code.mov(dword[addr], Xbyak::Reg64(value_idx).cvt32());
+            if (from_xmm) {
+                code.movss(dword[addr], Xbyak::Xmm(value_idx));
+            } else {
+                code.mov(dword[addr], Xbyak::Reg64(value_idx).cvt32());
+            }
             break;
         case 64:
-            code.mov(qword[addr], Xbyak::Reg64(value_idx));
+            if (from_xmm) {
+                code.movsd(qword[addr], Xbyak::Xmm(value_idx));
+            } else {
+                code.mov(qword[addr], Xbyak::Reg64(value_idx));
+            }
             break;
         case 128:
             code.movups(xword[addr], Xbyak::Xmm(value_idx));
@@ -394,10 +447,9 @@ void EmitExclusiveTestAndClear(BlockOfCode& code, const UserConfig& conf, Xbyak:
 
     code.mov(tmp, 0xDEAD'DEAD'DEAD'DEAD);
     const size_t processor_count = GetExclusiveMonitorProcessorCount(conf.global_monitor);
+    // The own reservation matches too and is cleared with the others, as CheckAndClear does:
+    // the code then does not depend on the processor.
     for (size_t processor_index = 0; processor_index < processor_count; processor_index++) {
-        if (processor_index == conf.processor_id) {
-            continue;
-        }
         Xbyak::Label ok;
         code.mov(pointer, std::bit_cast<u64>(GetExclusiveMonitorAddressPointer(conf.global_monitor, processor_index)));
         code.cmp(qword[pointer], vaddr);

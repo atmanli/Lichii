@@ -7,6 +7,9 @@
 
 #include <functional>
 #include <limits>
+#include <memory>
+#include <optional>
+#include <string>
 #include <typeindex>
 #include <typeinfo>
 #include <utility>
@@ -175,6 +178,14 @@ QWidget* Widget::CreateCombobox(std::function<std::string()>& serializer,
     if (combobox_enumerations.contains(type)) {
         enumeration = &combobox_enumerations.at(type);
         for (const auto& [id, name] : *enumeration) {
+#ifndef HAS_LSFG4
+            // Filter before selecting an index. A profile from a build with LSFG 4.0 should
+            // keep its original value until the user deliberately chooses another backend.
+            if (type == Settings::EnumMetadata<Settings::FrameGenType>::Index() &&
+                id == static_cast<u32>(Settings::FrameGenType::Lsfg4)) {
+                continue;
+            }
+#endif
             if (type == Settings::EnumMetadata<Settings::AppletMode>::Index() &&
                 id == static_cast<u32>(Settings::AppletMode::Disabled) &&
                 setting.Id() != Settings::values.controller_applet_mode.Id()) {
@@ -186,23 +197,30 @@ QWidget* Widget::CreateCombobox(std::function<std::string()>& serializer,
         return combobox;
     }
 
-    const auto find_index = [=](u32 value) -> int {
-        for (u32 i = 0; i < enumeration->size(); i++) {
-            if (enumeration->at(i).first == value) {
-                return i;
-            }
-        }
-        return -1;
-    };
+    const auto find_index = [this](u32 value) -> int { return combobox->findData(value); };
 
     const u32 setting_value = std::strtoul(setting.ToString().c_str(), nullptr, 0);
-    combobox->setCurrentIndex(find_index(setting_value));
+    int index = find_index(setting_value);
+    // A value no longer offered (CPU accuracy Debugging, the Null renderer) shows the default and
+    // is saved as it was until the player picks or restores another.
+    auto kept_value = std::make_shared<std::optional<std::string>>();
+    if (index == -1) {
+        index = find_index(std::strtoul(setting.DefaultToString().c_str(), nullptr, 0));
+        *kept_value = setting.ToString();
+        combobox->connect(combobox, QOverload<int>::of(&QComboBox::activated),
+                          [kept_value] { kept_value->reset(); });
+    }
+    combobox->setCurrentIndex(index);
 
-    serializer = [this]() {
+    serializer = [this, kept_value]() {
+        if (kept_value->has_value()) {
+            return **kept_value;
+        }
         return std::to_string(combobox->currentData().toUInt());
     };
 
-    restore_func = [this, find_index]() {
+    restore_func = [this, find_index, kept_value]() {
+        kept_value->reset();
         const u32 global_value = std::strtoul(RelevantDefault(setting).c_str(), nullptr, 0);
         combobox->setCurrentIndex(find_index(global_value));
     };

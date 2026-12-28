@@ -19,8 +19,13 @@ public:
     // exec() returns QDialog::Accepted to download, QDialog::Rejected to be reminded later.
     static constexpr int SkipVersion = 2;
 
-    explicit UpdateDialog(const Common::Net::Release& release, QWidget* parent = nullptr);
+    // `channel_switch`: the release is on the other channel than the running build, `running`.
+    UpdateDialog(const Common::Net::Release& release, bool channel_switch, const QString& running,
+                 QWidget* parent = nullptr);
     ~UpdateDialog();
+
+    // Shows `note` above the release notes.
+    void AddNote(QWidget* note);
 
     // Start `target` again once this process has exited, then close `window`.
     static void Restart(QWidget* window, const QString& target);
@@ -42,8 +47,15 @@ private:
     // Download and unpack the new version beside the running one; a helper installs it on exit.
     void InstallOnRestart(const std::filesystem::path& exe);
 #endif
+#ifdef __linux__
+    // Download and unpack the tar.gz and install it over the unpacked package at `root` now:
+    // Linux keeps running programs and libraries open after their files are replaced.
+    void InstallPackage(const std::filesystem::path& root);
+#endif
 
     Ui::UpdateDialog* ui;
     QList<QRadioButton*> m_buttons;
     Common::Net::Asset m_asset;
+    std::string m_tag;
+    bool m_refreshed{};
 };

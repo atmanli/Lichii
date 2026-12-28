@@ -5,9 +5,14 @@
 
 #pragma once
 
+#include <algorithm>
+#include <array>
+#include <chrono>
 #include <climits>
 #include <mutex>
+#include <optional>
 
+#include "common/bit_util.h"
 #include "common/common_types.h"
 #include "video_core/buffer_cache/command_arena.h"
 #include "video_core/renderer_vulkan/vk_staging_buffer_entries.h"
@@ -29,6 +34,28 @@ struct StagingBufferRef {
     MemoryUsage usage;
     u32 log2_level;
     u64 index;
+    u64 stream_epoch0{};
+    u64 stream_epoch1{};
+};
+
+/// Which failed staging requests to log, where the caller may recover and fail again at every use:
+/// each power of two of the size once in ten seconds. If one ends the process after all, its size
+/// was logged at most ten seconds before.
+class StagingFailureLog {
+public:
+    using Clock = std::chrono::steady_clock;
+
+    [[nodiscard]] bool ShouldLog(size_t size, Clock::time_point now) noexcept {
+        auto& last = logged[Common::Log2Ceil((std::max)(size, size_t{1}))];
+        if (last && now - *last < std::chrono::seconds{10}) {
+            return false;
+        }
+        last = now;
+        return true;
+    }
+
+private:
+    std::array<std::optional<Clock::time_point>, sizeof(size_t) * CHAR_BIT + 1> logged{};
 };
 
 class StagingBufferPool {
@@ -37,18 +64,40 @@ public:
 
     /// clock: the buffer side's pool (EDEN_NX2_BUFFER_ARENA) tags its memory with the arena's
     /// stamps instead of scheduler ticks. Two pools share one stream buffer's size (divisor 2).
+    /// unshared: true for a pool owned exclusively by one thread (e.g. GPURender uniform stream).
     explicit StagingBufferPool(const Device& device, MemoryAllocator& memory_allocator,
                                Scheduler& scheduler,
                                const VideoCommon::ArenaClock* clock = nullptr,
-                               u32 stream_divisor = 1);
+                               u32 stream_divisor = 1, bool unshared = false);
     ~StagingBufferPool();
 
+    /// Nothing when no memory was found for the request: the pool freed the staging buffers the
+    /// GPU was done with, waited for it once, and gave up. Callers that can skip or retry their
+    /// work use this; a failed allocation must not bring the process down (#3369).
+    std::optional<StagingBufferRef> TryRequest(size_t size, MemoryUsage usage,
+                                               bool deferred = false);
+
+    /// TryRequest, throwing VK_ERROR_OUT_OF_DEVICE_MEMORY when it found no memory.
     StagingBufferRef Request(size_t size, MemoryUsage usage, bool deferred = false);
+
     void FreeDeferred(StagingBufferRef& ref) noexcept;
 
     [[nodiscard]] VkBuffer StreamBuf() const noexcept {
         return *stream_buffer;
     }
+
+    [[nodiscard]] bool IsStreamRangeReusable(VkDeviceSize offset, size_t size, u64 epoch0,
+                                             u64 epoch1) const noexcept {
+        const auto lock = LockSharedPool();
+        return stream_ring.IsRangeReusable(static_cast<size_t>(offset), size, epoch0, epoch1);
+    }
+
+    void TouchStreamRange(VkDeviceSize offset, size_t size) noexcept {
+        const auto lock = LockSharedPool();
+        stream_ring.TouchRange(static_cast<size_t>(offset), size, Now());
+    }
+
+    void ExtendTick(u64 from_tick) noexcept;
 
     void TickFrame();
 
@@ -92,7 +141,7 @@ private:
     using StagingBuffers = StagingBufferEntries<StagingBuffer>;
     using StagingBuffersCache = std::array<StagingBuffers, NUM_LEVELS>;
 
-    StagingBufferRef GetStreamBuffer(size_t size);
+    std::optional<StagingBufferRef> GetStreamBuffer(size_t size);
 
     /// Calls `f` with a predicate saying whether the GPU is past a stream buffer region's tick.
     /// Without an arena clock it reads the GPU's tick once for the whole scan; with one it asks
@@ -100,18 +149,20 @@ private:
     template <typename F>
     auto WithRegionFree(F&& f) const;
 
-    StagingBufferRef GetStagingBuffer(size_t size, MemoryUsage usage, bool deferred = false);
+    std::optional<StagingBufferRef> GetStagingBuffer(size_t size, MemoryUsage usage,
+                                                     bool deferred);
 
     std::optional<StagingBufferRef> TryGetReservedBuffer(size_t size, MemoryUsage usage,
                                                          bool deferred);
 
-    StagingBufferRef CreateStagingBuffer(size_t size, MemoryUsage usage, bool deferred);
+    std::optional<StagingBufferRef> CreateStagingBuffer(size_t size, MemoryUsage usage,
+                                                        bool deferred);
 
     StagingBuffersCache& GetCache(MemoryUsage usage);
 
     void ReleaseCache(MemoryUsage usage);
 
-    [[nodiscard]] std::unique_lock<std::mutex> LockSharedPool();
+    [[nodiscard]] std::unique_lock<std::mutex> LockSharedPool() const;
     void ReleaseMemoryLocked();
 
     /// Frees every staging buffer the GPU is done with, of every kind (out of memory).
@@ -126,7 +177,7 @@ private:
     Scheduler& scheduler;
     const VideoCommon::ArenaClock* clock;
     const bool shared_pool;
-    std::mutex pool_mutex;
+    mutable std::mutex pool_mutex;
 
     vk::Buffer stream_buffer;
     VkDeviceAddress stream_buffer_address{};

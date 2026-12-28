@@ -67,6 +67,14 @@ static_assert((SlotCount << 2) <= 0x10000);
 static_assert(Placeholder(0, 0) != 0 && (Placeholder(0, 1) & 0xFFFF) != 0 &&
               (Placeholder(0, 2) & 0xFFFF) != 0);
 
+/// Bytes of a list's width word the host GPU dispatches with, on a device that dispatches at most
+/// `max_width` groups wide: nothing on the CPU sees the width, so it must fit by its size. Vulkan
+/// guarantees 16 bits (Intel's Windows driver reports 65536).
+[[nodiscard]] constexpr u32 DispatchWidthBytes(u32 max_width, bool is_moltenvk) {
+    // MoltenVK reports 2^30 groups, its placeholder for a limit Metal does not define.
+    return max_width >= (is_moltenvk ? 0x40000000U : 0x7fffffffU) ? 4 : 2;
+}
+
 /// The slot whose three words a QMD's grid (words 12-14) is, if it is one.
 [[nodiscard]] constexpr std::optional<u32> GridSlot(u32 x, u32 y, u32 z) {
     if (!IsPlaceholder(x) || x != Placeholder(PlaceholderSlot(x), 0)) {
@@ -98,6 +106,14 @@ struct TaggedRun {
     std::vector<TaggedWrite> emits;
     std::vector<TaggedWrite> data_ram;
     size_t consumed{};
+
+    void Clear() noexcept {
+        status = Outcome{};
+        why = {};
+        emits.clear();
+        data_ram.clear();
+        consumed = 0;
+    }
 };
 
 /// A dry run of a macro call, as TuringMacroInterpreter::Execute runs it, that follows the list
@@ -120,7 +136,7 @@ void RunTagged(std::span<const u32> code, u32 start, std::span<const u32> params
                TaggedRun& run) {
     using Word = u32;
     using Decoded = TuringMacroInterpreter::Decoded;
-    run = {};
+    run.Clear();
     std::array<Word, 24> regs{};
     std::array<bool, 24> regs_tagged{};
     Word initialized{}, carry{}, method{}, increment{};
@@ -668,6 +684,12 @@ inline std::array<u16, SlotCount>& FrontHolds() {
     return holds;
 }
 
+inline u32 g_front_hold_total = 0;
+
+[[nodiscard]] inline bool HasFrontHolds() noexcept {
+    return g_front_hold_total != 0;
+}
+
 /// A channel's data RAM words that hold list words, and what its 3D macros can read. Its compute
 /// engine's front puts list words there; its 3D engine's front checks its macros against them.
 struct DataRamWords {
@@ -677,13 +699,17 @@ struct DataRamWords {
 };
 
 /// Every channel's, by data RAM (front thread only; a channel's goes with its compute engine).
+inline std::vector<DataRamWords> g_channels;
+
 inline std::vector<DataRamWords>& Channels() {
-    static std::vector<DataRamWords> channels;
-    return channels;
+    return g_channels;
 }
 
 [[nodiscard]] inline DataRamWords* FindChannel(const void* data_ram) {
-    for (DataRamWords& channel : Channels()) {
+    if (g_channels.empty()) {
+        return nullptr;
+    }
+    for (DataRamWords& channel : g_channels) {
         if (channel.data_ram == data_ram) {
             return &channel;
         }
@@ -706,12 +732,14 @@ inline void ForgetChannel(const void* data_ram) {
     });
     if (Channels().empty()) {
         FrontHolds().fill(0);
+        g_front_hold_total = 0;
     }
 }
 
 /// Drops a front hold of `slot`; `release(slot)` once the front holds it no more.
 template <typename Release>
 void DropHold(u32 slot, Release&& release) {
+    --g_front_hold_total;
     if (--FrontHolds()[slot] == 0) {
         release(slot);
     }
@@ -733,6 +761,7 @@ void Prune(std::vector<Holder>& holders, Value&& value, Release&& release) {
 template <typename Release>
 void Hold(std::vector<Holder>& holders, u32 address, u32 value, bool tagged, Release&& release) {
     if (tagged) {
+        ++g_front_hold_total;
         ++FrontHolds()[PlaceholderSlot(value)]; // First: an old hold of the slot stays above 0
     }
     const auto it = std::ranges::find(holders, address, &Holder::address);
@@ -819,7 +848,9 @@ template <typename Register>
 void NoteUploadMethod(UploadState& upload, u32 method, u32 argument, Register&& reg) {
     if (method == UploadExec) {
         upload.words = 0;
-        upload.size = reg(UploadLineLength) * reg(UploadLineCount);
+        // As ProcessExec: a size that does not fit in 32 bits is an upload of nothing.
+        const u64 size = u64{reg(UploadLineLength)} * reg(UploadLineCount);
+        upload.size = size > 0xFFFF'FFFFULL ? 0 : static_cast<u32>(size);
         upload.linear = (argument & 1) != 0;
     } else if (method == UploadData) {
         ++upload.words;
@@ -875,19 +906,19 @@ class ComputeFront {
                 return ctx.registers[address];
             },
             release);
-        std::vector<u32> params(count);
+        std::array<u32, SlotWords> params_buf{};
         for (u32 k = 0; k < count; ++k) {
-            params[k] = Placeholder(slot, k);
+            params_buf[k] = Placeholder(slot, k);
         }
-        TaggedRun run;
-        DryRun(ctx, channel, params, true, run);
-        if (run.status != TaggedRun::Outcome::Done || !Places(ctx, run)) {
+        DryRun(ctx, channel, std::span<const u32>{params_buf.data(), count}, true, scratch_run);
+        if (scratch_run.status != TaggedRun::Outcome::Done || !Places(ctx, scratch_run)) {
             return false;
         }
         if (pending.active) {
             DropPending(ctx);
         }
         pending = Pending{slot, count, true};
+        ++g_front_hold_total;
         ++FrontHolds()[slot];
         return true;
     }
@@ -930,18 +961,17 @@ class ComputeFront {
                 return false;
             }
         }
-        TaggedRun run;
-        DryRun(ctx, channel, ctx.params, takes, run);
-        if (run.status == TaggedRun::Outcome::Done && Places(ctx, run)) {
-            Commit(ctx, channel, run);
+        DryRun(ctx, channel, ctx.params, takes, scratch_run);
+        if (scratch_run.status == TaggedRun::Outcome::Done && Places(ctx, scratch_run)) {
+            Commit(ctx, channel, scratch_run);
             if (takes) {
                 DropPending(ctx);
             }
             return true;
         }
-        reason = run.status == TaggedRun::Outcome::Escaped  ? Reason::Escaped
-                 : run.status == TaggedRun::Outcome::Failed ? Reason::Failed
-                                                            : place_reason;
+        reason = scratch_run.status == TaggedRun::Outcome::Escaped  ? Reason::Escaped
+                 : scratch_run.status == TaggedRun::Outcome::Failed ? Reason::Failed
+                                                                    : place_reason;
         ConcretizeAll(ctx, channel);
         concretized = true;
         return false;
@@ -1121,6 +1151,7 @@ class ComputeFront {
             if (write.tagged &&
                 std::ranges::find(committing, PlaceholderSlot(write.value)) == committing.end()) {
                 committing.push_back(PlaceholderSlot(write.value));
+                ++g_front_hold_total;
                 ++FrontHolds()[committing.back()];
             }
         };
@@ -1152,6 +1183,7 @@ class ComputeFront {
     std::vector<u8> params_tagged;
     std::vector<u64> owed;
     std::vector<u32> committing; ///< The slots Commit holds while it applies a run
+    TaggedRun scratch_run;
     Reason place_reason{};
 };
 

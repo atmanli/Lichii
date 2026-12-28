@@ -50,7 +50,7 @@ const std::array<int, 2> QtConfig::default_ringcon_analogs{{
 
 QtConfig::QtConfig(const std::string& config_name, const ConfigType config_type)
     : Config(config_type) {
-
+    desktop_global_only = true;
     Initialize(config_name);
     if (config_type != ConfigType::InputProfile) {
         ReadQtValues();
@@ -92,6 +92,34 @@ void QtConfig::SaveLastSeenRelease(u32 build) {
     UISettings::values.last_seen_release = build;
     BeginGroup(Settings::TranslateCategory(Settings::Category::Ui));
     WriteSettingGeneric(&UISettings::values.last_seen_release);
+    EndGroup();
+    WriteToIni();
+}
+
+void QtConfig::SaveAutomaticReports(bool on) {
+    UISettings::values.automatic_reports = on;
+    UISettings::values.automatic_reports_asked = true;
+    UISettings::values.automatic_reports_numbers_told = true;
+    BeginGroup(Settings::TranslateCategory(Settings::Category::Ui));
+    WriteSettingGeneric(&UISettings::values.automatic_reports);
+    WriteSettingGeneric(&UISettings::values.automatic_reports_asked);
+    WriteSettingGeneric(&UISettings::values.automatic_reports_numbers_told);
+    EndGroup();
+    WriteToIni();
+}
+
+void QtConfig::SaveAutomaticReportsNumbersTold() {
+    UISettings::values.automatic_reports_numbers_told = true;
+    BeginGroup(Settings::TranslateCategory(Settings::Category::Ui));
+    WriteSettingGeneric(&UISettings::values.automatic_reports_numbers_told);
+    EndGroup();
+    WriteToIni();
+}
+
+void QtConfig::SaveShowFullscreenHint(bool show) {
+    UISettings::values.show_fullscreen_hint = show;
+    BeginGroup(Settings::TranslateCategory(Settings::Category::Ui));
+    WriteSettingGeneric(&UISettings::values.show_fullscreen_hint);
     EndGroup();
     WriteToIni();
 }
@@ -330,9 +358,9 @@ void QtConfig::ReadShortcutValues() {
 void QtConfig::ReadUIValues() {
     BeginGroup(Settings::TranslateCategory(Settings::Category::Ui));
 
-    UISettings::values.theme = ReadStringSetting(
+    UISettings::values.theme = UISettings::ThemeFromConfig(ReadStringSetting(
         std::string("theme"),
-        std::string(UISettings::themes[static_cast<size_t>(UISettings::default_theme)].second));
+        std::string(UISettings::themes[static_cast<size_t>(UISettings::default_theme)].second)));
 
     ReadUIGamelistValues();
     ReadUILayoutValues();

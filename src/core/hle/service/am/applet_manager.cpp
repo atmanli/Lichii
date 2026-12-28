@@ -303,6 +303,10 @@ void AppletManager::SetWindowSystem(WindowSystem* window_system) {
     m_docked = Settings::IsDockedMode();
 
     m_cv.wait(lk, [&] { return m_pending_process != nullptr; });
+    if (m_system.IsShuttingDown() && !m_system.IsPoweredOn()) {
+        // The stop waits for AM to start, but the game must not. DropPendingProcess releases it.
+        return;
+    }
 
     const auto& params = m_pending_parameters;
     const auto* process = m_pending_process->GetHandle();
@@ -344,20 +348,20 @@ void AppletManager::SetWindowSystem(WindowSystem* window_system) {
     if (!params.preselected_user_parameters.empty()) {
         applet->preselected_user_launch_parameter = params.preselected_user_parameters;
     } else if (!native_home) {
-        LaunchParameterAccountPreselectedUser lp{};
+        if (const auto uuid = m_system.GetProfileManager().GetCurrentUser();
+            uuid.has_value() && uuid->IsValid()) {
+            LaunchParameterAccountPreselectedUser lp{};
+            lp.magic = LaunchParameterAccountPreselectedUserMagic;
+            lp.is_account_selected = 1;
+            lp.current_user = *uuid;
 
-        lp.magic = LaunchParameterAccountPreselectedUserMagic;
-        lp.is_account_selected = 1;
+            std::vector<u8> buffer(sizeof(LaunchParameterAccountPreselectedUser));
+            std::memcpy(buffer.data(), &lp, buffer.size());
 
-        Account::ProfileManager profile_manager{};
-        const auto uuid = profile_manager.GetUser(static_cast<s32>(Settings::values.current_user));
-        ASSERT(uuid.has_value() && uuid->IsValid());
-        lp.current_user = *uuid;
-
-        std::vector<u8> buffer(sizeof(LaunchParameterAccountPreselectedUser));
-        std::memcpy(buffer.data(), &lp, buffer.size());
-
-        applet->preselected_user_launch_parameter.push_back(std::move(buffer));
+            applet->preselected_user_launch_parameter.push_back(std::move(buffer));
+        } else {
+            ASSERT(m_system.GetProfileManager().IsScratch());
+        }
     }
 
     // Starting from frontend, some applets require input data.
@@ -383,6 +387,8 @@ void AppletManager::SetWindowSystem(WindowSystem* window_system) {
         PushInShowController(m_system, InitializeFakeCallerApplet(m_system, applet));
         break;
     default:
+        // No arguments, but the services still need the channels.
+        InitializeFakeCallerApplet(m_system, applet);
         break;
     }
 

@@ -1,6 +1,10 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eglantine Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+// SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #pragma once
@@ -9,6 +13,7 @@
 #include <bit>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <sirit/sirit.h>
@@ -58,6 +63,7 @@ struct ImageBufferDefinition {
     Id pointer_type;
     u32 count;
     bool is_integer;
+    bool is_signed{};
 };
 
 struct ImageDefinition {
@@ -66,6 +72,7 @@ struct ImageDefinition {
     Id pointer_type;
     u32 count;
     bool is_integer;
+    bool is_signed{};
     bool has_read_format{};
 };
 
@@ -173,6 +180,7 @@ struct CooperativeHmmaTypes {
     Id matrix_c{};
     Id matrix_f32{}; ///< The fp32 accumulator of 8x8 tiles, unset for the other shapes
     Id product{};    ///< The type multiply-adds return
+    u32 rows{16};    ///< Rows of A and the accumulator (8 for the transposed 8x16x16 products)
 };
 
 class EmitContext final : public Sirit::Module {
@@ -297,7 +305,9 @@ public:
     Id image_u32{};
 
     std::array<UniformDefinitions, Info::MAX_CBUFS> cbufs{};
+    /// Read through StorageBuffer: with storage_buffer_array every entry is the array's variable
     std::array<StorageDefinitions, Info::MAX_SSBOS> ssbos{};
+    bool storage_buffer_array{};
     std::vector<TextureBufferDefinition> texture_buffers;
     std::vector<ImageBufferDefinition> image_buffers;
     std::vector<TextureDefinition> textures;
@@ -329,6 +339,8 @@ public:
     Id layer{};
     Id viewport_index{};
     Id viewport_mask{};
+    /// The shader writes no layer of its own to add the viewport to.
+    bool clear_viewport_relative_layer{};
     Id primitive_id{};
 
     Id fswzadd_lut_a{};
@@ -344,6 +356,7 @@ public:
     u32 rescaling_textures_member_index{};
     u32 rescaling_images_member_index{};
     u32 rescaling_downfactor_member_index{};
+    u32 mesh_base_member_index{};
     u32 texture_rescaling_index{};
     u32 image_rescaling_index{};
 
@@ -394,12 +407,16 @@ public:
         Id write_u32x4{};
         std::array<Id, static_cast<size_t>(GlobalAtomic::Count)> atomics{};
         Id compare_exchange_u32{};
+        Id write_u16{};
     };
     /// The first routes among every bound storage buffer, the others among
     /// IR::Program::global_memory_routes
     std::vector<GlobalMemoryFunctions> global_memory_functions;
     std::unordered_map<const IR::Inst*, u32> global_memory_route;
     [[nodiscard]] const GlobalMemoryFunctions& GlobalMemoryFunctionsOf(const IR::Inst& inst) const;
+    /// The storage buffer at `index`, as a pointer to its struct
+    Id StorageBuffer(u32 index, const StorageTypeDefinition& type_def,
+                     Id StorageDefinitions::*member);
 
     bool need_input_position_indirect{};
     Id input_position{};
@@ -411,6 +428,8 @@ public:
     Id output_position{};
     std::array<std::array<GenericElementInfo, 4>, 32> output_generics{};
 
+    Id input_tess_level_outer{};
+    Id input_tess_level_inner{};
     Id output_tess_level_outer{};
     Id output_tess_level_inner{};
     std::array<Id, 30> patches{};
@@ -427,6 +446,27 @@ public:
     std::optional<u32> tensor_scratch_word;
     u32 tensor_scratch_warps{}; ///< The 32-lane warps tensor_scratch_word reserves for
     Id tensor_subgroup_id{};
+    /// 16x16x16 HMMA through shared memory: the multiply-adds whose D only feeds the next one's
+    /// C (a chained accumulator). Their D stays a cooperative matrix: it is not stored and read
+    /// back, and the next multiply-add takes it as its C.
+    std::unordered_set<const IR::Inst*> hmma_chained_results;
+    /// The cooperative matrix D of each multiply-add in hmma_chained_results, once emitted.
+    std::unordered_map<const IR::Inst*, Id> hmma_result_matrices;
+    /// 16x16x16 HMMA through shared memory: for a multiply-add whose A (index 0) or B (1) holds
+    /// the same data as an earlier one's in its block, that earlier multiply-add. It takes the
+    /// earlier operand matrix instead of staging its own.
+    std::unordered_map<const IR::Inst*, std::array<const IR::Inst*, 2>> hmma_operand_sources;
+    /// The A and B matrices of the multiply-adds that hmma_operand_sources names, once emitted.
+    std::unordered_map<const IR::Inst*, std::array<Id, 2>> hmma_operand_matrices;
+    /// 16x16x16 HMMA through shared memory: pairs of multiply-adds with the same A whose
+    /// accumulators are both zero or both continue the two halves of one pair. The first of a
+    /// pair (key) computes both as one multiply-add, the second's B in the matrix columns the
+    /// first leaves empty; the second (value) takes its D words from it.
+    std::unordered_map<const IR::Inst*, const IR::Inst*> hmma_pairs;
+    /// The D words of each pair's second multiply-add, once its first is emitted.
+    std::unordered_map<const IR::Inst*, Id> hmma_paired_results;
+    /// The values of hmma_pairs: emitted with their first.
+    std::unordered_set<const IR::Inst*> hmma_pair_seconds;
     /// Set when the software matrix helpers stage their operands in shared memory: 48 uvec4 a
     /// 32-lane subgroup, A's 16 rows then B's 8 columns, 2 uvec4 each.
     Id software_hmma_stage{};
@@ -522,13 +562,16 @@ private:
     void DefineStorageBuffers(const Info& info, u32& binding);
     void DefineTextureBuffers(const Info& info, u32& binding);
     void DefineImageBuffers(const Info& info, u32& binding);
-    void DefineTextures(const Info& info, u32& binding, u32& scaling_index);
+    void DefineTextures(const Info& info, u32& binding, u32& separate_binding, u32& scaling_index);
     void DefineImages(const Info& info, u32& binding, u32& scaling_index);
     void DefineAttributeMemAccess(const Info& info);
     void DefineWriteStorageCasLoopFunction(const Info& info);
     void DefineGlobalMemoryFunctions(const IR::Program& program);
     void DefineRescalingInput(const Info& info);
-    void DefineRescalingInputPushConstant();
+    bool UsesMeshPushConstants() const noexcept {
+        return runtime_info.mesh_as_compute || runtime_info.mesh_primitive_id_base;
+    }
+    void DefineRescalingInputPushConstant(bool mesh_render_area = false);
     void DefineRescalingInputUniformConstant();
     void DefineRenderArea(const Info& info);
 

@@ -8,6 +8,7 @@
 
 #include <array>
 #include <atomic>
+#include <string>
 #include <vector>
 #include <QByteArray>
 #include <QMetaType>
@@ -42,7 +43,6 @@ namespace UISettings {
 inline constexpr u32 AutomaticGameIconSize = 513;
 
 bool IsDarkTheme();
-bool IsLichiiTheme();
 
 struct ContextualShortcut {
     std::string keyseq;
@@ -58,19 +58,18 @@ struct Shortcut {
 };
 
 enum class Theme {
-    Default,
-    DefaultColorful,
     Dark,
-    DarkColorful,
-    MidnightBlue,
-    MidnightBlueColorful,
-    LichiiDark,
+    Light,
 };
 
-static constexpr Theme default_theme{Theme::LichiiDark};
+static constexpr Theme default_theme{Theme::Dark};
 
-using Themes = std::array<std::pair<const char*, const char*>, 8>;
+using Themes = std::array<std::pair<const char*, const char*>, 2>;
 extern const Themes themes;
+
+/// The new design's theme for a configured one: the classic Qt themes map to Dark, except the
+/// light "default" and "colorful" ones, which map to Light.
+std::string ThemeFromConfig(const std::string& theme);
 
 struct GameDir {
     std::string path;
@@ -104,6 +103,8 @@ struct Values {
     Setting<bool> system_title_bar{linkage, false, "system_title_bar", Category::UiGeneral};
     // Spotlight::SetBackgroundTone: the new design's background brightness, 0 by default.
     Setting<int> background_tone{linkage, 0, "backgroundTone", Category::Ui};
+    Setting<bool> big_picture_mode{linkage, false, "bigPictureMode", Category::Ui};
+    Setting<bool> big_picture_boot_animation{linkage, true, "bigPictureBootAnimation", Category::Ui};
 
     SwitchableSetting<ConfirmStop> confirm_before_stopping{linkage,
                                                            ConfirmStop::Ask_Always,
@@ -115,6 +116,13 @@ struct Values {
 
     Setting<bool> first_start{linkage, true, "firstStart", Category::Ui};
     Setting<u32> last_seen_release{linkage, 0, "last_seen_release", Category::Ui};
+    /// Whether Lichii sends automatic reports (docs/nx2/automatic-reports.md), and whether the
+    /// player was asked.
+    Setting<bool> automatic_reports{linkage, false, "automatic_reports", Category::Ui};
+    Setting<bool> automatic_reports_asked{linkage, false, "automatic_reports_asked", Category::Ui};
+    /// Whether the player was told that they have memory and graphics numbers.
+    Setting<bool> automatic_reports_numbers_told{linkage, false, "automatic_reports_numbers_told",
+                                                 Category::Ui};
     Setting<bool> show_low_ram_warning{linkage, true, "show_low_ram_warning", Category::Ui};
     Setting<bool> pause_when_in_background{linkage,
                                            false,
@@ -133,6 +141,13 @@ struct Values {
     Setting<bool> hide_mouse{
         linkage, true, "hideInactiveMouse", Category::UiGeneral, Settings::Specialization::Default,
         true,    true};
+    Setting<bool> show_shader_toast{linkage,
+                                    true,
+                                    "show_shader_toast",
+                                    Category::UiGeneral,
+                                    Settings::Specialization::Default,
+                                    true,
+                                    true};
     // Set when Vulkan is known to crash the application
     bool has_broken_vulkan = false;
 
@@ -143,8 +158,18 @@ struct Values {
                                       Settings::Specialization::Default,
                                       true,
                                       true};
+    Setting<bool> show_fullscreen_hint{linkage,
+                                       true,
+                                       "show_fullscreen_hint",
+                                       Category::UiGeneral,
+                                       Settings::Specialization::Default,
+                                       true,
+                                       true};
 
     Setting<bool> check_for_updates{linkage, true, "check_for_updates", Category::UiGeneral};
+    // Unset until a build first runs, which picks its own channel; then only the player changes it.
+    Setting<Settings::UpdateChannel> update_channel{linkage, Settings::UpdateChannel::Unset,
+                                                    "update_channel", Category::UiGeneral};
     // Release tag the user chose to skip, and the epoch second before which updates stay quiet.
     Setting<std::string> skipped_update_tag{linkage, {}, "skipped_update_tag", Category::Ui};
     Setting<unsigned long long> update_remind_at{linkage, 0, "update_remind_at", Category::Ui};
@@ -173,9 +198,11 @@ struct Values {
     Setting<bool> show_console{linkage, false, "showConsole", Category::Ui};
 
     // Screenshots
-    Setting<bool> enable_screenshot_save_as{linkage, true, "enable_screenshot_save_as",
+    Setting<bool> enable_screenshot_save_as{linkage, false, "enable_screenshot_save_as",
                                             Category::Screenshots};
     Setting<u32> screenshot_height{linkage, 0, "screenshot_height", Category::Screenshots};
+    Setting<bool> screenshot_flash{linkage, false, "screenshot_flash", Category::Screenshots};
+    Setting<bool> screenshot_sound{linkage, false, "screenshot_sound", Category::Screenshots};
 
     std::string roms_path;
     std::string game_dir_deprecated;
@@ -186,6 +213,7 @@ struct Values {
 
     // Optional key that enables the SteamGridDB icon fallback
     Setting<std::string> steamgriddb_api_key{linkage, {}, "steamgriddb_api_key", Category::Ui};
+    Setting<bool> steamgriddb_auto_art{linkage, true, "steamgriddb_auto_art", Category::Ui};
 
     std::string theme;
 
@@ -230,7 +258,14 @@ struct Values {
     Setting<u8> row_2_text_id{linkage, 2, "row_2_text_id", Category::UiGameList};
     Setting<Settings::GameListMode> game_list_mode{linkage, Settings::GameListMode::GridView,
                                                    "game_list_mode", Category::UiGameList};
+    Setting<Settings::GameListMode> big_picture_list_mode{
+        linkage, Settings::GameListMode::CarouselView, "big_picture_list_mode",
+        Category::UiGameList};
     Setting<bool> show_game_name{linkage, false, "show_game_name", Category::UiGameList};
+    // The new design's banner height in pixels; 0 sizes it with the window.
+    Setting<u16, true> banner_height{linkage, 0, 0, 1024, "banner_height", Category::UiGameList};
+    Setting<bool> show_library_banner{linkage, true, "show_library_banner", Category::UiGameList};
+    Setting<bool> show_console_badges{linkage, true, "show_console_badges", Category::UiGameList};
 
     std::atomic_bool is_game_list_reload_pending{false};
     bool reset_game_list_cache_pending = false;
@@ -268,7 +303,7 @@ void SaveWindowState();
 void RestoreWindowState(std::unique_ptr<QtConfig>& qtConfig);
 
 // sync with uisettings.cpp
-extern const std::array<Shortcut, 36> default_hotkeys;
+extern const std::array<Shortcut, 38> default_hotkeys;
 
 } // namespace UISettings
 

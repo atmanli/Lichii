@@ -28,6 +28,7 @@
 #include "lichii/configuration/input_profiles.h"
 #include "lichii/main_window.h"
 #include "lichii/util/controller_navigation.h"
+#include "lichii/spotlight/big_picture.h"
 #include "lichii/spotlight/theme.h"
 
 namespace {
@@ -153,7 +154,15 @@ QtControllerSelectorDialog::QtControllerSelectorDialog(
 
     LoadConfiguration();
 
-    controller_navigation = new ControllerNavigation(system.HIDCore(), this);
+    if (!Spotlight::IsBigPictureActive()) {
+        setProperty("ownsControllerNavigation", true);
+        controller_navigation = new ControllerNavigation(system.HIDCore(), this);
+        connect(controller_navigation, &ControllerNavigation::TriggerKeyboardEvent, this,
+                [this](Qt::Key key) {
+                    QCoreApplication::postEvent(
+                        this, new QKeyEvent(QEvent::KeyPress, key, Qt::NoModifier));
+                });
+    }
 
     for (std::size_t i = 0; i < NUM_PLAYERS; ++i) {
         SetExplainText(i);
@@ -223,12 +232,6 @@ QtControllerSelectorDialog::QtControllerSelectorDialog(
     connect(ui->buttonBox, &QDialogButtonBox::accepted, this,
             &QtControllerSelectorDialog::ApplyConfiguration);
 
-    connect(controller_navigation, &ControllerNavigation::TriggerKeyboardEvent,
-            [this](Qt::Key key) {
-                QKeyEvent* event = new QKeyEvent(QEvent::KeyPress, key, Qt::NoModifier);
-                QCoreApplication::postEvent(this, event);
-            });
-
     // Enhancement: Check if the parameters have already been met before disconnecting controllers.
     // If all the parameters are met AND only allows a single player,
     // stop the constructor here as we do not need to continue.
@@ -245,7 +248,9 @@ QtControllerSelectorDialog::QtControllerSelectorDialog(
 }
 
 QtControllerSelectorDialog::~QtControllerSelectorDialog() {
-    controller_navigation->UnloadController();
+    if (controller_navigation) {
+        controller_navigation->UnloadController();
+    }
     system.HIDCore().DisableAllControllerConfiguration();
 }
 
@@ -708,25 +713,15 @@ QtControllerSelector::QtControllerSelector(MainWindow& parent) {
             &MainWindow::ControllerSelectorReconfigureControllers, Qt::QueuedConnection);
     connect(this, &QtControllerSelector::MainWindowRequestExit, &parent,
             &MainWindow::ControllerSelectorRequestExit, Qt::QueuedConnection);
-    connect(&parent, &MainWindow::ControllerSelectorReconfigureFinished, this,
-            &QtControllerSelector::MainWindowReconfigureFinished, Qt::QueuedConnection);
 }
 
 QtControllerSelector::~QtControllerSelector() = default;
 
 void QtControllerSelector::Close() const {
-    callback = {};
     emit MainWindowRequestExit();
 }
 
 void QtControllerSelector::ReconfigureControllers(
-    ReconfigureCallback callback_, const Core::Frontend::ControllerParameters& parameters) const {
-    callback = std::move(callback_);
-    emit MainWindowReconfigureControllers(parameters);
-}
-
-void QtControllerSelector::MainWindowReconfigureFinished(bool is_success) {
-    if (callback) {
-        callback(is_success);
-    }
+    ReconfigureCallback callback, const Core::Frontend::ControllerParameters& parameters) const {
+    emit MainWindowReconfigureControllers(parameters, callback);
 }

@@ -1,6 +1,6 @@
 # Opt-in desktop compatibility reports
 
-After stopping a Switch 2 game, right-click that game and choose **Submit compatibility report**. The action is available only for the latest session in the current Lichii process. Starting another game clears that session, and closing Lichii discards it. This feature does not store play history.
+After stopping a Switch 2 game, right-click that game and choose **More > Submit compatibility report…**. The action is available only for the latest session in the current Lichii process. Starting another game clears that session, and closing Lichii discards it. This feature does not store play history.
 
 Search the website catalog, select the exact game, and press **Confirm game**. Search is explicit and supports catalog pages. A Nintendo title ID is never used as a catalog ID. The search box uses control metadata or the loader's known title, including NUP package titles. Missing title metadata leaves the search blank rather than using a filename.
 
@@ -18,7 +18,7 @@ Each graphics backend copies its device identity during construction while its s
 
 Mods and updates use the add-on catalog's enabled entries at launch. Only their display names and version/type labels enter the draft, never their locations or file contents. Disabled entries and DLC are excluded. These are configured enabled entries, not proof that every patch applied successfully. Summaries longer than the API's 500-character limit are explicitly marked as truncated for review.
 
-NUP packages select their embedded update internally, outside that catalog. Their effective game version comes from the loaded package's display-version metadata and is included as **Loaded NUP package** in the updates field. This does not guess whether a base-only package contains a separate update.
+NUP packages select their embedded update internally (the newest one Add-Ons leave on), outside that catalog. Their effective game version comes from the loaded package's display-version metadata and is included as **Loaded NUP package** in the updates field. This does not guess whether a base-only package contains a separate update.
 
 `CompatibilityReporting::Dialog` owns the catalog confirmation, consent state, payload validation and asynchronous network requests. Its normal constructor creates a dedicated network manager. Requests disable cookie loading/saving, credential reuse, caching and redirects, and have a 20-second deadline and 256 KiB response bound. Only an explicit Search or Submit starts a request. Server errors are shown as local messages and known field names, never arbitrary HTML. Receipt links must match the approved HTTPS origin and report UUID path.
 

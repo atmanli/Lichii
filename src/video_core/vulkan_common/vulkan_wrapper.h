@@ -1,6 +1,10 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eglantine Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+// SPDX-FileCopyrightText: Copyright 2020 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #pragma once
@@ -18,6 +22,7 @@
 #include <string>
 
 #include "common/common_types.h"
+#include "common/memory_numbers.h"
 #include "video_core/vulkan_common/vulkan.h"
 
 #ifdef _MSC_VER
@@ -118,8 +123,9 @@ class Exception final : public std::exception {
 public:
     /// Construct the exception with a result.
     /// @pre result != VK_SUCCESS
-    explicit Exception(VkResult result_) : result{result_} {}
-    virtual ~Exception() = default;
+    /// @param refused The request that an error about memory is about, if it is known.
+    explicit Exception(VkResult result_, Common::MemoryNumbers::Refused refused = {});
+    ~Exception() override;
 
     const char* what() const noexcept override;
     VkResult GetResult() const noexcept {
@@ -129,6 +135,11 @@ public:
 private:
     VkResult result;
 };
+
+/// Whether an error is about memory, of the PC or the graphics card.
+[[nodiscard]] constexpr bool IsMemoryError(VkResult result) {
+    return result == VK_ERROR_OUT_OF_HOST_MEMORY || result == VK_ERROR_OUT_OF_DEVICE_MEMORY;
+}
 
 /// Throws a Vulkan exception if result is not success.
 inline void Check(VkResult result) {
@@ -222,6 +233,7 @@ struct DeviceDispatch : InstanceDispatch {
     PFN_vkCmdBlitImage vkCmdBlitImage{};
     PFN_vkCmdClearAttachments vkCmdClearAttachments{};
     PFN_vkCmdClearColorImage vkCmdClearColorImage{};
+    PFN_vkCmdClearDepthStencilImage vkCmdClearDepthStencilImage{};
     PFN_vkCmdCopyBuffer vkCmdCopyBuffer{};
     PFN_vkCmdCopyBufferToImage vkCmdCopyBufferToImage{};
     PFN_vkCmdCopyImage vkCmdCopyImage{};
@@ -236,6 +248,14 @@ struct DeviceDispatch : InstanceDispatch {
     PFN_vkCmdDrawIndirectCount vkCmdDrawIndirectCount{};
     PFN_vkCmdDrawIndexedIndirectCount vkCmdDrawIndexedIndirectCount{};
     PFN_vkCmdDrawIndirectByteCountEXT vkCmdDrawIndirectByteCountEXT{};
+#ifdef LICHII_ENABLE_VTX_HLE
+    PFN_vkCmdDrawMeshTasksIndirectEXT vkCmdDrawMeshTasksIndirectEXT{};
+    PFN_vkCmdDrawMeshTasksIndirectCountEXT vkCmdDrawMeshTasksIndirectCountEXT{};
+    PFN_vkCmdPushDescriptorSetKHR vkCmdPushDescriptorSetKHR{};
+    PFN_vkCmdSetPolygonModeEXT vkCmdSetPolygonModeEXT{};
+    PFN_vkCmdSetProvokingVertexModeEXT vkCmdSetProvokingVertexModeEXT{};
+    PFN_vkResetDescriptorPool vkResetDescriptorPool{};
+#endif
     PFN_vkCmdDrawMeshTasksEXT vkCmdDrawMeshTasksEXT{};
     PFN_vkCmdEndConditionalRenderingEXT vkCmdEndConditionalRenderingEXT{};
     PFN_vkCmdEndDebugUtilsLabelEXT vkCmdEndDebugUtilsLabelEXT{};
@@ -243,6 +263,7 @@ struct DeviceDispatch : InstanceDispatch {
     PFN_vkCmdEndRenderPass vkCmdEndRenderPass{};
     PFN_vkCmdEndTransformFeedbackEXT vkCmdEndTransformFeedbackEXT{};
     PFN_vkCmdFillBuffer vkCmdFillBuffer{};
+    PFN_vkCmdUpdateBuffer vkCmdUpdateBuffer{};
     PFN_vkCmdPipelineBarrier vkCmdPipelineBarrier{};
     PFN_vkCmdPipelineBarrier2 vkCmdPipelineBarrier2{};
     PFN_vkCmdPushConstants vkCmdPushConstants{};
@@ -260,6 +281,7 @@ struct DeviceDispatch : InstanceDispatch {
     PFN_vkCmdSetDepthTestEnableEXT vkCmdSetDepthTestEnableEXT{};
     PFN_vkCmdSetDepthWriteEnableEXT vkCmdSetDepthWriteEnableEXT{};
     PFN_vkCmdSetPrimitiveRestartEnableEXT vkCmdSetPrimitiveRestartEnableEXT{};
+    PFN_vkCmdSetPrimitiveRestartIndexEXT vkCmdSetPrimitiveRestartIndexEXT{};
     PFN_vkCmdSetRasterizerDiscardEnableEXT vkCmdSetRasterizerDiscardEnableEXT{};
     PFN_vkCmdSetAlphaToCoverageEnableEXT vkCmdSetAlphaToCoverageEnableEXT{};
     PFN_vkCmdSetAlphaToOneEnableEXT vkCmdSetAlphaToOneEnableEXT{};
@@ -706,6 +728,9 @@ public:
     Image() = default;
 
     /// True for an image created without memory (an unbacked sparse image).
+#ifdef LICHII_ENABLE_VTX_HLE
+    [[nodiscard]] bool IsDeviceLocal() const noexcept;
+#endif
     bool IsUnbacked() const noexcept {
         return handle != VK_NULL_HANDLE && allocation == VK_NULL_HANDLE;
     }
@@ -715,9 +740,14 @@ public:
 
     Image(Image&& rhs) noexcept
         : handle{std::exchange(rhs.handle, VkImage{})}, usage{rhs.usage}, owner{rhs.owner},
-          allocator{rhs.allocator}, allocation{rhs.allocation}, dld{rhs.dld} {}
+          allocator{rhs.allocator}, allocation{rhs.allocation}, dld{rhs.dld},
+          cached_memory_block{rhs.cached_memory_block},
+          cached_memory_block_valid{std::exchange(rhs.cached_memory_block_valid, false)} {}
 
     Image& operator=(Image&& rhs) noexcept {
+        if (this == &rhs) {
+            return *this;
+        }
         Release();
         handle = std::exchange(rhs.handle, VkImage{});
         usage = rhs.usage;
@@ -725,6 +755,8 @@ public:
         allocator = rhs.allocator;
         allocation = rhs.allocation;
         dld = rhs.dld;
+        cached_memory_block = rhs.cached_memory_block;
+        cached_memory_block_valid = std::exchange(rhs.cached_memory_block_valid, false);
         return *this;
     }
 
@@ -739,6 +771,7 @@ public:
     void reset() noexcept {
         Release();
         handle = VkImage{};
+        cached_memory_block_valid = false;
     }
 
     explicit operator bool() const noexcept {
@@ -769,6 +802,8 @@ private:
     VmaAllocator allocator = nullptr;
     VmaAllocation allocation = nullptr;
     const DeviceDispatch* dld = nullptr;
+    mutable MemoryBlock cached_memory_block{};
+    mutable bool cached_memory_block_valid{false};
 };
 
 struct MemoryLocation {
@@ -975,6 +1010,16 @@ class DescriptorPool : public Handle<VkDescriptorPool, VkDevice, DeviceDispatch>
 public:
     DescriptorSets Allocate(const VkDescriptorSetAllocateInfo& ai) const;
 
+#ifdef LICHII_ENABLE_VTX_HLE
+    void Reset(VkDescriptorPoolResetFlags flags = 0) const {
+        Check(dld->vkResetDescriptorPool(owner, handle, flags));
+    }
+#endif
+
+    void Free(VkDescriptorSet set) const {
+        Check(vk::Free(owner, handle, set, *dld));
+    }
+
     /// Set object name.
     void SetObjectNameEXT(const char* name) const;
 };
@@ -985,6 +1030,11 @@ class CommandPool : public Handle<VkCommandPool, VkDevice, DeviceDispatch> {
 public:
     CommandBuffers Allocate(std::size_t num_buffers,
                             VkCommandBufferLevel level = VK_COMMAND_BUFFER_LEVEL_PRIMARY) const;
+
+    /// Frees a command buffer allocated from this pool.
+    void Free(VkCommandBuffer cmdbuf) const {
+        Check(vk::Free(owner, handle, cmdbuf, *dld));
+    }
 
     /// Set object name.
     void SetObjectNameEXT(const char* name) const;
@@ -1384,6 +1434,34 @@ public:
         dld->vkCmdDrawIndexedIndirect(handle, src_buffer, src_offset, draw_count, stride);
     }
 
+#ifdef LICHII_ENABLE_VTX_HLE
+    void DrawMeshTasksIndirectEXT(VkBuffer buffer, VkDeviceSize offset, u32 draw_count,
+                                  u32 stride) const noexcept {
+        dld->vkCmdDrawMeshTasksIndirectEXT(handle, buffer, offset, draw_count, stride);
+    }
+
+    void DrawMeshTasksIndirectCountEXT(VkBuffer buffer, VkDeviceSize offset, VkBuffer count_buffer,
+                                       VkDeviceSize count_offset, u32 max_draw_count,
+                                       u32 stride) const noexcept {
+        dld->vkCmdDrawMeshTasksIndirectCountEXT(handle, buffer, offset, count_buffer, count_offset,
+                                                max_draw_count, stride);
+    }
+
+    void PushDescriptorSetKHR(VkPipelineBindPoint bind_point, VkPipelineLayout layout, u32 set,
+                              Span<VkWriteDescriptorSet> writes) const noexcept {
+        dld->vkCmdPushDescriptorSetKHR(handle, bind_point, layout, set, writes.size(),
+                                       writes.data());
+    }
+
+    void SetPolygonModeEXT(VkPolygonMode polygon_mode) const noexcept {
+        dld->vkCmdSetPolygonModeEXT(handle, polygon_mode);
+    }
+
+    void SetProvokingVertexModeEXT(VkProvokingVertexModeEXT mode) const noexcept {
+        dld->vkCmdSetProvokingVertexModeEXT(handle, mode);
+    }
+#endif
+
     void DrawMeshTasksEXT(u32 group_count_x, u32 group_count_y, u32 group_count_z) const noexcept {
         dld->vkCmdDrawMeshTasksEXT(handle, group_count_x, group_count_y, group_count_z);
     }
@@ -1417,6 +1495,12 @@ public:
     void ClearColorImage(VkImage image, VkImageLayout layout, VkClearColorValue color,
                          Span<VkImageSubresourceRange> ranges) {
         dld->vkCmdClearColorImage(handle, image, layout, &color, ranges.size(), ranges.data());
+    }
+
+    void ClearDepthStencilImage(VkImage image, VkImageLayout layout, VkClearDepthStencilValue value,
+                                Span<VkImageSubresourceRange> ranges) {
+        dld->vkCmdClearDepthStencilImage(handle, image, layout, &value, ranges.size(),
+                                         ranges.data());
     }
 
     void BlitImage(VkImage src_image, VkImageLayout src_layout, VkImage dst_image,
@@ -1586,6 +1670,11 @@ public:
         dld->vkCmdFillBuffer(handle, dst_buffer, dst_offset, size, data);
     }
 
+    void UpdateBuffer(VkBuffer dst_buffer, VkDeviceSize dst_offset, VkDeviceSize data_size,
+                      const void* data) const noexcept {
+        dld->vkCmdUpdateBuffer(handle, dst_buffer, dst_offset, data_size, data);
+    }
+
     void PushConstants(VkPipelineLayout layout, VkShaderStageFlags flags, u32 offset, u32 size,
                        const void* values) const noexcept {
         dld->vkCmdPushConstants(handle, layout, flags, offset, size, values);
@@ -1683,6 +1772,11 @@ public:
 
     void SetPrimitiveRestartEnableEXT(bool enable) const noexcept {
         dld->vkCmdSetPrimitiveRestartEnableEXT(handle, enable ? VK_TRUE : VK_FALSE);
+    }
+
+    // Adapted from Eglantine src/video_core/vulkan_common/vulkan_wrapper.h at d8eb780f8a (kraibse).
+    void SetPrimitiveRestartIndexEXT(u32 index) const noexcept {
+        dld->vkCmdSetPrimitiveRestartIndexEXT(handle, index);
     }
 
     void SetRasterizerDiscardEnableEXT(bool enable) const noexcept {

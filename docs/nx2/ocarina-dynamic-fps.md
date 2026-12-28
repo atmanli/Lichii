@@ -114,10 +114,11 @@ high-refresh monitor cannot raise the default game rate when `fps_limit` is 0.
 Explicit timer-rate overrides still apply; existing settings are not reset.
 
 In #2049, keeping FPS Unlock enabled and limiting the emulator to 60 FPS resolved
-stuck battle music, skipped song notes and Epona's missing jump animation. Keeping
-the default at 60 is a mitigation for those high-frame-rate bugs, not a fix for
-their underlying game logic. Users with a higher configured rate should keep the
-60 FPS limit until those bugs are resolved.
+stuck battle music, skipped song notes and Epona's missing jump animation. The
+BGM callbacks on the sound gate's skipped frames (below) fix the battle music.
+Keeping the default at 60 is still a mitigation for the song notes and Epona's
+jump; users with a higher configured rate should keep the 60 FPS limit until
+those are resolved.
 
 ## FPS Unlock: sound manager at 60 Hz
 
@@ -136,14 +137,25 @@ and its step load at `0x415334`, `ldr s0, [x8, #0x10]`, with `bl 0x3C46280`
 (16 bytes, returns `max(step, 1.0)`). In phase 0 the gate runs the job as before
 when the step is at least 1.0. Below that it adds the step to an accumulator
 at `0x4E9FEA0` and runs the job only once a whole step has built up, keeping
-the remainder; otherwise it returns. Other phases follow that frame's decision
+the remainder. Other phases follow that frame's decision
 (flag at `0x4E9FEA4`). So above 60 fps the sound manager runs at 60 Hz with
 whole steps and sound still follows real time; at 60 fps and below nothing
 changes. FPS Unlock's timer state grows to `0xA8` bytes to cover both words.
 Dynamic FPS never lowers the step below 1.0 and does not include the gate.
 
-Both caves are in the executable padding after the text (`0x3C46280` follows
-the FPS routine at `0x3C46200`; `0x3C46800` is past the other caves in use).
+The gate and step clamp are in the executable padding after the text. On skipped
+frames the branches at `0x3C46854` and `0x3C46878` run only the BGM callbacks, so
+combat and area music can transition on every frame (#2036, #2049). The stub scans
+the phase 0 list (`S+0xE0/+0xE8`) for `game::Bgm` (vtable `0x4BD67C8`) or the
+phase 1 list (`S+0xF0/+0xF8`) for `game::BgmSub` (vtable `0x4BD7840`), where
+`S = *[main+0x4E84E08]`. It calls vtable slot `+0x28` with flag bit 0, then
+reloads the list and calls slot `+0x30` on matching objects with that bit clear.
+`game::Bgm` reads the raw step at `T+0x10/+0x18`, where `T = *[main+0x4E94B20]`.
+The rest of the sound job and its step clamp still run at 60 Hz above 60 fps.
+
+The stub uses seven zero-filled alignment slots within `.text` at `0x17803A4`,
+`0x1780864`, `0x17808C4`, `0x1780AE4`, `0x1780D64`, `0x1780EA4`, and `0x1781044`.
+FPS Unlock checks the original bytes in each slot before it applies any records.
 
 ## FPS Unlock step counters
 
@@ -277,6 +289,23 @@ Dark's Dynamic FPS is unchanged. The routines use x16 and x17. The prior above-6
 checked in Kakariko by restoring the original bytes at about 86 fps, which sped up cloth again.
 The drifting dust fog (full-screen shader `3ddfb1d7a854c849`) needs no fix: its time, written at
 `0x478338`, already advances by wind speed / 120 times the frame step.
+
+## FPS Unlock menu visibility
+
+The item menu (`UI_ShortCutBG_00`) covers the stopped world with two copies of the scene. Its
+10-frame animation plays backwards when the menu closes: the blurred copy fades (frame / 8) and
+the sharp one under it is visible from frame 1 up and hidden below. The game's own step is a whole
+number, so it never shows a frame between 1 and 0. FPS Unlock's does: the sharp copy was gone while
+the blurred one was nearly faded out, and the scene behind the menu went black until the world's
+first frame, which is a slow one. Measured in the Great Deku Tree on an L4 at 1440p with the speed
+limit off (the menu alone runs at up to 170 fps, a step of about 0.4): black in at least 18 of 40
+closings before, 0 of 120 with the fix. None were black at 60 fps or with both FPS built-ins off.
+
+`Menu visibility (FPS Unlock)` branches at `0x154FF48`, in the evaluator of the menus' layout
+animation curves (`0x154FEC0`, called only from the layout code at `0x14E5EA0..0x14E72EC`), to 16
+bytes in the zero-filled alignment slot at `0x177F1E4`. On/off curves (type 0) read the frame
+rounded up to a whole one; fades, positions and texture indices keep the exact frame. It is applied
+only with FPS Unlock, and a mod that uses the site or the slot leaves out just this fix.
 
 ## Tests
 

@@ -8,7 +8,6 @@
 
 #include "common/logging.h"
 #include "common/scratch_buffer.h"
-#include "common/settings.h"
 #include "video_core/host1x/codecs/h264.h"
 #include "video_core/host1x/host1x.h"
 #include "video_core/memory_manager.h"
@@ -71,6 +70,15 @@ bool H264::IsInterlaced() {
 
 std::span<const u8> H264::ComposeFrame() {
     host1x.gmmu_manager.ReadBlock(regs.picture_info_offset.Address(), &current_context, sizeof(H264DecoderContext));
+
+    if (!host1x.gmmu_manager.IsRangeWithinGPUAddressSpace(regs.frame_bitstream_offset.Address(),
+                                                          current_context.stream_len)) {
+        // The length is the guest's: past the address space the read would serve zeros.
+        LOG_ERROR(HW_GPU, "H264 bitstream of {} bytes at {:#x} is outside the GPU address space",
+                  current_context.stream_len, regs.frame_bitstream_offset.Address());
+        return {};
+    }
+
     const auto& params = current_context.h264_parameter_set;
     SetFrameDimensions(static_cast<s32>(params.pic_width_in_mbs) * 16,
                        static_cast<s32>(params.frame_height_in_mbs) * 16);
@@ -305,10 +313,11 @@ void H264BitWriter::WriteExpGolombCodedInt(s32 value) {
 }
 
 void H264BitWriter::WriteExpGolombCodedUInt(u32 value) {
-    const s32 size = 32 - std::countl_zero(value + 1);
-    WriteBits(1, size);
-    value -= (1U << (size - 1)) - 1;
-    WriteBits(s32(value), size - 1);
+    const u64 code = u64{value} + 1;
+    const s32 size = static_cast<s32>(std::bit_width(code));
+    WriteBits(0, size - 1);
+    WriteBit(true);
+    WriteBits(static_cast<s32>(code - (u64{1} << (size - 1))), size - 1);
 }
 
 s32 H264BitWriter::GetFreeBufferBits() {

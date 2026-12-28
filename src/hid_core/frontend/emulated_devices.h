@@ -15,7 +15,7 @@
 #include "common/common_types.h"
 #include "common/input.h"
 #include "common/param_package.h"
-#include "common/settings.h"
+#include "common/settings_input.h"
 #include "hid_core/hid_types.h"
 
 namespace Core::HID {
@@ -73,6 +73,19 @@ enum class DeviceTriggerType {
 struct InterfaceUpdateCallback {
     std::function<void(DeviceTriggerType)> on_change;
 };
+
+/// The mouse engine's button number for a NativeMouseButton: the host numbers the side buttons
+/// back (3) then forward (4), the other way round from NativeMouseButton.
+constexpr int GetHostMouseButton(std::size_t native_button) {
+    switch (native_button) {
+    case Settings::NativeMouseButton::Forward:
+        return 4;
+    case Settings::NativeMouseButton::Back:
+        return 3;
+    default:
+        return static_cast<int>(native_button);
+    }
+}
 
 class EmulatedDevices {
 public:

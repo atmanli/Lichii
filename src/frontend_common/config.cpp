@@ -9,6 +9,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <filesystem>
+#include "common/fs/file.h"
 #include "common/fs/fs.h"
 #include "common/fs/path_util.h"
 #include "common/logging.h"
@@ -85,17 +86,35 @@ void Config::Initialize(const std::optional<std::string> config_path) {
 
 namespace {
 
-// Writes into a game's config file without loading it into the settings.
-class GameConfigWriter final : public Config {
+// Access one value without loading or saving the rest of the game's settings.
+class GameConfigValue final : public Config {
 public:
-    explicit GameConfigWriter(const std::string& config_name) : Config{ConfigType::PerGameConfig} {
+    explicit GameConfigValue(const std::string& config_name) : Config{ConfigType::PerGameConfig} {
         FrontendCommon::CheckLegacyProfileBeforeConfig();
         config_loc = GameConfigPath(fmt::format("{}.ini", config_name));
-        void(FS::CreateParentDir(config_loc));
-        SetUpIni();
+    }
+
+    void LoadNetworkBlock() {
+        auto& block = Settings::values.block_game_network;
+        block.SetGlobal(true);
+        const auto contents = FS::ReadStringFromFile(config_loc, FS::FileType::BinaryFile);
+        if (contents.empty()) {
+            return;
+        }
+        config = std::make_unique<CSimpleIniA>();
+        config->SetUnicode(true);
+        if (config->LoadData(contents) < 0) {
+            LOG_ERROR(Config, "Could not read the game config {}", config_loc);
+            return;
+        }
+        BeginGroup(Settings::TranslateCategory(Settings::Category::Services));
+        ReadSettingGeneric(&block);
+        EndGroup();
     }
 
     void Save(const Settings::BasicSetting& setting, const std::string& value) {
+        void(FS::CreateParentDir(config_loc));
+        SetUpIni();
         const std::string key = AdjustKey(setting.GetLabel());
         BeginGroup(Settings::TranslateCategory(setting.GetCategory()));
         WriteBooleanSetting(std::string(key).append("\\use_global"), false);
@@ -134,7 +153,14 @@ private:
 
 void Config::SaveGameValue(const std::string& config_name, const Settings::BasicSetting& setting,
                            const std::string& value) {
-    GameConfigWriter{config_name}.Save(setting, value);
+    GameConfigValue{config_name}.Save(setting, value);
+}
+
+void Config::LoadGameNetworkBlock(u64 title_id, const std::string& filepath) {
+    const std::filesystem::path path{FS::ToU8String(filepath)};
+    const auto name = title_id == 0 ? FS::PathToUTF8String(path.filename())
+                                    : fmt::format("{:016X}", title_id);
+    GameConfigValue{name}.LoadNetworkBlock();
 }
 
 bool Config::WriteToIni() const {
@@ -302,16 +328,18 @@ void Config::SetUpIni() {
 
 #ifndef __ANDROID__
     if (new_global_config) {
-        BeginGroup(Settings::TranslateCategory(Settings::Category::Renderer));
         const auto seed = [this](const Settings::BasicSetting& setting, const std::string& value) {
+            BeginGroup(Settings::TranslateCategory(setting.GetCategory()));
             WriteStringSetting(setting.GetLabel(), value);
             WriteBooleanSetting(setting.GetLabel() + "\\default", false);
+            EndGroup();
         };
         seed(Settings::values.scaling_filter, ToString(u32(Settings::ScalingFilter::Fsr3)));
         seed(Settings::values.gpu_accuracy, ToString(u32(Settings::GpuAccuracy::Low)));
         seed(Settings::values.nvdec_emulation, ToString(u32(Settings::NvdecEmulation::Gpu)));
         seed(Settings::values.async_presentation, ToString(true));
-        EndGroup();
+        seed(Settings::values.device_name, "Lichii");
+        seed(Settings::values.eden_username, "Lichii");
     }
 #endif
 }
@@ -466,8 +494,13 @@ void Config::ReadDataStorageValues() {
 
     using namespace Common::FS;
 
+    // An unset path setting (a new configuration has none) keeps the current path, without
+    // SetEdenPath's error for a path that is not a folder.
     const auto setPath = [this](const EdenPath& path, const char* setting) {
-        SetEdenPath(path, ReadStringSetting(std::string(setting)));
+        const auto value = ReadStringSetting(std::string(setting));
+        if (!value.empty()) {
+            SetEdenPath(path, value);
+        }
     };
 
     setPath(EdenPath::NANDDir, "nand_directory");
@@ -563,6 +596,15 @@ void Config::ReadRendererValues() {
     ReadCategory(Settings::Category::RendererExtensions);
     ReadCategory(Settings::Category::RendererDebug);
 
+    // One-time upgrade: render_thread previously defaulted to false, leaving existing configs
+    // running GPUBack + GPURender on one thread. Enable it once unless already migrated.
+    if (!ReadBooleanSetting(std::string("render_thread_default_migrated"), false)) {
+        if ((global || !Settings::values.render_thread.UsingGlobal()) &&
+            !Settings::values.render_thread.GetValue()) {
+            Settings::values.render_thread.SetValue(true);
+        }
+    }
+
     Settings::RefreshNvidiaDlssRuntimeSettings();
 
     EndGroup();
@@ -572,8 +614,10 @@ void Config::ReadScreenshotValues() {
     BeginGroup(Settings::TranslateCategory(Settings::Category::Screenshots));
 
     ReadCategory(Settings::Category::Screenshots);
-    FS::SetEdenPath(FS::EdenPath::ScreenshotsDir,
-                    ReadStringSetting(std::string("screenshot_path")));
+    const auto screenshot_path = ReadStringSetting(std::string("screenshot_path"));
+    if (!screenshot_path.empty()) {
+        FS::SetEdenPath(FS::EdenPath::ScreenshotsDir, screenshot_path);
+    }
 
     EndGroup();
 }
@@ -869,6 +913,7 @@ void Config::SaveRendererValues() {
     WriteCategory(Settings::Category::RendererHacks);
     WriteCategory(Settings::Category::RendererExtensions);
     WriteCategory(Settings::Category::RendererDebug);
+    WriteBooleanSetting(std::string("render_thread_default_migrated"), true);
 
     EndGroup();
 }
@@ -1110,7 +1155,10 @@ void Config::ReadSettingGeneric(Settings::BasicSetting* const setting) {
 
     bool use_global = true;
     if (setting->Switchable() && !global) {
-        use_global = ReadBooleanSetting(std::string(key).append("\\use_global"), std::make_optional(true));
+        use_global = (desktop_global_only &&
+                      std::ranges::find(desktop_global_only_settings, setting->GetLabel()) !=
+                          desktop_global_only_settings.end()) ||
+                     ReadBooleanSetting(std::string(key).append("\\use_global"), std::make_optional(true));
         setting->SetGlobal(use_global);
     }
 

@@ -1,29 +1,38 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <array>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <map>
 #include <random>
 #include <sstream>
+#include <string>
+#include <string_view>
+#include <system_error>
 #include <type_traits>
 #include <vector>
 #include <catch2/catch_test_macros.hpp>
 #include <fmt/format.h>
 #include "common/fs/path_util.h"
+#include "common/logging.h"
 #include "common/recommended_settings.h"
+#include "common/scope_exit.h"
 #include "common/settings.h"
 #include "frontend_common/config.h"
 #include "frontend_common/recommended_settings.h"
 #include "tests/common/restore_eden_path.h"
+#include "tests/common/test_log.h"
 
 namespace {
 
 class FileConfig final : public Config {
 public:
-    explicit FileConfig(const std::string& name, ConfigType config_type = ConfigType::GlobalConfig)
+    explicit FileConfig(const std::string& name, ConfigType config_type = ConfigType::GlobalConfig,
+                        bool desktop = false)
         : Config{config_type} {
+        desktop_global_only = desktop;
         Initialize(name);
     }
 
@@ -33,6 +42,7 @@ public:
 
     using Config::Reload;
     using Config::SaveValues;
+    using Config::ReadScreenshotValues;
 
 private:
     void ReloadAllValues() override {}
@@ -99,6 +109,8 @@ void CheckFreshProfile() {
     CHECK(values.nvdec_emulation.GetValue() == Settings::NvdecEmulation::Gpu);
     CHECK(values.async_presentation.GetValue());
     CHECK(values.use_asynchronous_shaders.GetValue());
+    CHECK(values.device_name.GetValue() == "Lichii");
+    CHECK(values.eden_username.GetValue() == "Lichii");
 }
 
 void CheckLegacyProfile() {
@@ -109,6 +121,8 @@ void CheckLegacyProfile() {
     CHECK_FALSE(values.async_presentation.GetValue());
     // Not waiting for shaders became every config's default, not only a seeded one.
     CHECK(values.use_asynchronous_shaders.GetValue());
+    CHECK(values.device_name.GetValue() == "Eden");
+    CHECK(values.eden_username.GetValue() == "Eden");
 }
 
 void CheckUnchangedProfile() {
@@ -255,7 +269,9 @@ TEST_CASE("Existing default markers and missing keys keep their historical value
                         "gpu_accuracy={}\ngpu_accuracy\\default=true\n"
                         "nvdec_emulation={}\nnvdec_emulation\\default=true\n"
                         "async_presentation=true\nasync_presentation\\default=true\n"
-                        "use_asynchronous_shaders=true\nuse_asynchronous_shaders\\default=true\n",
+                        "use_asynchronous_shaders=true\nuse_asynchronous_shaders\\default=true\n"
+                        "[System]\ndevice_name=Lichii\ndevice_name\\default=true\n"
+                        "[WebService]\neden_username=Lichii\neden_username\\default=true\n",
                         u32(Settings::ScalingFilter::Fsr3), u32(Settings::GpuAccuracy::Low),
                         u32(Settings::NvdecEmulation::Gpu));
     }
@@ -276,6 +292,8 @@ TEST_CASE("Resetting a seeded setting does not reapply the first-run profile", "
         Settings::values.nvdec_emulation.LoadString("");
         Settings::values.async_presentation.LoadString("");
         Settings::values.use_asynchronous_shaders.LoadString("");
+        Settings::values.device_name.LoadString("");
+        Settings::values.eden_username.LoadString("");
         config.SaveValues();
         config.Reload();
         CheckLegacyProfile();
@@ -642,6 +660,90 @@ TEST_CASE("DLSS config round-trips choices and publishes per-game overrides",
     CHECK(Settings::GetNvidiaDlssRuntimeSettings().preset == Settings::NvidiaDlssPreset::K);
 }
 
+TEST_CASE("A fresh config keeps the data paths without an error", "[config]") {
+    // A new configuration has no path settings, and the readers passed the empty values on to
+    // SetEdenPath: "Filesystem object at new_path= is not a directory" for the NAND, SD, load,
+    // dump, TAS and screenshot paths at every start.
+    using Common::FS::EdenPath;
+    ConfigDirectory directory;
+    // The log file goes to the tests' folder in the build tree, never the user's log folder.
+    Tests::InitializeTestLog();
+    // Every class at every level, so a missing error line cannot be a filtered one. The ring has
+    // no getter for its capacity, so it is turned off afterwards, as the other ring tests do.
+    Common::Log::SetGlobalFilter(Common::Log::Filter{Common::Log::Level::Trace});
+    Common::Log::SetRingCapacity(0);
+    Common::Log::SetRingCapacity(256);
+    SCOPE_EXIT {
+        Common::Log::SetRingCapacity(0);
+        Common::Log::Filter filter;
+        filter.ParseFilterString(Settings::values.log_filter.GetValue());
+        Common::Log::SetGlobalFilter(filter);
+    };
+    constexpr std::array paths{EdenPath::NANDDir, EdenPath::SDMCDir, EdenPath::LoadDir,
+                               EdenPath::DumpDir, EdenPath::TASDir,  EdenPath::ScreenshotsDir};
+    std::map<EdenPath, std::filesystem::path> before;
+    for (const EdenPath path : paths) {
+        before[path] = Common::FS::GetEdenPath(path);
+    }
+    FileConfig config{std::string{"qt-config"}};
+    // The screenshot path is read by the frontends' configs (Qt), not by Config's own reload.
+    config.ReadScreenshotValues();
+    // Read the ring at once, so later lines cannot push the error lines out of it.
+    const auto lines = Common::Log::ReadRing(0);
+    for (const auto& line : lines) {
+        INFO(line.text);
+        CHECK(line.text.find("new_path= is not a directory") == std::string::npos);
+    }
+    for (const EdenPath path : paths) {
+        CHECK(Common::FS::GetEdenPath(path) == before[path]);
+    }
+}
+
+TEST_CASE("CLI applies only the launched game's network block", "[config][network]") {
+    ConfigDirectory directory;
+    const auto& block = Settings::values.block_game_network;
+    SECTION("A title ID selects the override without rewriting the game or global settings") {
+        const std::string game = "[Services]\nblock_game_network\\use_global=false\n"
+                                 "block_game_network\\default=false\nblock_game_network=true\n"
+                                 "airplane_mode\\use_global=false\nairplane_mode\\default=false\n"
+                                 "airplane_mode=false\n";
+        directory.Write("custom/0400C3F00006E000.ini", game);
+        FileConfig global{std::optional<std::string>{}};
+        REQUIRE_FALSE(block.GetValue());
+        Config::LoadGameNetworkBlock(0x0400C3F00006E000, "games/game.nsp");
+        CHECK(block.GetValue());
+        CHECK_FALSE(block.GetValue(true));
+        CHECK(Settings::values.airplane_mode.UsingGlobal());
+        CHECK(ReadText(directory.path / "custom/0400C3F00006E000.ini") == game);
+        global.SaveValues();
+        CHECK(ReadText(directory.path / "sdl2-config.ini").find("block_game_network=false") !=
+              std::string::npos);
+        Config::LoadGameNetworkBlock(0x0100000000000001, "games/game.nsp");
+        CHECK(block.UsingGlobal());
+        CHECK_FALSE(block.GetValue());
+        CHECK_FALSE(std::filesystem::exists(directory.path / "custom/0100000000000001.ini"));
+    }
+    SECTION("A zero ID uses the filename and an explicit default overrides the selected config") {
+        directory.Write("explicit.ini",
+                        "[Services]\nblock_game_network\\default=false\nblock_game_network=true\n");
+        directory.Write("custom/test.nro.ini",
+                        "[Services]\nblock_game_network\\use_global=false\n"
+                        "block_game_network\\default=true\nblock_game_network=true\n");
+        const auto path = Common::FS::PathToUTF8String(directory.path / "explicit.ini");
+        FileConfig global{std::make_optional(path)};
+        REQUIRE(block.GetValue());
+        Config::LoadGameNetworkBlock(0, "games/test.nro");
+        CHECK_FALSE(block.GetValue());
+        CHECK(block.GetValue(true));
+        directory.Write("custom/test.nro.ini",
+                        "[Services]\nblock_game_network\\use_global=true\n"
+                        "block_game_network\\default=false\nblock_game_network=false\n");
+        Config::LoadGameNetworkBlock(0, "games/test.nro");
+        CHECK(block.UsingGlobal());
+        CHECK(block.GetValue());
+    }
+}
+
 TEST_CASE("Precompile All Shaders sets only that game's precache to Always", "[config]") {
     ConfigDirectory directory;
     {
@@ -674,4 +776,299 @@ TEST_CASE("Precompile All Shaders sets only that game's precache to Always", "[c
         CHECK(Settings::values.precache_shaders.GetValue() == Settings::PrecacheShaders::Ask);
     }
     Settings::RestoreGlobalState(false);
+}
+
+TEST_CASE("render_thread defaults to true and migrates older disabled configs once", "[config]") {
+    ConfigDirectory directory;
+
+    SECTION("Fresh install enables render_thread by default") {
+        FileConfig config{std::string{"qt-config"}};
+        CHECK(Settings::values.render_thread.GetValue());
+    }
+
+    SECTION("Older global config with render_thread=false is upgraded once, later opt-out sticks") {
+        directory.Write("qt-config.ini",
+                        "[Renderer]\nrender_thread=false\nrender_thread\\default=false\n");
+        {
+            FileConfig config{std::string{"qt-config"}};
+            CHECK(Settings::values.render_thread.GetValue());
+            // Deliberate opt-out after migration persists.
+            Settings::values.render_thread.SetValue(false);
+            config.SaveValues();
+        }
+        Settings::values.render_thread.SetValue(true);
+        {
+            FileConfig config{std::string{"qt-config"}};
+            CHECK_FALSE(Settings::values.render_thread.GetValue());
+        }
+    }
+
+    SECTION("Older per-game config with render_thread=false is upgraded once") {
+        directory.Write("custom/0400C3F00006E000.ini",
+                        "[Renderer]\nrender_thread\\use_global=false\n"
+                        "render_thread\\default=false\nrender_thread=false\n");
+        {
+            FileConfig game{std::string{"0400C3F00006E000"}, Config::ConfigType::PerGameConfig};
+            CHECK_FALSE(Settings::values.render_thread.UsingGlobal());
+            CHECK(Settings::values.render_thread.GetValue());
+        }
+        Settings::RestoreGlobalState(false);
+    }
+
+    Settings::values.render_thread.SetValue(true);
+    Settings::RestoreGlobalState(false);
+}
+
+TEST_CASE("Desktop game configs follow the global value of settings Game settings hides",
+          "[config]") {
+    ConfigDirectory directory;
+    std::map<std::string, std::string> sections;
+    for (const std::string_view label : Config::desktop_global_only_settings) {
+        INFO(label);
+        const auto found = Settings::values.linkage.by_key.find(std::string{label});
+        REQUIRE(found != Settings::values.linkage.by_key.end());
+        REQUIRE(found->second->Switchable());
+        sections[Settings::TranslateCategory(found->second->GetCategory())] +=
+            fmt::format("{}\\use_global=false\n", label);
+    }
+    sections["Renderer"] += "scaling_filter\\use_global=false\nscaling_filter\\default=true\n";
+
+    for (const bool global_value : {true, false}) {
+        INFO("global use_disk_shader_cache=" << global_value);
+        Settings::values.use_disk_shader_cache.SetValue(global_value);
+        auto game_sections = sections;
+        game_sections["Renderer"] += fmt::format("use_disk_shader_cache={}\n"
+                                                 "use_disk_shader_cache\\default=false\n",
+                                                 !global_value);
+        std::string contents;
+        for (const auto& [section, keys] : game_sections) {
+            contents += fmt::format("[{}]\n{}", section, keys);
+        }
+        directory.Write("custom/0400486024DEC000.ini", contents);
+
+        for (const bool desktop : {false, true}) {
+            INFO("desktop=" << desktop);
+            {
+                FileConfig game{std::string{"0400486024DEC000"},
+                                Config::ConfigType::PerGameConfig, desktop};
+                for (const std::string_view label : Config::desktop_global_only_settings) {
+                    INFO(label);
+                    CHECK(Settings::values.linkage.by_key.at(std::string{label})->UsingGlobal() ==
+                          desktop);
+                }
+                CHECK(Settings::values.use_disk_shader_cache.GetValue() ==
+                      (desktop ? global_value : !global_value));
+                CHECK_FALSE(Settings::values.scaling_filter.UsingGlobal());
+            }
+            Settings::RestoreGlobalState(false);
+        }
+    }
+    Settings::values.use_disk_shader_cache.SetValue(true);
+}
+
+TEST_CASE("Desktop game configs keep Quick settings but ignore the hidden background color",
+          "[config]") {
+    ConfigDirectory directory;
+    const auto& values = Settings::values;
+    Config::SaveGameValue("game", values.resolution_setup,
+                          std::to_string(u32(Settings::ResolutionSetup::Res2X)));
+    Config::SaveGameValue("game", values.fps_limit, "60");
+    Config::SaveGameValue("game", values.frame_gen, "true");
+    Config::SaveGameValue("game", values.use_asynchronous_shaders, "false");
+    Config::SaveGameValue("game", values.skip_cpu_inner_invalidation, "true");
+    Config::SaveGameValue("game", values.use_speed_limit, "false");
+    Config::SaveGameValue("game", values.speed_limit, "75");
+    Config::SaveGameValue("game", values.bg_red, "100");
+    Config::SaveGameValue("game", values.bg_green, "120");
+    Config::SaveGameValue("game", values.bg_blue, "140");
+    for (int i = 0; i < 2; ++i) {
+        FileConfig game{std::string{"game"}, Config::ConfigType::PerGameConfig, true};
+        CHECK(values.resolution_setup.GetValue() == Settings::ResolutionSetup::Res2X);
+        CHECK(values.fps_limit.GetValue() == 60);
+        CHECK(values.frame_gen.GetValue());
+        CHECK_FALSE(values.use_asynchronous_shaders.GetValue());
+        CHECK(values.skip_cpu_inner_invalidation.GetValue());
+        CHECK_FALSE(values.use_speed_limit.GetValue());
+        CHECK(values.speed_limit.GetValue() == 75);
+        CHECK(values.bg_red.UsingGlobal());
+        CHECK(values.bg_green.UsingGlobal());
+        CHECK(values.bg_blue.UsingGlobal());
+        Settings::RestoreGlobalState(false);
+    }
+}
+
+TEST_CASE("VTX-HLE is opt-in and a game's graphics path overrides the global config",
+          "[config][renderer][vtxhle]") {
+    using Settings::GraphicsPath;
+    ConfigDirectory directory;
+    auto& path = Settings::values.graphics_path;
+    SCOPE_EXIT {
+        Settings::RestoreGlobalState(false);
+        path.SetValue(path.GetDefault());
+    };
+    {
+        FileConfig global{std::string{"qt-config"}};
+        CHECK(path.GetValue() == GraphicsPath::Emulated);
+        CHECK_FALSE(path.RuntimeModifiable());
+        path.SetValue(GraphicsPath::Hle);
+        global.SaveValues();
+    }
+    path.SetValue(GraphicsPath::Emulated);
+    FileConfig global{std::string{"qt-config"}};
+    REQUIRE(path.GetValue() == GraphicsPath::Hle);
+    {
+        FileConfig game{std::string{"game"}, Config::ConfigType::PerGameConfig, true};
+        CHECK(path.UsingGlobal());
+        CHECK(path.GetValue() == GraphicsPath::Hle);
+        path.SetGlobal(false);
+        path.SetValue(GraphicsPath::Emulated);
+        game.SaveValues();
+    }
+    Settings::RestoreGlobalState(false);
+    CHECK(path.GetValue() == GraphicsPath::Hle);
+    {
+        FileConfig game{std::string{"game"}, Config::ConfigType::PerGameConfig, true};
+        CHECK_FALSE(path.UsingGlobal());
+        CHECK(path.GetValue() == GraphicsPath::Emulated);
+        CHECK(path.GetValue(true) == GraphicsPath::Hle);
+    }
+    Settings::RestoreGlobalState(false);
+    path.SetValue(GraphicsPath::Emulated);
+    directory.Write("custom/other.ini",
+                    "[Renderer]\ngraphics_path\\use_global=false\n"
+                    "graphics_path\\default=false\ngraphics_path=0\n");
+    FileConfig other{std::string{"other"}, Config::ConfigType::PerGameConfig, true};
+    CHECK(path.GetValue() == GraphicsPath::Hle);
+    CHECK(path.GetValue(true) == GraphicsPath::Emulated);
+}
+
+TEST_CASE("VTX-HLE resolves the environment, graphics path and title at boot",
+          "[config][renderer][vtxhle]") {
+    using Settings::ChooseNvnHle;
+    using Settings::GraphicsPath;
+    using Settings::NvnHleReason;
+    CHECK_FALSE(ChooseNvnHle(nullptr, GraphicsPath::Emulated, true).hle);
+    CHECK(ChooseNvnHle(nullptr, GraphicsPath::Hle, true).hle);
+    for (const char* value : {"", "false", "2"}) {
+        CHECK_FALSE(ChooseNvnHle(value, GraphicsPath::Emulated, true).hle);
+        CHECK(ChooseNvnHle(value, GraphicsPath::Hle, true).reason == NvnHleReason::SettingHle);
+    }
+    const auto unsupported = ChooseNvnHle(nullptr, GraphicsPath::Hle, false);
+    CHECK_FALSE(unsupported.hle);
+    CHECK(unsupported.reason == NvnHleReason::NotSwitch2);
+    const auto disabled = ChooseNvnHle("0", GraphicsPath::Hle, true);
+    CHECK_FALSE(disabled.hle);
+    CHECK(disabled.reason == NvnHleReason::EnvironmentOff);
+    const auto enabled = ChooseNvnHle("1", GraphicsPath::Emulated, true);
+    CHECK(enabled.hle);
+    CHECK(enabled.reason == NvnHleReason::EnvironmentOn);
+    const auto forced_switch1 = ChooseNvnHle("1", GraphicsPath::Emulated, false);
+    CHECK_FALSE(forced_switch1.hle);
+    CHECK(forced_switch1.reason == NvnHleReason::NotSwitch2);
+}
+
+TEST_CASE("Legacy OpenGL renderer_backend configs fall back to Vulkan without shifting enum values",
+          "[config][renderer]") {
+    using Settings::RendererBackend;
+    static_assert(static_cast<u32>(RendererBackend::Vulkan) == 1);
+    static_assert(static_cast<u32>(RendererBackend::Null) == 2);
+
+    // Direct setter, operator=, and ToEnum sanitization
+    {
+        auto& backend = Settings::values.renderer_backend;
+        const auto saved_global = backend.GetValue(true);
+        backend.SetGlobal(true);
+        for (const u32 legacy : {0U, 3U, 4U, 99U}) {
+            backend.SetValue(static_cast<RendererBackend>(legacy));
+            CHECK(backend.GetValue() == RendererBackend::Vulkan);
+            backend = static_cast<RendererBackend>(legacy);
+            CHECK(backend.GetValue() == RendererBackend::Vulkan);
+        }
+        backend.SetValue(RendererBackend::Null);
+        CHECK(backend.GetValue() == RendererBackend::Null);
+        backend.SetValue(RendererBackend::Vulkan);
+        CHECK(backend.GetValue() == RendererBackend::Vulkan);
+        CHECK(Settings::ToEnum<RendererBackend>("Vulkan") == RendererBackend::Vulkan);
+        CHECK(Settings::ToEnum<RendererBackend>("Null") == RendererBackend::Null);
+        CHECK(Settings::ToEnum<RendererBackend>("OpenGL_GLSL") == RendererBackend::Vulkan);
+        backend.SetValue(saved_global);
+    }
+
+    // Legacy global configs: 0 (OpenGL_GLSL), 3 (OpenGL_GLASM), 4 (OpenGL_SPIRV), invalid -> Vulkan
+    for (const std::string_view raw : {"0", "3", "4", "99", "-1", "OpenGL"}) {
+        ConfigDirectory directory;
+        directory.Write("qt-config.ini",
+                        fmt::format("[Renderer]\nbackend={}\nbackend\\default=false\n"
+                                    "vulkan_device=2\nvulkan_device\\default=false\n"
+                                    "use_asynchronous_shaders=false\n"
+                                    "use_asynchronous_shaders\\default=false\n",
+                                    raw));
+        FileConfig config{std::string{"qt-config"}, Config::ConfigType::GlobalConfig};
+        CHECK(Settings::values.renderer_backend.GetValue() == RendererBackend::Vulkan);
+        CHECK(Settings::values.vulkan_device.GetValue() == 2);
+        CHECK_FALSE(Settings::values.use_asynchronous_shaders.GetValue());
+        config.SaveValues();
+        CSimpleIniA saved;
+        REQUIRE(saved.LoadFile((directory.path / "qt-config.ini").string().c_str()) == SI_OK);
+        CHECK(std::string_view{saved.GetValue("Renderer", "backend", "")} == "1");
+        CHECK(saved.GetBoolValue("Renderer", "backend\\default", false));
+    }
+
+    // Existing explicit Vulkan (1) and Null (2) global configs preserve their meaning
+    {
+        ConfigDirectory directory;
+        directory.Write("qt-config.ini",
+                        "[Renderer]\nbackend=1\nbackend\\default=false\n"
+                        "vulkan_device=1\nvulkan_device\\default=false\n");
+        FileConfig config{std::string{"qt-config"}, Config::ConfigType::GlobalConfig};
+        CHECK(Settings::values.renderer_backend.GetValue() == RendererBackend::Vulkan);
+        CHECK(Settings::values.vulkan_device.GetValue() == 1);
+    }
+    {
+        ConfigDirectory directory;
+        directory.Write("qt-config.ini", "[Renderer]\nbackend=2\nbackend\\default=false\n");
+        FileConfig config{std::string{"qt-config"}, Config::ConfigType::GlobalConfig};
+        CHECK(Settings::values.renderer_backend.GetValue() == RendererBackend::Null);
+    }
+
+    // Per-game overrides: legacy OpenGL overrides fall back to Vulkan even when global is Null;
+    // explicit Vulkan (1), Null (2), and use_global=true remain intact.
+    {
+        ConfigDirectory directory;
+        directory.Write("qt-config.ini", "[Renderer]\nbackend=2\nbackend\\default=false\n");
+        FileConfig global{std::string{"qt-config"}, Config::ConfigType::GlobalConfig};
+        REQUIRE(Settings::values.renderer_backend.GetValue() == RendererBackend::Null);
+
+        for (const std::string_view raw : {"0", "3", "4"}) {
+            directory.Write("custom/0100000000000010.ini",
+                            fmt::format("[Renderer]\nbackend\\use_global=false\n"
+                                        "backend\\default=false\nbackend={}\n",
+                                        raw));
+            FileConfig game{std::string{"0100000000000010"}, Config::ConfigType::PerGameConfig};
+            CHECK_FALSE(Settings::values.renderer_backend.UsingGlobal());
+            CHECK(Settings::values.renderer_backend.GetValue() == RendererBackend::Vulkan);
+            CHECK(Settings::values.renderer_backend.GetValue(true) == RendererBackend::Null);
+            Settings::RestoreGlobalState(false);
+        }
+
+        directory.Write("custom/0100000000000011.ini",
+                        "[Renderer]\nbackend\\use_global=false\nbackend\\default=false\nbackend=1\n");
+        {
+            FileConfig game{std::string{"0100000000000011"}, Config::ConfigType::PerGameConfig};
+            CHECK_FALSE(Settings::values.renderer_backend.UsingGlobal());
+            CHECK(Settings::values.renderer_backend.GetValue() == RendererBackend::Vulkan);
+            Settings::RestoreGlobalState(false);
+        }
+
+        directory.Write("custom/0100000000000012.ini",
+                        "[Renderer]\nbackend\\use_global=true\nbackend\\default=false\nbackend=0\n");
+        {
+            FileConfig game{std::string{"0100000000000012"}, Config::ConfigType::PerGameConfig};
+            CHECK(Settings::values.renderer_backend.UsingGlobal());
+            CHECK(Settings::values.renderer_backend.GetValue() == RendererBackend::Null);
+            Settings::RestoreGlobalState(false);
+        }
+
+        Settings::values.renderer_backend.SetValue(RendererBackend::Vulkan);
+    }
 }

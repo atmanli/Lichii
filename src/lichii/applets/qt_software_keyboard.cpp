@@ -19,6 +19,8 @@
 #include "ui_qt_software_keyboard.h"
 #include "lichii/applets/qt_software_keyboard.h"
 #include "lichii/main_window.h"
+#include "lichii/spotlight/big_picture.h"
+#include "lichii/util/controller_navigation.h"
 #include "lichii/util/overlay_dialog.h"
 #include "lichii/spotlight/theme.h"
 
@@ -35,8 +37,13 @@ QtSoftwareKeyboardDialog::QtSoftwareKeyboardDialog(
       is_inline{is_inline_}, initialize_parameters{std::move(initialize_parameters_)} {
     ui->setupUi(this);
 
-    setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint | Qt::WindowTitleHint |
-                   Qt::WindowSystemMenuHint | Qt::CustomizeWindowHint);
+    if (Spotlight::IsBigPictureActive()) {
+        setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint);
+        layout()->setSizeConstraint(QLayout::SetNoConstraint);
+    } else {
+        setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint | Qt::WindowTitleHint |
+                       Qt::WindowSystemMenuHint | Qt::CustomizeWindowHint);
+    }
     setWindowModality(Qt::WindowModal);
     setAttribute(Qt::WA_DeleteOnClose);
     setAttribute(Qt::WA_TranslucentBackground);
@@ -331,6 +338,15 @@ QtSoftwareKeyboardDialog::QtSoftwareKeyboardDialog(
     };
 
     SetupMouseHover();
+    if (Spotlight::IsBigPictureActive()) {
+        connect(&Spotlight::ControllerHints::Instance(), &Spotlight::ControllerHints::Changed,
+                this, &QtSoftwareKeyboardDialog::SetControllerImage);
+        connect(ui->bottomOSK, &QStackedWidget::currentChanged, this, [this] {
+            if (isVisible()) {
+                HighlightCurrentButton();
+            }
+        });
+    }
 
     ui->iconOSK->setPixmap(Spotlight::IconPixmap(QStringLiteral("keyboard"), 20,
                                                  Spotlight::Color::Purple(), devicePixelRatioF()));
@@ -375,10 +391,13 @@ QtSoftwareKeyboardDialog::QtSoftwareKeyboardDialog(
     if (system.IsPoweredOn()) {
         input_interpreter = std::make_unique<InputInterpreter>(system);
     }
+
+    input_timer.setInterval(50);
+    connect(&input_timer, &QTimer::timeout, this, &QtSoftwareKeyboardDialog::PollInput);
 }
 
 QtSoftwareKeyboardDialog::~QtSoftwareKeyboardDialog() {
-    StopInputThread();
+    StopInputPolling();
 }
 
 void QtSoftwareKeyboardDialog::ShowNormalKeyboard(QPoint pos, QSize size) {
@@ -412,22 +431,22 @@ void QtSoftwareKeyboardDialog::ShowTextCheckDialog(
     default:
         break;
     case SwkbdTextCheckResult::Failure: {
-        StopInputThread();
+        StopInputPolling();
 
         OverlayDialog dialog(this, system, QString{}, QString::fromStdU16String(text_check_message),
                              QString{}, tr("OK"), Qt::AlignCenter);
         dialog.exec();
 
-        StartInputThread();
+        StartInputPolling();
         break;
     }
     case SwkbdTextCheckResult::Confirm: {
-        StopInputThread();
+        StopInputPolling();
 
         OverlayDialog dialog(this, system, QString{}, QString::fromStdU16String(text_check_message),
                              tr("Cancel"), tr("OK"), Qt::AlignCenter);
         if (dialog.exec() != QDialog::Accepted) {
-            StartInputThread();
+            StartInputPolling();
             break;
         }
 
@@ -474,7 +493,7 @@ void QtSoftwareKeyboardDialog::ShowInlineKeyboard(
 }
 
 void QtSoftwareKeyboardDialog::HideInlineKeyboard() {
-    StopInputThread();
+    StopInputPolling();
     QDialog::hide();
 }
 
@@ -487,7 +506,7 @@ void QtSoftwareKeyboardDialog::InlineTextChanged(
 }
 
 void QtSoftwareKeyboardDialog::ExitKeyboard() {
-    StopInputThread();
+    StopInputPolling();
     QDialog::done(QDialog::Accepted);
 }
 
@@ -496,29 +515,65 @@ void QtSoftwareKeyboardDialog::open() {
 
     row = 0;
     column = 0;
+    HighlightCurrentButton();
+    StartInputPolling();
+}
 
-    switch (bottom_osk_index) {
-    case BottomOSKIndex::LowerCase:
-    case BottomOSKIndex::UpperCase: {
-        const auto* const curr_button =
-            keyboard_buttons[static_cast<std::size_t>(bottom_osk_index)][row][column];
+void QtSoftwareKeyboardDialog::HighlightCurrentButton() {
+    auto* current = bottom_osk_index == BottomOSKIndex::NumberPad
+                        ? numberpad_buttons[row][column]
+                        : keyboard_buttons[static_cast<std::size_t>(bottom_osk_index)][row][column];
+    if (!Spotlight::IsBigPictureActive()) {
+        QCursor::setPos(current->mapToGlobal(current->rect().center()));
+        return;
+    }
+    if (highlighted_button) {
+        highlighted_button->setStyleSheet({});
+    }
+    highlighted_button = current;
+    current->setStyleSheet(QStringLiteral("QPushButton { border: 2px solid #ffffff; }"));
+}
 
-        // This is a workaround for setFocus() randomly not showing focus in the UI
-        QCursor::setPos(curr_button->mapToGlobal(curr_button->rect().center()));
+void QtSoftwareKeyboardDialog::HandleControllerAction(ControllerNavAction action) {
+    using Button = Core::HID::NpadButton;
+    switch (action) {
+    case ControllerNavAction::Up:
+        TranslateButtonPress(Button::Up);
+        break;
+    case ControllerNavAction::Down:
+        TranslateButtonPress(Button::Down);
+        break;
+    case ControllerNavAction::Left:
+        TranslateButtonPress(Button::Left);
+        break;
+    case ControllerNavAction::Right:
+        TranslateButtonPress(Button::Right);
+        break;
+    case ControllerNavAction::Confirm:
+        TranslateButtonPress(Button::A);
+        break;
+    case ControllerNavAction::Back:
+        TranslateButtonPress(Button::B);
+        break;
+    case ControllerNavAction::ContextMenu:
+    case ControllerNavAction::Guide:
+        TranslateButtonPress(Button::X);
+        break;
+    case ControllerNavAction::Search:
+        TranslateButtonPress(Button::Y);
+        break;
+    case ControllerNavAction::PagePrev:
+        TranslateButtonPress(Button::L);
+        break;
+    case ControllerNavAction::PageNext:
+        TranslateButtonPress(Button::R);
+        break;
+    case ControllerNavAction::Settings:
+        TranslateButtonPress(Button::Plus);
+        break;
+    case ControllerNavAction::ExitBigPicture:
         break;
     }
-    case BottomOSKIndex::NumberPad: {
-        const auto* const curr_button = numberpad_buttons[row][column];
-
-        // This is a workaround for setFocus() randomly not showing focus in the UI
-        QCursor::setPos(curr_button->mapToGlobal(curr_button->rect().center()));
-        break;
-    }
-    default:
-        break;
-    }
-
-    StartInputThread();
 }
 
 void QtSoftwareKeyboardDialog::reject() {
@@ -589,10 +644,13 @@ void QtSoftwareKeyboardDialog::keyPressEvent(QKeyEvent* event) {
 }
 
 void QtSoftwareKeyboardDialog::MoveAndResizeWindow(QPoint pos, QSize size) {
+    if (Spotlight::IsBigPictureActive() && !is_inline && parentWidget()) {
+        pos = parentWidget()->mapToGlobal(QPoint{});
+        size = parentWidget()->size();
+    }
     QDialog::move(pos);
-    QDialog::resize(size);
-
     RescaleKeyboardElements(size.width(), size.height());
+    QDialog::resize(size);
 }
 
 void QtSoftwareKeyboardDialog::RescaleKeyboardElements(float width, float height) {
@@ -600,7 +658,8 @@ void QtSoftwareKeyboardDialog::RescaleKeyboardElements(float width, float height
                               : ui->topOSK->currentIndex() == 1 ? 600.0f
                                                                 : 560.0f;
     const float scale =
-        std::clamp(std::min((width - 32.0f) / 664.0f, (height - 32.0f) / card_height), 0.7f, 1.0f);
+        std::clamp(std::min((width - 32.0f) / 664.0f, (height - 32.0f) / card_height),
+                   Spotlight::IsBigPictureActive() ? 0.45f : 0.7f, 1.0f);
     const auto px = [scale](float value) {
         return std::max(1, static_cast<int>(std::lround(value * scale)));
     };
@@ -828,6 +887,27 @@ void QtSoftwareKeyboardDialog::SetTextDrawType() {
 }
 
 void QtSoftwareKeyboardDialog::SetControllerImage() {
+    if (Spotlight::IsBigPictureActive()) {
+        using Spotlight::ControllerGlyph;
+        for (auto* label : {ui->icon_controller, ui->icon_controller_shift, ui->icon_controller_num,
+                            ui->key_stick, ui->key_stick_shift, ui->label_shift, ui->label_shift_shift}) {
+            label->hide();
+        }
+        for (auto* key : {ui->key_cancel, ui->key_cancel_shift, ui->key_cancel_num}) {
+            key->setText(ControllerGlyphLabel(ControllerGlyph::X));
+        }
+        for (auto* key : {ui->key_enter, ui->key_enter_shift, ui->key_enter_num}) {
+            key->setText(ControllerGlyphLabel(ControllerGlyph::Plus));
+        }
+        for (auto* button : {ui->button_cancel, ui->button_cancel_shift, ui->button_cancel_num}) {
+            button->setVisible(!initialize_parameters.disable_cancel_button);
+        }
+        for (auto* label : {ui->key_cancel, ui->key_cancel_shift, ui->key_cancel_num,
+                            ui->label_cancel, ui->label_cancel_shift, ui->label_cancel_num}) {
+            label->setVisible(!initialize_parameters.disable_cancel_button);
+        }
+        return;
+    }
     const auto* handheld = system.HIDCore().GetEmulatedController(Core::HID::NpadIdType::Handheld);
     const auto* player_1 = system.HIDCore().GetEmulatedController(Core::HID::NpadIdType::Player1);
     const auto controller_type =
@@ -1261,6 +1341,32 @@ void QtSoftwareKeyboardDialog::HandleButtonHold() {
     (f(T), ...);
 }
 
+void QtSoftwareKeyboardDialog::PollInput() {
+    if (!input_interpreter || !isVisible() || Spotlight::IsBigPictureActive()) {
+        return;
+    }
+
+    input_interpreter->PollInput();
+    HandleButtonPressedOnce<
+        Core::HID::NpadButton::A, Core::HID::NpadButton::B, Core::HID::NpadButton::X,
+        Core::HID::NpadButton::Y, Core::HID::NpadButton::StickL, Core::HID::NpadButton::StickR,
+        Core::HID::NpadButton::L, Core::HID::NpadButton::R, Core::HID::NpadButton::Plus,
+        Core::HID::NpadButton::Left, Core::HID::NpadButton::Up, Core::HID::NpadButton::Right,
+        Core::HID::NpadButton::Down, Core::HID::NpadButton::StickLLeft,
+        Core::HID::NpadButton::StickLUp, Core::HID::NpadButton::StickLRight,
+        Core::HID::NpadButton::StickLDown, Core::HID::NpadButton::StickRLeft,
+        Core::HID::NpadButton::StickRUp, Core::HID::NpadButton::StickRRight,
+        Core::HID::NpadButton::StickRDown>();
+    HandleButtonHold<
+        Core::HID::NpadButton::B, Core::HID::NpadButton::L, Core::HID::NpadButton::R,
+        Core::HID::NpadButton::Left, Core::HID::NpadButton::Up, Core::HID::NpadButton::Right,
+        Core::HID::NpadButton::Down, Core::HID::NpadButton::StickLLeft,
+        Core::HID::NpadButton::StickLUp, Core::HID::NpadButton::StickLRight,
+        Core::HID::NpadButton::StickLDown, Core::HID::NpadButton::StickRLeft,
+        Core::HID::NpadButton::StickRUp, Core::HID::NpadButton::StickRRight,
+        Core::HID::NpadButton::StickRDown>();
+}
+
 void QtSoftwareKeyboardDialog::TranslateButtonPress(Core::HID::NpadButton button) {
     switch (button) {
     case Core::HID::NpadButton::A:
@@ -1292,6 +1398,9 @@ void QtSoftwareKeyboardDialog::TranslateButtonPress(Core::HID::NpadButton button
         }
         break;
     case Core::HID::NpadButton::X:
+        if (Spotlight::IsBigPictureActive() && initialize_parameters.disable_cancel_button) {
+            return;
+        }
         if (is_inline) {
             emit SubmitInlineText(SwkbdReplyType::DecidedCancel, current_text, cursor_position);
         } else {
@@ -1419,8 +1528,7 @@ void QtSoftwareKeyboardDialog::MoveButtonDirection(Direction direction) {
             curr_button = keyboard_buttons[index][row][column];
         }
 
-        // This is a workaround for setFocus() randomly not showing focus in the UI
-        QCursor::setPos(curr_button->mapToGlobal(curr_button->rect().center()));
+        HighlightCurrentButton();
         break;
     }
     case BottomOSKIndex::NumberPad: {
@@ -1438,8 +1546,7 @@ void QtSoftwareKeyboardDialog::MoveButtonDirection(Direction direction) {
             curr_button = numberpad_buttons[row][column];
         }
 
-        // This is a workaround for setFocus() randomly not showing focus in the UI
-        QCursor::setPos(curr_button->mapToGlobal(curr_button->rect().center()));
+        HighlightCurrentButton();
         break;
     }
     default:
@@ -1486,37 +1593,17 @@ void QtSoftwareKeyboardDialog::MoveTextCursorDirection(Direction direction) {
     }
 }
 
-void QtSoftwareKeyboardDialog::StartInputThread() {
-    input_thread = std::jthread([&](std::stop_token stoken) {
-        while (!stoken.stop_requested()) {
-            input_interpreter->PollInput();
-            HandleButtonPressedOnce<
-                Core::HID::NpadButton::A, Core::HID::NpadButton::B, Core::HID::NpadButton::X,
-                Core::HID::NpadButton::Y, Core::HID::NpadButton::StickL,
-                Core::HID::NpadButton::StickR, Core::HID::NpadButton::L, Core::HID::NpadButton::R,
-                Core::HID::NpadButton::Plus, Core::HID::NpadButton::Left, Core::HID::NpadButton::Up,
-                Core::HID::NpadButton::Right, Core::HID::NpadButton::Down,
-                Core::HID::NpadButton::StickLLeft, Core::HID::NpadButton::StickLUp,
-                Core::HID::NpadButton::StickLRight, Core::HID::NpadButton::StickLDown,
-                Core::HID::NpadButton::StickRLeft, Core::HID::NpadButton::StickRUp,
-                Core::HID::NpadButton::StickRRight, Core::HID::NpadButton::StickRDown>();
-            HandleButtonHold<Core::HID::NpadButton::B, Core::HID::NpadButton::L,
-                             Core::HID::NpadButton::R, Core::HID::NpadButton::Left,
-                             Core::HID::NpadButton::Up, Core::HID::NpadButton::Right,
-                             Core::HID::NpadButton::Down, Core::HID::NpadButton::StickLLeft,
-                             Core::HID::NpadButton::StickLUp, Core::HID::NpadButton::StickLRight,
-                             Core::HID::NpadButton::StickLDown, Core::HID::NpadButton::StickRLeft,
-                             Core::HID::NpadButton::StickRUp, Core::HID::NpadButton::StickRRight,
-                             Core::HID::NpadButton::StickRDown>();
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        }
-    });
+void QtSoftwareKeyboardDialog::StartInputPolling() {
+    if (input_interpreter) {
+        input_timer.start();
+    }
 }
 
-void QtSoftwareKeyboardDialog::StopInputThread() {
-    input_thread.request_stop();
-    if (input_interpreter)
+void QtSoftwareKeyboardDialog::StopInputPolling() {
+    input_timer.stop();
+    if (input_interpreter) {
         input_interpreter->ResetButtonStates();
+    }
 }
 
 QtSoftwareKeyboard::QtSoftwareKeyboard(MainWindow& main_window) {

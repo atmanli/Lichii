@@ -20,16 +20,14 @@
 #include "core/hle/service/ipc_helpers.h"
 #include "core/hle/service/nifm/nifm.h"
 #include "core/hle/service/server_manager.h"
+#include "core/internal_network/local_redirect.h"
 #include "tests/audio_core/sysmix_test_context.h"
 
 namespace {
 
-constexpr u32 StateInvalid = 1;
 constexpr u32 StateOnHold = 2;
-constexpr u32 StateAccepted = 3;
 
 constexpr u32 GetRequestState = 0;
-constexpr u32 GetResult = 1;
 constexpr u32 GetSystemEventReadableHandles = 2;
 constexpr u32 Submit = 4;
 constexpr u32 CreateRequest = 4;
@@ -132,49 +130,51 @@ TEST_CASE("nifm requests follow the network with Nextendo online play", "[nifm][
         CHECK(signaled(event1));
         CHECK_FALSE(signaled(event2));
     }
-    SECTION("with Nextendo a submitted request resolves at once and signals both events") {
+    SECTION("Nextendo stays disabled even when nextendo_enabled is set") {
         Settings::values.nextendo_enabled.SetValue(true);
         Settings::values.airplane_mode.SetValue(true);
         const auto request = create();
         const auto [event1, event2] = events(*request);
         REQUIRE(result(call(*request, Submit)) == ResultSuccess.raw);
-        CHECK(state(*request) == StateInvalid);
-        CHECK(result(call(*request, GetResult)) != ResultSuccess.raw);
+        CHECK(state(*request) == StateOnHold);
         CHECK(signaled(event1));
-        CHECK(signaled(event2));
+        CHECK_FALSE(signaled(event2));
     }
-    SECTION("turning Nextendo on after the request was created applies from its submit") {
-        Settings::values.nextendo_enabled.SetValue(false);
-        const auto request = create();
-        const auto [event1, event2] = events(*request);
-        Settings::values.nextendo_enabled.SetValue(true);
-        Settings::values.airplane_mode.SetValue(true);
-        REQUIRE(result(call(*request, Submit)) == ResultSuccess.raw);
-        CHECK(state(*request) == StateInvalid);
-        CHECK(signaled(event1));
-        CHECK(signaled(event2));
-    }
-    SECTION("with Nextendo a submitted request follows a network change by itself") {
-        Settings::values.nextendo_enabled.SetValue(true);
+    SECTION("a blocked game gets a final offline result without waiting or scanning") {
+        const bool previous_block = Settings::values.block_game_network.GetValue();
+        SCOPE_EXIT {
+            Settings::values.block_game_network.SetValue(previous_block);
+            Network::LocalRedirect::Configure();
+        };
         Settings::values.airplane_mode.SetValue(false);
+        Settings::values.nextendo_enabled.SetValue(true);
+        Settings::values.block_game_network.SetValue(true);
+        Network::LocalRedirect::Configure();
+        Settings::values.block_game_network.SetValue(false);
+        constexpr Result offline{ErrorModule::NIFM, 300};
         const auto request = create();
         const auto [event1, event2] = events(*request);
         REQUIRE(result(call(*request, Submit)) == ResultSuccess.raw);
-        if (state(*request) != StateAccepted) {
-            SKIP("The host has no network");
-        }
-        REQUIRE(event1->Reset(kernel).IsSuccess());
-        REQUIRE(event2->Reset(kernel).IsSuccess());
-
-        Settings::values.airplane_mode.SetValue(true);
-        auto& core_timing = context.system.CoreTiming();
-        const auto target = core_timing.GetGlobalTimeNs() + std::chrono::seconds{1};
-        while (core_timing.GetGlobalTimeNs() < target) {
-            core_timing.AddTicks(1'000'000);
-        }
-        core_timing.Advance();
+        REQUIRE(state(*request) == 1);
         CHECK(signaled(event1));
         CHECK(signaled(event2));
-        CHECK(state(*request) == StateInvalid);
+        CHECK(result(call(*request, 1)) == offline.raw);
+        CHECK(result(call(*request, 1)) == offline.raw);
+        for (const u32 command : {5, 8, 12, 15, 18, 36}) {
+            CAPTURE(command);
+            CHECK(result(call(general, command)) == offline.raw);
+        }
+        for (const u32 command : {6, 7, 17, 20, 21, 22, 35, 47}) {
+            CAPTURE(command);
+            const auto reply = call(general, command);
+            REQUIRE(result(reply) == ResultSuccess.raw);
+            CHECK(payload(reply)[4] == 0);
+        }
+        REQUIRE(result(call(general, 2)) == ResultSuccess.raw);
+        auto scan = std::static_pointer_cast<Service::ServiceFrameworkBase>(
+            manager->DomainHandler(manager->DomainHandlerCount() - 1).lock());
+        REQUIRE(scan);
+        REQUIRE(result(call(*scan, 0)) == ResultSuccess.raw);
+        CHECK(result(call(*scan, 2)) == Result(ErrorModule::NIFM, 1111).raw);
     }
 }

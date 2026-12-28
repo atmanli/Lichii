@@ -1,6 +1,10 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eglantine Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+// SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <bit>
@@ -12,6 +16,20 @@
 
 namespace Shader::Backend::SPIRV {
 namespace {
+Id LoadMeshEmulationBase(EmitContext& ctx) {
+    const Id pointer_type{ctx.TypePointer(spv::StorageClass::PushConstant, ctx.U32[1])};
+    return ctx.OpLoad(ctx.U32[1],
+                      ctx.OpAccessChain(pointer_type, ctx.rescaling_push_constants,
+                                        ctx.Const(ctx.mesh_base_member_index)));
+}
+
+Id LoadPrimitiveId(EmitContext& ctx) {
+    const Id id{ctx.OpLoad(ctx.U32[1], ctx.primitive_id)};
+    return ctx.runtime_info.mesh_primitive_id_base
+               ? ctx.OpIAdd(ctx.U32[1], id, LoadMeshEmulationBase(ctx))
+               : id;
+}
+
 template <typename... Args>
 Id AttrPointer(EmitContext& ctx, Id pointer_type, Id vertex, Id base, Args&&... args) {
     switch (ctx.stage) {
@@ -61,6 +79,10 @@ std::optional<OutAttr> OutputAttrPointer(EmitContext& ctx, IR::Attribute attr) {
 
     switch (attr) {
     case IR::Attribute::PointSize:
+        // A tessellation control program writes the point size of its own output vertex.
+        if (ctx.stage == Stage::TessellationControl) {
+            return OutputAccessChain(ctx, ctx.output_f32, ctx.output_point_size);
+        }
         return ctx.output_point_size;
     case IR::Attribute::PositionX:
     case IR::Attribute::PositionY:
@@ -340,7 +362,7 @@ Id EmitGetAttribute(EmitContext& ctx, IR::Attribute attr, Id vertex) {
     }
     switch (attr) {
     case IR::Attribute::PrimitiveId:
-        return ctx.OpBitcast(ctx.F32[1], ctx.OpLoad(ctx.U32[1], ctx.primitive_id));
+        return ctx.OpBitcast(ctx.F32[1], LoadPrimitiveId(ctx));
     case IR::Attribute::Layer:
         return ctx.OpBitcast(ctx.F32[1], ctx.OpLoad(ctx.U32[1], ctx.layer));
     case IR::Attribute::PositionX:
@@ -397,7 +419,7 @@ Id EmitGetAttribute(EmitContext& ctx, IR::Attribute attr, Id vertex) {
 Id EmitGetAttributeU32(EmitContext& ctx, IR::Attribute attr, Id) {
     switch (attr) {
     case IR::Attribute::PrimitiveId:
-        return ctx.OpLoad(ctx.U32[1], ctx.primitive_id);
+        return LoadPrimitiveId(ctx);
     case IR::Attribute::InstanceId:
         if (ctx.profile.support_vertex_instance_id) {
             return ctx.OpLoad(ctx.U32[1], ctx.instance_id);
@@ -450,9 +472,28 @@ void EmitSetAttributeIndexed(EmitContext& ctx, Id offset, Id value, [[maybe_unus
     ctx.OpFunctionCall(ctx.void_id, ctx.indexed_store_func, offset, value);
 }
 
+namespace {
+Id TessLevelPointer(EmitContext& ctx, IR::Patch patch, bool output) {
+    const Id type{output ? ctx.output_f32 : ctx.input_f32};
+    if (patch <= IR::Patch::TessellationLodBottom) {
+        const Id array{output ? ctx.output_tess_level_outer : ctx.input_tess_level_outer};
+        const u32 index{static_cast<u32>(patch) - static_cast<u32>(IR::Patch::TessellationLodLeft)};
+        return ctx.OpAccessChain(type, array, ctx.Const(index));
+    }
+    if (patch <= IR::Patch::TessellationLodInteriorV) {
+        const Id array{output ? ctx.output_tess_level_inner : ctx.input_tess_level_inner};
+        const u32 index{static_cast<u32>(patch) -
+                        static_cast<u32>(IR::Patch::TessellationLodInteriorU)};
+        return ctx.OpAccessChain(type, array, ctx.Const(index));
+    }
+    throw NotImplementedException("Patch {}", patch);
+}
+} // Anonymous namespace
+
 Id EmitGetPatch(EmitContext& ctx, IR::Patch patch) {
     if (!IR::IsGeneric(patch)) {
-        throw NotImplementedException("Non-generic patch load");
+        const Id pointer{TessLevelPointer(ctx, patch, ctx.stage == Stage::TessellationControl)};
+        return ctx.OpLoad(ctx.F32[1], pointer);
     }
     const u32 index{IR::GenericPatchIndex(patch)};
     const Id element{ctx.Const(IR::GenericPatchElement(patch))};
@@ -468,23 +509,7 @@ void EmitSetPatch(EmitContext& ctx, IR::Patch patch, Id value) {
             const Id element{ctx.Const(IR::GenericPatchElement(patch))};
             return ctx.OpAccessChain(ctx.output_f32, ctx.patches.at(index), element);
         }
-        switch (patch) {
-        case IR::Patch::TessellationLodLeft:
-        case IR::Patch::TessellationLodRight:
-        case IR::Patch::TessellationLodTop:
-        case IR::Patch::TessellationLodBottom: {
-            const u32 index{static_cast<u32>(patch) - u32(IR::Patch::TessellationLodLeft)};
-            const Id index_id{ctx.Const(index)};
-            return ctx.OpAccessChain(ctx.output_f32, ctx.output_tess_level_outer, index_id);
-        }
-        case IR::Patch::TessellationLodInteriorU:
-            return ctx.OpAccessChain(ctx.output_f32, ctx.output_tess_level_inner,
-                                     ctx.u32_zero_value);
-        case IR::Patch::TessellationLodInteriorV:
-            return ctx.OpAccessChain(ctx.output_f32, ctx.output_tess_level_inner, ctx.Const(1u));
-        default:
-            throw NotImplementedException("Patch {}", patch);
-        }
+        return TessLevelPointer(ctx, patch, true);
     }()};
     ctx.OpStore(pointer, value);
 }
@@ -594,7 +619,13 @@ Id EmitWorkgroupId(EmitContext& ctx) {
         return ctx.OpCompositeConstruct(ctx.U32[3], ctx.OpLoad(ctx.U32[1], ctx.mesh_group_index),
                                         zero, zero);
     }
-    return ctx.OpLoad(ctx.U32[3], ctx.workgroup_id);
+    const Id workgroup{ctx.OpLoad(ctx.U32[3], ctx.workgroup_id)};
+    if (ctx.runtime_info.mesh_as_compute) {
+        const Id x{ctx.OpCompositeExtract(ctx.U32[1], workgroup, 0U)};
+        return ctx.OpCompositeInsert(
+            ctx.U32[3], ctx.OpIAdd(ctx.U32[1], x, LoadMeshEmulationBase(ctx)), workgroup, 0U);
+    }
+    return workgroup;
 }
 
 Id EmitLocalInvocationId(EmitContext& ctx) {

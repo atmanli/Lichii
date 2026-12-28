@@ -12,6 +12,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include <boost/container/small_vector.hpp>
 #include <boost/container/static_vector.hpp>
 
 #include "common/common_types.h"
@@ -26,11 +27,13 @@
 #include "video_core/oot_network.h"
 #include "video_core/rasterizer_interface.h"
 #include "video_core/renderer_vulkan/blit_image.h"
+#include "video_core/renderer_vulkan/mesh_fallback.h"
 #include "video_core/renderer_vulkan/vk_buffer_cache.h"
 #include "video_core/renderer_vulkan/vk_descriptor_buffer.h"
 #include "video_core/renderer_vulkan/vk_descriptor_pool.h"
 #include "video_core/renderer_vulkan/vk_fence_manager.h"
 #include "video_core/renderer_vulkan/vk_frame_dump.h"
+#include "video_core/renderer_vulkan/vk_mesh_buffers.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_query_cache.h"
 #include "video_core/renderer_vulkan/vk_render_pass_cache.h"
@@ -63,6 +66,17 @@ struct FramebufferTextureInfo;
 
 class StateTracker;
 
+/// Limits a DrawTexture to the guest scissor and the target's top left. False when nothing is left.
+[[nodiscard]] bool ClipDrawTexture(DrawTextureState& state, const Region2D& dst,
+                                   const Tegra::Engines::Maxwell3D::Regs& regs, bool rescaled);
+
+/// A destination edge of a DrawTexture on the host target. It may be left of or above the target.
+[[nodiscard]] s32 ScaleDrawTextureEdge(s32 edge, bool rescaled);
+
+/// Sets the channel mask and blending of the target a DrawTexture writes.
+void SetDrawTextureBlend(DrawTextureState& state, const Tegra::Engines::Maxwell3D::Regs& regs,
+                         bool integer_target);
+
 class AccelerateDMA : public Tegra::Engines::AccelerateDMAInterface {
 public:
     explicit AccelerateDMA(BufferCache& buffer_cache, TextureCache& texture_cache,
@@ -78,11 +92,19 @@ public:
     bool BufferToImage(const Tegra::DMA::ImageCopy& copy_info, const Tegra::DMA::BufferOperand& src,
                        const Tegra::DMA::ImageOperand& dst) override;
 
+    bool UsesMaxwellGobLayout(GPUVAddr address, size_t size) override;
+
+    void MarkNativeLayout(GPUVAddr address, size_t size) override;
+
 private:
     template <bool IS_IMAGE_UPLOAD>
     bool DmaBufferImageCopy(const Tegra::DMA::ImageCopy& copy_info,
                             const Tegra::DMA::BufferOperand& src,
                             const Tegra::DMA::ImageOperand& dst);
+
+    /// Has the images forget what stray writes may have taken from the buffers. For before a fill
+    /// or a copy is noted: a later dispatch that took them would have the images forget that too.
+    void ApplyStrayWrites();
 
     BufferCache& buffer_cache;
     TextureCache& texture_cache;
@@ -145,6 +167,7 @@ public:
                           VideoCommon::CacheType which = VideoCommon::CacheType::All) override;
     void PrepareRegionWrite(DAddr addr, u64 size, VideoCommon::CacheType which) override;
     void InnerInvalidation(std::span<const std::pair<DAddr, std::size_t>> sequences) override;
+    void InvalidateInlineData(std::span<const std::pair<DAddr, std::size_t>> sequences) override;
     void InvalidateConstantBufferData(
         std::span<const std::pair<DAddr, std::size_t>> sequences) override;
     void OnCacheInvalidation(DAddr addr, u64 size) override;
@@ -159,6 +182,7 @@ public:
     void SignalSyncPoint(u32 value) override;
     void SignalReference() override;
     void ReleaseFences(bool force = true) override;
+    void KickPendingFences() override;
     void FlushQueryResults(DAddr addr, u64 size) override;
     void FlushAndInvalidateRegion(
         DAddr addr, u64 size, VideoCommon::CacheType which = VideoCommon::CacheType::All) override;
@@ -167,8 +191,10 @@ public:
     void TiledCacheBarrier() override;
     void FlushCommands() override;
     void TickFrame() override;
+    void OnBackFrameBoundary() override;
     bool AccelerateConditionalRendering() override;
     bool HasDrawTransformFeedback() override;
+    bool NeedsRestartIndexRebase() const override;
     bool AccelerateSurfaceCopy(const Tegra::Engines::Fermi2D::Surface& src,
                                const Tegra::Engines::Fermi2D::Surface& dst,
                                const Tegra::Engines::Fermi2D::Config& copy_config) override;
@@ -219,12 +245,13 @@ private:
     void PrepareDraw(bool is_indexed, Func&&, bool is_indirect = false,
                      std::optional<u32> direct_instances = std::nullopt);
 
-    void CaptureIndirectTrace();
+    void CaptureIndirectTrace(const Framebuffer* framebuffer);
     void CollectIndirectTrace();
     void TraceDrawFailure(std::string_view reason);
     /// Remembers render target 0 of a draw that can hold Ocarina of Time's tonemapped image.
     void TrackOotTonemappedImage();
     bool TryNx2IndirectReset(bool is_indexed, u32 instance_count);
+    bool MayRunNx2IndirectReset(bool is_indexed, u32 instance_count, bool on_back);
 
     /// EDEN_NX2_RENDER_UNLEND, on the back: resolves the pipeline and the buffer half of a warm
     /// direct draw and posts the rest to GPURender. False when the draw has to be lent instead.
@@ -241,16 +268,23 @@ private:
     void PlayUnlentDispatch(UnlentDispatch& dispatch);
     /// The clear itself, from the engine's registers or GPURender's view of them.
     void ClearImpl(Tegra::Engines::Maxwell3D::Regs& regs, u32 layer_count);
+    /// Records the parts of a clear asked for on `framebuffer`, one of the bound render targets'.
+    void ClearFramebuffer(Tegra::Engines::Maxwell3D::Regs& regs, u32 layer_count,
+                          const Framebuffer* framebuffer, bool use_color, bool use_depth,
+                          bool use_stencil);
+    /// Zeroes the storage buffers under the whole-surface zero clear ClearImpl just recorded.
+    void ZeroBuffersUnderClear();
     /// The back: posts `op` to GPURender with the state tracker on the view's flags (its submits
     /// invalidate those, LendEnter hands them to the engine). False when `kind` is not posted.
     template <typename Op>
     bool PostRenderOp(VideoCommon::GpuSplit::PostedOp kind, Op&& op);
-    /// EDEN_NX2_RENDER_POST_FENCE: posts a clean immediate fence (`op` makes it on GPURender),
-    /// the closing gather run here first. False when it has to be lent.
+    /// EDEN_NX2_RENDER_POST_FENCE: posts a clean fence (`op` makes it on GPURender), the closing
+    /// gather run here first. False when it has to be lent, as a `forced` release of delayed
+    /// fences does.
     template <typename Op>
-    bool PostFence(Op&& op);
+    bool PostFence(Op&& op, bool forced = false);
     /// Whether a fence of the kind can be posted now (counts why not).
-    bool FencePostable(VideoCommon::GpuSplit::PostedOp kind);
+    bool FencePostable(VideoCommon::GpuSplit::PostedOp kind, bool forced = false);
     template <typename Op>
     void PostCheckedFence(VideoCommon::GpuSplit::PostedOp kind, Op&& op);
     /// The back: a report since the last lent fence owes the query sync (PostFence).
@@ -270,17 +304,29 @@ private:
     /// EDEN_NX2_RENDER_QUERY_SYNC_E (the back): a report since the last lent sync whose value
     /// GPURender syncs where the back named no buffer for it (a lent report).
     bool query_sync_lent_only{};
-    /// The back: the device addresses of the Z-pass reports it posted since the last sync.
+    /// The back: the device addresses of the Z-pass reports it posted, and of the payload releases
+    /// whose timestamps the query cache defers, since the last sync.
     std::vector<DAddr> samples_slots;
+    /// 1-slot page cache for ZPassPixelCount64 reports on GPUBack.
+    GPUVAddr last_zpass_gpu_page{~GPUVAddr{0}};
+    DAddr last_zpass_cpu_page{};
+    const Tegra::MemoryManager* last_zpass_mem{};
+    u64 last_zpass_map_serial{};
+    GPUVAddr last_payload_gpu_page{~GPUVAddr{0}};
+    DAddr last_payload_cpu_page{};
+    const Tegra::MemoryManager* last_payload_mem{};
+    u64 last_payload_map_serial{};
     /// The value syncs of a posted fence or wait for idle, collected by the back at its place.
     struct QuerySyncPacket {
         VideoCommon::CommandArena commands;
         u64 stamp{};
-        std::vector<QuerySyncTarget> targets;
+        boost::container::small_vector<QuerySyncTarget, 4> targets;
     };
     void CollectQuerySync(QuerySyncPacket& packet);
     /// The back: whether a sync made now has to be lent for its query values.
     [[nodiscard]] bool QuerySyncOwed() const;
+    /// The back: whether a report there overlaps a Z-pass report whose sync is not collected yet.
+    [[nodiscard]] bool OverlapsSamplesSlot(DAddr addr) const;
     /// The back, lending a fence: GPURender syncs everything pending there.
     void NoteSyncLent();
     /// EDEN_NX2_RENDER_POST_FENCE_REPORT: posts a fence-flagged payload report as a fence, its
@@ -307,6 +353,20 @@ private:
     void FlushWork(bool ends_pass = false);
 
     void TraceRenderState(bool is_indexed, const char* outcome, const Framebuffer* framebuffer);
+
+    struct ComputeStorageWrite {
+        VkBuffer buffer{};
+        VkDeviceSize buffer_offset{};
+        DAddr device_addr{};
+        GPUVAddr gpu_addr{};
+        u32 size{};
+        bool exact_size{};
+    };
+    using ComputeStorageWrites = boost::container::small_vector<ComputeStorageWrite, 4>;
+
+    void CollectComputeStorageWrites(ComputeStorageWrites& writes) const;
+    bool PrepareComputeStorageWrites(const ComputeStorageWrites& writes);
+    void SyncComputeStorageWrites(const ComputeStorageWrites& writes);
 
     /// Records the copies of the command list pages the work just recorded wrote and submits, so
     /// the GPU makes them now (BufferCache::Nx2CopyListPages).
@@ -347,8 +407,10 @@ private:
     void UpdateDepthBiasEnable(Tegra::Engines::Maxwell3D::Regs& regs);
     void UpdateLogicOpEnable(Tegra::Engines::Maxwell3D::Regs& regs);
     void UpdateDepthClampEnable(Tegra::Engines::Maxwell3D::Regs& regs);
-    void UpdateAlphaToCoverageEnable(Tegra::Engines::Maxwell3D::Regs& regs);
-    void UpdateAlphaToOneEnable(Tegra::Engines::Maxwell3D::Regs& regs);
+    void UpdateAlphaToCoverageEnable(Tegra::Engines::Maxwell3D::Regs& regs,
+                                     const GraphicsPipeline* pipeline = nullptr);
+    void UpdateAlphaToOneEnable(Tegra::Engines::Maxwell3D::Regs& regs,
+                                const GraphicsPipeline* pipeline = nullptr);
     void UpdateFrontFace(Tegra::Engines::Maxwell3D::Regs& regs);
     void UpdateStencilOp(Tegra::Engines::Maxwell3D::Regs& regs);
     void UpdateStencilTestEnable(Tegra::Engines::Maxwell3D::Regs& regs);
@@ -372,8 +434,8 @@ private:
     /// Dynamic vertex input states built before, by the registers they were built from.
     VideoCommon::VertexInputCache<VertexInputState> vertex_input_cache;
     /// The vertex stream strides the vertex input was last recorded with, and the streams its
-    /// attributes read: without extended dynamic state only the vertex input gives the host the
-    /// strides (UpdateVertexInput).
+    /// attributes read: dynamic vertex input pipelines omit binding-stride dynamic state, so
+    /// vkCmdSetVertexInputEXT is always the only place the host gets the strides (UpdateVertexInput).
     std::array<u32, VideoCommon::VertexInputKey::MaxEntries> input_strides{};
     u32 input_stride_streams{};
 
@@ -430,6 +492,7 @@ private:
     boost::container::static_vector<VkSampler, MAX_TEXTURES> sampler_handles;
 
     u32 draw_counter = 0;
+    u64 draw_counter_tick = 0;
     std::optional<u64> oot_camera_sample_frame;
     /// Why this frame's largest scene-target draw with a camera buffer gave no camera.
     struct OcarinaCameraRefusal {
@@ -499,8 +562,12 @@ private:
     struct OcarinaDrawFacts {
         Tegra::MemoryManager* channel{};
         std::optional<OcarinaCameraFacts> camera;
-        std::optional<OcarinaActorPose> actor;
+        std::unique_ptr<OcarinaActorPose> actor;
     };
+    [[nodiscard]] bool OcarinaTemporalMayRun() const;
+    mutable std::atomic<s8> oot_temporal_state{-1};
+    u64 oot_back_camera_area{};
+    bool oot_back_actor_captured{};
     void TrackOcarinaDraw(u64 shader_hash, bool is_indexed, bool is_indirect);
     [[nodiscard]] const ImageView* OcarinaCameraTarget() const;
     [[nodiscard]] std::optional<OcarinaCameraFacts> CaptureOcarinaCamera();
@@ -522,9 +589,13 @@ private:
     u32 last_integer_targets{};
     /// The render targets' formats the integer mask above was taken from
     u64 last_target_formats{};
+    Tegra::Engines::Maxwell3D::DirtyState::Flags dynamic_state_mask{};
+    bool any_draw_debug_active{};
+    bool indirect_reset_enabled{true};
+    bool last_repack_dynamic_input{};
+    const Tegra::Engines::Maxwell3D* last_repack_engine{};
+    bool RunDrawDebugHooks(bool is_indexed);
     VideoCommon::OotNetwork::BypassState oot_network_bypass;
-    u32 mesh_emulation_groups{};             ///< mesh workgroups of the emulated draw
-    u32 mesh_emulation_vertices_per_group{}; ///< 0 unless the draw is an emulated mesh draw
     /// Mesh emulation diagnostics with a task program: one draw's distribution arguments.
     struct {
         std::span<const u8> args;
@@ -533,11 +604,6 @@ private:
         u32 capacity{};
         bool pending{};
     } mesh_task_probe;
-    /// With a task program: the vkCmdDrawIndirect arguments the distribution pass writes.
-    struct {
-        VkBuffer buffer{};
-        VkDeviceSize offset{};
-    } mesh_emulation_indirect;
     /// Mesh emulation diagnostics: one draw's output, read back once the GPU has written it.
     struct MeshEmulationProbe {
         std::span<const u8> data;
@@ -553,26 +619,12 @@ private:
         bool pending{};
     } mesh_probe;
     void ReadMeshEmulationProbe();
-    /// Mesh emulation with a task program: the output arena every task draw of a submission
-    /// allocates its mesh workgroups from, and its host-visible counter of allocated words.
-    struct MeshArena {
-        vk::Buffer buffer;
-        vk::Buffer counter;
-        u64 size{};
-        u64 tick{};
-        bool counted{}; ///< the counter of its last submission was read
-    };
-    std::vector<MeshArena> mesh_arenas;
-    size_t mesh_arena_current{~size_t{}};
-    u64 mesh_arena_size{64ULL << 20};
-    /// The current submission's arena, after its counter is reset.
-    const MeshArena& AcquireMeshArena();
-    /// Mesh emulation: the draw's staging buffers, held until its commands are recorded.
-    /// Configure can submit (an ASTC decode, a full descriptor buffer ring), so the tick when
-    /// they were requested may be older than the submission that writes them.
-    boost::container::static_vector<StagingBufferRef, 4> mesh_draw_buffers;
-    bool mesh_arena_used{};
-    void ReleaseMeshEmulationBuffers();
+    MeshBuffers mesh_buffers;
+    bool mesh_chunking_logged{};
+    /// Any thread: how PrepareMeshEmulation splits the draw, nothing if it can't be drawn.
+    [[nodiscard]] std::optional<MeshFallbackPlan> PlanMeshEmulation(
+        const GraphicsPipeline& pipeline, u32 groups) const;
+    bool PrepareMeshEmulation(GraphicsPipeline& pipeline, u32 groups);
 
     /// Fast draw (nx2_fast_draw.h): what the last recorded draw left bound.
     struct ReusableDraw {
@@ -645,13 +697,20 @@ private:
 
     /// The buffer half of an inline upload: uploads into GPU-written buffer data. Whether it
     /// uploaded.
-    bool InlineBufferHalf(DAddr cpu_addr, size_t copy_size, std::span<const u8> memory, bool defer);
+    bool InlineBufferHalf(DAddr cpu_addr, size_t copy_size, std::span<const u8> memory, bool defer,
+                          VideoCommon::CommandArena* collect_arena = nullptr);
+    void TickFrameRender();
+    void TickFrameBackFull();
+    void TickFrameBackLight();
     void TraceInlineToMemory(GPUVAddr address, size_t copy_size, std::span<const u8> memory,
                              std::optional<DAddr> cpu_addr);
     /// The back (EDEN_NX2_RENDER_POST_INLINE): writes guest memory and runs the buffer half
     /// itself, and posts GPURender's half (the collected uploads, the query and image
     /// invalidations). False to lend the call: an upload over a shader page.
     bool PostInlineToMemory(GPUVAddr address, size_t copy_size, std::span<const u8> memory);
+    /// AccelerateInlineToMemory for one piece SplitInlineWrite gave: device-contiguous, or with no
+    /// device address at its start. It does not split again.
+    void InlineToMemoryPiece(GPUVAddr address, size_t copy_size, std::span<const u8> memory);
     VideoCommon::CommandArena inline_commands;
     /// The back (EDEN_NX2_RENDER_POST_CONDITIONAL): a dynamic render enable may have set host
     /// conditional rendering since the last end it posted.
@@ -662,17 +721,21 @@ private:
     void VerifyBackFlushAnswer(DAddr addr, u64 size, VideoCommon::CacheType which);
 
     void InvalidateCachedWrites(std::span<const std::pair<DAddr, std::size_t>> sequences,
-                                bool constant_buffer_data, bool buffer_half_only);
+                                bool constant_buffer_data, bool buffer_half_only,
+                                bool skips_buffers);
     /// The back (EDEN_NX2_RENDER_INVAL_E): whether it applies these writes' buffer half itself.
     /// No range is on a page a shader was registered on, nor a page holding GPU-written buffer
     /// data. A range on an image or query page lends the call, or with
     /// EDEN_NX2_RENDER_POST_INVAL posts GPURender's half (the caches in rest); otherwise the
     /// writes are stamped for GPURender's uploads. With gpu_written (EDEN_NX2_RENDER_GATHER_E), a
     /// range on GPU-written buffer data stays when the buffer cache uploads it into its buffer.
+    /// With skips_buffers the buffers aren't told of these writes (skip_cpu_inner_invalidation),
+    /// so where GPURender's half reaches the images, they forget what the buffers had of them.
     template <typename Size>
     bool BackTakesInvalidation(std::span<const std::pair<DAddr, Size>> ranges,
                                VideoCommon::GpuSplit::InvalSite site, VideoCommon::CacheType rest,
-                               bool gpu_written = false);
+                               bool gpu_written = false, bool already_stamped = false,
+                               bool skips_buffers = false);
     /// The back (EDEN_NX2_RENDER_GATHER_E): a gather's uploads into GPU-written buffer data.
     VideoCommon::CommandArena gather_commands;
     /// The back (EDEN_NX2_RENDER_LIST_WORDS_E): whether it records a list word snapshot or owed
@@ -745,13 +808,50 @@ private:
         Maxwell::PrimitiveTopology topology{};
     };
     UnlentLookup unlent_lookup;
+    /// Ensures `engine.render_view_writes` exists with Vulkan's dynamic-features-aware KeyMask.
+    void EnsureRenderViewWrites(Tegra::Engines::Maxwell3D& engine) {
+        if (!engine.render_view_writes) [[unlikely]] {
+            InitRenderViewWrites(engine);
+        }
+    }
+    void InitRenderViewWrites(Tegra::Engines::Maxwell3D& engine);
+
+    /// Engine whose vertex buffer bindings GPURender's shadow cache currently holds.
+    const Tegra::Engines::Maxwell3D* unlent_vb_engine{};
+    const Tegra::Engines::Maxwell3D* vertex_repack_engine{};
+    std::array<u64, Tegra::Engines::Maxwell3D::Regs::NUM_REGS / 64> vulkan_key_mask{};
+    /// Last 16 single-page device addresses verified clean across all page filters and GPU-written map.
+    struct CleanInvalGens {
+        u64 pipe_gen{~u64{0}};
+        u64 tex_gen{~u64{0}};
+        u64 qry_gen{~u64{0}};
+        u64 gpu_gen{~u64{0}};
+        bool operator==(const CleanInvalGens&) const = default;
+    };
+    CleanInvalGens clean_inval_gens{};
+    struct CleanInvalEntry {
+        DAddr page{};
+        u32 epoch{};
+    };
+    static constexpr size_t CleanInvalTableSize = 128;
+    std::array<CleanInvalEntry, CleanInvalTableSize> clean_inval_table{};
+    u32 clean_inval_epoch{1};
+    /// GPURender's currently bound channel address space (updated by posted BindChannel).
+    Tegra::MemoryManager* render_gpu_memory{};
     /// With EDEN_NX2_RENDER_VERIFY_EVERY: the vertex input recorded last and its tick.
     VideoCommon::VertexInputKey recorded_input_key;
     u64 recorded_input_tick{};
     /// The back forced this lent clear to compare its view (EDEN_NX2_RENDER_VERIFY_EVERY).
     bool unlend_verify_clear{};
+    /// A whole-surface zero colour clear ClearImpl recorded over these guest bytes (address, size):
+    /// Clear zeroes them in guest memory and the buffers over them, the texture cache unlocked.
+    std::optional<std::pair<GPUVAddr, u64>> pending_zero_clear;
+    std::vector<u8> zero_clear_bytes; ///< Stays all zero: only ever resized.
+    bool unlent_zero_warned{};        ///< PlayUnlentClear dropped a zero clear and said so.
     u64 unlend_clear_candidates{};
+    u64 unlent_frame_ticks{};
     float depth_bias_slope_scale = 1.0f;
+    std::array<u32, 2> unclipped_rt_extent{};
     VertexInputState recorded_vertex_input;
     bool vertex_input_recorded{};
 

@@ -3,17 +3,11 @@
 
 # GPL-2.0-or-later
 
-if(DEFINED ENV{AZURECIREPO})
-    set(BUILD_REPOSITORY $ENV{AZURECIREPO})
-endif()
 if(DEFINED ENV{TITLEBARFORMATIDLE})
     set(TITLE_BAR_FORMAT_IDLE $ENV{TITLEBARFORMATIDLE})
 endif()
 if(DEFINED ENV{TITLEBARFORMATRUNNING})
     set(TITLE_BAR_FORMAT_RUNNING $ENV{TITLEBARFORMATRUNNING})
-endif()
-if(DEFINED ENV{DISPLAYVERSION})
-    set(DISPLAY_VERSION $ENV{DISPLAYVERSION})
 endif()
 
 include(GenerateSCMRev)
@@ -28,6 +22,7 @@ add_library(
     assert.cpp
     assert.h
     atomic_ops.h
+    atomic_ref.h
     bit_field.h
     bit_util.h
     bounded_threadsafe_queue.h
@@ -39,6 +34,8 @@ add_library(
     container_hash.h
     core_pinning.cpp
     core_pinning.h
+    crash_record.cpp
+    crash_record.h
     demangle.cpp
     demangle.h
     device_power_state.cpp
@@ -46,12 +43,19 @@ add_library(
     display_hdr.cpp
     display_hdr.h
     div_ceil.h
+    driver_shader_cache.h
     dkb_cpu_trace.cpp
     dkb_cpu_trace.h
     jit_symbols.cpp
     jit_symbols.h
+    code_module.cpp
+    code_module.h
+    nx2_activity.cpp
+    nx2_activity.h
+    nx2_module_table.h
     nx2_sampler.cpp
     nx2_sampler.h
+    nx2_stack_snapshot.cpp
     dynamic_library.cpp
     dynamic_library.h
     elf.h
@@ -93,6 +97,8 @@ add_library(
     math_util.h
     memory_detect.cpp
     memory_detect.h
+    memory_numbers.cpp
+    memory_numbers.h
     multi_level_page_table.cpp
     multi_level_page_table.h
     overflow.h
@@ -112,6 +118,8 @@ add_library(
     ${CMAKE_CURRENT_BINARY_DIR}/scm_rev.cpp
     scm_rev.h
     scope_exit.h
+    sdl_audio_mutex.cpp
+    sdl_audio_mutex.h
     shutdown_progress.h
     spin_recursive_mutex.h
     scratch_buffer.h
@@ -167,6 +175,7 @@ add_library(
     cpu_features.cpp
     cpu_features.h
     httplib.h
+    net/broken_pipe.h
     net/ca_store.h net/net.h net/net.cpp
     nextendo.cpp
     nextendo.h
@@ -277,6 +286,11 @@ else()
     target_link_libraries(common PUBLIC Boost::headers)
 endif()
 target_link_libraries(common PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+if (APPLE)
+    # device_power_state.cpp reads the battery through IOKit's power sources. Builds without Qt
+    # or SDL, such as the fuzzers, do not get IOKit from anywhere else.
+    target_link_libraries(common PRIVATE "-framework IOKit" "-framework CoreFoundation")
+endif()
 target_link_libraries(common PUBLIC Boost::filesystem Boost::context httplib::httplib nlohmann_json::nlohmann_json)
 
 if (lz4_ADDED)
@@ -297,3 +311,30 @@ if(ANDROID)
 endif()
 
 create_target_directory_groups(common)
+
+if (LICHII_ENABLE_VTX_HLE)
+    target_sources(common PRIVATE
+        background_writer.cpp
+        background_writer.h
+        boot_counter.h
+        diag_image.cpp
+        diag_image.h
+        diag_request.cpp
+        diag_request.h
+        env_gate.h
+        frame_capture_list.cpp
+        frame_capture_list.h
+        frame_stats.cpp
+        frame_stats.h
+        game_ids.h
+        hdr.cpp
+        hdr.h
+        helper_team.cpp
+        helper_team.h
+        loading_signal.cpp
+        loading_signal.h
+        progress_counter.h
+        slim_mutex.cpp
+        slim_mutex.h
+    )
+endif()

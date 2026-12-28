@@ -12,13 +12,16 @@
 #include <utility>
 #include "common/common_types.h"
 #include "common/polyfill_thread.h"
-#include "common/settings.h"
 #include "video_core/cache_types.h"
 #include "video_core/engines/fermi_2d.h"
 #include "video_core/game_dlss_status.h"
 #include "video_core/gpu.h"
 #include "video_core/query_cache/types.h"
 #include "video_core/rasterizer_download_area.h"
+
+namespace Settings {
+bool SkipCpuInnerInvalidation();
+}
 
 namespace Tegra {
 class MemoryManager;
@@ -100,6 +103,11 @@ public:
 
     /// Release all pending fences.
     virtual void ReleaseFences(bool force = true) = 0;
+
+    /// Submits any uncommitted fence work and wakes the fencing thread without blocking on the GPU.
+    virtual void KickPendingFences() {
+        ReleaseFences(false);
+    }
 
     /// Writes the region's query reports to guest memory, waiting for pending host results.
     virtual void FlushQueryResults(DAddr addr, u64 size) {
@@ -246,6 +254,15 @@ public:
         }
     }
 
+    /// InnerInvalidation of deferred inline-to-memory writes (MemoryManager::AccumulateInvalidation).
+    /// Inline uploads are GPU engine writes that must reach the buffer cache even when
+    /// SkipCpuInnerInvalidation is enabled.
+    virtual void InvalidateInlineData(std::span<const std::pair<DAddr, std::size_t>> sequences) {
+        for (const auto& [cpu_addr, size] : sequences) {
+            InvalidateRegion(cpu_addr, size, VideoCommon::CacheType::All);
+        }
+    }
+
     /// InnerInvalidation of constant buffer data (MemoryManager::WriteConstantBufferData).
     virtual void InvalidateConstantBufferData(
         std::span<const std::pair<DAddr, std::size_t>> sequences) {
@@ -298,6 +315,9 @@ public:
 
     /// Notify rasterizer that a frame is about to finish
     virtual void TickFrame() = 0;
+
+    /// Stream-ordered frame boundary on GPUBack (resets back-owned per-frame capture gates).
+    virtual void OnBackFrameBoundary() {}
 
     virtual bool AccelerateConditionalRendering() {
         return false;
@@ -375,6 +395,10 @@ public:
 
     /// Returns true when the rasterizer has Draw Transform Feedback capabilities
     virtual bool HasDrawTransformFeedback() {
+        return false;
+    }
+
+    virtual bool NeedsRestartIndexRebase() const {
         return false;
     }
 };

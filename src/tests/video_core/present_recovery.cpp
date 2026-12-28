@@ -1,15 +1,53 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <array>
 #include <chrono>
 
 #include <catch2/catch_test_macros.hpp>
 
 #include "video_core/renderer_vulkan/vk_present_recovery.h"
+#ifdef LICHII_ENABLE_VTX_HLE
+#include "video_core/renderer_vulkan/vk_swapchain.h"
+#endif
 
 using namespace std::chrono_literals;
 using Vulkan::AcquireAction;
 using Vulkan::PresentRecovery;
+
+#ifdef LICHII_ENABLE_VTX_HLE
+TEST_CASE("NVN acquires use the fenced frame instead of the renderer tick",
+          "[video_core][present_recovery][nvn]") {
+    using Vulkan::PlanSwapchainAcquire;
+    for (u32 ring = 0; ring < 3; ++ring) {
+        const auto renderer = PlanSwapchainAcquire(ring, 3, std::nullopt);
+        CHECK(renderer.wait_for_scheduler);
+        CHECK(renderer.semaphore == ring);
+
+        const auto first = PlanSwapchainAcquire(ring, 3, 0);
+        const auto second = PlanSwapchainAcquire(ring, 3, 1);
+        CHECK_FALSE(first.wait_for_scheduler);
+        CHECK_FALSE(second.wait_for_scheduler);
+        CHECK(first.semaphore == 3);
+        CHECK(second.semaphore == 4);
+    }
+
+    const auto resized = PlanSwapchainAcquire(0, 2, 3);
+    CHECK_FALSE(resized.wait_for_scheduler);
+    CHECK(resized.semaphore == 5);
+}
+#endif
+
+TEST_CASE("Mutable swapchain views preserve the selected channel order",
+          "[video_core][present_recovery]") {
+    for (const auto pair : {std::array{VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB},
+                            std::array{VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB}}) {
+        REQUIRE(Vulkan::SwapchainViewFormats(pair[0]) == pair);
+        REQUIRE(Vulkan::SwapchainViewFormats(pair[1]) == std::array{pair[1], pair[0]});
+    }
+    REQUIRE(Vulkan::SwapchainViewFormats(VK_FORMAT_A2B10G10R10_UNORM_PACK32)[1] ==
+            VK_FORMAT_UNDEFINED);
+}
 
 TEST_CASE("An acquire that gets no image recreates the swapchain", "[video_core][present_recovery]") {
     REQUIRE(Vulkan::ClassifyAcquire(VK_SUCCESS) == AcquireAction::Present);

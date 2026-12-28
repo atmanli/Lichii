@@ -12,12 +12,9 @@
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
+#include <spirv/unified1/spirv.hpp11>
 
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
-#ifdef HAS_OPENGL
-#include "shader_recompiler/backend/glasm/emit_glasm.h"
-#include "shader_recompiler/backend/glsl/emit_glsl.h"
-#endif
 #include "shader_recompiler/frontend/ir/program.h"
 #include "shader_recompiler/frontend/maxwell/translate/impl/impl.h"
 #include "shader_recompiler/ir_opt/passes.h"
@@ -65,14 +62,26 @@ struct NumericProgram {
     Shader::Maxwell::TranslatorVisitor visitor{env, block};
     std::array<u32, IR::NUM_REGS> registers{};
     std::unordered_map<const IR::Inst*, u64> values;
+    bool carry{};
+    std::unordered_map<u32, u32> cbuf0; ///< byte offset in c[0x0] to its word
+
+    NumericProgram() = default;
+    struct CbufTag {};
+    /// F2I with its operand in c[0x0][byte_offset]
+    NumericProgram(CbufTag, u32 format, u32 rounding, bool is_signed, u32 source_format,
+                   u32 byte_offset) {
+        const u64 insn = u64{format} << 8 | u64{source_format} << 10 |
+                         u64{byte_offset / 4} << 20 | u64{rounding} << 39 |
+                         u64{is_signed} << 12;
+        visitor.F2I_cbuf(insn);
+    }
 
     explicit NumericProgram(bool to_float, u32 format, u32 rounding, bool is_signed = false,
                             u32 source_format = 2, bool negate = false, bool absolute = false) {
         const u64 insn = u64{format} << 8 | u64{source_format} << 10 | u64{2} << 20 |
                          u64{rounding} << 39 |
                          u64{is_signed} << (to_float ? 13 : 12) |
-                         u64{negate} << (to_float ? 45 : 49) |
-                         u64{absolute} << (to_float ? 49 : 45);
+                         u64{negate} << 45 | u64{absolute} << 49;
         if (to_float) {
             visitor.I2F_reg(insn);
         } else {
@@ -144,6 +153,12 @@ struct NumericProgram {
         case Opcode::Void: return 0;
         case Opcode::Identity: return a(0);
         case Opcode::GetRegister: return registers.at(static_cast<size_t>(inst.Arg(0).Reg()));
+        case Opcode::GetCFlag: return carry;
+        case Opcode::GetCbufU32:
+            if (a(0) != 0) {
+                throw std::logic_error("Unexpected constant buffer");
+            }
+            return cbuf0.at(u32(a(1)));
         case Opcode::BitCastF32U32:
         case Opcode::BitCastU32F32:
         case Opcode::PackUint2x32:
@@ -160,6 +175,9 @@ struct NumericProgram {
         case Opcode::SelectF64: return a(0) != 0 ? a(1) : a(2);
         case Opcode::IAdd32: return u32(a(0) + a(1));
         case Opcode::ISub32: return u32(a(0) - a(1));
+        case Opcode::IMul32: return u32(a(0) * a(1));
+        case Opcode::INeg32: return 0U - u32(a(0));
+        case Opcode::ShiftRightArithmetic32: return u32(s32(a(0)) >> (a(1) & 31));
         case Opcode::UMax32: return std::max(u32(a(0)), u32(a(1)));
         case Opcode::BitwiseAnd32: return a(0) & a(1);
         case Opcode::BitwiseOr32: return a(0) | a(1);
@@ -219,9 +237,13 @@ struct NumericProgram {
         case Opcode::FPIsNan16:
         case Opcode::FPIsNan32:
         case Opcode::FPIsNan64: return std::isnan(f(0));
-        case Opcode::FPOrdGreaterThanEqual32: return f(0) >= f(1);
+        case Opcode::FPOrdGreaterThanEqual32:
+        case Opcode::FPOrdGreaterThanEqual64: return f(0) >= f(1);
+        case Opcode::FPOrdLessThan32: return f(0) < f(1);
         case Opcode::FPMul32: return fp(f(0) * f(1));
+        case Opcode::FPMul64: return fp(f(0) * f(1));
         case Opcode::FPFma32: return fp(std::fma(f32(f(0)), f32(f(1)), f32(f(2))));
+        case Opcode::FPFma64: return fp(std::fma(f(0), f(1), f(2)));
         case Opcode::ConvertF16F32:
         case Opcode::ConvertF32F16:
         case Opcode::ConvertF32F64: return fp(f(0));
@@ -231,7 +253,10 @@ struct NumericProgram {
         case Opcode::ConvertU32F16:
         case Opcode::ConvertU32F32:
         case Opcode::ConvertU32F64: return u32(convert(false, 32));
-        case Opcode::ConvertU64F32: return convert(false, 64);
+        case Opcode::ConvertU64F32:
+        case Opcode::ConvertU64F64: return convert(false, 64);
+        case Opcode::ConvertS64F32:
+        case Opcode::ConvertS64F64: return convert(true, 64);
         case Opcode::ConvertF32U32: return fp(static_cast<f32>(u32(a(0))));
         case Opcode::ConvertF32U64: return fp(static_cast<f32>(a(0)));
         case Opcode::ConvertF32S32: return fp(static_cast<f32>(s32(a(0))));
@@ -300,6 +325,80 @@ std::vector<u64> UnsignedInputs() {
     return inputs;
 }
 } // namespace
+
+TEST_CASE("Maxwell IMUL selects the product word with independent operand signs",
+          "[shader][maxwell][numeric]") {
+    constexpr std::array inputs{0U, 1U, 0xffffU, 0x80000000U, 0xabcdef01U, 0xffffffffU};
+    for (u64 mode = 0; mode < 8; ++mode) {
+        NumericProgram reg;
+        reg.visitor.IMUL_reg((mode << 39) | (3ULL << 20) | (2ULL << 8));
+        for (u32 b : inputs) {
+            NumericProgram imm;
+            imm.visitor.IMUL32I((mode << 53) | (u64{b} << 20) | (2ULL << 8));
+            for (u32 a : inputs) {
+                CAPTURE(mode, a, b);
+                const u64 lhs = (mode & 2) != 0 ? u64(s32(a)) : u64{a};
+                const u64 rhs = (mode & 4) != 0 ? u64(s32(b)) : u64{b};
+                const u32 expected = u32((lhs * rhs) >> ((mode & 1) * 32));
+                CHECK(u32(reg.Run((u64{b} << 32) | a)) == expected);
+                CHECK(u32(imm.Run(a)) == expected);
+            }
+        }
+    }
+}
+
+TEST_CASE("Maxwell IMAD combines the product, addend and carry", "[shader][maxwell][numeric]") {
+    constexpr std::array expected{24U, 18U, 0U - 18U, 25U};
+    for (u64 mode = 0; mode < expected.size(); ++mode) {
+        NumericProgram program;
+        program.visitor.IMAD_reg((mode << 51) | (1ULL << 49) | (2ULL << 39) | (3ULL << 20) |
+                                 (2ULL << 8));
+        for (const bool carry : {false, true}) {
+            program.carry = carry;
+            CHECK(u32(program.Run((u64{7} << 32) | 3U)) == expected[mode] + u32(carry));
+        }
+    }
+}
+
+TEST_CASE("Maxwell multiplies use the encoded register, immediate or constant buffer",
+          "[shader][maxwell][numeric]") {
+    constexpr u64 input = (u64{5} << 32) | 7U;
+    constexpr u64 cbuf = (3ULL << 39) | (4ULL << 20) | (2ULL << 8);
+    constexpr u64 negative = (1ULL << 56) | (3ULL << 39) | (0x7fffeULL << 20) | (2ULL << 8);
+    NumericProgram p;
+    p.cbuf0[16] = 9U;
+    SECTION("IMUL constant") {
+        p.visitor.IMUL_cbuf((4ULL << 20) | (2ULL << 8));
+        CHECK(u32(p.Run(input)) == 63U);
+    }
+    SECTION("IMUL signed immediate") {
+        p.visitor.IMUL_imm(negative & ~(3ULL << 39));
+        CHECK(u32(p.Run(input)) == 0U - 14U);
+    }
+    SECTION("IMAD constant addend") {
+        p.visitor.IMAD_rc(cbuf);
+        CHECK(u32(p.Run(input)) == 44U);
+    }
+    SECTION("IMAD constant multiplier") {
+        p.visitor.IMAD_cr(cbuf);
+        CHECK(u32(p.Run(input)) == 68U);
+    }
+    SECTION("IMAD signed immediate") {
+        p.visitor.IMAD_imm(negative);
+        CHECK(u32(p.Run(input)) == 0U - 9U);
+    }
+    SECTION("IMAD signed high word plus addend") {
+        p.visitor.IMAD_reg((1ULL << 54) | (1ULL << 48) | (3ULL << 39) | (3ULL << 20) |
+                           (2ULL << 8));
+        CHECK(u32(p.Run((u64{5} << 32) | 0x80000000U)) == 2U);
+    }
+    SECTION("condition-code writes and saturation stay unsupported") {
+        CHECK_THROWS_AS(p.visitor.IMUL_reg(1ULL << 47), Shader::NotImplementedException);
+        CHECK_THROWS_AS(p.visitor.IMUL32I(1ULL << 52), Shader::NotImplementedException);
+        CHECK_THROWS_AS(p.visitor.IMAD_reg(1ULL << 47), Shader::NotImplementedException);
+        CHECK_THROWS_AS(p.visitor.IMAD_reg(1ULL << 50), Shader::NotImplementedException);
+    }
+}
 
 TEST_CASE("Maxwell unsigned I2F has backend-independent rounding", "[shader][maxwell][numeric]") {
     const auto inputs = UnsignedInputs();
@@ -407,6 +506,183 @@ TEST_CASE("Maxwell F32 to U64 never converts an out-of-range operand", "[shader]
     }
 }
 
+TEST_CASE("Maxwell F64 to 64-bit integers never converts an out-of-range operand",
+          "[shader][maxwell][numeric]") {
+    // u64 max and s64 max as doubles are 2^64 and 2^63, so a clamp to them converted an
+    // out-of-range value. Operands at and around both limits, and those the clamp must not see.
+    const std::array<f64, 25> inputs{
+        0.0, -0.0, 0.5, -0.5, 1.5, -1.0, 0x1p62, std::nextafter(0x1p63, 0.0), 0x1p63,
+        std::nextafter(0x1p63, 0x1p64), std::nextafter(0x1p64, 0.0), 0x1p64,
+        std::nextafter(0x1p64, 0x1p65), 0x1p65, -0x1p63, std::nextafter(-0x1p63, -0x1p64),
+        -0x1p64, std::numeric_limits<f64>::max(), -std::numeric_limits<f64>::max(),
+        std::numeric_limits<f64>::infinity(), -std::numeric_limits<f64>::infinity(),
+        std::numeric_limits<f64>::quiet_NaN(), -std::numeric_limits<f64>::quiet_NaN(),
+        std::numeric_limits<f64>::denorm_min(), 4503599627370495.5};
+    for (bool sign : {false, true}) {
+        for (u32 rounding = 0; rounding < 4; ++rounding) {
+            NumericProgram program{false, 3, rounding, sign, 3};
+            for (const f64 input : inputs) {
+                const f64 rounded = rounding == 0 ? std::nearbyint(input)
+                                    : rounding == 1 ? std::floor(input)
+                                    : rounding == 2 ? std::ceil(input) : std::trunc(input);
+                u64 expected;
+                if (std::isnan(input)) {
+                    expected = 0;
+                } else if (rounded >= (sign ? 0x1p63 : 0x1p64)) {
+                    expected = sign ? 0x7fffffffffffffffULL : ~u64{0};
+                } else if (rounded <= (sign ? -0x1p63 : 0.0)) {
+                    expected = sign ? 0x8000000000000000ULL : 0;
+                } else {
+                    expected = sign ? static_cast<u64>(static_cast<s64>(rounded))
+                                    : static_cast<u64>(rounded);
+                }
+                CAPTURE(sign, rounding, input);
+                REQUIRE(program.Run(std::bit_cast<u64>(input)) == expected);
+            }
+        }
+    }
+}
+
+TEST_CASE("Maxwell F2I from F16 and F32 never converts an out-of-range operand",
+          "[shader][maxwell][numeric]") {
+    // Around each limit of the 32-bit and 64-bit conversions, infinities, NaN, and values that
+    // round across 16-bit bounds, in every rounding mode, with and without the absolute value and
+    // negation modifiers. F32 to U64 has its own test.
+    const std::array<u32, 34> f32_inputs{
+        0x00000000U, 0x80000000U, 0x3f000000U, 0xbf000000U, 0x3fc00000U, 0xbfc00000U,
+        0x40200000U, 0xc0200000U, 0x46fffe00U, 0xc7000100U, 0x477fff80U, 0x4effffffU,
+        0x4f000000U, 0x4f000001U, 0xcf000000U, 0xcf000001U, 0x4f7fffffU, 0x4f800000U,
+        0x4f800001U, 0x5effffffU, 0x5f000000U, 0x5f000001U, 0xdf000000U, 0xdf000001U,
+        0x5f7fffffU, 0x5f800000U, 0x60000000U, 0x7f7fffffU, 0xff7fffffU, 0x7f800000U,
+        0xff800000U, 0x7fc00000U, 0xffc01234U, 0x7f801234U};
+    const std::array<u16, 17> f16_inputs{0x0000, 0x8000, 0x3800, 0xb800, 0x3e00, 0xbe00, 0x4100,
+                                         0x77ff, 0x7800, 0xf800, 0xf801, 0x7bff, 0xfbff, 0x7c00,
+                                         0xfc00, 0x7e00, 0xfe01};
+    const auto expect = [](f64 value, u32 rounding, bool is_signed, u32 width) -> u64 {
+        if (std::isnan(value)) {
+            // NaN converts to the integer minimum for 64-bit destinations and to 0 otherwise
+            return width == 64 ? 0x8000000000000000ULL : 0;
+        }
+        const f64 rounded = rounding == 0 ? std::nearbyint(value)
+                            : rounding == 1 ? std::floor(value)
+                            : rounding == 2 ? std::ceil(value) : std::trunc(value);
+        const f64 limit = std::ldexp(1.0, static_cast<int>(width - (is_signed ? 1 : 0)));
+        if (rounded >= limit) {
+            return is_signed ? (u64{1} << (width - 1)) - 1 : ~u64{0} >> (64 - width);
+        }
+        if (!is_signed) {
+            return rounded <= 0.0 ? 0 : static_cast<u64>(rounded);
+        }
+        const s64 clamped = rounded < -limit ? -static_cast<s64>((u64{1} << (width - 1)) - 1) - 1
+                                             : static_cast<s64>(rounded);
+        return static_cast<u64>(clamped) & (~u64{0} >> (64 - std::max(width, 32U)));
+    };
+    for (const u32 source_format : {1U, 2U}) {
+        for (const u32 format : {1U, 2U, 3U}) {
+            const u32 width = format == 1 ? 16 : format == 2 ? 32 : 64;
+            for (const bool is_signed : {false, true}) {
+                if (source_format == 2 && format == 3 && !is_signed) {
+                    continue;
+                }
+                for (u32 modifiers = 0; modifiers < 4 * 4; ++modifiers) {
+                    // The rounding mode, and the operand's absolute value and negation
+                    const u32 rounding = modifiers % 4;
+                    const bool negate = (modifiers & 4) != 0;
+                    const bool absolute = (modifiers & 8) != 0;
+                    NumericProgram program{
+                        false, format, rounding, is_signed, source_format, negate, absolute};
+                    const auto check = [&](u64 input, f64 value) {
+                        INFO("source " << source_format << " format " << format << " signed "
+                                       << is_signed << " rounding " << rounding << " negate "
+                                       << negate << " absolute " << absolute << " input "
+                                       << input);
+                        if (absolute) {
+                            value = std::abs(value);
+                        }
+                        if (negate) {
+                            value = -value;
+                        }
+                        const u64 result = program.Run(input);
+                        const u64 expected = expect(value, rounding, is_signed, width);
+                        if (width == 64) {
+                            REQUIRE(result == expected);
+                        } else {
+                            REQUIRE(u32(result) == u32(expected));
+                            REQUIRE(u32(result >> 32) == 0xdeadbeefU);
+                        }
+                    };
+                    if (source_format == 1) {
+                        for (const u16 bits : f16_inputs) {
+                            check(bits, HalfValue(bits));
+                        }
+                    } else {
+                        for (const u32 bits : f32_inputs) {
+                            check(bits, std::bit_cast<f32>(bits));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE("Maxwell F2I to 64 bits keeps both 32-bit halves in range without Int64",
+          "[shader][maxwell][numeric]") {
+    // Without Int64 the conversion is split into a high and a low 32-bit half. Operands below
+    // each limit, which the frontend's clamp lets through, and negative ones, whose low half
+    // 2^32 + value float32 can't hold.
+    const std::array<f64, 16> f64_unsigned{
+        0.0, 0.5, 1.5, 4294967295.5, 0x1p32, 0x1p32 + 1, 4503599627370495.5, 0x1p52 + 1,
+        12345678901234568.0, 0x1p62, 0x1p63, std::nextafter(0x1p63, 0x1p64),
+        std::nextafter(0x1p64, 0.0), -1.0, -0.5, std::numeric_limits<f64>::denorm_min()};
+    const std::array<f64, 16> f64_signed{
+        0.0, -0.0, -0.5, -1.0, -1.5, -0x1p32, -0x1p32 - 1, -4503599627370495.5,
+        -12345678901234568.0, -0x1p62, -0x1p63, 0x1p62, std::nextafter(0x1p63, 0.0), 1.5,
+        4294967295.5, -std::numeric_limits<f64>::denorm_min()};
+    // From F32, 2^64 (unsigned) or 2^63 (signed) and infinity never reach the split: the frontend
+    // keeps them out of the clamp and selects u64 max or s64 max after the conversion.
+    const std::array<f32, 13> f32_unsigned{
+        0.0f, 0.5f, 1.5f, 0x1p32f, 0x1p40f + 0x1p17f, 0x1p63f, 0x1.fffffep63f,
+        0x1.fffffep62f, 16777215.0f, -1.0f, -0.5f, 0x1p64f, std::numeric_limits<f32>::infinity()};
+    const std::array<f32, 15> f32_signed{
+        0.0f, -0.0f, -0.5f, -1.0f, -1.5f, -300.0f, -0x1p31f, -0x1p32f, -(0x1p40f + 0x1p17f),
+        -0x1p63f, 0x1.fffffep62f, 0x1p31f, 1.5f, 0x1p63f, std::numeric_limits<f32>::infinity()};
+    const auto expect = [](f64 value, u32 rounding, bool sign) -> u64 {
+        const f64 rounded = rounding == 0 ? std::nearbyint(value)
+                            : rounding == 1 ? std::floor(value)
+                            : rounding == 2 ? std::ceil(value) : std::trunc(value);
+        if (sign) {
+            return rounded >= 0x1p63 ? static_cast<u64>((std::numeric_limits<s64>::max)())
+                                     : static_cast<u64>(static_cast<s64>(rounded));
+        }
+        if (rounded >= 0x1p64) {
+            return (std::numeric_limits<u64>::max)();
+        }
+        return rounded <= 0.0 ? 0 : static_cast<u64>(rounded);
+    };
+    for (bool sign : {false, true}) {
+        for (u32 rounding = 0; rounding < 4; ++rounding) {
+            NumericProgram from_f64{false, 3, rounding, sign, 3};
+            from_f64.Lower();
+            for (const f64 input : sign ? f64_signed : f64_unsigned) {
+                CAPTURE(sign, rounding, input);
+                REQUIRE(from_f64.Run(std::bit_cast<u64>(input)) == expect(input, rounding, sign));
+            }
+            NumericProgram from_f32{false, 3, rounding, sign, 2};
+            from_f32.Lower();
+            const auto run_f32 = [&](f32 input) {
+                CAPTURE(sign, rounding, input);
+                REQUIRE(from_f32.Run(std::bit_cast<u32>(input)) == expect(input, rounding, sign));
+            };
+            if (sign) {
+                std::ranges::for_each(f32_signed, run_f32);
+            } else {
+                std::ranges::for_each(f32_unsigned, run_f32);
+            }
+        }
+    }
+}
+
 TEST_CASE("Maxwell F2I byte destinations saturate and extend", "[shader][maxwell][numeric]") {
     const std::array<u16, 19> half_inputs{
         0, 0x8000, 0xb800, 0x3800, 0x3e00, 0x4100, 0x57f0, 0x57f8, 0x5800,
@@ -435,14 +711,20 @@ TEST_CASE("Maxwell F2I byte destinations saturate and extend", "[shader][maxwell
     }
 }
 
+TEST_CASE("Maxwell F2I uses bit 45 for negation and bit 49 for absolute value",
+          "[shader][maxwell][numeric]") {
+    const u32 positive = std::bit_cast<u32>(5.5f);
+    const u32 negative = std::bit_cast<u32>(-5.5f);
+    NumericProgram negate{false, 2, 3, true, 2, true, false};
+    NumericProgram absolute{false, 2, 3, true, 2, false, true};
+    CHECK(u32(negate.Run(positive)) == u32(-5));
+    CHECK(u32(negate.Run(negative)) == 5);
+    CHECK(u32(absolute.Run(positive)) == 5);
+    CHECK(u32(absolute.Run(negative)) == 5);
+}
+
 TEST_CASE("Maxwell byte conversions emit with native and lowered float64",
           "[shader][maxwell][numeric_backend]") {
-#ifdef HAS_OPENGL
-    constexpr u32 backends = 3;
-#else
-    constexpr u32 backends = 1;
-#endif
-    for (u32 backend = 0; backend < backends; ++backend) {
         for (bool float64 : {false, true}) {
             for (u32 format : {1U, 2U, 3U}) {
                 for (bool sign : {false, true}) {
@@ -470,7 +752,7 @@ TEST_CASE("Maxwell byte conversions emit with native and lowered float64",
                     Shader::Optimization::CollectShaderInfoPass(translation.env, program);
                     program.info.used_storage_buffer_types = IR::Type::U32;
                     program.info.storage_buffers_descriptors = {{0, 0, 1, true}};
-                    CAPTURE(backend, float64, format, sign);
+                    CAPTURE(float64, format, sign);
                     for (const auto& inst : translation.block.Instructions()) {
                         if (!float64) {
                             REQUIRE(inst.Type() != IR::Type::F64);
@@ -484,22 +766,10 @@ TEST_CASE("Maxwell byte conversions emit with native and lowered float64",
                     Shader::Profile profile{};
                     profile.supported_spirv = 0x00010300;
                     profile.support_int64 = true;
-                    if (backend == 0) {
-                        REQUIRE_FALSE(Shader::Backend::SPIRV::EmitSPIRV(profile, program).empty());
-                    }
-#ifdef HAS_OPENGL
-                    else if (backend == 1) {
-                        REQUIRE_FALSE(Shader::Backend::GLSL::EmitGLSL(profile, program).empty());
-                    } else {
-                        Shader::RuntimeInfo runtime{};
-                        runtime.glasm_use_storage_buffers = true;
-                        REQUIRE_FALSE(Shader::Backend::GLASM::EmitGLASM(profile, runtime, program).empty());
-                    }
-#endif
+                    REQUIRE_FALSE(Shader::Backend::SPIRV::EmitSPIRV(profile, program).empty());
                 }
             }
         }
-    }
 }
 
 TEST_CASE("3D gradient recognition leaves an NDV sample with a constant shuffle input alone",
@@ -557,4 +827,94 @@ TEST_CASE("Maxwell double byte conversions round before narrowing",
             }
         }
     }
+}
+
+TEST_CASE("Maxwell F2I reads a double operand from a constant buffer whole",
+          "[shader][maxwell][numeric]") {
+    // Each value needs the low word of its mantissa: without it, 2^21 + 1 reads as 2^21 and
+    // 2^52 + 1 as 2^52.
+    struct Case {
+        f64 input;
+        u32 format; // 2: 32-bit result, 3: 64-bit result
+    };
+    for (const Case test : {Case{2097153.0, 2}, Case{-2097153.0, 2}, Case{3.0000000005, 2},
+                            Case{1.5, 2}, Case{4503599627370497.0, 3},
+                            Case{-4503599627370497.0, 3}, Case{2097153.0, 3}}) {
+        const u64 bits = std::bit_cast<u64>(test.input);
+        for (const bool is_signed : {false, true}) {
+            if (!is_signed && test.input < 0) {
+                continue;
+            }
+            CAPTURE(test.input, test.format, is_signed);
+            NumericProgram program{NumericProgram::CbufTag{}, test.format, 3, is_signed, 3, 0x10};
+            program.cbuf0[0x10] = u32(bits);
+            program.cbuf0[0x14] = u32(bits >> 32);
+            const f64 truncated = std::trunc(test.input);
+            const u64 expected =
+                test.format == 3
+                    ? (is_signed ? static_cast<u64>(static_cast<s64>(truncated))
+                                 : static_cast<u64>(truncated))
+                    : (is_signed ? u32(static_cast<s32>(truncated))
+                                 : u32(static_cast<u32>(truncated)));
+            const u64 result = program.Run(0);
+            CHECK((test.format == 3 ? result : u32(result)) == expected);
+        }
+    }
+}
+
+TEST_CASE("IADD signed overflow includes the negative boundary",
+          "[shader][maxwell][numeric_backend]") {
+    Shader::ObjectPool<IR::Inst> pool;
+    IR::Block block{pool};
+    IR::IREmitter ir{block};
+    const IR::U32 a{ir.LocalInvocationIdX()};
+    const IR::U32 b{ir.LocalInvocationIdY()};
+    const IR::U32 sum{ir.IAdd(a, b)};
+    const IR::U1 overflow{ir.GetOverflowFromOp(sum)};
+    const IR::U32 result{ir.Select(overflow, ir.Imm32(1U), ir.Imm32(0U))};
+    block.AppendNewInst(Opcode::WriteStorage32, {ir.Imm32(0U), ir.Imm32(0U), result});
+
+    IR::Program program;
+    program.stage = Shader::Stage::Compute;
+    program.workgroup_size = {1, 1, 1};
+    program.blocks = {&block};
+    program.post_order_blocks = {&block};
+    program.syntax_list = {{{.block = &block}, IR::AbstractSyntaxNode::Type::Block},
+                           {{}, IR::AbstractSyntaxNode::Type::Return}};
+    NumericEnvironment env;
+    Shader::Optimization::CollectShaderInfoPass(env, program);
+    program.info.used_storage_buffer_types = IR::Type::U32;
+    program.info.storage_buffers_descriptors = {{0, 0, 1, true}};
+    Shader::Profile profile{};
+    profile.supported_spirv = 0x00010300;
+    const auto code{Shader::Backend::SPIRV::EmitSPIRV(profile, program)};
+
+    // The signed comparisons must share the wrapped INT_MAX - a threshold,
+    // and the negative branch must include equality.
+    std::array<u32, 3> positive{};
+    std::array<u32, 3> negative{};
+    bool selected = false;
+    for (size_t i = 5; i < code.size();) {
+        const u32 count{code[i] >> 16};
+        REQUIRE(count > 0);
+        REQUIRE(i + count <= code.size());
+        const auto op{static_cast<spv::Op>(code[i] & 0xffff)};
+        if (op == spv::Op::OpSGreaterThan) {
+            REQUIRE(count == 5);
+            positive = {code[i + 2], code[i + 3], code[i + 4]};
+        } else if (op == spv::Op::OpSLessThanEqual) {
+            REQUIRE(count == 5);
+            negative = {code[i + 2], code[i + 3], code[i + 4]};
+        } else if (op == spv::Op::OpSelect && count == 6 && positive[0] != 0 &&
+                   negative[0] != 0 && code[i + 4] == positive[0] &&
+                   code[i + 5] == negative[0]) {
+            selected = true;
+        }
+        i += count;
+    }
+    REQUIRE(positive[0] != 0);
+    REQUIRE(negative[0] != 0);
+    CHECK(positive[1] == negative[1]);
+    CHECK(positive[2] == negative[2]);
+    CHECK(selected);
 }

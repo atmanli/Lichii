@@ -495,8 +495,12 @@ public:
             static_assert(sizeof(Buffer) == 0x20);
 
             struct Control {
-                u32 stream;
-                u32 varying_count;
+                union {
+                    BitField<0, 2, u32> stream;
+                };
+                union {
+                    BitField<0, 8, u32> varying_count;
+                };
                 u32 stride;
                 INSERT_PADDING_BYTES_NOINIT(0x4);
             };
@@ -2675,7 +2679,16 @@ public:
                 GeometryShaderDmFifo gs_dm_fifo;                                       ///< 0x0214
                 L2CacheControl l2_cache_control;                                       ///< 0x0218
                 InvalidateShaderCache invalidate_shader_cache;                         ///< 0x021C
-                INSERT_PADDING_BYTES_NOINIT(0xA8);
+                INSERT_PADDING_BYTES_NOINIT(0x40);
+                struct {
+                    u32 mode;                                                          ///< 0x0260
+                    u32 instance_count;                                                ///< 0x0264
+                    u32 index_first;                                                   ///< 0x0268
+                    u32 index_count;                                                   ///< 0x026C
+                    u32 vertex_first;                                                  ///< 0x0270
+                    u32 vertex_count;                                                  ///< 0x0274
+                } inline_draw;                                                         ///< 0x0260
+                INSERT_PADDING_BYTES_NOINIT(0x50);
                 SyncInfo sync_info;                                                    ///< 0x02C8
                 INSERT_PADDING_BYTES_NOINIT(0x4);
                 u32 prim_circular_buffer_throttle;                                     ///< 0x02D0
@@ -3117,6 +3130,12 @@ public:
         [[nodiscard]] bool HasDeferredDraw() const noexcept {
             return draw_state.draw_mode == DrawMode::Instance && draw_state.instance_count != 0;
         }
+        /// Adds coalesced draw.begin(Subsequent) instances during an active instance loop.
+        void AddDeferredInstances(Maxwell3D& maxwell3d, u32 count) noexcept {
+            draw_state.instance_count += count;
+            draw_state.draw_mode = DrawMode::Instance;
+            draw_state.topology = maxwell3d.regs.draw.topology;
+        }
         /// Methods an instance loop writes between its draws; any other write ends the loop.
         [[nodiscard]] static bool IsInstanceLoopMethod(u32 method) noexcept;
         void DrawArray(Maxwell3D& maxwell3d, Maxwell3D::Regs::PrimitiveTopology topology, u32 vertex_first, u32 vertex_count, u32 base_instance, u32 num_instances);
@@ -3124,7 +3143,7 @@ public:
         void DrawIndex(Maxwell3D& maxwell3d, Maxwell3D::Regs::PrimitiveTopology topology, u32 index_first, u32 index_count, u32 base_index, u32 base_instance, u32 num_instances);
         void DrawArrayIndirect(Maxwell3D& maxwell3d, Maxwell3D::Regs::PrimitiveTopology topology);
         void DrawIndexedIndirect(Maxwell3D& maxwell3d, Maxwell3D::Regs::PrimitiveTopology topology, u32 index_first, u32 index_count);
-        void SetInlineIndexBuffer(Maxwell3D& maxwell3d, u32 index);
+        void SetInlineIndexBuffer(u32 index);
         void SetInlineIndexBuffer(Maxwell3D& maxwell3d, u32 method, const u32* base_start, u32 amount);
         void DrawBegin(Maxwell3D& maxwell3d);
         void DrawEnd(Maxwell3D& maxwell3d, u32 instance_count = 1, bool force_draw = false);
@@ -3167,6 +3186,11 @@ public:
     struct State {
         struct ShaderStageInfo {
             std::array<ConstBufferInfo, Regs::MaxConstBuffers> const_buffers;
+            std::array<u64, Regs::MaxConstBuffers> const_buffer_bind_tokens{
+                ~u64{0}, ~u64{0}, ~u64{0}, ~u64{0}, ~u64{0}, ~u64{0},
+                ~u64{0}, ~u64{0}, ~u64{0}, ~u64{0}, ~u64{0}, ~u64{0},
+                ~u64{0}, ~u64{0}, ~u64{0}, ~u64{0}, ~u64{0}, ~u64{0},
+            };
         };
 
         std::array<ShaderStageInfo, Regs::MaxShaderStage> shader_stages;
@@ -3206,12 +3230,18 @@ public:
         std::array<std::array<u32, 64>, 8> tables{};
         u32 selected{};
         u32 offset{};
+        u64 serial{1};
         bool loaded{};
     } root_tables;
 
 
     /// Write the value to the register identified by method.
     void CallMethod(Core::System& system, u32 method, u32 method_argument, bool is_last_call) override;
+
+    /// GpuSplit's back (fast_maxwell3d) for methods already known executable: skips thread checks
+    /// and redundant fast_maxwell3d / execution_mask checks.
+    void CallMethodBackExecutable(Core::System& system, u32 method, u32 method_argument,
+                                  bool is_last_call);
 
     /// Write multiple values to the register identified by method.
     void CallMultiMethod(Core::System& system, u32 method, const u32* base_start, u32 amount, u32 methods_pending) override;
@@ -3230,12 +3260,19 @@ public:
     /// EDEN_NX2_REG_BLOCK_VERIFY=1 also runs them one by one and compares.
     void WriteStateRegisters(Core::System& system, std::span<const u64, 4> flags,
                              std::span<const u64> writes, u32 last_break);
+    void WriteConstBufferBlock(Core::System& system, u16 slot_mask,
+                               const std::array<u8, 16>& slot_last, const u32* words, u32 count);
+    void BindConstBufferFast(Core::System& system, u32 stage, u32 value);
 
     /// GPU thread split with macros on its front half (gpu_split.h, EDEN_NX2_SPLIT=2), called by
     /// the front instead of CallMethod: runs macros and macro uploads against a copy of the
     /// registers and sends the register writes to the back thread.
     void FrontCallMethod(Core::System& system, VideoCommon::GpuSplit& split, u32 method,
                          u32 argument, bool is_last_call);
+    void FrontCallIncreasing(Core::System& system, VideoCommon::GpuSplit& split, u32 start_method,
+                             const u32* arguments, u32 count, u32 method_count);
+    void FrontCallMacroDirect(Core::System& system, VideoCommon::GpuSplit& split, u32 method,
+                              const u32* arguments, u32 count);
     void FrontCallMultiMethod(Core::System& system, VideoCommon::GpuSplit& split, u32 method,
                               const u32* base_start, u32 amount, u32 methods_pending);
 
@@ -3300,7 +3337,12 @@ public:
     /// Fast draw (nx2_fast_draw.h): registers that only parameterize the next draw, the next
     /// constant buffer bind or the buffers a delta draw binds again, or that ProcessMethodCall
     /// handles, so writing them doesn't end draw reuse.
-    static bool IsFastDrawParameter(u32 method);
+    static const std::array<u8, Regs::NUM_REGS> kFastDrawParamTable;
+
+    static bool IsFastDrawParameter(u32 method) noexcept {
+        return method < Regs::NUM_REGS &&
+               (kFastDrawParamTable[method] & VideoCommon::Nx2FastDraw::DynamicStateMask()) != 0;
+    }
     /// Methods fast draw records as light changes (constant buffer data and binds).
     static bool IsFastDrawDeltaMethod(u32 method);
     /// A vertex stream's address, size or limit (not its stride or enable).
@@ -3361,7 +3403,7 @@ private:
         for (const auto& table : dirty.tables) {
             dirty.flags[table[method]] = true;
         }
-        if (render_view_writes) [[unlikely]] {
+        if (render_view_writes) {
             VideoCommon::Nx2RenderView::NoteWrite(*render_view_writes, method);
         }
     }
@@ -3382,6 +3424,7 @@ private:
     /// CallMethod with every check, for the cases and tools CallMethodFast leaves out.
     void CallMethodSlow(Core::System& system, u32 method, u32 method_argument, bool is_last_call);
     void CallMethodFast(u32 method, u32 method_argument, bool is_last_call);
+    void CallMethodFastExecutable(u32 method, u32 method_argument, bool is_last_call);
     /// EDEN_NX2_PERF_VERIFY: CallMethodFast's register state against CallMethodSlow's.
     void VerifyCallMethod(Core::System& system, u32 method, u32 method_argument, bool is_last_call);
     /// WriteStateRegisters' stores and flags.
@@ -3443,17 +3486,24 @@ private:
     VideoCommon::Nx2FastDraw::DeviceSpans fast_draw_header_spans;
     VideoCommon::Nx2FastDraw::DeviceSpans fast_draw_sampler_spans;
 
-    /// The constant buffer WriteBoundConstantBuffer last translated, and the state it read.
+    /// The constant buffers WriteBoundConstantBuffer last translated, and the state they read.
     struct BoundConstantBuffer {
         GPUVAddr address{};
         u32 size{};
         u64 map_serial{};
+        u64 host_serial{};
         GPUVAddr tic{};
         u64 tic_size{};
         GPUVAddr tsc{};
         u64 tsc_size{};
         DAddr device{}; ///< 0: the general path writes its data
-    } bound_constant_buffer;
+        DAddr cached_page{~DAddr{0}};
+        u8* cached_page_ptr{};
+        bool checked_headers{};
+    };
+    static constexpr size_t BoundConstBufferSlots = 4;
+    std::array<BoundConstantBuffer, BoundConstBufferSlots> bound_constant_buffers{};
+    u32 bound_cb_next{};
 
     VideoCore::RasterizerInterface* rasterizer = nullptr;
 
@@ -3519,27 +3569,39 @@ private:
     // Split GPU thread, macros on the front (FrontCallMethod): the front's state, and whether
     // the front owns the macro code and bindings (the back thread then leaves them alone).
     struct FrontState;
-    FrontState& Front(Core::System& system, VideoCommon::GpuSplit& split);
+    inline FrontState& Front(Core::System& system, VideoCommon::GpuSplit& split);
+    FrontState& FrontSlow(Core::System& system, VideoCommon::GpuSplit& split);
     void ReleaseFront();
     void FrontWrite(VideoCommon::GpuSplit& split, FrontState& state, u32 method, u32 argument,
                     bool is_last_call, bool from_macro);
     void FrontCaptureMmeWrite(const FrontState& state, u32 method, u32 value, bool from_macro);
-    void FrontRunMacro(Core::System& system, VideoCommon::GpuSplit& split, FrontState& state);
+    void FrontRunMacro(Core::System& system, VideoCommon::GpuSplit& split, FrontState& state,
+                       std::span<const u32> parameters);
     bool FrontRunOnBack(Core::System& system, VideoCommon::GpuSplit& split, FrontState& state,
-                        const MacroEngine& engine, u32 start);
+                        const MacroEngine& engine, u32 start, std::span<const u32> parameters);
+    void FrontCbBind(VideoCommon::GpuSplit& split, FrontState& state, u32 address, u32 value);
     u32 FrontRegister(VideoCommon::GpuSplit& split, FrontState& state, u32 method);
     bool FrontTakeOver(VideoCommon::GpuSplit& split, FrontState& state, u32 method);
     void FrontTrackInstanceLoop(FrontState& state, u32 method, u32 value);
-    bool FrontSkipsLoopWrite(FrontState& state, u32 method, u32 value, bool shadow_kept);
+    bool FrontSkipsLoopWrite(FrontState& state, u32 method, u32 value, bool shadow_kept,
+                             bool from_macro);
+    void FrontFlushInstances(VideoCommon::GpuSplit& split, FrontState& state);
+    void FrontSyncFastMasks(FrontState& state, u32 method) const;
     void FrontNoteWrites(VideoCommon::GpuSplit& split, const FrontState& state, u32 method,
                          u32 amount);
     void FrontDmaRead(VideoCommon::GpuSplit& split, FrontState& state, u32 macro, u32 method,
                       u32 count);
+    void FrontDmaWrite(VideoCommon::GpuSplit& split, FrontState& state, u32 count);
+    void FrontDmaReduction(VideoCommon::GpuSplit& split, FrontState& state, u32 control);
+    void FrontDmaSync(VideoCommon::GpuSplit& split, FrontState& state, u32 value);
     void FrontNoteReport(VideoCommon::GpuSplit& split, const FrontState& state);
     void FrontVerify(VideoCommon::GpuSplit& split, FrontState& state);
     void FinishFrontMacro(Core::System& system);
     std::unique_ptr<FrontState> front;
+    u32 front_split_start{};
     bool front_macros{};
+    std::array<std::array<u64, Regs::MaxConstBuffers>, Regs::MaxShaderStage> cb_bind_map_serial{};
+    std::array<std::array<bool, 32>, Regs::MaxShaderStage> cb_bind_seen{};
     // EDEN_NX2_SPLIT_VERIFY: the last SET_SHADOW_RAM_CONTROL writes each side saw (argument,
     // mode before, path), printed when the sides disagree.
     struct ControlWrite {
@@ -3579,6 +3641,7 @@ ASSERT_REG_POSITION(mandated_early_z, 0x0210);
 ASSERT_REG_POSITION(gs_dm_fifo, 0x0214);
 ASSERT_REG_POSITION(l2_cache_control, 0x0218);
 ASSERT_REG_POSITION(invalidate_shader_cache, 0x021C);
+ASSERT_REG_POSITION(inline_draw, 0x0260);
 ASSERT_REG_POSITION(sync_info, 0x02C8);
 ASSERT_REG_POSITION(prim_circular_buffer_throttle, 0x02D0);
 ASSERT_REG_POSITION(flush_invalidate_rop_mini_cache, 0x02D4);

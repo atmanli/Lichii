@@ -11,6 +11,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <unordered_set>
 #include "common/container/unordered_map.h"
 
 #include <SDL3/SDL.h>
@@ -46,10 +47,13 @@ public:
 
     /// Handle SDL_Events for joysticks from SDL_PollEvent
     void HandleGameControllerEvent(const SDL_Event& event);
+    static bool IsDispatchingGamepadInput();
 
     /// Get the nth joystick with the corresponding GUID
     std::shared_ptr<SDLJoystick> GetSDLJoystickBySDLID(SDL_JoystickID sdl_id);
     std::shared_ptr<SDLJoystick> GetSDLJoystickByGamepadID(SDL_JoystickID sdl_id);
+    Common::ParamPackage GetGamepadDevice(SDL_JoystickID id);
+    std::vector<Settings::NativeButton::Values> GetPressedGamepadButtons();
 
     /**
      * Check how many identical joysticks (by guid) were connected before the one with sdl_id and so
@@ -83,6 +87,10 @@ public:
 private:
     void InitJoystick(SDL_JoystickID joystick_id);
     void CloseJoystick(SDL_Joystick* sdl_joystick);
+
+    /// Gives the joystick its number in the list of devices: its port, or the next free number when
+    /// a controller with another GUID but the same name has that one. Ports count per GUID.
+    void LabelJoystick(SDLJoystick& joystick);
 
     /// Needs to be called before SDL_QuitSubSystem.
     void CloseJoysticks();
@@ -127,7 +135,17 @@ private:
     /// Map of GUID of a list of corresponding virtual Joysticks
     ::Common::unordered_map<Common::UUID, std::vector<std::shared_ptr<SDLJoystick>>> joystick_map;
     std::mutex joystick_map_mutex;
+#ifdef HAVE_RENHDRUM
+    std::atomic_bool rumble_devices_changed{true};
+    std::vector<std::shared_ptr<SDLJoystick>> rumble_devices;
+    bool single_dualsense{};
+    bool steam_input{};
+#endif
     std::chrono::steady_clock::time_point last_motion_stall_check{};
+    std::chrono::steady_clock::time_point last_joystick_reconcile{};
+    /// SDL ids rejected by the joycon/pro controller passthrough checks, so the reconciliation
+    /// does not reopen them on every pass. Cleared when the device is removed.
+    std::unordered_set<SDL_JoystickID> ignored_joysticks;
 
     std::atomic<bool> initialized = false;
     bool start_thread;

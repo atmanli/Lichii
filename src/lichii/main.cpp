@@ -6,16 +6,16 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
-#include <filesystem>
 #include <string>
 #include <string_view>
-#include <system_error>
 #include <vector>
 #include <QApplication>
 
+#include "common/driver_shader_cache.h"
 #include "common/fs/fs_paths.h"
 #include "common/fs/path_util.h"
 #include "common/memory_detect.h"
+#include "common/net/broken_pipe.h"
 #include "core/launch_params.h"
 #include "nx2_switches.h"
 #include "startup_checks.h"
@@ -40,7 +40,74 @@
 
 #include "lichii/spotlight/startup_prompt.h"
 #include "lichii/spotlight/theme.h"
+#include "file_open_queue.h"
 #include "main_window.h"
+
+#if defined(__unix__) && !defined(__APPLE__) && !defined(__ANDROID__)
+#include <cstdio>
+#include <QByteArray>
+#include <QLibraryInfo>
+#include <QRegularExpression>
+#include <QString>
+#include <QVersionNumber>
+#include <QtGlobal>
+
+namespace {
+QtMessageHandler g_previous_qt_message_handler = nullptr;
+
+/// The warning Qt's xcb plugin logs from its Xlib I/O error handler (ioErrorHandler in
+/// qxcbconnection_basic.cpp, the same in Qt 6.4 to 6.11):
+///     qWarning("The X11 connection broke: %s (code %d)", str, code);
+/// with str one of the plugin's xcb connection error names. It is uncategorized (category
+/// "default"), and the handler then returns into Xlib's _XDefaultIOError, which calls exit(1).
+/// The plugin's other message, from its event loop (processXcbEvents in qxcbconnection.cpp):
+///     qWarning("The X11 connection broke (error %d). Did the X11 server die?", error);
+/// is followed by exit(1) up to Qt 6.8.2 (checked 6.4.3, 6.5.3, 6.6.3, 6.7.3, 6.8.0, 6.8.2) and by
+/// QGuiApplication::exit() since 6.8.3 (checked 6.8.3, 6.9.0, 6.10.1, 6.11.1), which ends the
+/// event loop and lets main return normally. It matches only when the Qt running is older than
+/// 6.8.3. Only these exact messages match.
+bool IsX11LossFollowedByExit(QtMsgType type, const QMessageLogContext& context,
+                             const QString& message) {
+    if (type != QtWarningMsg || qstrcmp(context.category, "default") != 0 ||
+        !message.startsWith(QStringLiteral("The X11 connection broke"))) {
+        return false;
+    }
+    static const QRegularExpression io_error(QStringLiteral(
+        "^The X11 connection broke: (No error|I/O error|Unsupported extension used|Out of memory|"
+        "Maximum allowed requested length exceeded|Failed to parse display string|"
+        "No such screen on display|Error during FD passing|Unknown error) \\(code -?\\d+\\)$"));
+    if (io_error.match(message).hasMatch()) {
+        return true;
+    }
+    static const QRegularExpression event_loop(QStringLiteral(
+        "^The X11 connection broke \\(error -?\\d+\\)\\. Did the X11 server die\\?$"));
+    static const bool event_loop_exits = QLibraryInfo::version() < QVersionNumber(6, 8, 3);
+    return event_loop_exits && event_loop.match(message).hasMatch();
+}
+
+/// When the X server goes away under a running game (gamescope stopped or killed), Xlib's
+/// default I/O error handler (or, before Qt 6.8.3, the plugin's event loop) ends the process with
+/// exit(1) right after one of the diagnostics above.
+/// exit() runs the static destructors while the emulation threads still use those objects: the
+/// process then crashed in a different thread every time. Nothing can be shown or saved without
+/// the X server anyway, so the process ends at once instead, as gamescope's reaper would end it.
+void EndOnX11ConnectionLoss(QtMsgType type, const QMessageLogContext& context,
+                            const QString& message) {
+    if (g_previous_qt_message_handler != nullptr) {
+        g_previous_qt_message_handler(type, context, message);
+    } else {
+        const QByteArray text = qFormatLogMessage(type, context, message).toLocal8Bit();
+        std::fprintf(stderr, "%s\n", text.constData());
+    }
+    if (IsX11LossFollowedByExit(type, context, message)) {
+        std::fputs("Lichii: X server connection lost, ending the process without exit handlers\n",
+                   stderr);
+        std::fflush(stderr);
+        std::_Exit(1);
+    }
+}
+} // namespace
+#endif
 
 #ifdef _WIN32
 #include <windows.h>
@@ -128,45 +195,14 @@ static bool PrintInformationRequested(int argc, char* argv[]) {
     return true;
 }
 
-#if defined(__unix__) && !defined(__APPLE__) && !defined(__ANDROID__)
-/// On NVIDIA, Lichii keeps no driver pipeline cache of its own (DriverCachesPipelines) and relies on
-/// the driver's disk cache, whose default limit is 1 GiB for the whole cache folder. A large Ocarina
-/// of Time cache (~20,000 pipelines) fills it, and every boot then compiles the pipelines that no
-/// longer fit again. Before anything loads the driver, give Lichii its own cache folder, so another
-/// application running with the default limit can't trim it, and raise the limit to 10 GiB. A value
-/// the user set for either variable is kept. Other drivers ignore both.
-static void SetUpNvidiaShaderDiskCache() {
-    if (std::getenv("__GL_SHADER_DISK_CACHE_PATH") == nullptr) {
-        const char* const xdg_cache = std::getenv("XDG_CACHE_HOME");
-        const char* const home = std::getenv("HOME");
-        std::filesystem::path base;
-        if (xdg_cache != nullptr && xdg_cache[0] == '/') {
-            base = xdg_cache;
-        } else if (home != nullptr && home[0] == '/') {
-            base = std::filesystem::path{home} / ".cache";
-        }
-        if (!base.empty()) {
-            const std::filesystem::path folder = base / "lichii" / "nvidia";
-            std::error_code ec;
-            std::filesystem::create_directories(folder, ec);
-            if (!ec) {
-                setenv("__GL_SHADER_DISK_CACHE_PATH", folder.c_str(), 0);
-            }
-        }
-    }
-    setenv("__GL_SHADER_DISK_CACHE_SIZE", "10737418240", 0);
-}
-#endif
-
 int main(int argc, char* argv[]) {
     if (PrintInformationRequested(argc, argv)) {
         return 0;
     }
     Common::LimitHeapArenas();
-#if defined(__unix__) && !defined(__APPLE__) && !defined(__ANDROID__)
-    SetUpNvidiaShaderDiskCache();
-#endif
+    Common::SetUpNvidiaShaderDiskCache();
     LoadNx2Switches(argv[0]);
+    Common::Net::IgnoreBrokenPipes();
 #if LICHII_ROOM
     bool launch_room = false;
     for (int i = 1; i < argc; i++) {
@@ -182,15 +218,11 @@ int main(int argc, char* argv[]) {
 #endif
 
     bool has_broken_vulkan = false;
-    bool is_child = false;
-    if (CheckEnvVars(&is_child)) {
+    if (CheckEnvVars()) {
         return 0;
     }
 
-    if (StartupChecks(argv[0], &has_broken_vulkan,
-                      Settings::values.perform_vulkan_check.GetValue())) {
-        return 0;
-    }
+    StartupChecks(argv[0], &has_broken_vulkan, Settings::values.perform_vulkan_check.GetValue());
 
 #ifdef LICHII_CRASH_DUMPS
     Breakpad::InstallCrashHandler();
@@ -258,9 +290,6 @@ int main(int argc, char* argv[]) {
     QCoreApplication::setAttribute(Qt::AA_DisableWindowContextHelpButton);
 #endif
 
-    // Enables the core to make the qt created contexts current on std::threads
-    QCoreApplication::setAttribute(Qt::AA_DontCheckOpenGLContextThreadAffinity);
-
 #ifdef _WIN32
     // A native window (the render widget's, for the graphics surface) would otherwise make its
     // siblings native too: the loading screen and the game list, next to GRenderWindow. In
@@ -273,6 +302,13 @@ int main(int argc, char* argv[]) {
     QApplication::setStyle(QStringLiteral("windowsvista"));
 #endif
 
+#if defined(__unix__) && !defined(__APPLE__) && !defined(__ANDROID__)
+    // The handler only sees the X11 connection loss diagnostics while warnings of Qt's "default"
+    // category are on: Qt drops filtered messages before calling it. Lichii doesn't filter them,
+    // but with QT_LOGGING_RULES="default.warning=false" (or a rule that covers it) the process
+    // ends through exit() as it did before this handler.
+    g_previous_qt_message_handler = qInstallMessageHandler(EndOnX11ConnectionLoss);
+#endif
     QApplication app(argc, argv);
 
 #ifdef _WIN32
@@ -295,9 +331,14 @@ int main(int argc, char* argv[]) {
     // generating shaders
     setlocale(LC_ALL, "C");
 
+    FileOpenQueue file_open_queue;
+    app.installEventFilter(&file_open_queue);
+
     try {
         MainWindow main_window{has_broken_vulkan};
         main_window.show();
+        file_open_queue.SetTarget([&] { return main_window.CanOpenFile(); },
+                                  [&](const QString& file) { main_window.OpenFile(file); });
         app.connect(&app, &QGuiApplication::applicationStateChanged, &main_window,
                     &MainWindow::OnAppFocusStateChanged);
         return app.exec();

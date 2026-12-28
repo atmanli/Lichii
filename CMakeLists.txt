@@ -21,6 +21,15 @@ include(DefaultConfig)
 include(UseLTO)
 include(FasterLinker)
 include(UseCcache)
+# ccache marks any clang-cl invocation containing /clang:<arg> uncacheable,
+# forcing bundled SDL3 (266 files) and zstd (37 files) to recompile on every
+# build solely for warning/doc flags. Pre-disable those warning-only probes
+# when ccache + clang-cl are active so 100% of calls stay cacheable.
+if (USE_CCACHE AND MSVC AND CMAKE_C_COMPILER_ID MATCHES "Clang")
+    set(HAVE_CLANG_COMMENT_BLOCK_COMMANDS FALSE CACHE INTERNAL "Avoid SDL3 /clang: flag unsupported by ccache" FORCE)
+    set(C_FLAG_CLANG_WALL FALSE CACHE INTERNAL "Avoid zstd /clang:-Wall unsupported by ccache" FORCE)
+    set(CXX_FLAG_CLANG_WALL FALSE CACHE INTERNAL "Avoid zstd /clang:-Wall unsupported by ccache" FORCE)
+endif()
 include(CMakeDependentOption)
 include(CTest)
 include(CPMUtil)
@@ -75,11 +84,12 @@ endif()
 option(ENABLE_QT "Enable the Qt frontend" ON)
 option(ENABLE_QT_TRANSLATION "Enable translations for the Qt frontend" OFF)
 option(ENABLE_UPDATE_CHECKER "Enable update checker (for Qt and Android)" OFF)
-set(LICHII_BUILD_TAG "" CACHE STRING "Published build-N release tag; empty for local builds")
+set(LICHII_BUILD_TAG "" CACHE STRING "Published build-N release tag, or nightly for the nightly channel; empty for local builds")
+set(LICHII_BUILD_LABEL "" CACHE STRING "Player-facing release title, independent of the update tag")
 set(LICHII_BUILD_PLATFORM "" CACHE STRING "Release asset platform and variant, such as linux-x86_64-pgo")
+set(LICHII_BUG_REPORT_URL "" CACHE STRING "Server that Report a Bug sends to, such as https://bugs.example.org; empty to only save reports on the PC")
 cmake_dependent_option(LICHII_USE_QT_MULTIMEDIA "Use QtMultimedia for Camera"  OFF "NOT LICHII_USE_BUNDLED_QT" OFF)
 cmake_dependent_option(LICHII_USE_QT_WEB_ENGINE "Use QtWebEngine for web applet implementation" OFF "NOT LICHII_USE_BUNDLED_QT" OFF)
-set(LICHII_QT_MIRROR "" CACHE STRING "What mirror to use for downloading the bundled Qt libraries")
 cmake_dependent_option(LICHII_USE_BUNDLED_QT "Download bundled Qt binaries" "${MSVC}" "ENABLE_QT" OFF)
 
 option(ENABLE_DEBUG_TOOLS "Enable debugging tools (maxwell disassembler, SPIRV translator, etc)" OFF)
@@ -117,8 +127,10 @@ if(ENABLE_WERROR)
 endif()
 
 
-# Lossless Scaling frame generation. Only Android.
+# LSFG 4.0 is an optional desktop backend in addition to the existing frame generators.
 option(ENABLE_LSFG "Enable frame generation (LSFG and Lichii Optical Flow)" ON)
+cmake_dependent_option(ENABLE_LSFG4 "Enable LSFG 4.0 with LSFG4-VK" OFF
+                       "ENABLE_LSFG;NOT ANDROID;NOT APPLE;NOT LICHII_STATIC_ROOM" OFF)
 
 option(ENABLE_RESHADE "Enable ReShade FX post-processing effects" ON)
 
@@ -218,6 +230,19 @@ if (CXX_CLANG_CL)
             $<$<COMPILE_LANGUAGE:C,CXX>:-mcx16>
         )
     endif()
+
+    # LLVM 21 to 23 turn a string length loop in a catch block into a call without the funclet it
+    # belongs to. WinEHPrepare then drops the call and the rest of the block, so handling the
+    # exception crashes. LLVM 24 fixes it and has no such options. ThinLTO runs the pass again when
+    # it links.
+    if (CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 21 AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 24)
+        foreach (option IN ITEMS -disable-loop-idiom-strlen -disable-loop-idiom-wcslen)
+            add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:SHELL:-mllvm ${option}>")
+            if (CMAKE_LINKER MATCHES "lld-link")
+                add_link_options(/mllvm:${option})
+            endif()
+        endforeach()
+    endif()
 endif()
 
 # Disable Warnings as Errors for MSVC
@@ -275,14 +300,26 @@ option(LICHII_USE_BUNDLED_SIRIT "Download bundled sirit" ${BUNDLED_SIRIT_DEFAULT
 
 # FreeBSD 15+ has libusb, versions below should disable it
 cmake_dependent_option(ENABLE_LIBUSB "Enable the use of LibUSB" ON "WIN32 OR LINUX OR FREEBSD OR APPLE" OFF)
-
-cmake_dependent_option(ENABLE_OPENGL "Enable OpenGL" ON "NOT (WIN32 AND ARCHITECTURE_arm64) AND NOT APPLE AND NOT ANDROID" OFF)
-mark_as_advanced(FORCE ENABLE_OPENGL)
+if (ARCHITECTURE_x86_64 AND (LINUX OR MSVC) AND NOT CMAKE_CROSSCOMPILING AND NOT ANDROID)
+    find_program(RENHDRUM_RUSTC rustc)
+    find_program(RENHDRUM_CARGO cargo)
+    if (RENHDRUM_RUSTC AND RENHDRUM_CARGO)
+        execute_process(COMMAND "${RENHDRUM_RUSTC}" -vV OUTPUT_VARIABLE rustc_info ERROR_QUIET)
+        if (rustc_info MATCHES "release: ([0-9.]+)" AND CMAKE_MATCH_1 VERSION_GREATER_EQUAL 1.87)
+            if ((MSVC AND rustc_info MATCHES "host: x86_64-pc-windows-msvc") OR
+                (LINUX AND rustc_info MATCHES "host: x86_64-unknown-linux-gnu"))
+                set(RENHDRUM_SUPPORTED ON)
+            endif()
+        endif()
+    endif()
+endif()
+cmake_dependent_option(ENABLE_RENHDRUM "Build RenHDrum controller output from source" ON
+                       "RENHDRUM_SUPPORTED AND NOT LICHII_STATIC_ROOM" OFF)
 
 option(ENABLE_WEB_SERVICE "Enable web services (telemetry, etc.)" ON)
 option(ENABLE_WIFI_SCAN "Enable WiFi scanning" OFF)
 
-cmake_dependent_option(USE_DISCORD_PRESENCE "Enables Discord Rich Presence" OFF "ENABLE_QT" OFF)
+cmake_dependent_option(USE_DISCORD_PRESENCE "Enables Discord Rich Presence" ON "ENABLE_QT" OFF)
 
 option(LICHII_TESTS "Compile tests" "${BUILD_TESTING}")
 
@@ -619,10 +656,6 @@ if (NOT LICHII_STATIC_ROOM)
         find_package(SDL3)
     endif()
 
-    if (USE_DISCORD_PRESENCE)
-        find_package(DiscordRPC)
-    endif()
-
     if (ENABLE_CUBEB)
         find_package(cubeb)
     endif()
@@ -688,7 +721,6 @@ if (ENABLE_QT)
     endif()
 
     find_package(Qt6 REQUIRED COMPONENTS ${LICHII_QT_COMPONENTS} OPTIONAL_COMPONENTS ${LICHII_QT_OPTIONAL})
-    set(QT_MAJOR_VERSION 6)
     # Qt6 sets cxx_std_17 and we need to undo that
     set_target_properties(Qt6::Platform PROPERTIES INTERFACE_COMPILE_FEATURES "")
 
@@ -696,6 +728,21 @@ if (ENABLE_QT)
 
     # QuaZip
     AddJsonPackage(quazip)
+
+    # libarchive with a bundled liblzma reads the RAR and 7z mods the Mod Store installs
+    AddJsonPackage(xz)
+    if (NOT TARGET LibLZMA::LibLZMA)
+        add_library(LibLZMA::LibLZMA INTERFACE IMPORTED)
+        set_target_properties(LibLZMA::LibLZMA PROPERTIES INTERFACE_LINK_LIBRARIES liblzma)
+    endif()
+    set(LIBLZMA_INCLUDE_DIR "${xz_SOURCE_DIR}/src/liblzma/api" CACHE PATH "" FORCE)
+    set(LIBLZMA_LIBRARY liblzma CACHE STRING "" FORCE)
+    set(LIBLZMA_HAS_AUTO_DECODER ON CACHE INTERNAL "")
+    set(LIBLZMA_HAS_EASY_ENCODER ON CACHE INTERNAL "")
+    set(LIBLZMA_HAS_LZMA_PRESET ON CACHE INTERNAL "")
+    AddJsonPackage(libarchive)
+    target_compile_definitions(archive_static INTERFACE LIBARCHIVE_STATIC)
+    add_library(LibArchive::LibArchive ALIAS archive_static)
 endif()
 
 if (NOT LICHII_STATIC_ROOM AND NOT (LICHII_USE_BUNDLED_FFMPEG OR LICHII_USE_EXTERNAL_FFMPEG))

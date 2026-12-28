@@ -11,6 +11,7 @@
 #include <vector>
 #include <queue>
 
+#include "common/game_presets.h"
 #include "common/settings.h"
 #include "shader_recompiler/exception.h"
 #include "shader_recompiler/frontend/ir/basic_block.h"
@@ -44,11 +45,9 @@ IR::BlockList GenerateBlocks(const IR::AbstractSyntaxList& syntax_list) {
 }
 
 void RemoveUnreachableBlocks(IR::Program& program) {
-    // Some blocks might be unreachable if a function call exists unconditionally
-    // If this happens the number of blocks and post order blocks will mismatch
-    if (program.blocks.size() == program.post_order_blocks.size()) {
-        return;
-    }
+    // Some blocks might be unreachable if a function call exists unconditionally. BuildASL left
+    // them empty; the ones that nothing comes before go. The number of blocks doesn't tell whether
+    // there are any: the pass that joins demotes takes reached blocks out of the syntax list.
     const auto begin{program.blocks.begin() + 1};
     const auto end{program.blocks.end()};
     const auto pred{[](IR::Block* block) { return block->ImmPredecessors().empty(); }};
@@ -340,6 +339,32 @@ void AddMeshLines(const ProgramHeader& sph, boost::container::static_vector<u32,
     }
 }
 
+// A tessellation control program's outputs go to tessellation evaluation, never to the
+// rasterizer, so its layer, viewport index and viewport mask stores have no effect. Vulkan has no
+// such outputs there, and the backend would write them to per-vertex arrays without an index:
+// remove the stores.
+void RemoveTessellationControlRasterOutputs(IR::Program& program) {
+    if (program.stage != Stage::TessellationControl) {
+        return;
+    }
+    for (IR::Block* const block : program.blocks) {
+        for (IR::Inst& inst : block->Instructions()) {
+            if (inst.GetOpcode() != IR::Opcode::SetAttribute) {
+                continue;
+            }
+            switch (inst.Arg(0).Attribute()) {
+            case IR::Attribute::Layer:
+            case IR::Attribute::ViewportIndex:
+            case IR::Attribute::ViewportMask:
+                inst.Invalidate();
+                break;
+            default:
+                break;
+            }
+        }
+    }
+}
+
 void TightenOutputVertices(IR::Program& program) {
     if (program.stage != Stage::Geometry || program.is_geometry_passthrough) {
         return;
@@ -362,6 +387,89 @@ void TightenOutputVertices(IR::Program& program) {
         program.output_vertices = (std::min)(program.output_vertices, num_emits);
     }
 }
+
+bool IsSharedMemoryAccess(IR::Opcode opcode) {
+    switch (opcode) {
+    case IR::Opcode::LoadSharedU8:
+    case IR::Opcode::LoadSharedS8:
+    case IR::Opcode::LoadSharedU16:
+    case IR::Opcode::LoadSharedS16:
+    case IR::Opcode::LoadSharedU32:
+    case IR::Opcode::LoadSharedU64:
+    case IR::Opcode::LoadSharedU128:
+    case IR::Opcode::WriteSharedU8:
+    case IR::Opcode::WriteSharedU16:
+    case IR::Opcode::WriteSharedU32:
+    case IR::Opcode::WriteSharedU64:
+    case IR::Opcode::WriteSharedU128:
+    case IR::Opcode::SharedAtomicIAdd32:
+    case IR::Opcode::SharedAtomicSMin32:
+    case IR::Opcode::SharedAtomicUMin32:
+    case IR::Opcode::SharedAtomicSMax32:
+    case IR::Opcode::SharedAtomicUMax32:
+    case IR::Opcode::SharedAtomicInc32:
+    case IR::Opcode::SharedAtomicDec32:
+    case IR::Opcode::SharedAtomicAnd32:
+    case IR::Opcode::SharedAtomicOr32:
+    case IR::Opcode::SharedAtomicXor32:
+    case IR::Opcode::SharedAtomicExchange32:
+    case IR::Opcode::SharedAtomicCompareExchange32:
+    case IR::Opcode::SharedAtomicExchange64:
+    case IR::Opcode::SharedAtomicExchange32x2:
+        return true;
+    default:
+        return false;
+    }
+}
+
+const char* StageName(Stage stage) {
+    switch (stage) {
+    case Stage::VertexA:
+    case Stage::VertexB:
+        return "vertex";
+    case Stage::TessellationControl:
+        return "tessellation control";
+    case Stage::TessellationEval:
+        return "tessellation evaluation";
+    case Stage::Geometry:
+        return "geometry";
+    case Stage::Fragment:
+        return "fragment";
+    case Stage::Compute:
+        return "compute";
+    case Stage::Task:
+        return "task";
+    case Stage::Mesh:
+        return "mesh";
+    }
+    return "unknown";
+}
+
+// Shared memory is sized only for compute programs (the size of the launch). A program without it
+// that still accesses it would have the backends refer to storage they never declare: the SPIR-V
+// backend aborts the process there, and GLSL and GLASM emit code that does not compile. Refuse it
+// here, for every backend, as a program the recompiler cannot handle.
+// The size checked is the one the program was launched with: the emulation adds shared memory of
+// its own later, the conditional barrier pass a vote word (its instructions are not accesses in
+// this sense) and the SPIR-V backend's cooperative matrix emulation its scratch at emission
+// (ReserveCooperativeHmmaScratch). A program launched without shared memory that accesses it is
+// refused even then: its accesses would land in the vote word or the scratch.
+void RejectSharedMemoryAccessWithoutSharedMemory(const IR::Program& program,
+                                                 u32 launch_shared_memory_size) {
+    if (launch_shared_memory_size != 0) {
+        return;
+    }
+    for (const IR::Block* const block : program.blocks) {
+        for (const IR::Inst& inst : block->Instructions()) {
+            if (IsSharedMemoryAccess(inst.GetOpcode())) {
+                throw NotImplementedException("Shared memory access ({}) in a {} program without "
+                                              "shared memory",
+                                              inst.GetOpcode(), StageName(program.stage));
+            }
+        }
+    }
+}
+
 } // Anonymous namespace
 
 void TrimGeometryPassthrough(IR::Program& program, const VaryingState& previous_stores) {
@@ -486,6 +594,8 @@ IR::Program TranslateProgram(ObjectPool<IR::Inst>& inst_pool, ObjectPool<IR::Blo
     default:
         break;
     }
+    // Before the passes that add shared memory of their own.
+    const u32 launch_shared_memory_size{program.shared_memory_size};
     RemoveUnreachableBlocks(program);
 
     // Replace instructions before the SSA rewrite
@@ -515,6 +625,15 @@ IR::Program TranslateProgram(ObjectPool<IR::Inst>& inst_pool, ObjectPool<IR::Blo
 
     if (Settings::values.resolution_info.active) {
         Optimization::RescalingPass(program);
+    }
+    // Before dead code elimination, so the values only those stores used go too
+    RemoveTessellationControlRasterOutputs(program);
+    // The fault is known from Kirby Air Riders only. For other games the pass would change most
+    // shaders, and the driver would build them all again. The title is asked for here, since a
+    // game started from the home menu comes after the host info was made.
+    if (host_info.needs_merge_leftover_removal &&
+        Settings::GetCurrentProgramID() == Settings::KirbyAirRidersProgramId) {
+        Optimization::MergeLeftoverPass(program);
     }
     Optimization::DeadCodeEliminationPass(program);
     // After dead code elimination, so loads it removes get no barrier
@@ -552,7 +671,10 @@ IR::Program TranslateProgram(ObjectPool<IR::Inst>& inst_pool, ObjectPool<IR::Blo
 
     CollectInterpolationInfo(env, program);
     AddNVNStorageBuffers(program, normalized_host_info);
+    Optimization::ChooseStorageBufferArray(program, normalized_host_info);
     Optimization::LimitSampledTextureArrays(program, normalized_host_info);
+    // After the passes, so an access dead code elimination removed is not refused.
+    RejectSharedMemoryAccessWithoutSharedMemory(program, launch_shared_memory_size);
     return program;
 }
 

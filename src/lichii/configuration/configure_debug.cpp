@@ -28,7 +28,11 @@ ConfigureDebug::ConfigureDebug(const Core::System& system_, QWidget* parent)
     });
 
     connect(ui->toggle_gdbstub, &QCheckBox::toggled,
-            [&]() { ui->gdbport_spinbox->setEnabled(ui->toggle_gdbstub->isChecked()); });
+            [&]() {
+                const bool enabled = !system.IsPoweredOn() && ui->toggle_gdbstub->isChecked();
+                ui->gdbport_spinbox->setEnabled(enabled);
+                ui->gdb_allow_network->setEnabled(enabled);
+            });
 }
 
 ConfigureDebug::~ConfigureDebug() = default;
@@ -36,8 +40,11 @@ ConfigureDebug::~ConfigureDebug() = default;
 void ConfigureDebug::SetConfiguration() {
     const bool runtime_lock = !system.IsPoweredOn();
     ui->toggle_gdbstub->setChecked(Settings::values.use_gdbstub.GetValue());
-    ui->gdbport_spinbox->setEnabled(Settings::values.use_gdbstub.GetValue());
+    ui->toggle_gdbstub->setEnabled(runtime_lock);
+    ui->gdbport_spinbox->setEnabled(runtime_lock && Settings::values.use_gdbstub.GetValue());
     ui->gdbport_spinbox->setValue(Settings::values.gdbstub_port.GetValue());
+    ui->gdb_allow_network->setEnabled(runtime_lock && Settings::values.use_gdbstub.GetValue());
+    ui->gdb_allow_network->setChecked(Settings::values.gdbstub_allow_network.GetValue());
     ui->log_filter_edit->setText(QString::fromStdString(Settings::values.log_filter.GetValue()));
     ui->flush_line->setChecked(Settings::values.log_flush_line.GetValue());
     ui->censor_username->setChecked(Settings::values.censor_username.GetValue());
@@ -110,6 +117,7 @@ void ConfigureDebug::SetConfiguration() {
 void ConfigureDebug::ApplyConfiguration() {
     Settings::values.use_gdbstub = ui->toggle_gdbstub->isChecked();
     Settings::values.gdbstub_port = ui->gdbport_spinbox->value();
+    Settings::values.gdbstub_allow_network = ui->gdb_allow_network->isChecked();
     UISettings::values.show_console = ui->toggle_console->isChecked();
     Settings::values.log_filter = ui->log_filter_edit->text().toStdString();
     Settings::values.log_flush_line = ui->flush_line->isChecked();

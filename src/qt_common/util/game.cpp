@@ -17,6 +17,7 @@
 #include "video_core/shader_cache_v2/cache.h"
 
 #include <QBuffer>
+#include <QCoreApplication>
 #include <QDesktopServices>
 #include <QStandardPaths>
 #include <QUrl>
@@ -33,6 +34,14 @@
 #endif
 
 namespace QtCommon::Game {
+
+namespace {
+// lupdate and the language files have this file's tr() calls under "QtCommon::Game":
+// translate them there.
+QString tr(const char* text) {
+    return QCoreApplication::translate("QtCommon::Game", text);
+}
+} // namespace
 
 bool CreateShortcutLink(const std::filesystem::path& shortcut_path, const std::string& comment,
                         const std::filesystem::path& icon_path,
@@ -247,15 +256,10 @@ void RemoveAddOnContent(u64 program_id, InstalledEntryType type) {
 void RemoveTransferableShaderCache(u64 program_id, GameListRemoveTarget target) {
     const auto shader_cache_dir = Common::FS::GetEdenPath(Common::FS::EdenPath::ShaderDir);
     const auto shader_cache_folder_path = shader_cache_dir / fmt::format("{:016x}", program_id);
-    LOG_INFO(Frontend, "Removing the {} transferable shader cache of {:016x}",
-             target == GameListRemoveTarget::GlShaderCache ? "OpenGL" : "Vulkan", program_id);
+    LOG_INFO(Frontend, "Removing the Vulkan transferable shader cache of {:016x}", program_id);
     using VideoCommon::PipelineCacheClear;
     const auto result = [&] {
         switch (target) {
-        case GameListRemoveTarget::GlShaderCache:
-            return VideoCommon::ClearPipelineCache(shader_cache_folder_path, "opengl",
-                                                   VideoCommon::PipelineCacheMagic, {},
-                                                   VideoCommon::OpenGLPipelineCacheVersion);
         case GameListRemoveTarget::VkShaderCache: {
             const auto log = shader_cache_folder_path / VideoCommon::ShaderCacheV2::FileName;
             const bool had_log = Common::FS::Exists(log);
@@ -489,7 +493,8 @@ void CreateShortcut(const std::string& game_path, const u64 program_id,
     // Get icon from game file
     std::vector<u8> icon_image_file{};
     if (control.second != nullptr) {
-        icon_image_file = control.second->ReadAllBytes();
+        // A package's icon entry can claim far more than its NCA holds.
+        icon_image_file = FileSys::ReadDeliveredBytes(*control.second, control.second->GetSize());
     } else if (loader == nullptr ||
                loader->ReadIcon(icon_image_file) != Loader::ResultStatus::Success) {
         LOG_WARNING(Frontend, "Could not read icon from {:s}", game_path);
@@ -612,7 +617,7 @@ bool SaveIconToFile(const std::filesystem::path& icon_path, const QImage& image)
         .id_count = static_cast<WORD>(scale_sizes.size()),
     };
 
-    Common::FS::IOFile icon_file(icon_path.string(), Common::FS::FileAccessMode::Write,
+    Common::FS::IOFile icon_file(icon_path, Common::FS::FileAccessMode::Write,
                                  Common::FS::FileType::BinaryFile);
     if (!icon_file.IsOpen()) {
         return false;

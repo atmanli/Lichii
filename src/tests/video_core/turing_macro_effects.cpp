@@ -234,10 +234,14 @@ TEST_CASE("Turing macro effects cover every write Execute makes on random code",
                 } else if (f.op[lane] == 24 || f.op[lane] == 25) {
                     // Short jumps and branches either way, some stopping the call.
                     const int offset = pick(8) == 0 ? -4096 : static_cast<int>(pick(9)) - 4;
-                    f.imm[lane] = (static_cast<u32>(offset) & 0x1fff) | (pick(2) << 15) |
-                                  (pick(2) << 14);
+                    const u32 bit_15 = pick(2) << 15;
+                    const u32 bit_14 = pick(2) << 14;
+                    f.imm[lane] = (static_cast<u32>(offset) & 0x1fff) | bit_15 | bit_14;
+                } else if (pick(3) == 0) {
+                    const u32 method = 0x100 + pick(8);
+                    f.imm[lane] = method + (pick(3) << 12);
                 } else {
-                    f.imm[lane] = pick(3) == 0 ? 0x100 + pick(8) + (pick(3) << 12) : pick(0x10000);
+                    f.imm[lane] = pick(0x10000);
                 }
                 f.out_method[lane] = pick(3) == 0 ? 0 : (pick(4) == 0 ? 1 + pick(4) : 5 + lane);
                 f.out_emit[lane] = pick(3) == 0 ? 0 : (pick(3) == 0 ? 1 + pick(2) : 3 + lane);
@@ -562,4 +566,38 @@ TEST_CASE("List words: a word owed no more is not landed or patched", "[video_co
     owed.Take(0x2002, 1, taken);
     REQUIRE(taken.size() == 1);
     CHECK(owed.Empty());
+}
+
+TEST_CASE("List words: ranges just past the first and last owed words find nothing",
+          "[video_core][macro]") {
+    using Words = std::vector<List::OwedWords::Word>;
+    List::OwedWords owed;
+    owed.Note(0x2, List::Placeholder(1, 0), 1);
+    owed.Note(0x1010, List::Placeholder(2, 0), 1);
+    CHECK_FALSE(owed.Overlaps(0, 2));
+    CHECK(owed.Overlaps(0, 3));
+    CHECK(owed.OverlapsOnBack(5, 1));
+    CHECK_FALSE(owed.OverlapsOnBack(6, 1));
+    CHECK_FALSE(owed.OverlapsOnBack(0x1014, 4));
+    CHECK(owed.OverlapsOnBack(0x1013, 4));
+    CHECK_FALSE(owed.Span(0x1014, 0x10).has_value());
+    CHECK(owed.Span(0x1011, 1) == std::pair<DAddr, DAddr>{0x1010, 0x1014});
+    CHECK(owed.Span(0, 0x2000) == std::pair<DAddr, DAddr>{0x2, 0x1014});
+
+    Words dropped;
+    u32 seen = 0;
+    owed.ForEach(
+        0x1014, 0x100,
+        [&](const List::OwedWords::Word&) {
+            ++seen;
+            return true;
+        },
+        dropped);
+    CHECK(seen == 0);
+    Words taken;
+    owed.Take(0x100c, 4, taken);
+    CHECK(taken.empty());
+    owed.Take(0x100d, 4, taken);
+    REQUIRE(taken.size() == 1);
+    CHECK(taken[0].address == 0x1010);
 }

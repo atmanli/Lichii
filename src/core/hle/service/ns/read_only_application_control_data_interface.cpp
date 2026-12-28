@@ -280,8 +280,10 @@ Result IReadOnlyApplicationControlDataInterface::GetApplicationControlData2(
     if (control.second != nullptr) {
         size_t full_size = control.second->GetSize();
         if (full_size > 0) {
-            final_icon_data.resize(full_size);
-            control.second->Read(final_icon_data.data(), full_size);
+            // The icon entry can claim far more than its NCA holds: read in steps that stop at the
+            // first short read (bounded where the storages report one; see ReadDeliveredBytes),
+            // and tell the guest that size.
+            final_icon_data = FileSys::ReadDeliveredBytes(*control.second, full_size);
 
             if (flag1 == 1) {
                 SanitizeJPEGImageSize(final_icon_data);
@@ -330,7 +332,7 @@ void IReadOnlyApplicationControlDataInterface::ListApplicationIcon(HLERequestCon
             if (control.second != nullptr) {
                 const auto size = control.second->GetSize();
                 if (size > 0 && size <= t_mem->GetSize() - out_length) {
-                    const auto icon = control.second->ReadBytes(size);
+                    const auto icon = FileSys::ReadDeliveredBytes(*control.second, size);
                     icon_size = icon.size();
                     memory.WriteBlock(t_mem_address + out_length, icon.data(), icon.size());
                     out_length += icon.size();
@@ -358,10 +360,13 @@ void IReadOnlyApplicationControlDataInterface::ListApplicationTitle(HLERequestCo
     auto t_mem_obj = ctx.GetObjectFromHandle<Kernel::KTransferMemory>(ctx.GetCopyHandle(0));
     auto* t_mem = t_mem_obj.GetPointerUnsafe();
     constexpr size_t title_entry_size = sizeof(FileSys::LanguageEntry);
-    const size_t total_data_size = app_count * title_entry_size;
+    size_t total_data_size = 0;
     constexpr s32 data_offset = 0;
-    if (t_mem != nullptr && app_count > 0) {
-        auto& memory = system.ApplicationMemory();
+    // Only write what the guest's transfer memory can hold, into its owner's memory.
+    if (t_mem != nullptr && t_mem->GetOwner() != nullptr && app_count > 0 &&
+        t_mem->GetSize() / title_entry_size >= app_count) {
+        total_data_size = app_count * title_entry_size;
+        auto& memory = t_mem->GetOwner()->GetMemory();
         const auto t_mem_address = t_mem->GetSourceAddress();
         for (size_t i = 0; i < app_count; ++i) {
             const u64 app_id = application_ids[i];
@@ -415,8 +420,10 @@ Result IReadOnlyApplicationControlDataInterface::GetApplicationControlData3(OutB
     if (control.second != nullptr) {
         size_t full_size = control.second->GetSize();
         if (full_size > 0) {
-            final_icon_data.resize(full_size);
-            control.second->Read(final_icon_data.data(), full_size);
+            // The icon entry can claim far more than its NCA holds: read in steps that stop at the
+            // first short read (bounded where the storages report one; see ReadDeliveredBytes),
+            // and tell the guest that size.
+            final_icon_data = FileSys::ReadDeliveredBytes(*control.second, full_size);
 
             if (flag1 == 1) {
                 SanitizeJPEGImageSize(final_icon_data);

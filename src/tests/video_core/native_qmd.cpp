@@ -118,7 +118,7 @@ struct AliasedMemory {
     [[nodiscard]] std::uint64_t OtherWritesTarget(const VideoCommon::GpuSplit&, Address) const {
         return 0;
     }
-    void NoteSemaphoreRelease(VideoCommon::GpuSplit&, Address) const {}
+    void NoteSemaphoreRelease(VideoCommon::GpuSplit&, Address, u64 = sizeof(u32)) const {}
     [[nodiscard]] const void* Id() const {
         return this;
     }
@@ -395,6 +395,17 @@ TEST_CASE("The front's QMD view finds a release into a QMD through another GPU a
     // Right past it, and right before it in the other page.
     REQUIRE(signal(alias + 0x100, Increment));
     REQUIRE(signal(alias - 0x10, Timestamped));
+}
+
+TEST_CASE("A list slot's dispatch width fits the device's group count by its size",
+          "[video_core][native_qmd]") {
+    using Tegra::Nx2ListIndirect::DispatchWidthBytes;
+    CHECK(DispatchWidthBytes(0xffffffffU, false) == 4);
+    CHECK(DispatchWidthBytes(0x7fffffffU, false) == 4);
+    CHECK(DispatchWidthBytes(0x40000000U, true) == 4);
+    CHECK(DispatchWidthBytes(0x40000000U, false) == 2);
+    CHECK(DispatchWidthBytes(65536, false) == 2); // Intel's Windows driver
+    CHECK(DispatchWidthBytes(65535, false) == 2); // The least Vulkan allows
 }
 
 TEST_CASE("A QMD whose grid is list placeholders schedules and releases as its real grid does",

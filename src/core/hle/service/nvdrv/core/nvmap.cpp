@@ -4,11 +4,14 @@
 // SPDX-FileCopyrightText: 2022 Skyline Team and Contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
 #include <functional>
 
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/logging.h"
+#include "core/core.h"
+#include "core/hle/kernel/k_process.h"
 #include "core/hle/service/nvdrv/core/container.h"
 #include "core/hle/service/nvdrv/core/heap_mapper.h"
 #include "core/hle/service/nvdrv/core/nvmap.h"
@@ -19,13 +22,20 @@ using Core::Memory::LICHII_PAGESIZE;
 constexpr size_t BIG_PAGE_SIZE = LICHII_PAGESIZE * 16;
 
 namespace Service::Nvidia::NvCore {
-NvMap::Handle::Handle(u64 size_, Id id_)
-    : size(size_), aligned_size(size), orig_size(size), id(id_) {
+NvMap::Handle::Handle(Kernel::KernelCore& kernel, u64 size_, Id id_)
+    : size(size_), aligned_size(size), orig_size(size), id(id_), owner{kernel} {
     flags.raw = 0;
 }
 
+NvMap::Handle::~Handle() {
+    if (device_shared) {
+        const auto result = owner->GetPageTable().UnlockForDeviceAddressSpace(address, size);
+        ASSERT(result.IsSuccess());
+    }
+}
+
 NvResult NvMap::Handle::Alloc(Flags pFlags, u32 pAlign, u8 pKind, u64 pAddress,
-                              NvCore::SessionId pSessionId) {
+                              const NvCore::Session& session) {
     std::scoped_lock lock(mutex);
     // Handles cannot be allocated twice
     if (allocated) {
@@ -35,7 +45,13 @@ NvResult NvMap::Handle::Alloc(Flags pFlags, u32 pAlign, u8 pKind, u64 pAddress,
     flags = pFlags;
     kind = pKind;
     align = pAlign < LICHII_PAGESIZE ? LICHII_PAGESIZE : pAlign;
-    session_id = pSessionId;
+    owner.SetObject(session.process);
+    registration = session.registration;
+    session_heap = session.mapper;
+    // The creator's reference passes to the session that allocates; only an allocated handle can
+    // be duplicated, so there is no other yet.
+    session_dupes.clear();
+    session_dupes[session.id.id] = dupes;
 
     // This flag is only applicable for handles with an address passed
     if (pAddress) {
@@ -53,19 +69,22 @@ NvResult NvMap::Handle::Alloc(Flags pFlags, u32 pAlign, u8 pKind, u64 pAddress,
     return NvResult::Success;
 }
 
-NvResult NvMap::Handle::Duplicate(bool internal_session) {
+NvResult NvMap::Handle::Duplicate(bool internal_session,
+                                  std::optional<NvCore::SessionId> holder) {
     std::scoped_lock lock(mutex);
     // Unallocated handles cannot be duplicated as duplication requires memory accounting (in HOS)
     if (!allocated) [[unlikely]] {
         return NvResult::BadValue;
     }
 
-    // If we internally use FromId the duplication tracking of handles won't work accurately due to
-    // us not implementing per-process handle refs.
+    // Internal references belong to no guest session.
     if (internal_session) {
         internal_dupes++;
     } else {
         dupes++;
+        if (holder) {
+            ++session_dupes[holder->id];
+        }
     }
 
     return NvResult::Success;
@@ -97,7 +116,7 @@ void NvMap::UnmapHandle(Handle& handle_description) {
 
     // Free and unmap the handle from the SMMU
     const size_t map_size = handle_description.aligned_size;
-    if (!handle_description.in_heap) {
+    if (!handle_description.heap) {
         auto& smmu = host1x.MemoryManager();
         size_t aligned_up = Common::AlignUp(map_size, BIG_PAGE_SIZE);
         smmu.Unmap(handle_description.d_address, map_size);
@@ -105,11 +124,9 @@ void NvMap::UnmapHandle(Handle& handle_description) {
         handle_description.d_address = 0;
         return;
     }
-    const VAddr vaddress = handle_description.address;
-    auto* session = core.GetSession(handle_description.session_id);
-    session->mapper->Unmap(vaddress, map_size);
+    handle_description.heap->Unmap(handle_description.address, map_size);
+    handle_description.heap.reset();
     handle_description.d_address = 0;
-    handle_description.in_heap = false;
 }
 
 bool NvMap::TryRemoveHandle(const Handle& handle_description) {
@@ -134,7 +151,7 @@ NvResult NvMap::CreateHandle(u64 size, std::shared_ptr<NvMap::Handle>& result_ou
     }
 
     u32 id{next_handle_id.fetch_add(HandleIdIncrement, std::memory_order_relaxed)};
-    auto handle_description{std::make_shared<Handle>(size, id)};
+    auto handle_description{std::make_shared<Handle>(host1x.System().Kernel(), size, id)};
     AddHandle(handle_description);
 
     result_out = handle_description;
@@ -166,12 +183,21 @@ DAddr NvMap::PinHandle(NvMap::Handle::Id handle, bool low_area_pin) {
     }
 
     std::scoped_lock lock(handle_description->mutex);
+    if (!handle_description->registration) {
+        LOG_ERROR(Service_NVDRV, "Handle {} can't be mapped before it is allocated", handle);
+        return 0;
+    }
     const auto map_low_area = [&] {
         if (handle_description->pin_virt_address == 0) {
             u32 address = host1x.Allocator().Allocate(u32(handle_description->aligned_size));
+            if (address == 0) {
+                LOG_ERROR(Service_NVDRV, "Handle {} doesn't fit in the low area", handle);
+                return false;
+            }
             host1x.gmmu_manager.Map(GPUVAddr(address), handle_description->d_address, handle_description->aligned_size);
             handle_description->pin_virt_address = address;
         }
+        return true;
     };
     if (!handle_description->pins) {
         // If we're in the unmap queue we can just remove ourselves and return since we're already
@@ -181,11 +207,13 @@ DAddr NvMap::PinHandle(NvMap::Handle::Id handle, bool low_area_pin) {
             // following check and erase
             std::scoped_lock queueLock(unmap_queue_lock);
             if (handle_description->unmap_queue_entry) {
+                if (low_area_pin && !map_low_area()) {
+                    return 0;
+                }
                 unmap_queue.erase(*handle_description->unmap_queue_entry);
                 handle_description->unmap_queue_entry.reset();
 
                 if (low_area_pin) {
-                    map_low_area();
                     handle_description->pins++;
                     return static_cast<DAddr>(handle_description->pin_virt_address);
                 }
@@ -199,12 +227,12 @@ DAddr NvMap::PinHandle(NvMap::Handle::Id handle, bool low_area_pin) {
         // If not then allocate some space and map it
         DAddr address{};
         auto& smmu = host1x.MemoryManager();
-        auto* session = core.GetSession(handle_description->session_id);
         const VAddr vaddress = handle_description->address;
         const size_t map_size = handle_description->aligned_size;
-        if (session->has_preallocated_area && session->mapper->IsInBounds(vaddress, map_size)) {
-            handle_description->d_address = session->mapper->Map(vaddress, map_size);
-            handle_description->in_heap = true;
+        if (auto heap = handle_description->session_heap.lock();
+            heap && heap->IsInBounds(vaddress, map_size)) {
+            handle_description->d_address = heap->Map(vaddress, map_size);
+            handle_description->heap = std::move(heap);
         } else {
             size_t aligned_up = Common::AlignUp(map_size, BIG_PAGE_SIZE);
             while ((address = smmu.Allocate(aligned_up)) == 0) {
@@ -222,13 +250,16 @@ DAddr NvMap::PinHandle(NvMap::Handle::Id handle, bool low_area_pin) {
             }
 
             handle_description->d_address = address;
-            smmu.Map(address, vaddress, map_size, session->asid, true);
-            handle_description->in_heap = false;
+            smmu.Map(address, vaddress, map_size, *handle_description->registration, true);
         }
     }
 
-    if (low_area_pin) {
-        map_low_area();
+    if (low_area_pin && !map_low_area()) {
+        if (!handle_description->pins) {
+            std::scoped_lock queueLock(unmap_queue_lock);
+            UnmapHandle(*handle_description);
+        }
+        return 0;
     }
 
     handle_description->pins++;
@@ -269,19 +300,27 @@ void NvMap::DuplicateHandle(Handle::Id handle, bool internal_session) {
     }
 }
 
-std::optional<NvMap::FreeInfo> NvMap::FreeHandle(Handle::Id handle, bool internal_session) {
-    std::weak_ptr<Handle> hWeak{GetHandle(handle)};
-    FreeInfo freeInfo;
-
-    // We use a weak ptr here so we can tell when the handle has been freed and report that back to
-    // guest
-    if (auto handle_description = hWeak.lock()) {
+std::optional<NvMap::FreeInfo> NvMap::FreeHandle(Handle::Id handle, bool internal_session,
+                                                 std::optional<NvCore::SessionId> holder) {
+    if (auto handle_description = GetHandle(handle)) {
         std::scoped_lock lock(handle_description->mutex);
 
         if (internal_session) {
             if (--handle_description->internal_dupes < 0)
                 LOG_WARNING(Service_NVDRV, "Internal duplicate count imbalance detected!");
         } else {
+            if (holder) {
+                auto& held = handle_description->session_dupes;
+                const auto it = held.find(holder->id);
+                if (it == held.end()) {
+                    LOG_WARNING(Service_NVDRV, "Session {} frees handle {}, which it does not hold",
+                                holder->id, handle);
+                    return std::nullopt;
+                }
+                if (--it->second <= 0) {
+                    held.erase(it);
+                }
+            }
             if (--handle_description->dupes < 0) {
                 LOG_WARNING(Service_NVDRV, "User duplicate count imbalance detected!");
             } else if (handle_description->dupes == 0) {
@@ -305,40 +344,49 @@ std::optional<NvMap::FreeInfo> NvMap::FreeHandle(Handle::Id handle, bool interna
                       handle);
         }
 
-        freeInfo = {
+        return FreeInfo{
             .address = handle_description->address,
             .size = handle_description->size,
             .was_uncached = handle_description->flags.map_uncached.Value() != 0,
-            .can_unlock = true,
         };
-    } else {
-        return std::nullopt;
     }
-
-    // If the handle hasn't been freed from memory, mark that
-    if (!hWeak.expired()) {
-        LOG_DEBUG(Service_NVDRV, "nvmap handle: {} wasn't freed as it is still in use", handle);
-        freeInfo.can_unlock = false;
-    }
-
-    return freeInfo;
+    return std::nullopt;
 }
 
-void NvMap::UnmapAllHandles(NvCore::SessionId session_id) {
+std::vector<std::shared_ptr<NvMap::Handle>> NvMap::UnmapAllHandles(NvCore::SessionId session_id) {
     auto handles_copy = [&] {
         std::scoped_lock lk{handles_lock};
         return handles;
     }();
+    const auto session_heap = core.GetSession(session_id)->mapper;
 
+    std::vector<std::shared_ptr<Handle>> released;
     for (auto& [id, handle] : handles_copy) {
         {
             std::scoped_lock lk{handle->mutex};
-            if (handle->session_id.id != session_id.id || handle->dupes <= 0) {
+            const auto it = handle->session_dupes.find(session_id.id);
+            const s32 held = it != handle->session_dupes.end() ? it->second : 0;
+            if (it != handle->session_dupes.end()) {
+                handle->session_dupes.erase(it);
+            }
+            if (handle->heap && handle->heap == session_heap && handle->pins <= 0) {
+                // Mapped with nobody using it: not worth keeping the session's whole heap area.
+                std::scoped_lock queue_lock{unmap_queue_lock};
+                UnmapHandle(*handle);
+            }
+            if (held <= 0 || handle->dupes <= 0) {
                 continue;
             }
+            // The process is gone, and with it the references it took with FromId and never freed
+            // (a library applet exits with the system shared buffer's imported). One left here
+            // kept the handle, its process and all of the process's memory for good. Other
+            // sessions' references stay; FreeHandle drops this session's last one.
+            handle->dupes = (std::max)(handle->dupes - held, 0) + 1;
         }
         FreeHandle(id, false);
+        released.push_back(std::move(handle));
     }
+    return released;
 }
 
 } // namespace Service::Nvidia::NvCore

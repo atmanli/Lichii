@@ -15,9 +15,11 @@
 #include <QAction>
 #include <QApplication>
 #include <QBuffer>
+#include <QCheckBox>
 #include <QComboBox>
 #include <QCryptographicHash>
-#include <QDesktopServices>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QDir>
 #include <QDragEnterEvent>
 #include <QEventLoop>
@@ -39,8 +41,9 @@
 #include <QRegularExpression>
 #include <QScrollArea>
 #include <QScrollBar>
-#include <QShortcut>
+#include <QScroller>
 #include <QSet>
+#include <QShortcut>
 #include <QSignalBlocker>
 #include <QStackedWidget>
 #include <QStyle>
@@ -53,6 +56,8 @@
 #include "common/scm_rev.h"
 #include "lichii/mod_store/mod_store_client.h"
 #include "lichii/mod_store/mod_store_install.h"
+#include "lichii/spotlight/big_picture.h"
+#include "lichii/spotlight/dialog.h"
 #include "lichii/spotlight/menu.h"
 #include "lichii/spotlight/notice.h"
 #include "lichii/spotlight/theme.h"
@@ -64,7 +69,7 @@ namespace {
 
 constexpr int GamePageSize = 50;
 constexpr int ModPageSize = 8;
-constexpr qint64 MaxArchiveBytes = 64 * 1024 * 1024;
+constexpr int MaxDownloadAttempts = 3;
 constexpr int CardColumns = 4;
 constexpr qsizetype ThumbnailConcurrency = 3;
 constexpr std::array Categories{ModType::Graphics, ModType::Fps, ModType::Cheats,
@@ -74,6 +79,20 @@ using Spotlight::PillButton;
 using Spotlight::SegmentedControl;
 using Spotlight::ToggleSwitch;
 namespace Color = Spotlight::Color;
+
+struct StoreLayout {
+    explicit StoreLayout(QSize size)
+        : factor(Spotlight::FormFactorForSize(size)), scale(Spotlight::BigPictureTvScale(size)) {}
+
+    int Pixels(int tv, int tablet, int phone) const {
+        return factor == Spotlight::BigPictureFormFactor::TV       ? qRound(tv * scale)
+               : factor == Spotlight::BigPictureFormFactor::Tablet ? tablet
+                                                                   : phone;
+    }
+
+    Spotlight::BigPictureFormFactor factor;
+    qreal scale;
+};
 
 enum class Compatibility { Match, Unknown, Mismatch };
 
@@ -269,6 +288,13 @@ public:
         connect(this, &QComboBox::currentIndexChanged, this, [this] { updateGeometry(); });
     }
 
+    void SetMetrics(int height, int text_size, int max) {
+        max_width = max;
+        setFixedHeight(height);
+        setFont(Spotlight::Font(text_size, QFont::DemiBold));
+        updateGeometry();
+    }
+
     QSize sizeHint() const override {
         const int width = LeftPadding() + IconSpace() +
                           fontMetrics().horizontalAdvance(currentText()) + 2 + 6 + 16 + 12;
@@ -285,7 +311,8 @@ public:
             widest = qMax(widest, fontMetrics().horizontalAdvance(itemText(i)));
         }
         const int icons = iconSize().width() + 10;
-        view()->setMinimumWidth(qMin(qMax(width(), widest + icons + 52), 480));
+        const int limit = Spotlight::IsBigPictureActive() ? qMin(window()->width() - 32, 720) : 480;
+        view()->setMinimumWidth(qMin(qMax(width(), widest + icons + 52), limit));
         QComboBox::showPopup();
     }
 
@@ -294,9 +321,12 @@ protected:
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing);
         const bool hovered = underMouse() && isEnabled();
-        painter.setPen(hasFocus() ? QPen(Color::Accent(), 1) : Qt::NoPen);
+        const bool bp = Spotlight::IsBigPictureActive();
+        painter.setPen(hasFocus() ? QPen(Color::Accent(), bp ? 3 : 1) : Qt::NoPen);
         painter.setBrush(hovered ? Color::ControlHover() : Color::Fill());
-        painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), 18, 18);
+        const qreal inset = bp && hasFocus() ? 1.5 : 0.5;
+        painter.drawRoundedRect(QRectF(rect()).adjusted(inset, inset, -inset, -inset),
+                                height() / 2.0, height() / 2.0);
         painter.setOpacity(isEnabled() ? 1.0 : 0.45);
         int x = LeftPadding();
         if (const auto value = itemIcon(currentIndex()); !value.isNull()) {
@@ -305,8 +335,9 @@ protected:
             x += IconSpace();
         }
         const int caret = width() - 12 - 16;
-        painter.drawPixmap(caret, 10, CachedIcon(u"caret-down", 16, Color::TextSecondary(),
-                                                 devicePixelRatioF()));
+        painter.drawPixmap(
+            caret, (height() - 16) / 2,
+            CachedIcon(u"caret-down", 16, Color::TextSecondary(), devicePixelRatioF()));
         painter.setPen(Color::Text());
         painter.setFont(font());
         const QRect text_rect(x, 0, caret - 6 - x, height());
@@ -460,7 +491,12 @@ public:
     }
 
     int heightForWidth(int width) const override {
-        return qRound((width - 16) * 9.0 / 16) + 94;
+        return qRound((width - 16) * 9.0 / 16) + (title_size ? title_size * 5 + 20 : 94);
+    }
+
+    void SetTitleSize(int pixels) {
+        title_size = pixels;
+        update();
     }
 
     void SetImage(QImage value) {
@@ -501,6 +537,10 @@ protected:
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing);
         painter.setOpacity(isEnabled() ? 1.0 : 0.5);
+        if (title_size) {
+            PaintBigPicture(painter);
+            return;
+        }
         painter.setPen(hasFocus()     ? Color::Accent()
                        : underMouse() ? Color::Stroke()
                                       : Color::StrokeSubtle());
@@ -552,6 +592,52 @@ protected:
     }
 
 private:
+    void PaintBigPicture(QPainter& painter) {
+        if (hasFocus() || underMouse() || isDown()) {
+            painter.setPen(QPen(hasFocus() ? Color::Accent() : Color::Stroke(), 3));
+            painter.setBrush(hasFocus() ? QColor(0x2a, 0x16, 0x20) : Color::Fill());
+            painter.drawRoundedRect(rect().adjusted(2, 2, -2, -2), 20, 20);
+        }
+        const QRect image(8, 8, width() - 16, height() - title_size * 5 - 20);
+        picture.Paint(painter, image);
+        const int small = qRound(title_size * 0.85);
+        const auto label = [&](const QString& text, int y, int pixels, int weight,
+                               const QColor& color) {
+            painter.setFont(Spotlight::Font(pixels, weight));
+            painter.setPen(color);
+            const auto line = painter.fontMetrics().elidedText(text, Qt::ElideRight, image.width());
+            painter.drawText(QRect(8, y, image.width(), title_size * 3 / 2),
+                             Qt::AlignLeft | Qt::AlignVCenter, line);
+            return painter.fontMetrics().horizontalAdvance(line);
+        };
+        const int top = image.bottom() + 6;
+        label(text(), top, title_size, QFont::DemiBold, Color::Text());
+        label(subtitle, top + title_size * 3 / 2, small, QFont::Normal, Color::TextSecondary());
+        const int source_width =
+            label(source, top + title_size * 3, small, QFont::Medium, Color::TextMuted());
+        const auto badge = [&](const QString& value, const QColor& ink, bool overlay) {
+            painter.setFont(Spotlight::Font(small, QFont::DemiBold));
+            const int right = image.right() - 8;
+            const int left = overlay ? image.left() + 8 : 16 + source_width;
+            const auto line =
+                painter.fontMetrics().elidedText(value, Qt::ElideRight, right - left - 20);
+            if (line.isEmpty()) {
+                return;
+            }
+            const int w = painter.fontMetrics().horizontalAdvance(line) + 20;
+            const QRect bounds(overlay ? right - w : left, overlay ? 16 : top + title_size * 3, w,
+                               title_size * 3 / 2);
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(overlay ? Color::PanelDeep() : QColor(0xff, 0xc4, 0x6b, 38));
+            painter.drawRoundedRect(bounds, title_size, title_size);
+            painter.setPen(ink);
+            painter.drawText(bounds, Qt::AlignCenter, line);
+        };
+        badge(verification, Color::Warning(), false);
+        badge(installed, installed_enabled ? Color::Success() : Color::TextSecondary(), true);
+    }
+
+    int title_size{};
     QString subtitle;
     QString source;
     QString verification;
@@ -567,6 +653,9 @@ public:
     Dialog(QWidget* host, DialogContext ctx)
         : QWidget(host), context(std::move(ctx)), client(context.base_url, this) {
         setObjectName(QStringLiteral("spotlightModStore"));
+        if (big_picture) {
+            setProperty("spotlightBreadcrumb", tr("Mod Store"));
+        }
         setAttribute(Qt::WA_OpaquePaintEvent);
         setFont(Spotlight::Font(13, QFont::Normal));
         setStyleSheet(
@@ -626,15 +715,12 @@ public:
         auto* header = new Spotlight::WindowDragBar(this);
         header->setObjectName(QStringLiteral("storeContents"));
         header->setFixedHeight(64);
-        auto* header_layout = new QHBoxLayout(header);
-        header_layout->setContentsMargins(20, 0, 20, 0);
-        header_layout->setSpacing(10);
         back = new CircleButton(QStringLiteral("caret-left"), 34, header);
         back->setAccessibleName(tr("Close Mod Store"));
         back->setToolTip(tr("Close Mod Store"));
-        auto* heading = PlainLabel(header);
-        heading->setFont(Spotlight::DisplayFont(22));
-        heading->setText(tr("Mod Store"));
+        store_heading = PlainLabel(header);
+        store_heading->setFont(Spotlight::DisplayFont(22));
+        store_heading->setText(tr("Mod Store"));
         game_picker = new PillCombo(header, 290);
         game_picker->setAccessibleName(tr("Game"));
         game_picker->setIconSize({24, 24});
@@ -666,16 +752,28 @@ public:
         search->setMaximumWidth(300);
         search->addAction(Spotlight::Icon(u"magnifying-glass", Color::TextSecondary(), 16),
                           QLineEdit::LeadingPosition);
-        header_layout->addWidget(back);
-        header_layout->addWidget(heading);
-        header_layout->addSpacing(6);
-        header_layout->addWidget(game_picker);
-        header_layout->addStretch(1);
-        header_layout->addWidget(search, 1);
-        header_layout->addWidget(store_menu);
-        if (host->windowFlags().testFlag(Qt::FramelessWindowHint)) {
-            header->AddWindowControls(header_layout);
-            edges = new Spotlight::FrameEdges(this);
+        if (big_picture) {
+            header_grid = new QGridLayout(header);
+            header_grid->setContentsMargins(0, 0, 0, 0);
+            header_grid->addWidget(back, 0, 0);
+            header_grid->addWidget(store_heading, 0, 1);
+            header_grid->setColumnStretch(3, 1);
+            header_grid->addWidget(store_menu, 0, 5);
+        } else {
+            auto* header_layout = new QHBoxLayout(header);
+            header_layout->setContentsMargins(20, 0, 20, 0);
+            header_layout->setSpacing(10);
+            header_layout->addWidget(back);
+            header_layout->addWidget(store_heading);
+            header_layout->addSpacing(6);
+            header_layout->addWidget(game_picker);
+            header_layout->addStretch(1);
+            header_layout->addWidget(search, 1);
+            header_layout->addWidget(store_menu);
+            if (host->windowFlags().testFlag(Qt::FramelessWindowHint)) {
+                header->AddWindowControls(header_layout);
+                edges = new Spotlight::FrameEdges(this);
+            }
         }
         root->addWidget(header);
 
@@ -687,10 +785,26 @@ public:
         pages->addWidget(installed_page = new QScrollArea);
         BuildDetailPage();
         root->addWidget(pages, 1);
+        if (big_picture) {
+            connect(pages, &QStackedWidget::currentChanged, this, [this] { LayoutHeader(); });
+            connect(qApp, &QApplication::focusChanged, this, [this](QWidget* old, QWidget* now) {
+                for (auto* widget : {old, now}) {
+                    if (!widget || !installed_page->isAncestorOf(widget)) {
+                        continue;
+                    }
+                    auto* row = widget->parentWidget();
+                    if (row && row->objectName() == QStringLiteral("storeRow")) {
+                        row->setProperty("focused", widget == now);
+                        row->style()->unpolish(row);
+                        row->style()->polish(row);
+                    }
+                }
+            });
+        }
         status = new Spotlight::Notice(this);
         status->hide();
         auto* footer = new QVBoxLayout;
-        footer->setContentsMargins(32, 0, 32, 16);
+        footer->setContentsMargins(big_picture ? 0 : 32, 0, big_picture ? 0 : 32, 16);
         footer->addWidget(status);
         root->addLayout(footer);
 
@@ -716,6 +830,9 @@ public:
                 BuildInstalledPage();
             }
             ReloadMods();
+            if (big_picture && installed) {
+                first_installed->setFocus();
+            }
         });
         connect(game_picker, &QComboBox::currentIndexChanged, this,
                 [this] { SelectGame(game_picker->currentData().toString()); });
@@ -747,7 +864,11 @@ public:
         setGeometry(host->rect());
         show();
         raise();
-        search->setFocus(Qt::OtherFocusReason);
+        if (big_picture) {
+            back->setFocus(Qt::OtherFocusReason);
+        } else {
+            search->setFocus(Qt::OtherFocusReason);
+        }
         Spotlight::FadeIn(this);
         loop.exec();
         qApp->removeEventFilter(this);
@@ -776,10 +897,20 @@ protected:
     void resizeEvent(QResizeEvent* event) override {
         QWidget::resizeEvent(event);
         UpdateEdges();
+        if (big_picture) {
+            LayoutStore();
+        }
     }
 
     void paintEvent(QPaintEvent* event) override {
         QPainter painter(this);
+        if (big_picture) {
+            QLinearGradient gradient(0, 0, 0, height());
+            gradient.setColorAt(0, QColor(0x0f, 0x14, 0x20));
+            gradient.setColorAt(1, QColor(0x17, 0x16, 0x19));
+            painter.fillRect(event->rect(), gradient);
+            return;
+        }
         painter.fillRect(event->rect(), Color::PanelDeep());
         if (backdrop.size() != size() * devicePixelRatioF()) {
             backdrop = RenderBackdrop();
@@ -817,6 +948,36 @@ protected:
 
     bool eventFilter(QObject* watched, QEvent* event) override {
         switch (event->type()) {
+        case QEvent::KeyPress:
+            if (big_picture && pages->currentWidget() == browse_page) {
+                const auto key = static_cast<QKeyEvent*>(event)->key();
+                if ((key == Qt::Key_Up || key == Qt::Key_Down) && watched == focusWidget()) {
+                    const int index = card_grid->indexOf(focusWidget());
+                    if (index >= 0) {
+                        const bool up = key == Qt::Key_Up;
+                        const int next_row = index + (up ? -card_columns : card_columns);
+                        if (next_row < 0) {
+                            type->setFocus();
+                        } else if (next_row < card_grid->count()) {
+                            card_grid->itemAt(next_row)->widget()->setFocus();
+                        } else if (more->isVisible() && more->isEnabled()) {
+                            more->setFocus();
+                        }
+                        return true;
+                    }
+                }
+            }
+            break;
+        case QEvent::FocusIn:
+            if (big_picture) {
+                auto* widget = qobject_cast<QWidget*>(watched);
+                for (auto* area : {browse_scroll, installed_page, preview_strip, detail_page}) {
+                    if (area->widget() && widget && area->widget()->isAncestorOf(widget)) {
+                        area->ensureWidgetVisible(widget, 8, 8);
+                    }
+                }
+            }
+            break;
         case QEvent::Resize:
             if (watched == parentWidget()) {
                 setGeometry(parentWidget()->rect());
@@ -866,7 +1027,7 @@ protected:
 
     void keyPressEvent(QKeyEvent* event) override {
         if (event->matches(QKeySequence::Find)) {
-            if (search->isEnabled()) {
+            if (search->isEnabled() && search->isVisible()) {
                 search->setFocus(Qt::ShortcutFocusReason);
                 search->selectAll();
             }
@@ -908,6 +1069,119 @@ protected:
     }
 
 private:
+    void LayoutHeader() {
+        const StoreLayout metrics(size());
+        const bool detail = pages->currentWidget() == detail_page;
+        const bool stacked = width() < 820;
+        const int h = metrics.Pixels(54, 38, 38);
+        const int text_size = metrics.Pixels(21, 14, 14);
+        const int gap = metrics.Pixels(16, 10, 10);
+        for (auto* button : {back, store_menu}) {
+            button->SetDiameter(h);
+        }
+        store_heading->setText(detail ? tr("Back to mod list") : tr("Mod Store"));
+        store_heading->setFont(detail ? Spotlight::Font(text_size, QFont::Medium)
+                                      : Spotlight::DisplayFont(metrics.Pixels(40, 27, 24)));
+        store_menu->setVisible(!detail);
+        game_picker->setVisible(!detail);
+        search->setVisible(!detail);
+        game_picker->SetMetrics(h, text_size, metrics.Pixels(440, 300, 320));
+        search->setFont(Spotlight::Font(text_size, QFont::Normal));
+        search->setFixedWidth(stacked ? width() - 2 * metrics.Pixels(96, 48, 20)
+                                      : qMin(metrics.Pixels(520, 300, 350), width() / 4 + 40));
+        search->setStyleSheet(
+            QStringLiteral("QLineEdit#storeSearch { min-height: %1px;"
+                           " max-height: %1px; border-radius: %2px; }"
+                           "QLineEdit#storeSearch:focus { border-color: #ff6b95; }")
+                .arg(h - 2)
+                .arg(h / 2));
+        header_grid->setSpacing(gap);
+        header_grid->removeWidget(game_picker);
+        header_grid->removeWidget(search);
+        if (stacked) {
+            header_grid->addWidget(game_picker, 1, 0, 1, 6, Qt::AlignLeft);
+            header_grid->addWidget(search, 2, 0, 1, 6);
+        } else {
+            header_grid->addWidget(game_picker, 0, 2);
+            header_grid->addWidget(search, 0, 4);
+        }
+        header_grid->parentWidget()->setFixedHeight(stacked && !detail ? 3 * h + 2 * gap : h);
+    }
+
+    void LayoutStore() {
+        const StoreLayout metrics(size());
+        const int side = metrics.Pixels(96, 48, 20);
+        const int gap = metrics.Pixels(24, 16, 12);
+        const int text_size = metrics.Pixels(20, 14, 14);
+        const int control = metrics.Pixels(54, 36, 34);
+        const int button = metrics.Pixels(60, 40, 44);
+        layout()->setContentsMargins(side, metrics.Pixels(88, 54, 56), side, 0);
+        layout()->setSpacing(gap);
+        LayoutHeader();
+
+        browse_page->layout()->setContentsMargins(0, 0, 0, 0);
+        browse_page->layout()->setSpacing(gap);
+        type->SetControlHeight(control);
+        type->resize(type->sizeHint());
+        category_strip->setFixedHeight(control);
+        count->setFont(Spotlight::Font(text_size, QFont::Medium));
+        sort->SetMetrics(control, text_size, metrics.Pixels(340, 240, 220));
+        const bool wrap = type->width() + sort->sizeHint().width() + 140 > width() - side * 2;
+        tools->setDirection(wrap ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight);
+        browse_message->setFont(Spotlight::Font(text_size));
+        more->SetButtonHeight(button);
+        if (installed_actions) {
+            installed_actions->setDirection(width() < 600 ? QBoxLayout::TopToBottom
+                                                          : QBoxLayout::LeftToRight);
+            return_to_store->SetButtonHeight(button);
+        }
+        card_grid->setSpacing(gap);
+        const int target = metrics.factor == Spotlight::BigPictureFormFactor::TV      ? CardColumns
+                           : metrics.factor == Spotlight::BigPictureFormFactor::Phone ? 1
+                           : width() < 800                                            ? 2
+                                                                                      : 3;
+        if (target != card_columns) {
+            card_columns = target;
+            for (int i = 0; i < CardColumns; ++i) {
+                card_grid->setColumnStretch(i, i < target ? 1 : 0);
+            }
+            const int total = card_grid->count();
+            for (int i = 0; i < total; ++i) {
+                card_grid->addItem(card_grid->takeAt(0), i / target, i % target);
+            }
+        }
+        FitCards();
+
+        const bool stacked = width() < 800;
+        detail_layout->setDirection(stacked ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight);
+        detail_layout->setContentsMargins(0, 0, 0, gap);
+        detail_layout->setSpacing(metrics.Pixels(40, 24, 12));
+        detail_layout->setStretch(0, stacked ? 0 : 960);
+        detail_layout->setStretch(1, stacked ? 0 : 728);
+        gallery->setMaximumWidth(QWIDGETSIZE_MAX);
+        pane->setMaximumWidth(QWIDGETSIZE_MAX);
+        pane->layout()->setSpacing(metrics.Pixels(18, 12, 10));
+        name->setFont(Spotlight::DisplayFont(metrics.Pixels(40, 27, 24)));
+        for (auto* label : {byline, source_info, verification, progress_title, progress_detail,
+                            progress_note, hint, description, preview_count}) {
+            label->setFont(Spotlight::Font(text_size, label->font().weight()));
+        }
+        for (auto& [key, value] : info_rows) {
+            key->setFont(Spotlight::Font(metrics.Pixels(18, 13, 12), QFont::Medium));
+            value->setFont(Spotlight::Font(metrics.Pixels(18, 13, 12), QFont::DemiBold));
+        }
+        progress_bar->setMinimumWidth(0);
+        progress_bar->setMaximumWidth(QWIDGETSIZE_MAX);
+        pickers->setDirection(stacked ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight);
+        for (auto* combo : {target_picker, release}) {
+            combo->SetMetrics(control, text_size, metrics.Pixels(680, 420, 320));
+        }
+        for (auto* action : {install, enable, cancel_button}) {
+            action->SetButtonHeight(button);
+        }
+        uninstall->SetDiameter(button);
+    }
+
     // The store covers its host's own edges, so it brings their resize handles and outline.
     void UpdateEdges() {
         if (edges == nullptr) {
@@ -920,6 +1194,14 @@ private:
 
     void NavigateBack() {
         if (pages->currentWidget() != detail_page) {
+            if (big_picture && !search->text().isEmpty()) {
+                search->clear();
+                return;
+            }
+            if (big_picture && installed_mode->isChecked()) {
+                installed_mode->setChecked(false);
+                return;
+            }
             reject();
             return;
         }
@@ -960,13 +1242,16 @@ private:
         auto* body = new QVBoxLayout(browse_page);
         body->setContentsMargins(32, 6, 32, 0);
         body->setSpacing(16);
-        auto* tools = new QHBoxLayout;
+        tools = new QHBoxLayout;
         tools->setSpacing(12);
         QStringList categories{tr("All types")};
         for (const auto category : Categories) {
             categories.append(TypeName(category));
         }
-        type = new SegmentedControl(categories, SegmentedControl::Kind::Accent, 38, browse_page);
+        type = new SegmentedControl(categories,
+                                    big_picture ? SegmentedControl::Kind::Light
+                                                : SegmentedControl::Kind::Accent,
+                                    38, browse_page);
         type->setAccessibleName(tr("Mod category"));
         count = PlainLabel(browse_page, false, Color::TextSecondary(), 13, QFont::Medium);
         sort = new PillCombo(browse_page);
@@ -975,10 +1260,32 @@ private:
         const auto sort_icon = Spotlight::Icon(u"sort-ascending", Color::Text(), 16);
         sort->addItem(sort_icon, tr("Recently updated"), static_cast<int>(Sort::Updated));
         sort->addItem(sort_icon, tr("Name A–Z"), static_cast<int>(Sort::Name));
-        tools->addWidget(type);
-        tools->addStretch();
-        tools->addWidget(count);
-        tools->addWidget(sort);
+        if (big_picture) {
+            category_strip = new QScrollArea(browse_page);
+            category_strip->setWidget(type);
+            category_strip->setFrameShape(QFrame::NoFrame);
+            category_strip->setFocusPolicy(Qt::NoFocus);
+            category_strip->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+            category_strip->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+            type->setAutoFillBackground(false);
+            category_strip->viewport()->setAutoFillBackground(false);
+            QScroller::grabGesture(category_strip->viewport(), QScroller::TouchGesture);
+            connect(type, &SegmentedControl::CurrentChanged, this, [this](int index) {
+                auto* bar = category_strip->horizontalScrollBar();
+                bar->setValue(bar->maximum() * index / static_cast<int>(Categories.size()));
+            });
+            tools->addWidget(category_strip, 1);
+            auto* results = new QHBoxLayout;
+            results->addWidget(count);
+            results->addWidget(sort);
+            results->addStretch();
+            tools->addLayout(results);
+        } else {
+            tools->addWidget(type);
+            tools->addStretch();
+            tools->addWidget(count);
+            tools->addWidget(sort);
+        }
         body->addLayout(tools);
 
         auto* contents = new QWidget;
@@ -1011,31 +1318,51 @@ private:
     void BuildInstalledPage() {
         auto* contents = new QWidget;
         auto* body = new QVBoxLayout(contents);
-        body->setContentsMargins(40, 22, 40, 24);
+        const StoreLayout metrics(size());
+        if (big_picture) {
+            body->setContentsMargins(0, 0, 0, 24);
+        } else {
+            body->setContentsMargins(40, 22, 40, 24);
+        }
         body->setSpacing(0);
         auto* heading = PlainLabel(contents);
         heading->setText(tr("Installed mods"));
-        heading->setFont(Spotlight::DisplayFont(25));
-        auto* subtitle = PlainLabel(contents, true, Color::TextSecondary(), 13);
+        heading->setFont(Spotlight::DisplayFont(big_picture ? metrics.Pixels(34, 24, 21) : 25));
+        auto* subtitle = PlainLabel(contents, true, Color::TextSecondary(),
+                                    big_picture ? metrics.Pixels(20, 14, 14) : 13);
         subtitle->setText(tr("Turn mods on or off. Changes apply on the next launch."));
         installed_count = PlainLabel(contents, false, Color::TextSecondary(), 13, QFont::DemiBold);
         auto* panel = new QFrame(contents);
         panel->setObjectName(QStringLiteral("storePanel"));
         installed_list = new QVBoxLayout(panel);
         installed_list->setContentsMargins(1, 1, 1, 1);
-        installed_list->setSpacing(0);
-        auto* return_to_store =
-            new PillButton(tr("Browse the Mod Store"), QStringLiteral("storefront"),
-                           PillButton::Kind::Accent, 36, contents);
+        installed_list->setSpacing(big_picture ? metrics.Pixels(16, 12, 10) : 0);
+        return_to_store = new PillButton(tr("Browse the Mod Store"), QStringLiteral("storefront"),
+                                         PillButton::Kind::Accent, 36, contents);
+        if (big_picture) {
+            return_to_store->SetButtonHeight(metrics.Pixels(60, 40, 44));
+            installed_count->setFont(Spotlight::Font(metrics.Pixels(18, 13, 12), QFont::DemiBold));
+            panel->setStyleSheet(QStringLiteral(
+                "QFrame#storePanel { background: transparent; border: none; }"
+                "QWidget#storeRow { background: rgba(255,255,255,14); border-radius: 16px; }"
+                "QWidget#storeRow[focused=\"true\"] { background: #2a1620;"
+                " border: 2px solid #ff6b95; }"));
+        }
         connect(return_to_store, &QAbstractButton::clicked, this,
                 [this] { installed_mode->setChecked(false); });
-        auto* actions = new QHBoxLayout;
-        actions->setSpacing(10);
-        actions->addWidget(return_to_store);
-        actions->addStretch();
-        auto* notice = PlainLabel(contents, false, Color::TextSecondary(), 12);
+        installed_actions = new QHBoxLayout;
+        installed_actions->setSpacing(10);
+        if (big_picture && width() < 600) {
+            installed_actions->setDirection(QBoxLayout::TopToBottom);
+        }
+        installed_actions->addWidget(return_to_store, 0, Qt::AlignLeft);
+        if (!big_picture) {
+            installed_actions->addStretch();
+        }
+        auto* notice = PlainLabel(contents, big_picture, Color::TextSecondary(),
+                                  big_picture ? metrics.Pixels(17, 12, 12) : 12);
         notice->setText(tr("Installed mods are available offline."));
-        actions->addWidget(notice);
+        installed_actions->addWidget(notice);
         body->addWidget(heading);
         body->addSpacing(4);
         body->addWidget(subtitle);
@@ -1044,7 +1371,7 @@ private:
         body->addSpacing(16);
         body->addWidget(panel);
         body->addSpacing(16);
-        body->addLayout(actions);
+        body->addLayout(installed_actions);
         body->addStretch();
         ScrollPage(contents, installed_page);
     }
@@ -1052,6 +1379,7 @@ private:
     void BuildDetailPage() {
         auto* contents = new QWidget;
         auto* body = new QHBoxLayout(contents);
+        detail_layout = body;
         body->setContentsMargins(40, 8, 84, 18);
         body->setSpacing(36);
         gallery = new QWidget(contents);
@@ -1082,7 +1410,7 @@ private:
         media->addStretch();
         body->addWidget(gallery, 600);
 
-        auto* pane = new QWidget(contents);
+        pane = new QWidget(contents);
         pane->setObjectName(QStringLiteral("storeContents"));
         pane->setMaximumWidth(620);
         auto* detail = new QVBoxLayout(pane);
@@ -1118,7 +1446,7 @@ private:
         target_picker->setToolTip(tr("Game to install this mod for"));
         release = new PillCombo(pane, 520);
         release->setAccessibleName(tr("Release or file"));
-        auto* pickers = new QHBoxLayout;
+        pickers = new QHBoxLayout;
         pickers->setContentsMargins(0, 6, 0, 0);
         pickers->setSpacing(8);
         pickers->addWidget(target_picker);
@@ -1137,12 +1465,9 @@ private:
         uninstall = new CircleButton(QStringLiteral("trash"), 36, action_row);
         uninstall->setAccessibleName(tr("Uninstall"));
         uninstall->setToolTip(tr("Uninstall"));
-        source = new PillButton({}, QStringLiteral("globe"), PillButton::Kind::Control, 36,
-                                action_row);
         mod_actions->addWidget(install);
         mod_actions->addWidget(enable);
         mod_actions->addWidget(uninstall);
-        mod_actions->addWidget(source);
         mod_actions->addStretch();
         detail->addWidget(action_row);
 
@@ -1229,7 +1554,6 @@ private:
                 description->setText(expanded ? selected->description : description_excerpt);
             }
         });
-        connect(source, &QAbstractButton::clicked, this, [this] { OpenSource(); });
         connect(install, &QAbstractButton::clicked, this, [this] { StartInstall(); });
         connect(enable, &QAbstractButton::clicked, this, [this] { ToggleEnabled(); });
         connect(uninstall, &QAbstractButton::clicked, this, [this] { RemoveInstalled(); });
@@ -1503,7 +1827,7 @@ private:
                                     browse_page);
                     card->setToolTip(mod.summary);
                     SetCardStatus(card, mod);
-                    card_grid->addWidget(card, position / CardColumns, position % CardColumns);
+                    card_grid->addWidget(card, position / card_columns, position % card_columns);
                     cards.insert(id, card);
                     connect(card, &QAbstractButton::clicked, this, [this, id] { SelectMod(id); });
                     if (mod.preview_url.isValid() && !mod.preview_url.isEmpty()) {
@@ -1523,6 +1847,9 @@ private:
                 browse_message->setText(
                     tr("No matching mods. Change the game, type, or search filter."));
                 browse_message->setVisible(catalog.isEmpty());
+                if (big_picture && !offset && back->hasFocus() && card_grid->count()) {
+                    card_grid->itemAt(0)->widget()->setFocus(Qt::OtherFocusReason);
+                }
                 Status({});
             });
     }
@@ -1530,8 +1857,11 @@ private:
     void FitCards() {
         const int spacing = card_grid->horizontalSpacing();
         const int width =
-            (browse_scroll->viewport()->width() - spacing * (CardColumns - 1)) / CardColumns;
+            (browse_scroll->viewport()->width() - spacing * (card_columns - 1)) / card_columns;
         for (auto* card : std::as_const(cards)) {
+            if (big_picture) {
+                card->SetTitleSize(StoreLayout(size()).Pixels(19, 15, 15));
+            }
             card->setFixedHeight(card->heightForWidth(width));
         }
     }
@@ -1543,7 +1873,11 @@ private:
     }
 
     void ShowInstalled() {
+        const StoreLayout metrics(size());
+        const bool phone = big_picture && width() < 600;
+        const auto focused_key = installed_rows.key(qobject_cast<QPushButton*>(focusWidget()));
         installed_rows.clear();
+        first_installed = return_to_store;
         while (auto* item = installed_list->takeAt(0)) {
             item->widget()->hide();
             item->widget()->deleteLater();
@@ -1562,7 +1896,7 @@ private:
                 if (!query.isEmpty() && !installed.name.contains(query, Qt::CaseInsensitive)) {
                     continue;
                 }
-                if (displayed++ > 0) {
+                if (displayed++ > 0 && !big_picture) {
                     auto* rule = new QFrame(panel);
                     rule->setObjectName(QStringLiteral("storeRule"));
                     rule->setFixedHeight(1);
@@ -1579,11 +1913,12 @@ private:
                 row->setProperty("first", displayed == 1);
                 last_row = row;
                 auto* layout = new QHBoxLayout(row);
-                layout->setContentsMargins(14, 12, 14, 12);
-                layout->setSpacing(13);
+                layout->setContentsMargins(phone ? 8 : 14, 12, phone ? 8 : 14, 12);
+                layout->setSpacing(phone ? 6 : 13);
                 const auto id = installed.id;
                 auto* art = new PreviewImage(row, 10);
-                art->setFixedSize(96, 54);
+                const int art_width = big_picture ? metrics.Pixels(200, 136, 80) : 96;
+                art->setFixedSize(art_width, qRound(art_width * 9.0 / 16));
                 if (auto* card = cards.value(id); card && !card->Image().isNull()) {
                     art->SetImage(card->Image());
                 } else if (!installed.thumbnail_path.isEmpty()) {
@@ -1603,6 +1938,14 @@ private:
                 heading->setCursor(Qt::PointingHandCursor);
                 heading->setFixedHeight(22);
                 heading->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
+                if (big_picture) {
+                    heading->setFont(Spotlight::Font(metrics.Pixels(21, 16, 14), QFont::DemiBold));
+                    heading->setFixedHeight(metrics.Pixels(32, 24, 22));
+                    heading->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+                    if (displayed == 1) {
+                        first_installed = heading;
+                    }
+                }
                 heading->setToolTip(tr("View details for %1").arg(installed.name));
                 connect(heading, &QAbstractButton::clicked, this,
                         [this, id, target] { SelectMod(id, target); });
@@ -1623,12 +1966,18 @@ private:
                 if (!external) {
                     parts.append(tr("Release %1").arg(installed.version));
                 }
-                auto* subtitle = PlainLabel(row, false, Color::TextSecondary(), 12);
+                auto* subtitle = PlainLabel(row, big_picture, Color::TextSecondary(),
+                                            big_picture ? metrics.Pixels(17, 13, 12) : 12);
+                if (big_picture && mod_source) {
+                    parts.prepend(SourceName(*mod_source));
+                }
                 subtitle->setText(parts.join(QStringLiteral(" · ")));
-                meta->addWidget(subtitle);
-                if (mod_source) {
-                    meta->addWidget(
-                        new Chip(SourceName(*mod_source), Color::Control(), Color::Text(), row));
+                if (!big_picture) {
+                    meta->addWidget(subtitle);
+                    if (mod_source) {
+                        meta->addWidget(new Chip(SourceName(*mod_source), Color::Control(),
+                                                 Color::Text(), row));
+                    }
                 }
                 if (known ? external : installed.verified == false) {
                     auto tint = Color::Warning();
@@ -1644,6 +1993,9 @@ private:
                 }
                 meta->addStretch();
                 info_column->addWidget(heading);
+                if (big_picture) {
+                    info_column->addWidget(subtitle);
+                }
                 info_column->addLayout(meta);
                 layout->addLayout(info_column, 1);
                 auto* toggle = new ToggleSwitch(row);
@@ -1660,6 +2012,9 @@ private:
                         });
                 layout->addWidget(toggle);
                 auto* actions = new CircleButton(QStringLiteral("dots-three"), 34, row);
+                if (big_picture) {
+                    actions->SetDiameter(metrics.Pixels(48, 36, 32));
+                }
                 actions->setAccessibleName(tr("Actions for %1").arg(installed.name));
                 actions->setToolTip(actions->accessibleName());
                 auto* menu = new Spotlight::Menu(actions);
@@ -1682,6 +2037,9 @@ private:
             last_row->setProperty("last", true);
         }
         installed_count->setText(tr("From the Mod Store · %n", nullptr, displayed));
+        if (big_picture && installed_rows.contains(focused_key)) {
+            installed_rows.value(focused_key)->setFocus();
+        }
         CheckInstalledUpdates();
         if (displayed == 0) {
             auto* empty = PlainLabel(panel, true, Color::TextSecondary(), 14);
@@ -1782,7 +2140,6 @@ private:
         release->hide();
         hint->clear();
         hint->hide();
-        source->hide();
         install->hide();
         enable->hide();
         uninstall->hide();
@@ -1869,10 +2226,16 @@ private:
             description_toggle->setText(tr("Show full description"));
             description_toggle->setVisible(truncated);
             description->setText(truncated ? description_excerpt : full);
-            source->setText(tr("View on %1").arg(SourceName(selected->source)));
-            source->setVisible(!selected->source_url.isEmpty());
             BuildGallery();
             BuildOffers();
+            if (big_picture && detail_page->hasFocus()) {
+                for (auto* button : {install, enable}) {
+                    if (button->isEnabled() && button->isVisible()) {
+                        button->setFocus();
+                        break;
+                    }
+                }
+            }
         });
     }
 
@@ -1977,8 +2340,11 @@ private:
             int first_unknown = -1;
             for (const auto& build : mod.github->builds) {
                 const auto match = MatchGitHubBuild(identity, build);
+                if (!build.download) {
+                    continue;
+                }
                 QString version;
-                if (build.download) {
+                {
                     const auto& build_file = *build.download;
                     const QJsonArray selection{QString::fromLatin1(build_file.sha256.toHex()),
                                                static_cast<int>(build_file.patch.kind),
@@ -2014,10 +2380,8 @@ private:
                     tr("%1 · %2 · %3")
                         .arg(file.name, locale().formattedDataSize(file.size_bytes),
                              locale().toString(file.uploaded_at.date(), QLocale::ShortFormat));
-                offers.append({file, {}, Compatibility::Unknown,
-                               file.name.endsWith(QStringLiteral(".zip"), Qt::CaseInsensitive) &&
-                                   file.size_bytes <= MaxArchiveBytes,
-                               entry, entry});
+                offers.append(
+                    {file, {}, Compatibility::Unknown, IsInstallableArchive(file), entry, entry});
                 if ((first_match < 0 || (!first_match_has_checksum && !file.sha256.isEmpty())) &&
                     CanInstall(mod, target, offers.back())) {
                     first_match = static_cast<int>(offers.size()) - 1;
@@ -2041,6 +2405,7 @@ private:
     }
 
     void BuildOffers() {
+        failed_offer = nullptr;
         const QSignalBlocker block(release);
         auto set = OffersFor(*selected, local_title);
         offer_list = std::move(set.offers);
@@ -2108,7 +2473,7 @@ private:
             return false;
         }
         if (const auto* file = std::get_if<ExternalFile>(&offer.file)) {
-            return !file->ambiguous_layout && (file->sha256.isEmpty() || file->sha256.size() == 32);
+            return file->sha256.isEmpty() || file->sha256.size() == 32;
         }
         if (const auto* github = std::get_if<GitHubBuild>(&offer.file)) {
             return github->download.has_value();
@@ -2245,22 +2610,21 @@ private:
         const auto state = offer && installed ? Compare(*local, *offer) : LocalState::Outdated;
         const bool reinstall = state == LocalState::Reinstall;
         const bool current = state == LocalState::Current;
-        install->setVisible(offer && !current && (!selected->github || offer->supported));
-        install->setText(reinstall ? tr("Reinstall") : installed ? tr("Update") : tr("Install"));
-        install->SetIcon(installed && !reinstall ? QStringLiteral("arrow-circle-up")
-                                                 : QStringLiteral("download-simple"));
-        install->setEnabled(!busy && offer && !current && CanInstall(*offer));
-        source->setEnabled(!busy);
+        const bool rechoose = current && !local->components.isEmpty();
+        install->setVisible(offer && (!current || rechoose) &&
+                            (!selected->github || offer->supported));
+        install->setText(failed_offer && failed_offer == offer ? tr("Try again")
+                         : rechoose                            ? tr("Change mods")
+                         : reinstall                           ? tr("Reinstall")
+                         : installed                           ? tr("Update")
+                                                               : tr("Install"));
+        install->SetIcon(rechoose                  ? QStringLiteral("sliders-horizontal")
+                         : installed && !reinstall ? QStringLiteral("arrow-circle-up")
+                                                   : QStringLiteral("download-simple"));
+        install->setEnabled(!busy && offer && (!current || rechoose) && CanInstall(*offer));
         action_row->setVisible(!busy);
-        const bool install_primary = install->isEnabled();
-        const bool source_primary = !install_primary && !installed && !source->isHidden() && !busy;
+        const bool install_primary = install->isEnabled() && !rechoose && !reinstall;
         install->SetKind(install_primary ? PillButton::Kind::Accent : PillButton::Kind::Control);
-        source->SetKind(source_primary ? PillButton::Kind::Accent : PillButton::Kind::Control);
-        if (mod_actions->indexOf(source_primary ? source : install) != 0) {
-            auto* first = source_primary ? source : install;
-            mod_actions->removeWidget(first);
-            mod_actions->insertWidget(0, first);
-        }
         enable->setVisible(installed);
         uninstall->setVisible(installed);
         enable->setEnabled(!busy && static_cast<bool>(context.set_enabled));
@@ -2275,27 +2639,34 @@ private:
         enable->SetKind(installed && !enabled && !install_primary ? PillButton::Kind::Accent
                                                                   : PillButton::Kind::Control);
         hint->clear();
-        if (selected && selected->github && (!offer || !offer->supported)) {
-            hint->setText(tr("No verified download is available for this patch. "
-                             "Open GitHub for the files and instructions."));
+        if (selected && !offer && !busy) {
+            hint->setText(tr("This listing has no file the Mod Store can install."));
         } else if (offer && selected) {
             if (selected->demo) {
                 hint->setText(tr("This sample is not available for installation."));
-            } else if (external && external->ambiguous_layout) {
-                hint->setText(tr("This ZIP requires choosing components. Open GameBanana to "
-                                 "install it manually."));
             } else if (!selected->title_ids.contains(local_title)) {
                 hint->setText(tr("This listing does not target the selected game."));
             } else if (offer->compatibility == Compatibility::Mismatch) {
                 hint->setText(
                     tr("This release does not match the installed game or Lichii build."));
             } else if (!offer->supported) {
-                hint->setText(tr("Only ZIP files up to 64 MiB can be installed. Open GameBanana "
-                                 "for this file."));
+                hint->setText(tr("The Mod Store installs ZIP, RAR and 7z archives up to 2 GiB. "
+                                 "Choose another file."));
             } else if (!Identity(local_title).installed) {
                 hint->setText(tr("Add this game to your library to install its mods."));
             } else if (!CanInstall(*offer)) {
                 hint->setText(tr("The installed game or Lichii build could not be verified."));
+            } else if (failed_offer && failed_offer == offer) {
+                hint->setText(failed_reason);
+            } else if (installed && !local->components.isEmpty() && (current || reinstall)) {
+                QStringList names;
+                for (const auto& component : local->components) {
+                    names.append(component.isEmpty() ? selected->name
+                                                     : component.section(u'/', -1));
+                }
+                hint->setText(tr("Installed: %1").arg(names.join(QStringLiteral(", "))));
+            } else if (external && external->ambiguous_layout) {
+                hint->setText(tr("This download holds several mods. You choose which to install."));
             } else if (current || reinstall) {
                 hint->setText(enabled ? tr("Installed and enabled") : tr("Installed and disabled"));
             } else {
@@ -2307,26 +2678,94 @@ private:
         hint->setVisible(!hint->text().isEmpty());
     }
 
-    void OpenSource() {
-        if (selected && !selected->source_url.isEmpty()) {
-            QDesktopServices::openUrl(selected->source_url);
-        }
-    }
-
     void InstallFailed(const QString& error) {
         Status(error, Spotlight::Notice::Tone::Error);
-        if (!selected || selected->source_url.isEmpty()) {
-            return;
+        failed_offer = CurrentOffer();
+        failed_reason = error;
+        UpdateButtons();
+    }
+
+    std::optional<QStringList> ChooseComponents(const QList<ModComponent>& choices,
+                                                const QStringList& previous) {
+        Spotlight::Dialog chooser(this);
+        chooser.setWindowTitle(
+            tr("This download holds %n separate mods", nullptr, static_cast<int>(choices.size())));
+        chooser.SetSubtitle(tr("Pick the ones you want. They are installed together and can be "
+                               "changed later by installing again."));
+        chooser.SetIcon(u"package", Color::Accent());
+        if (big_picture) {
+            chooser.SetBigPictureCardWidth(StoreLayout(size()).Pixels(1000, 620, width()));
+        } else {
+            chooser.SetCardWidth(560);
         }
-        const QUrl source_url = selected->source_url;
-        QMessageBox prompt(QMessageBox::Warning, tr("Could not install the mod"), error,
-                           QMessageBox::Close, this);
-        auto* open = prompt.addButton(source->text(), QMessageBox::AcceptRole);
-        SetButtonKind(open, QStringLiteral("primary"));
-        prompt.exec();
-        if (prompt.clickedButton() == open && !source_url.isEmpty()) {
-            QDesktopServices::openUrl(source_url);
+        auto* layout = new QVBoxLayout(&chooser);
+        layout->setContentsMargins(0, 0, 0, 0);
+        layout->setSpacing(12);
+        auto* list = new QWidget;
+        list->setObjectName(QStringLiteral("storeContents"));
+        auto* rows = new QVBoxLayout(list);
+        rows->setContentsMargins(0, 4, 0, 4);
+        rows->setSpacing(6);
+        QList<QCheckBox*> boxes;
+        for (const auto& choice : choices) {
+            auto* box = new QCheckBox(list);
+            QStringList parts{choice.folders.join(QStringLiteral(", ")),
+                              choice.files == 1 ? tr("1 file") : tr("%1 files").arg(choice.files),
+                              locale().formattedDataSize(choice.bytes)};
+            box->setText(tr("%1  ·  %2").arg(choice.name, parts.join(QStringLiteral(" · "))));
+            box->setToolTip(choice.key);
+            box->setChecked(previous.contains(choice.key));
+            rows->addWidget(box);
+            boxes.append(box);
         }
+        auto* scroll = new QScrollArea(&chooser);
+        scroll->setWidgetResizable(true);
+        scroll->setFrameShape(QFrame::NoFrame);
+        scroll->setWidget(list);
+        const int row_height = big_picture ? StoreLayout(size()).Pixels(56, 42, 44) : 30;
+        scroll->setFixedHeight(std::min<int>(static_cast<int>(choices.size()), 8) * row_height + 8);
+        layout->addWidget(scroll);
+        auto* conflict = PlainLabel(&chooser, true, Color::Warning(), 12, QFont::DemiBold);
+        layout->addWidget(conflict);
+        auto* buttons =
+            new QDialogButtonBox(QDialogButtonBox::Cancel | QDialogButtonBox::Ok, &chooser);
+        auto* accept = buttons->button(QDialogButtonBox::Ok);
+        accept->setText(tr("Install"));
+        SetButtonKind(accept, QStringLiteral("primary"));
+        layout->addWidget(buttons);
+        connect(buttons, &QDialogButtonBox::accepted, &chooser, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, &chooser, &QDialog::reject);
+        const auto refresh_selection = [&] {
+            QString clash;
+            bool any = false;
+            for (qsizetype i = 0; i < boxes.size(); ++i) {
+                any |= boxes[i]->isChecked();
+                for (const int j : choices[i].conflicts) {
+                    if (clash.isEmpty() && boxes[i]->isChecked() && boxes[j]->isChecked()) {
+                        clash = tr("%1 and %2 replace the same files. Choose one of them.")
+                                    .arg(choices[i].name, choices[j].name);
+                    }
+                }
+            }
+            conflict->setText(clash);
+            conflict->setVisible(!clash.isEmpty());
+            accept->setEnabled(any && clash.isEmpty());
+        };
+        for (auto* box : boxes) {
+            connect(box, &QCheckBox::toggled, &chooser, refresh_selection);
+        }
+        refresh_selection();
+        chooser.resize(520, chooser.sizeHint().height());
+        if (chooser.exec() != QDialog::Accepted) {
+            return std::nullopt;
+        }
+        QStringList keys;
+        for (qsizetype i = 0; i < boxes.size(); ++i) {
+            if (boxes[i]->isChecked()) {
+                keys.append(choices[i].key);
+            }
+        }
+        return keys;
     }
 
     bool Confirm(QMessageBox::Icon icon, const QString& heading, const QString& text,
@@ -2360,7 +2799,11 @@ private:
         if (percent >= 0) {
             progress_bar->setValue(percent);
         }
+        const bool opening = progress_panel->isHidden();
         progress_panel->show();
+        if (big_picture && opening && can_cancel) {
+            cancel_button->setFocus();
+        }
     }
 
     void SetBusy(bool value) {
@@ -2397,7 +2840,9 @@ private:
             .verified = !unverified && chosen.compatibility == Compatibility::Match,
             .thumbnail_jpeg = ThumbnailJpeg(),
         };
-        if ((external || patch) && !unverified && chosen.compatibility == Compatibility::Unknown &&
+        const bool same_file = local && Compare(*local, chosen) == LocalState::Current;
+        if ((external || patch) && !unverified && !same_file &&
+            chosen.compatibility == Compatibility::Unknown &&
             !Confirm(QMessageBox::Warning, tr("Compatibility unverified"),
                      tr("Lichii could not confirm that this file works with your game version. "
                         "It will check the download's SHA-256 before installing. Continue?"),
@@ -2409,27 +2854,75 @@ private:
         }
         reload_after_install = debounce.isActive();
         debounce.stop();
+        failed_offer = nullptr;
         SetBusy(true);
         progress_note->setVisible(unverified);
-        const auto from = tr("Downloading from %1…").arg(SourceName(selected->source));
-        SetProgress(tr("Starting the download…"), from, 0, true);
-        const auto generation = ++install_epoch;
-        const auto version = chosen.version;
-        const auto file_id = external ? external_file->id : 0;
-        auto receive = [this, generation, version, file_id, label, external, patch,
-                        details](auto response) {
-            if (generation != install_epoch) {
+        SetProgress(tr("Starting the download…"),
+                    tr("Downloading from %1…").arg(SourceName(selected->source)), 0, true);
+        DownloadOffer({.offer = chosen,
+                       .label = label,
+                       .details = details,
+                       .patch = patch,
+                       .source = selected->source,
+                       .generation = ++install_epoch});
+    }
+
+    struct PendingInstall {
+        Offer offer;
+        QString label;
+        InstallDetails details;
+        std::optional<GitHubPatch> patch;
+        Source source{};
+        int generation{};
+        int attempt{1};
+    };
+
+    static bool IsTransient(const Error& error) {
+        return error.code == ErrorCode::Network || error.code == ErrorCode::TimedOut ||
+               error.code == ErrorCode::SizeMismatch ||
+               (error.code == ErrorCode::Http &&
+                (error.http_status == 0 || error.http_status == 429 || error.http_status >= 500));
+    }
+
+    void DownloadOffer(PendingInstall pending) {
+        const auto* external_file = std::get_if<ExternalFile>(&pending.offer.file);
+        const bool external = external_file != nullptr;
+        const bool unverified = external && external_file->sha256.isEmpty();
+        const auto generation = pending.generation;
+        const auto from = pending.attempt > 1
+                              ? tr("Retrying from %1, attempt %2 of %3…")
+                                    .arg(SourceName(pending.source))
+                                    .arg(pending.attempt)
+                                    .arg(MaxDownloadAttempts)
+                              : tr("Downloading from %1…").arg(SourceName(pending.source));
+        auto receive = [this, pending](auto response) mutable {
+            if (pending.generation != install_epoch) {
                 return;
             }
+            const auto* file = std::get_if<ExternalFile>(&pending.offer.file);
             if (const auto* error = std::get_if<Error>(&response)) {
+                if (file && pending.attempt < MaxDownloadAttempts && IsTransient(*error)) {
+                    ++pending.attempt;
+                    SetProgress(
+                        tr("Download interrupted"),
+                        tr("Retrying from another %1 server…").arg(SourceName(pending.source)), 0,
+                        true);
+                    QTimer::singleShot(1500, this, [this, pending] {
+                        if (pending.generation == install_epoch) {
+                            DownloadOffer(pending);
+                        }
+                    });
+                    return;
+                }
                 FinishOperation();
                 InstallFailed(tr("Could not download the mod: %1").arg(error->message));
                 return;
             }
             auto received = std::get<DownloadedFile>(std::move(response));
             auto owned = std::shared_ptr<QTemporaryFile>(std::move(received.file));
-            ApplyDownloaded(owned, external ? ExternalVersion(file_id, received.sha256) : version,
-                            received.sha256, label, external, patch, details);
+            ApplyDownloaded(
+                owned, file ? ExternalVersion(file->id, received.sha256) : pending.offer.version,
+                received.sha256, pending.label, file != nullptr, pending.patch, pending.details);
         };
         auto report = [this, generation, unverified, from](qint64 received, qint64 total) {
             if (generation != install_epoch || total <= 0) {
@@ -2437,13 +2930,14 @@ private:
             }
             if (received >= total) {
                 SetProgress(unverified ? tr("Checking the download…") : tr("Verifying SHA-256…"),
-                            tr("Then checking the ZIP and installing the mod…"), 100);
+                            tr("Then checking the archive and installing the mod…"), 100);
             } else {
                 SetProgress(tr("%1 of %2").arg(locale().formattedDataSize(received),
                                                locale().formattedDataSize(total)),
                             from, static_cast<int>(100 * received / total), true);
             }
         };
+        const auto& chosen = pending.offer;
         download = std::visit(
             [&](const auto& file) {
                 if constexpr (std::is_same_v<std::decay_t<decltype(file)>, GitHubBuild>) {
@@ -2459,35 +2953,53 @@ private:
                          const QByteArray& digest, const QString& label, bool external,
                          const std::optional<GitHubPatch>& patch, const InstallDetails& details) {
         SetProgress(patch ? tr("Checking and installing the patch…")
-                          : tr("Checking the ZIP and installing the mod…"),
+                          : tr("Checking the archive and installing the mod…"),
                     {}, 100);
         applying = true;
         const auto root = context.mods_root;
         const auto target = local_title;
         const auto id = local_id;
-        auto* install_task = new QFutureWatcher<QString>(this);
-        connect(install_task, &QFutureWatcher<QString>::finished, this, [this, install_task] {
-            const auto error = install_task->result();
-            install_task->deleteLater();
-            if (error.isEmpty()) {
-                changed = true;
-                InstalledChanged(local_title, local_id);
-                ReadLocal();
-                RecordLocalUpdate();
-            }
-            FinishOperation();
-            if (error.isEmpty()) {
-                Status(tr("Installation complete. The mod is available in Add-Ons."),
-                       Spotlight::Notice::Tone::Success);
-            } else {
-                InstallFailed(error);
-            }
-        });
+        auto* install_task = new QFutureWatcher<InstallResult>(this);
+        connect(install_task, &QFutureWatcher<InstallResult>::finished, this,
+                [this, install_task, file, version, digest, label, external, patch, details] {
+                    const auto result = install_task->result();
+                    install_task->deleteLater();
+                    const auto& error = result.error;
+                    if (!result.choices.isEmpty() && details.components.isEmpty()) {
+                        const QStringList previous = local && local->version.section(u'-', 0, 0) ==
+                                                                  version.section(u'-', 0, 0)
+                                                         ? local->components
+                                                         : QStringList{};
+                        const auto chosen = ChooseComponents(result.choices, previous);
+                        if (!chosen) {
+                            FinishOperation();
+                            Status(tr("Installation canceled. No add-ons were changed."));
+                            return;
+                        }
+                        auto picked = details;
+                        picked.components = *chosen;
+                        ApplyDownloaded(file, version, digest, label, external, patch, picked);
+                        return;
+                    }
+                    if (error.isEmpty()) {
+                        changed = true;
+                        InstalledChanged(local_title, local_id);
+                        ReadLocal();
+                        RecordLocalUpdate();
+                    }
+                    FinishOperation();
+                    if (error.isEmpty()) {
+                        Status(tr("Installation complete. The mod is available in Add-Ons."),
+                               Spotlight::Notice::Tone::Success);
+                    } else {
+                        InstallFailed(error);
+                    }
+                });
         install_task->setFuture(QtConcurrent::run([root, target, id, label, version, file, digest,
                                                    external, patch, details] {
             if (patch) {
-                return InstallGitHubPatch(root, target, id, label, version, file->fileName(), digest,
-                                          *patch, details);
+                return InstallResult{InstallGitHubPatch(root, target, id, label, version,
+                                                        file->fileName(), digest, *patch, details)};
             }
             return InstallMod(root, target, id, label, version, file->fileName(), digest, external,
                               details);
@@ -2581,6 +3093,15 @@ private:
                    : tr("Mod uninstalled, but Lichii could not clear its saved disabled state."));
     }
 
+    const bool big_picture = Spotlight::IsBigPictureActive();
+    QGridLayout* header_grid{};
+    QLabel* store_heading{};
+    QScrollArea* category_strip{};
+    QHBoxLayout* tools{};
+    QHBoxLayout* detail_layout{};
+    QWidget* pane{};
+    QHBoxLayout* pickers{};
+    int card_columns = CardColumns;
     DialogContext context;
     Client client;
     QTimer debounce;
@@ -2611,6 +3132,8 @@ private:
     QPointer<Request> mod_request;
     QPointer<Request> preview_request;
     QPointer<Request> download;
+    const Offer* failed_offer{};
+    QString failed_reason;
     QList<QUrl> preview_urls;
     QList<PreviewButton*> preview_buttons;
     QHash<int, QImage> preview_images;
@@ -2637,11 +3160,11 @@ private:
     QLabel* count{};
     QLabel* installed_count{};
     QLabel* browse_message{};
-    QComboBox* game_picker{};
+    PillCombo* game_picker{};
     SegmentedControl* type{};
-    QComboBox* sort{};
-    QComboBox* release{};
-    QComboBox* target_picker{};
+    PillCombo* sort{};
+    PillCombo* release{};
+    PillCombo* target_picker{};
     QLineEdit* search{};
     QLabel* name{};
     QLabel* byline{};
@@ -2671,8 +3194,10 @@ private:
     CircleButton* store_menu{};
     QPixmap backdrop;
     PillButton* more{};
+    PillButton* return_to_store{};
+    QWidget* first_installed{};
+    QHBoxLayout* installed_actions{};
     PillButton* install{};
-    PillButton* source{};
     PillButton* enable{};
     CircleButton* uninstall{};
     CircleButton* back{};

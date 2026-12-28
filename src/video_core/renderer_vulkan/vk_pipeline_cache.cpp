@@ -4161,6 +4161,16 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
                 compute_resources);
             return nullptr;
         }
+        const std::array<const Shader::Info*, 2> compute_infos{&mesh.info, &programs[1].info};
+        if (!FitsStorageImageStageLimit(
+                std::span{compute_infos.data(), has_task ? size_t{2} : size_t{1}},
+                host_info.max_per_stage_descriptor_storage_images)) {
+            LOG_WARNING(Render_Vulkan,
+                        "Mesh emulation skipped: storage image arrays exceed the compute stage "
+                        "limit of {}",
+                        host_info.max_per_stage_descriptor_storage_images);
+            return nullptr;
+        }
         mesh_emulation.emplace();
         mesh_emulation->output_binding = output_binding;
         mesh_emulation->primitive_id_location = primitive_id_location;

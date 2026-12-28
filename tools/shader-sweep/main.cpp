@@ -706,6 +706,7 @@ Shader::Profile OfflineProfile(const Shader::HostTranslateInfo& host) {
     profile.support_typeless_image_loads = true;
     // Handle table arrays are indexed per invocation, as with Vulkan.
     profile.support_sampled_image_array_nonuniform_indexing = true;
+    profile.support_storage_image_array_nonuniform_indexing = true;
     ApplyDeviceFields("profile", profile, [](auto field) {
         field("supported_spirv", &P::supported_spirv);
         field("support_descriptor_aliasing", &P::support_descriptor_aliasing);

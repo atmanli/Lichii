@@ -201,6 +201,8 @@ struct Values {
     Setting<bool> enable_screenshot_save_as{linkage, false, "enable_screenshot_save_as",
                                             Category::Screenshots};
     Setting<u32> screenshot_height{linkage, 0, "screenshot_height", Category::Screenshots};
+    Setting<bool> screenshot_flash{linkage, false, "screenshot_flash", Category::Screenshots};
+    Setting<bool> screenshot_sound{linkage, false, "screenshot_sound", Category::Screenshots};
 
     std::string roms_path;
     std::string game_dir_deprecated;
@@ -256,6 +258,9 @@ struct Values {
     Setting<u8> row_2_text_id{linkage, 2, "row_2_text_id", Category::UiGameList};
     Setting<Settings::GameListMode> game_list_mode{linkage, Settings::GameListMode::GridView,
                                                    "game_list_mode", Category::UiGameList};
+    Setting<Settings::GameListMode> big_picture_list_mode{
+        linkage, Settings::GameListMode::CarouselView, "big_picture_list_mode",
+        Category::UiGameList};
     Setting<bool> show_game_name{linkage, false, "show_game_name", Category::UiGameList};
     // The new design's banner height in pixels; 0 sizes it with the window.
     Setting<u16, true> banner_height{linkage, 0, 0, 1024, "banner_height", Category::UiGameList};

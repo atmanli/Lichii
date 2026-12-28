@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
-#include "graph.hpp"
+#include "schedule.hpp"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 #undef Bool
 #include "kernel.hpp"
@@ -55,6 +55,7 @@ struct Draw {
     int id{};
     Extent groups{};
     VkDescriptorSet set{};
+    bool syncBefore = true;
 };
 class Executor {
   public:
@@ -76,11 +77,12 @@ class Executor {
     std::array<std::array<Draw, 6>, 2> protect{};
     bool tiled = false;
     double originalUs = 0, tiledUs = 0;
-    int zero{}, discard[4]{};
+    FallbackImages fallback;
     unsigned maxFactor = 0;
     VkPhysicalDeviceMemoryProperties heaps{};
     VkPhysicalDeviceProperties props{};
-    Executor(ff4::Device g, Extent e, float scale, bool mask) : gpu(g), graph(e, scale, mask), dev(g.device) {
+    Executor(ff4::Device g, Extent e, float scale, bool mask)
+        : gpu(g), graph(e, scale, mask, g.pairedFlow), dev(g.device) {
         gpu.dispatch->vkGetPhysicalDeviceMemoryProperties(gpu.physical, &heaps);
         gpu.dispatch->vkGetPhysicalDeviceProperties(gpu.physical, &props);
     }
@@ -144,8 +146,8 @@ class Executor {
     void makeImages() {
         // D3D11 allows absent inputs and dropped outputs at the pyramid tail.
         // Give every slot a valid view. The zero sample is never written.
-        zero = graph.image({1, 1});
-        for (auto& v : discard)
+        fallback.zero = graph.image({1, 1});
+        for (auto& v : fallback.discard)
             v = graph.image({64, 64});
         images.resize(graph.images.size());
         for (size_t i = 0; i < images.size(); ++i) {
@@ -200,7 +202,7 @@ class Executor {
         } else
 #endif
         {
-            shader = mod.get(id, props.apiVersion < VK_API_VERSION_1_2, gpu.mixedWeightDots);
+            shader = mod.get(id, props.apiVersion < VK_API_VERSION_1_2, gpu.mixedWeightDots, gpu.mixedFeatures);
         }
 #ifdef FF4_AUX_SHADERS
         // Both implementations can use a common descriptor set layout.
@@ -314,10 +316,7 @@ class Executor {
                 ii[b].sampler = linear[b - 1];
                 continue;
             }
-            const bool out = b >= 16;
-            const auto slot = b - (out ? 16 : 3);
-            const auto& ids = out ? p.out : p.in;
-            const int index = slot < ids.size() ? ids[slot] : (out ? discard[slot % 4] : zero);
+            const int index = fallback.resolve(p, b);
             ii[b].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
             ii[b].imageView = index == Plan::source   ? external[0]
                               : index == Plan::output ? external.at(outIndex)
@@ -365,8 +364,14 @@ class Executor {
 #endif
         for (int i = 0; i < 2; i++) {
             graph.build(i);
-            for (size_t z = 0; z < graph.synthBegin; z++)
-                work[i].push_back(bind(graph.steps[z]));
+            work[i].reserve(graph.synthBegin);
+            schedule(graph, fallback,
+                     [&](int id) -> const auto& { return shaders.at(id - 401).slots; },
+                     [&](size_t index, bool syncBefore) {
+                         auto draw = bind(graph.steps[index]);
+                         draw.syncBefore = syncBefore;
+                         work[i].push_back(draw);
+                     });
             if (alternate) {
                 std::swap(external[0], external.back());
                 otherInput[i] = bind(graph.steps.front());
@@ -419,7 +424,8 @@ class Executor {
         gpu.dispatch->vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
                              &bar, 0, nullptr, 0, nullptr);
     }
-    void run(VkCommandBuffer cb, int bank, bool first, unsigned factor, bool alternate = false) const {
+    void run(VkCommandBuffer cb, int bank, bool first, unsigned factor, bool alternate,
+             ff4::Timestamps timestamps) const {
         if (factor < 1 || factor > maxFactor || bank < 0 || bank > 1)
             throw std::invalid_argument("Invalid frame index or multiplier");
         auto draw = [&](const Draw& d) {
@@ -428,13 +434,27 @@ class Executor {
             gpu.dispatch->vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, k.layout, 0, 1, &d.set, 0, nullptr);
             gpu.dispatch->vkCmdDispatch(cb, d.groups.w, d.groups.h, 1);
         };
+        auto stamp = [&](uint32_t offset) {
+            if (timestamps.pool)
+                gpu.dispatch->vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timestamps.pool,
+                                    timestamps.first + offset);
+        };
+        auto dispatch = [&](size_t begin, size_t end) {
+            for (size_t i = begin; i < end; ++i) {
+                const auto& pass = work[bank][i];
+                if (pass.syncBefore)
+                    sync(cb);
+                draw(i == 0 && alternate ? otherInput[bank] : pass);
+            }
+        };
         if (first)
             reset(cb);
-        for (size_t i = 0; i < ((first || factor == 1) ? graph.prepareEnd : graph.synthBegin); i++) {
-            sync(cb);
-            draw(i == 0 && alternate ? otherInput[bank] : work[bank][i]);
-        }
+        stamp(0);
+        dispatch(0, graph.prepareEnd);
+        stamp(1);
         if (!first && factor > 1) {
+            dispatch(graph.prepareEnd, graph.synthBegin);
+            stamp(2);
             sync(cb);
             int start = (factor == 2 ? 0 : factor == 3 ? 1 : 3);
             for (unsigned i = 0; i < factor - 1; i++)
@@ -444,6 +464,7 @@ class Executor {
                 for (unsigned i = 0; i < factor - 1; ++i)
                     draw(protect[bank][start + i]);
             }
+            stamp(3);
         }
     }
 };

@@ -25,6 +25,10 @@ struct Device {
     bool mixedWeightDots = false;
     // Requires FF4_BUILD_AUX_SHADERS, as does forced tiled mode.
     bool edgeGuard = false;
+    // Allocate independent flow scratch images and batch independent dispatches.
+    bool pairedFlow = false;
+    // Extend mixedWeightDots to feature extraction. Requires mixedWeightDots.
+    bool mixedFeatures = false;
 };
 struct Config {
     VkExtent2D extent;
@@ -38,7 +42,18 @@ struct Images {
     // One or two banks, each containing multiplier - 1 outputs in time order.
     std::vector<VkImage> outputs;
 };
-enum class Step { seed, advance, interpolate };
+// midpoint writes only t=1/2 into the first slot of the selected output bank.
+// interpolate always uses the configured multiplier, including after a midpoint.
+enum class Step { seed, advance, interpolate, midpoint };
+
+// Optional caller-owned VK_QUERY_TYPE_TIMESTAMP pool. Reset four consecutive
+// queries before recording. The queue family must support timestamp queries.
+// Interpolation writes start, prepared, flow complete and synthesis complete.
+// Seed and advance only write start and prepared. Read after submission completes.
+struct Timestamps {
+    VkQueryPool pool = VK_NULL_HANDLE;
+    uint32_t first = 0;
+};
 
 // Enable all three on Vulkan 1.1 only. Vulkan 1.2 promotes them to core.
 inline constexpr const char* extensions11[] = {
@@ -66,7 +81,10 @@ class Session {
     struct Range {
         uint32_t first, count;
     };
-    Range record(VkCommandBuffer cmd, uint32_t bank, Step step, bool alternate = false) const;
+    Range record(VkCommandBuffer cmd, uint32_t bank, Step step, bool alternate = false,
+                 Timestamps timestamps = {}) const;
+    // Compute barriers before synthesis for a complete interpolation, excluding reset.
+    std::size_t barrierCount() const;
     VkDeviceSize allocatedBytes() const;
     bool usesTiledPyramid() const;
 

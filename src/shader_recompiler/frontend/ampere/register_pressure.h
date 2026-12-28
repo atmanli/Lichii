@@ -17,18 +17,13 @@ inline u64 NativeRegisterCopy(u32 destination_bank, u32 destination, u32 source_
     return 0x5c98000000070000ULL | (u64{10} << 44) | destination | (u64{destination_bank} << 8) |
            (u64{source_bank} << 10) | (u64{source} << 20);
 }
-// Preserve high guest registers in SSA while borrowing aligned low quartets
-// for one native instruction. The expanded instruction owns its temporary bank.
-inline RegisterPressure PrepareRegisterPressure(const Instruction& input, u32 reserved) {
-    RegisterPressure result{input};
-    if (reserved < 4 || reserved > 246 || (reserved & 3)) {
-        result.valid = false;
-        return result;
-    }
-    struct Operand {
-        u32 bit, count;
-    };
-    std::vector<Operand> operands;
+/// A register operand: its 8-bit field and how many consecutive registers it names.
+struct RegisterOperand {
+    u32 bit, count;
+};
+/// Appends the register operands of an instruction register shadowing knows, wide ones with all
+/// their registers; false for any other instruction.
+inline bool RegisterOperands(const Instruction& input, std::vector<RegisterOperand>& operands) {
     const auto operand = [&](u32 bit, u32 count = 1) { operands.push_back({bit, count}); };
     const u32 opcode = input.Bits(0, 12);
     switch (opcode) {
@@ -163,10 +158,8 @@ inline RegisterPressure PrepareRegisterPressure(const Instruction& input, u32 re
         const u32 width = half ? 1 : 2;
         const u32 results = half ? (channels + 1) / 2 : channels;
         const bool split = input.Bits(64, 8) != 255;
-        if (channels == 0 || coords == 0) {
-            result.valid = false;
-            return result;
-        }
+        if (channels == 0 || coords == 0)
+            return false;
         operand(16, split ? (std::min)(results, width) : results);
         operand(24, in_a);
         if (count > in_a) operand(32, count - in_a);
@@ -385,6 +378,20 @@ inline RegisterPressure PrepareRegisterPressure(const Instruction& input, u32 re
         break;
     }
     default:
+        return false;
+    }
+    return true;
+}
+// Preserve high guest registers in SSA while borrowing aligned low quartets
+// for one native instruction. The expanded instruction owns its temporary bank.
+inline RegisterPressure PrepareRegisterPressure(const Instruction& input, u32 reserved) {
+    RegisterPressure result{input};
+    if (reserved < 4 || reserved > 246 || (reserved & 3)) {
+        result.valid = false;
+        return result;
+    }
+    std::vector<RegisterOperand> operands;
+    if (!RegisterOperands(input, operands)) {
         result.valid = false;
         return result;
     }

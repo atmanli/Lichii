@@ -328,9 +328,8 @@ TEST_CASE("A miss kept by a search that is then cut is not kept",
     REQUIRE(translated.failure.empty());
     REQUIRE(translated.textures.size() == 1);
     REQUIRE(translated.textures[0].has_program);
-    // As #3018 builds it: (R10 | R11), read as zeros, kept in slot 0; c[1][0x40], kept in slot 1,
-    // shifted once (the phi rule's guess); the two or'ed.
+    // (R10 | R11), read as zeros; c[1][0x40], shifted once (the phi rule's guess); the two or'ed.
     CHECK(translated.textures[0].program == std::vector<u32>{OpImmediate, 0, OpImmediate, 0, OpOr,
-                                                             OpTee, 0, OpCbuf, 1, 0x40, OpTee, 1,
-                                                             OpImmediate, 1, OpShl, OpOr});
+                                                             OpCbuf, 1, 0x40, OpImmediate, 1, OpShl,
+                                                             OpOr});
 }

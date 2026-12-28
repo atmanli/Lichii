@@ -12,6 +12,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <stdexcept>
 #include <tuple>
 #include <utility>
@@ -23,6 +24,7 @@
 #include "common/shutdown_progress.h"
 #include "frontend_common/settings_generator.h"
 #include "render/performance_overlay.h"
+#include "render/screenshot.h"
 #ifdef HAS_RESHADE
 #include "configuration/configure_post_processing.h"
 #include "video_core/post_processing/fx_preset.h"
@@ -45,13 +47,17 @@
 #include "install_dialog.h"
 
 #include "bootmanager.h"
-#include "lichii/bug_report_dialog.h"
+#include "lichii/automatic_reports_dialog.h"
+#include "lichii/bug_reporter.h"
+#include "lichii/sent_reports.h"
+#include "lichii/tools_dialog_layout.h"
 #include "lichii/game/game_list.h"
 #include "lichii/game/search_field.h"
 #include "lichii/mod_store/mod_store_dialog.h"
 #include "lichii/nup_dialogs.h"
 #include "lichii/pc_trial.h"
 #include "lichii/recommended_settings_dialog.h"
+#include "lichii/save_recovery_dialog.h"
 #include "lichii/settings_transfer_dialog.h"
 #include "lichii/util/settings_archive.h"
 #include "lichii/shader_warm_dialog.h"
@@ -60,6 +66,7 @@
 #include "lichii/spotlight/confirm.h"
 #include "lichii/spotlight/controller_keyboard.h"
 #include "lichii/spotlight/dialog.h"
+#include "lichii/util/controller_auto_assign.h"
 #include "lichii/util/controller_navigation.h"
 #include "lichii/spotlight/fullscreen_hint.h"
 #include "lichii/spotlight/ingame_bar.h"
@@ -101,8 +108,12 @@
 #include "configuration/flyhigh_panel.h"
 #endif
 #include "configuration/configure_input.h"
+#ifdef HAS_LSFG4
+#include "configuration/lsfg4_panel.h"
+#endif
 #include "configuration/configure_network.h"
 #include "configuration/configure_per_game.h"
+#include "configuration/configure_profile_manager.h"
 #include "configuration/configure_tas.h"
 
 #include "util/clickable_label.h"
@@ -232,11 +243,14 @@ static void KeepOnScreen(QWidget* window) {
 
 // Common //
 #include "common/fs/fs.h"
+#include "common/host_memory.h"
 #include "common/logging.h"
 #include "common/memory_detect.h"
 #include "common/nextendo.h"
 #include "common/nextendo_switch2.h"
+#include "common/nx2_activity.h"
 #include "common/npln_patch_catalog.h"
+#include "core/internal_network/local_redirect.h"
 #include "common/scm_rev.h"
 #include "common/scope_exit.h"
 #include "common/string_util.h"
@@ -246,6 +260,7 @@ static void KeepOnScreen(QWidget* window) {
 #endif
 
 // Core //
+#include "core/debugger/nx2_report_parts.h"
 #include "core/frontend/applets/general.h"
 #include "core/frontend/applets/mii_edit.h"
 #include "core/frontend/applets/software_keyboard.h"
@@ -443,8 +458,6 @@ static void RemoveTitlebarFilter() {
 
 using namespace Common::Literals;
 
-#include "qt_common/discord/discord.h"
-
 #ifdef USE_DISCORD_PRESENCE
 #include "qt_common/discord/discord_impl.h"
 #endif
@@ -634,7 +647,6 @@ MainWindow::MainWindow(bool has_broken_vulkan)
     UpdateUITheme();
 
     SetDiscordEnabled(UISettings::values.enable_discord_presence.GetValue());
-    discord_rpc->Update();
 
     play_time_manager = std::make_unique<PlayTime::PlayTimeManager>();
 
@@ -661,6 +673,9 @@ MainWindow::MainWindow(bool has_broken_vulkan)
             &MainWindow::OnEmulatorUpdateAvailable);
     if (ResolveUpdateChannel()) {
         config->SaveAllValues();
+        if (auto* const news = bug_reporter->News()) {
+            news->SetNightly(SelectedUpdateChannel() == UpdateChecker::Channel::Nightly);
+        }
     }
     if (UISettings::values.check_for_updates) {
         CheckForUpdates(false);
@@ -795,11 +810,16 @@ MainWindow::MainWindow(bool has_broken_vulkan)
     OnCheckGraphicsBackend();
 #endif
 
-    // Check for orphaned profiles and reset profile data if necessary
-    QtCommon::Content::FixProfiles();
+    // The config decides which NAND holds the users, so they are read again now that it is loaded.
+    QtCommon::system->GetProfileManager().ResetUserSaveFile();
+    SaveRecoveryDialog::Run(this);
 
     if (Settings::values.use_dev_keys.GetValue()) {
         Core::Crypto::KeyManager::Instance().ReloadKeys();
+    }
+
+    if (QtCommon::system->GetProfileManager().UserSaveFileLocked()) {
+        ConfigureProfileManager::ShowUsersUnreadable(this);
     }
 
     std::optional<Core::LaunchParams> launch;
@@ -915,16 +935,16 @@ MainWindow::MainWindow(bool has_broken_vulkan)
 
         if (!lp.filepath.empty()) {
             BootGame(QString::fromStdString(lp.filepath), ApplicationAppletParameters(),
-                     StartGameType::Normal, BootScanWait::FullScan);
+                     StartGameType::Normal, BootScanWait::FullScan, false);
         } else if (lp.launch_setup) {
             LaunchFirmwareApplet(u64(Service::AM::AppletProgramId::Starter), std::nullopt);
         } else if (!launch_home && lp.launch_hlaunch) {
             std::filesystem::path const sd_dir =
                 Common::FS::GetEdenPathString(Common::FS::EdenPath::SDMCDir);
             auto const hbl_path = (sd_dir / "atmosphere" / "hbl.nsp").string();
-            BootGame(
-                QString::fromStdString(hbl_path),
-                LibraryAppletParameters(0x010000000000100Dull, Service::AM::AppletId::QLaunch));
+            BootGame(QString::fromStdString(hbl_path),
+                     LibraryAppletParameters(0x010000000000100Dull, Service::AM::AppletId::QLaunch),
+                     StartGameType::Normal, BootScanWait::VisibleRows, false);
         }
     }
 
@@ -939,6 +959,13 @@ MainWindow::MainWindow(bool has_broken_vulkan)
         });
     }
 
+    QTimer::singleShot(0, this, &MainWindow::MaybeReportCrashes);
+    QTimer::singleShot(0, bug_reporter, &BugReporter::ShowFixed);
+    if (BugReports::CanReportAutomatically() && !launching_content && !PcTrial::SettingsLocked() &&
+        !UISettings::values.automatic_reports_asked.GetValue()) {
+        startup_automatic_reports_pending = true;
+        QTimer::singleShot(0, this, &MainWindow::MaybeAskAboutAutomaticReports);
+    }
     if (first_start && !launching_content) {
         startup_get_started_pending = true;
         QTimer::singleShot(0, this, &MainWindow::MaybeShowStartupGetStarted);
@@ -950,6 +977,22 @@ MainWindow::MainWindow(bool has_broken_vulkan)
 }
 
 MainWindow::~MainWindow() {
+    // closeEvent stops the game first, but the event loop can also end without it, such as by an
+    // exception. The game's threads use the render window and the input engines until they stop.
+    if (QtCommon::emu_thread != nullptr) {
+        LOG_WARNING(Frontend, "Closing with a game running, stopping it first");
+        close_pending = true;
+        ShutdownGame();
+    }
+
+    // In Big Picture it watches every event, also those that deleting the launcher sends, and asks
+    // the launcher about them.
+    if (big_picture_nav != nullptr) {
+        big_picture_nav->SetEnabled(false);
+        big_picture_nav->SetGameplayActiveCallback({});
+    }
+    delete bug_reporter;
+
     if (nup_cancel) {
         nup_cancel->store(true);
     }
@@ -997,19 +1040,23 @@ void MainWindow::AmiiboSettingsRequestExit() {
 }
 
 void MainWindow::ControllerSelectorReconfigureControllers(
-    const Core::Frontend::ControllerParameters& parameters) {
-    controller_applet =
+    const Core::Frontend::ControllerParameters& parameters,
+    const std::function<void(bool)>& callback) {
+    // A game that replaces the applet can open the next dialog from this one's event loop.
+    auto* const dialog =
         new QtControllerSelectorDialog(this, parameters, input_subsystem.get(), *QtCommon::system);
+    controller_applet = dialog;
     SCOPE_EXIT {
-        controller_applet->deleteLater();
-        controller_applet = nullptr;
+        dialog->deleteLater();
+        if (controller_applet == dialog) {
+            controller_applet = nullptr;
+        }
     };
 
-    controller_applet->setWindowFlags(Qt::Dialog | Qt::CustomizeWindowHint |
-                                      Qt::WindowStaysOnTopHint | Qt::WindowTitleHint |
-                                      Qt::WindowSystemMenuHint);
-    controller_applet->setWindowModality(Qt::WindowModal);
-    bool is_success = controller_applet->exec() != QDialog::Rejected;
+    dialog->setWindowFlags(Qt::Dialog | Qt::CustomizeWindowHint | Qt::WindowStaysOnTopHint |
+                           Qt::WindowTitleHint | Qt::WindowSystemMenuHint);
+    dialog->setWindowModality(Qt::WindowModal);
+    const bool is_success = dialog->exec() != QDialog::Rejected;
 
     // Don't forget to apply settings.
     QtCommon::system->HIDCore().DisableAllControllerConfiguration();
@@ -1018,7 +1065,7 @@ void MainWindow::ControllerSelectorReconfigureControllers(
 
     UpdateStatusButtons();
 
-    emit ControllerSelectorReconfigureFinished(is_success);
+    callback(is_success);
 }
 
 void MainWindow::ControllerSelectorRequestExit() {
@@ -1343,8 +1390,48 @@ QString ControllerKeys(std::string_view action) {
 
 } // namespace
 
+static BugReporter::Answer AutomaticReportsAnswer() {
+    return {.on = UISettings::values.automatic_reports.GetValue(),
+            .knows_numbers = UISettings::values.automatic_reports_numbers_told.GetValue()};
+}
+
 void MainWindow::InitializeWidgets() {
     render_window = new GRenderWindow(this, input_subsystem);
+    using Hint = Spotlight::FullscreenHint;
+    screenshot_notice = new Hint(RunningUnderGamescope() ? Hint::Kind::EmbeddedScreenshot
+                                                         : Hint::Kind::Screenshot,
+                                 this);
+    connect(this, &MainWindow::EmulationStopping, screenshot_notice, &QWidget::hide);
+    bug_reporter = new BugReporter(
+        *QtCommon::system, render_window, this, AutomaticReportsAnswer(),
+        UISettings::values.update_channel.GetValue() == Settings::UpdateChannel::Nightly);
+    connect(this, &MainWindow::EmulationStopping, bug_reporter, &BugReporter::StopCapture);
+    bug_reporter->may_show_news = [this] { return MayShowReportNews(); };
+    connect(bug_reporter, &BugReporter::NumbersTold, this,
+            [this] { config->SaveAutomaticReportsNumbersTold(); });
+    if (auto* const news = bug_reporter->News()) {
+        news->find_icon = [this](quint64 program_id) {
+            const auto* const library = game_list->GetModel();
+            const auto games = library->match(library->index(0, 0), GameListItemPath::ProgramIdRole,
+                                              QVariant::fromValue(qulonglong(program_id)), 1,
+                                              Qt::MatchExactly | Qt::MatchRecursive);
+            return !games.isEmpty() && games.first().data(GameListItemPath::HasIconRole).toBool()
+                       ? games.first().data(Qt::DecorationRole).value<QPixmap>()
+                       : QPixmap{};
+        };
+        connect(news, &ReportNews::Changed, this, [this, news] {
+            launcher->SetSettingsDot(news->HasUnseen());
+            bug_reporter->ShowFixed();
+        });
+#ifdef ENABLE_UPDATE_CHECKER
+        news->can_update = UpdateChecker::ChannelOfTag(Common::g_build_release_tag).has_value();
+#endif
+    }
+    connect(bug_reporter, &BugReporter::SeeReportsRequested, this,
+            [this] { OpenGlobalConfiguration(false, false, true); });
+#ifdef ENABLE_UPDATE_CHECKER
+    connect(bug_reporter, &BugReporter::UpdateRequested, this, [this] { CheckForUpdates(true); });
+#endif
     render_window->hide();
 
     auto* content = new QWidget(ui->centralwidget);
@@ -1386,6 +1473,9 @@ void MainWindow::InitializeWidgets() {
                                         .big_picture = big_picture_action},
                                        content);
     ui->horizontalLayout->addWidget(launcher);
+    if (const auto* const news = bug_reporter->News()) {
+        launcher->SetSettingsDot(news->HasUnseen());
+    }
     connect(launcher, &Spotlight::Launcher::RescanRequested, this, &MainWindow::OnGameListRefresh);
     connect(launcher, &Spotlight::Launcher::BigPictureBootFinished, this, [this] {
         if (big_picture_active && !emulation_running && big_picture_nav != nullptr) {
@@ -1602,6 +1692,19 @@ void MainWindow::InitializeWidgets() {
         },
         all);
 
+#ifdef LICHII_ENABLE_VTX_HLE
+    graphics_path_action = quick_controls->addAction(QString{}, this, [this] {
+        if (boot_in_progress || vtx_hle_active.has_value() || PcTrial::SettingsLocked()) {
+            return;
+        }
+        auto& path = Settings::values.graphics_path;
+        path.SetValue(path.GetValue() == Settings::GraphicsPath::Hle
+                          ? Settings::GraphicsPath::Emulated
+                          : Settings::GraphicsPath::Hle);
+        OnSaveConfig();
+        UpdateAPIText();
+    });
+#endif
     auto* accuracy = make_submenu(quick_controls, tr("GPU accuracy"), u"gauge");
     gpu_accuracy_action = accuracy->menuAction();
     add_choices(
@@ -1674,6 +1777,11 @@ void MainWindow::InitializeWidgets() {
     frame_gen->addSeparator();
     QAction* flyhigh_settings = nullptr;
     for (const auto& [type, text] : ConfigurationShared::frame_gen_type_texts_map) {
+#ifndef HAS_LSFG4
+        if (type == Settings::FrameGenType::Lsfg4) {
+            continue;
+        }
+#endif
 #ifndef EGLANTINE_STREAMLINE
         if (type == Settings::FrameGenType::NvidiaDlssG) {
             continue;
@@ -1719,6 +1827,21 @@ void MainWindow::InitializeWidgets() {
         }
 #endif
     }
+
+#ifdef HAS_LSFG4
+    auto* model = frame_gen->addAction(tr("Lossless Scaling models…"), this, [this] {
+        if (!emulation_running && !PcTrial::SettingsLocked()) {
+            Lsfg4Panel::OpenDialog(this);
+        }
+    });
+    connect(frame_gen, &QMenu::aboutToShow, model, [this, model] {
+        const auto type = Settings::values.frame_gen_type.GetValue();
+        model->setVisible(
+            Settings::values.frame_gen.GetValue() &&
+            (type == Settings::FrameGenType::Lsfg || type == Settings::FrameGenType::Lsfg4));
+        model->setEnabled(!emulation_running && !PcTrial::SettingsLocked());
+    });
+#endif
 
     QMenu* effects = nullptr;
 #ifdef HAS_RESHADE
@@ -1927,6 +2050,9 @@ void MainWindow::InitializeWidgets() {
             graphics_menu->addMenu(menu);
         }
     }
+    if (graphics_path_action) {
+        graphics_menu->insertAction(accuracy->menuAction(), graphics_path_action);
+    }
     connect(graphics_menu, &QMenu::aboutToShow, this, &MainWindow::UpdateStatusButtons);
     running_title_bar->AddMenu(tr("Graphics"), graphics_menu);
     running_title_bar->AddMenu(tr("Audio"), audio);
@@ -1940,6 +2066,18 @@ void MainWindow::InitializeWidgets() {
                              {ingame_menu_action, "In-game Menu"},
                              {ui->action_Show_Status_Bar, "Toggle Status Bar"}});
     running_title_bar->AddMenu(tr("View"), view_menu);
+    auto* help_menu = new Spotlight::Menu(this);
+    // Its own entry, so the label can say what happens to the logs without renaming the action in
+    // the menu bar and Big Picture.
+    auto* report_entry = help_menu->addAction(
+        Spotlight::Icon(u"bug", Spotlight::Color::MenuInk, 16),
+        bug_reporter->CanSend() ? tr("Report a Bug and Send Logs...")
+                                : tr("Report a Bug and Save Logs..."),
+        ui->action_Report_Bug, &QAction::trigger);
+    connect(ui->action_Report_Bug, &QAction::enabledChanged, report_entry, &QAction::setEnabled);
+    help_menu->addAction(ui->action_About);
+    show_hotkeys(help_menu, {{report_entry, "Report a Bug"}});
+    running_title_bar->AddMenu(tr("Help"), help_menu);
     show_hotkeys(ui->menu_Emulation, {{ui->action_Pause, "Continue/Pause Emulation"},
                                       {ui->action_Stop, "Stop Emulation"},
                                       {ui->action_Restart, "Restart Emulation"}});
@@ -2076,6 +2214,9 @@ void MainWindow::InitializeHotkeys() {
     LinkActionShortcut(ui->action_Fullscreen, QStringLiteral("Fullscreen"));
     LinkActionShortcut(ui->action_Capture_Screenshot, QStringLiteral("Capture Screenshot"));
     LinkActionShortcut(ui->action_Report_Bug, QStringLiteral("Report a Bug"));
+    if (auto* const news = bug_reporter->News()) {
+        news->report_shortcut = ui->action_Report_Bug->shortcut();
+    }
     LinkActionShortcut(ui->action_TAS_Start, QStringLiteral("TAS Start/Stop"), true);
     LinkActionShortcut(ui->action_TAS_Record, QStringLiteral("TAS Record"), true);
     LinkActionShortcut(ui->action_TAS_Reset, QStringLiteral("TAS Reset"), true);
@@ -2448,12 +2589,19 @@ void MainWindow::ConnectWidgetEvents() {
             game_list->PopulateAsync(UISettings::values.game_dirs);
         }
     });
+    connect(nx_tools, &NxTools::InPlaceWriteFinished, this, [this] {
+        nx_metadata_write_in_progress = false;
+        if (!close_pending && !emulation_running) {
+            game_list->SetScanEnabled(true);
+            game_list->PopulateAsync(UISettings::values.game_dirs);
+        }
+    });
     connect(game_list, &GameList::ConvertToNxRequested, this,
             [this](const std::string& path) { OnGameListNxTool(path, &NxTools::ConvertToNx); });
     connect(game_list, &GameList::AddToNxRequested, this,
-            [this](const std::string& path) { OnGameListNxTool(path, &NxTools::AddToNx); });
+            [this](const std::string& path) { OnGameListManageNx(path, &NxTools::AddToNx); });
     connect(game_list, &GameList::RemoveFromNxRequested, this,
-            [this](const std::string& path) { OnGameListNxTool(path, &NxTools::RemoveFromNx); });
+            [this](const std::string& path) { OnGameListManageNx(path, &NxTools::RemoveFromNx); });
     connect(game_list, &GameList::EditNxMetadataRequested, this,
             &MainWindow::OnGameListEditNxMetadata);
 #endif
@@ -2787,7 +2935,6 @@ void MainWindow::UpdateMenuState() {
     }
 
     ui->action_Capture_Screenshot->setEnabled(emulation_running && !is_paused);
-    ui->action_Report_Bug->setEnabled(emulation_running && !is_paused);
 
     if (emulation_running && is_paused) {
         ui->action_Pause->setText(tr("&Continue"));
@@ -2888,8 +3035,7 @@ void MainWindow::OnSigInterruptNotifierActivated() {
     // An external SIGTERM (Steam's "Exit game" in Game Mode, a session or bench ending) is a
     // stop that was already confirmed: close without the "Close Lichii?" card (confirmStop), which
     // nobody may be there to answer and which Steam's later SIGKILL would cut short. Closing from
-    // the UI still asks. When that card is already open, its close() is still running (a second
-    // close() would return at once), so accept the card and let that close go on.
+    // the UI still asks. When that card is already open, accept it: it then closes the window.
     if (close_confirmation) {
         LOG_INFO(Frontend, "SIGTERM: accepting the open close confirmation");
         close_confirmation->accept();
@@ -3090,7 +3236,7 @@ bool MainWindow::LoadROM(const QString& filename, Service::AM::FrontendAppletPar
         return false;
     }
     const Core::SystemResultStatus result{
-        QtCommon::system->Load(*render_window, filename.toStdString(), params)};
+        QtCommon::system->TryLoad(*render_window, filename.toStdString(), params)};
 
     if (result != Core::SystemResultStatus::Success) {
         // The failed boot may have made a surface on the render widget that never presented.
@@ -3098,20 +3244,35 @@ bool MainWindow::LoadROM(const QString& filename, Service::AM::FrontendAppletPar
         // whatever the desktop composes through it.
         render_window->ReleaseRenderTarget();
         QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        // What automatic reports call it. Empty for a game file or key that is missing or bad.
+        std::string_view reason;
         switch (result) {
         case Core::SystemResultStatus::ErrorMemoryAllocation:
+            reason = "memory";
             QMessageBox::critical(
                 this, tr("Not enough memory to start the game"),
                 tr("Lichii could not allocate the game's memory. Close other applications and "
                    "check that your system has enough available memory and paging-file space, "
                    "then try again."));
             break;
+        case Core::SystemResultStatus::ErrorKernelBusy:
+            QMessageBox::critical(this, tr("Restart Lichii to start a game"),
+                                  tr("The last game didn't close completely. Restart Lichii, then "
+                                     "start the game again."));
+            break;
         case Core::SystemResultStatus::ErrorGetLoader:
             LOG_CRITICAL(Frontend, "Failed to obtain loader for {}!", filename.toStdString());
-            QMessageBox::critical(this, tr("Error while loading ROM!"),
-                                  tr("The ROM format is not supported."));
+            if (!QFileInfo{filename}.isReadable()) {
+                QMessageBox::critical(this, tr("Cannot read game"),
+                                      tr("Check that the file or folder exists and that you have "
+                                         "permission to read it.\n\n%1").arg(filename));
+            } else {
+                QMessageBox::critical(this, tr("Error while loading ROM!"),
+                                      tr("The ROM format is not supported."));
+            }
             break;
         case Core::SystemResultStatus::ErrorVideoCore:
+            reason = "video_core";
             QMessageBox::critical(
                 this, tr("An error occurred initializing the video core."),
                 tr("This is usually caused by outdated GPU drivers. "
@@ -3142,11 +3303,17 @@ bool MainWindow::LoadROM(const QString& filename, Service::AM::FrontendAppletPar
 
                 QMessageBox::critical(this, title, description);
             } else {
+                reason = result == Core::SystemResultStatus::ErrorSystemFiles  ? "system_files"
+                         : result == Core::SystemResultStatus::ErrorSharedFont ? "shared_font"
+                                                                               : "unknown";
                 QMessageBox::critical(
                     this, tr("Error while loading ROM!"),
                     tr("An unknown error occurred. Please see the log for more details."));
             }
             break;
+        }
+        if (!reason.empty()) {
+            bug_reporter->ReportLaunchFailure(reason);
         }
         return false;
     }
@@ -3204,10 +3371,70 @@ bool MainWindow::ConfirmLowRamBoot(const QString& filename,
     return box.clickedButton() == continue_button;
 }
 
+namespace {
+
+using Service::AM::AppletId;
+using Service::AM::AppletProgramId;
+
+constexpr std::array FirmwareApplets{
+    std::pair{AppletProgramId::OverlayDisplay, AppletId::OverlayDisplay},
+    std::pair{AppletProgramId::QLaunch, AppletId::QLaunch},
+    std::pair{AppletProgramId::Starter, AppletId::Starter},
+    std::pair{AppletProgramId::Auth, AppletId::Auth},
+    std::pair{AppletProgramId::Cabinet, AppletId::Cabinet},
+    std::pair{AppletProgramId::Controller, AppletId::Controller},
+    std::pair{AppletProgramId::DataErase, AppletId::DataErase},
+    std::pair{AppletProgramId::Error, AppletId::Error},
+    std::pair{AppletProgramId::NetConnect, AppletId::NetConnect},
+    std::pair{AppletProgramId::ProfileSelect, AppletId::ProfileSelect},
+    std::pair{AppletProgramId::SoftwareKeyboard, AppletId::SoftwareKeyboard},
+    std::pair{AppletProgramId::MiiEdit, AppletId::MiiEdit},
+    std::pair{AppletProgramId::Web, AppletId::Web},
+    std::pair{AppletProgramId::Shop, AppletId::Shop},
+    std::pair{AppletProgramId::PhotoViewer, AppletId::PhotoViewer},
+    std::pair{AppletProgramId::Settings, AppletId::Settings},
+    std::pair{AppletProgramId::OfflineWeb, AppletId::OfflineWeb},
+    std::pair{AppletProgramId::LoginShare, AppletId::LoginShare},
+    std::pair{AppletProgramId::WebAuth, AppletId::WebAuth},
+    std::pair{AppletProgramId::MyPage, AppletId::MyPage},
+};
+
+AppletId AppletIdOf(AppletProgramId program_id) {
+    const auto it = std::ranges::find(FirmwareApplets, program_id,
+                                      &decltype(FirmwareApplets)::value_type::first);
+    return it != FirmwareApplets.end() ? it->second : AppletId::None;
+}
+
+/// The program ID of the installed firmware applet whose program is this file, or 0.
+u64 FirmwareAppletAt(const QString& filename) {
+    const auto* const nand = QtCommon::system->GetFileSystemController().GetSystemNANDContents();
+    if (nand == nullptr) {
+        return 0;
+    }
+    const QFileInfo file{filename};
+    for (const auto& [program_id, applet_id] : FirmwareApplets) {
+        const auto nca = nand->GetEntryRaw(u64(program_id), FileSys::ContentRecordType::Program);
+        if (nca && QFileInfo{QString::fromStdString(nca->GetFullPath())} == file) {
+            return u64(program_id);
+        }
+    }
+    return 0;
+}
+
+} // namespace
+
 void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletParameters params,
-                          StartGameType type, BootScanWait scan_wait) {
+                          StartGameType type, BootScanWait scan_wait, bool offer_flyhigh) {
     if (shutdown_game_in_progress) {
         return;
+    }
+
+    // Restart, the recent files and the command line know only the file. An applet started as an
+    // application doesn't get the arguments it needs.
+    if (params.applet_id == Service::AM::AppletId::Application) {
+        if (const u64 applet = FirmwareAppletAt(filename); applet != 0) {
+            params = LibraryAppletParameters(applet, AppletIdOf(AppletProgramId(applet)));
+        }
     }
 
     disconnect(library_launch_connection);
@@ -3229,7 +3456,7 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
         LOG_INFO(Frontend, "Waiting for the game list scan before booting {}",
                  filename.toStdString());
         const auto boot_token = std::make_shared<bool>(false);
-        const auto boot_once = [this, filename, params, type, boot_token] {
+        const auto boot_once = [this, filename, params, type, offer_flyhigh, boot_token] {
             if (*boot_token) {
                 return;
             }
@@ -3241,7 +3468,7 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
                             "The game list scan is still running; booting without waiting for "
                             "its update and DLC entries");
             }
-            BootGame(filename, params, type, BootScanWait::None);
+            BootGame(filename, params, type, BootScanWait::None, offer_flyhigh);
         };
         library_launch_connection = connect(game_list, &GameList::PopulatingCompleted, this,
                                             boot_once, Qt::SingleShotConnection);
@@ -3252,18 +3479,20 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
 
 #ifdef HAS_FLYHIGH
     // Frame generation was turned on in the settings, where nothing offers the model: offer it
-    // once before the first game.
+    // once before the first game started from the window. A command-line boot, or a program the
+    // game starts itself, doesn't wait on the offer, which the player may not see.
     static bool flyhigh_offered = false;
     if (!flyhigh_offered && Settings::values.frame_gen.GetValue() &&
         Settings::values.frame_gen_type.GetValue() == Settings::FrameGenType::FlyHigh) {
-        flyhigh_offered = true;
-        OfferFlyHighModel(this);
+        const bool can_ask = offer_flyhigh && isVisible();
+        flyhigh_offered = can_ask;
+        OfferFlyHighModel(this, can_ask);
     }
 #endif
 #ifdef LICHII_NX_TOOLS
     if (nx_metadata_write_in_progress) {
         QMessageBox::information(this, tr("NX Archive"),
-                                 tr("Wait for the NX metadata edit to finish before starting a game."));
+                                 tr("Wait for the NX archive edit to finish before starting a game."));
         return;
     }
 #endif
@@ -3284,6 +3513,24 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
     if (boot_in_progress || close_pending || mod_store_open) {
         return;
     }
+    if (!filename.isEmpty() &&
+        !Common::FS::ValidatePath(std::filesystem::path{filename.toStdU16String()})) {
+        QMessageBox::warning(this, tr("Game path too long"),
+                             tr("Shorten the game's file or folder name, or move it closer to "
+                                "the root of the drive.\n\n%1")
+                                 .arg(filename));
+        return;
+    }
+    // The game reads the users itself and would start over with a temporary one. Reading them here
+    // lets a launch go ahead as soon as the file can be read again.
+    if (!QtCommon::system->IsPoweredOn()) {
+        auto& profiles = QtCommon::system->GetProfileManager();
+        profiles.ResetUserSaveFile();
+        if (profiles.UserSaveFileLocked()) {
+            ConfigureProfileManager::ShowUsersUnreadable(this);
+            return;
+        }
+    }
     if (whats_new_dialog) {
         whats_new_dialog->close();
     }
@@ -3299,7 +3546,9 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
         if (!emulation_running && !close_pending) {
             game_list->SetScanEnabled(true);
             game_list->PopulateAsync(UISettings::values.game_dirs);
-            if (startup_whats_new_pending) {
+            if (startup_automatic_reports_pending) {
+                QTimer::singleShot(0, this, &MainWindow::MaybeAskAboutAutomaticReports);
+            } else if (startup_whats_new_pending) {
                 QTimer::singleShot(0, this, &MainWindow::MaybeShowStartupWhatsNew);
             }
         }
@@ -3355,6 +3604,8 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
         per_game_auto_preset = per_game_config.IsAutoGraphicsPreset();
         QtCommon::system->HIDCore().ReloadInputDevices();
         QtCommon::system->ApplySettings();
+    } else if (loader && type == StartGameType::Normal) {
+        Config::LoadGameNetworkBlock(0, filename.toStdString());
     }
 
     if (!PcTrial::Check(PcTrial::Stage::PerGame, filename.toStdString(), title_id)) {
@@ -3422,7 +3673,8 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
         }
     }
 
-    if (loader && Common::Nextendo::OnlinePlayActive()) {
+    if (loader && !Settings::values.block_game_network.GetValue() &&
+        Common::Nextendo::OnlinePlayActive()) {
         QProgressDialog progress(tr("Checking online patches..."), QString{}, 0, 0, this);
         progress.setWindowModality(Qt::ApplicationModal);
         progress.setWindowFlag(Qt::WindowCloseButtonHint, false);
@@ -3443,13 +3695,35 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
         }
     }
 
+    {
+        std::string title = QtCommon::Game::ReadCustomTitle(title_id);
+        std::string version;
+        if (loader) {
+            if (title.empty()) {
+                loader->ReadTitle(title);
+            }
+            version = loader->ReadBootVersion(*QtCommon::system);
+        }
+        const auto device = Settings::values.vulkan_device.GetValue();
+        bug_reporter->SetGame(title_id, std::move(title), std::move(version),
+                              device < vk_device_records.size() ? vk_device_records[device].name
+                                                                : std::string{});
+    }
     QElapsedTimer load_timer;
     load_timer.start();
+    refused_guest_memory = Common::HostMemory::RefusedCommits();
     if (!LoadROM(filename, params)) {
+        bug_reporter->ClearGame();
         LOG_ERROR(Frontend, "Core load failed: elapsed_ms={}", load_timer.elapsed());
         return;
     }
     LOG_INFO(Frontend, "Core load completed: elapsed_ms={}", load_timer.elapsed());
+
+    vtx_hle_active = Core::Nx2Debug::VtxHleActive(QtCommon::system->Renderer());
+    if (const auto reason = ConfigurationShared::NvnFallbackMessage(); !reason.isEmpty()) {
+        Spotlight::StartupPrompt::Notify(this, Spotlight::StartupPrompt::Tone::Warning,
+                                         tr("Using Emulated GPU instead"), reason);
+    }
 
     const auto report_program_id = QtCommon::system->GetApplicationProcessProgramID();
     booted_program_id = report_program_id != 0 ? report_program_id : title_id;
@@ -3652,6 +3926,7 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
     LOG_INFO(Frontend, "Booting game: {:016X} | {} | {}", title_id, title_name, title_version);
     const auto gpu_vendor = QtCommon::system->GPU().Renderer().GetDeviceVendor();
     current_game_title = display_title;
+    bug_reporter->SetGame(title_id, display_title.toStdString(), title_version);
     UpdateWindowTitle(title_name, title_version, gpu_vendor);
 
     loading_screen->Prepare(QtCommon::system->GetAppLoader(), display_title,
@@ -3675,6 +3950,8 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
     } else if (ui->action_Single_Window_Mode->isChecked()) {
         KeepOnScreen(this);
     }
+    discord_program_id = booted_program_id;
+    discord_session_start = QDateTime::currentSecsSinceEpoch();
     OnStartGame();
 }
 
@@ -3872,9 +4149,6 @@ void MainWindow::OnEmulationStopped() {
     if (QtCommon::emu_thread && QtCommon::emu_thread->isRunning()) {
         return;
     }
-    if (bug_report_dialog) {
-        bug_report_dialog->StopCapture();
-    }
     UndoSessionSpeedChanges();
     shutdown_timer.stop();
     emu_terminate_timer.stop();
@@ -3890,13 +4164,18 @@ void MainWindow::OnEmulationStopped() {
     }
 
     emulation_running = false;
+    if (next_start_fullscreen) {
+        ui->action_Fullscreen->setChecked(*next_start_fullscreen);
+        next_start_fullscreen.reset();
+    }
+    bug_reporter->ClearGame();
     current_game_version.clear();
     booted_program_id = 0;
     update_input_timer.setInterval(idle_input_update_timeout);
     nextendo_version_check.reset();
 
     nextendo_social_timer.stop();
-    if (Common::Nextendo::OnlinePlayActive()) {
+    if (Network::LocalRedirect::OnlinePlayAllowed()) {
         const auto post_offline =
             [client_id = Settings::values.nextendo_client_id.GetValue(),
              profile = Service::Account::Nextendo::CurrentProfile(*QtCommon::system)] {
@@ -3916,7 +4195,9 @@ void MainWindow::OnEmulationStopped() {
 
     game_list->SetReportableProgramId(report_session ? report_session->program_id : 0);
 
-    discord_rpc->Update();
+    discord_program_id = 0;
+    discord_session_start = 0;
+    discord_rpc->Update(0);
     Common::FeralGamemode::Stop();
 
     // The emulation is stopped, so closing the window or not does not matter anymore
@@ -3965,6 +4246,7 @@ void MainWindow::OnEmulationStopped() {
     game_list->setEnabled(true);
 
     Settings::RestoreGlobalState(QtCommon::system->IsPoweredOn());
+    vtx_hle_active.reset();
     QtCommon::system->HIDCore().ReloadInputDevices();
     UpdateStatusButtons();
     LOG_INFO(Frontend, "Emulation cleanup completed");
@@ -3982,7 +4264,9 @@ void MainWindow::OnEmulationStopped() {
             }
             QTimer::singleShot(0, big_picture_nav, &Spotlight::BigPictureNav::FocusInitial);
         }
-        if (startup_whats_new_pending) {
+        if (startup_automatic_reports_pending) {
+            QTimer::singleShot(0, this, &MainWindow::MaybeAskAboutAutomaticReports);
+        } else if (startup_whats_new_pending) {
             QTimer::singleShot(0, this, &MainWindow::MaybeShowStartupWhatsNew);
         }
     }
@@ -4001,9 +4285,6 @@ void MainWindow::ShutdownGame(const QString& next) {
         shutdown_game_in_progress = false;
     };
 
-    if (bug_report_dialog) {
-        bug_report_dialog->StopCapture();
-    }
     // TODO(crueter): make this common as well (frontend_common?)
     play_time_manager->Stop();
     OnShutdownBegin();
@@ -4526,7 +4807,7 @@ void MainWindow::OnGameListDumpRomFS(u64 program_id, const std::string& game_pat
         }
     } else if (loader->GetFileType() == Loader::FileType::NUP) {
         // A NUP is never installed either: its loader gives the RomFS with the newest update
-        // already merged over the base.
+        // left on in Add-Ons already merged over the base.
         title_id = program_id;
         if (loader->ReadRomFS(romfs) != Loader::ResultStatus::Success || romfs == nullptr) {
             failed();
@@ -4554,6 +4835,10 @@ void MainWindow::OnGameListDumpRomFS(u64 program_id, const std::string& game_pat
         const FileSys::PatchManager pm{title_id, QtCommon::system->GetFileSystemController(),
                                        installed};
         romfs = pm.PatchRomFS(base_nca.get(), base_nca->GetRomFS(), type, packed_update_raw, false);
+    }
+    if (romfs == nullptr) {
+        failed();
+        return;
     }
 
     const auto dump_dir =
@@ -4917,11 +5202,14 @@ void MainWindow::InstallFilesToNAND(u64 program_id) {
 
     install_progress = new QProgressDialog(QString{}, tr("Cancel"), 0, total_size, this);
     install_progress->setWindowFlags(windowFlags() & ~Qt::WindowMaximizeButtonHint);
-    install_progress->setAttribute(Qt::WA_DeleteOnClose, true);
     install_progress->setFixedWidth(installDialog.GetMinimumWidth() + 40);
     install_progress->show();
 
     for (const QString& file : files) {
+        // An install removes the installed version of its title before it copies anything.
+        if (install_progress->wasCanceled()) {
+            break;
+        }
         install_progress->setWindowTitle(
             tr("Installing %1 of %2").arg(files.size() - remaining + 1).arg(files.size()));
         install_progress->setLabelText(QFileInfo(file).fileName());
@@ -4980,7 +5268,10 @@ void MainWindow::InstallFilesToNAND(u64 program_id) {
         --remaining;
     }
 
+    // Not WA_DeleteOnClose: closing the window cancels the install, which reads it until it ends.
+    // Progress still queued from the worker is delivered before the deletion.
     install_progress->close();
+    install_progress->deleteLater();
 
     if (detected_base_install) {
         QMessageBox::warning(
@@ -5083,7 +5374,10 @@ void MainWindow::OnStartGame() {
     play_time_manager->SetProgramId(QtCommon::system->GetApplicationProcessProgramID());
     play_time_manager->Start();
 
-    discord_rpc->Update();
+    if (discord_session_start == 0) {
+        discord_session_start = QDateTime::currentSecsSinceEpoch();
+    }
+    discord_rpc->Update(discord_session_start);
     Common::FeralGamemode::Start();
 }
 
@@ -5200,7 +5494,7 @@ void MainWindow::OnExecuteProgram(std::size_t program_index) {
 
     LOG_DEBUG(Frontend, "ExecuteProgram booting from path: {}", filename.toStdString());
 
-    BootGame(filename, params);
+    BootGame(filename, params, StartGameType::Normal, BootScanWait::VisibleRows, false);
 }
 
 bool MainWindow::OnLaunchInNewSession(u64 program_id, std::vector<std::vector<u8>> parameters) {
@@ -5347,6 +5641,7 @@ void MainWindow::ToggleFullscreen() {
     if (!emulation_running) {
         return;
     }
+    next_start_fullscreen.reset();
     if (ui->action_Fullscreen->isChecked()) {
         ShowFullscreen();
     } else {
@@ -5569,9 +5864,10 @@ void MainWindow::SetBigPictureMode(bool enabled, bool play_boot) {
             loading_screen->SetBigPictureMode(true);
         }
         game_list->SetBigPictureViewOverride(true);
-        ui->action_Grid_View->setChecked(true);
-        ui->action_Tree_View->setChecked(false);
-        ui->action_Carousel_View->setChecked(true);
+        const auto view = game_list->EffectiveViewMode();
+        ui->action_Grid_View->setChecked(view != Settings::GameListMode::TreeView);
+        ui->action_Tree_View->setChecked(view == Settings::GameListMode::TreeView);
+        ui->action_Carousel_View->setChecked(view == Settings::GameListMode::CarouselView);
         CheckIconSize();
         launcher->SetBigPictureMode(true);
         if (big_picture_nav != nullptr) {
@@ -5929,7 +6225,7 @@ void MainWindow::OnConfigure() {
     OpenGlobalConfiguration(false);
 }
 
-void MainWindow::OpenGlobalConfiguration(bool profiles, bool get_started) {
+void MainWindow::OpenGlobalConfiguration(bool profiles, bool get_started, bool bug_reports) {
     if (PcTrial::SettingsLocked()) {
         return;
     }
@@ -5947,14 +6243,18 @@ void MainWindow::OpenGlobalConfiguration(bool profiles, bool get_started) {
 #endif
 
     Settings::SetConfiguringGlobal(true);
-    UISettings::values.fullscreen = ui->action_Fullscreen->isChecked();
+    UISettings::values.fullscreen =
+        next_start_fullscreen.value_or(ui->action_Fullscreen->isChecked());
     // The tone the stylesheet and palette were last resolved with; the dialog previews others.
     int themed_tone = Spotlight::BackgroundTone();
-    ConfigureDialog configure_dialog(this, hotkey_registry, input_subsystem.get(),
-                                     vk_device_records, *QtCommon::system, *config,
-                                     !multiplayer_state->IsHostingPublicRoom());
+    ConfigureDialog configure_dialog(
+        this, hotkey_registry, input_subsystem.get(), vk_device_records, *QtCommon::system, *config,
+        !multiplayer_state->IsHostingPublicRoom(), bug_reporter->News());
     if (profiles) {
         configure_dialog.ShowProfiles();
+    }
+    if (bug_reports) {
+        configure_dialog.ShowBugReports();
     }
     const auto selected = game_list->SelectedGame();
     if (emulation_running) {
@@ -5978,8 +6278,15 @@ void MainWindow::OpenGlobalConfiguration(bool profiles, bool get_started) {
             &MainWindow::OnLanguageChanged);
     connect(&configure_dialog, &ConfigureDialog::OpenGameFolderRequested, this,
             &MainWindow::OnGameListOpenDirectory);
-    connect(&configure_dialog, &ConfigureDialog::FullscreenOnStartChanged,
-            ui->action_Fullscreen, &QAction::setChecked);
+    connect(&configure_dialog, &ConfigureDialog::FullscreenOnStartChanged, this,
+            [this](bool enabled) {
+                // The action follows the window while a game runs.
+                if (emulation_running) {
+                    next_start_fullscreen = enabled;
+                } else {
+                    ui->action_Fullscreen->setChecked(enabled);
+                }
+            });
     connect(&configure_dialog, &ConfigureDialog::BackgroundTonePreviewed, this,
             [this, &themed_tone] {
                 themed_tone = Spotlight::BackgroundTone();
@@ -6048,6 +6355,7 @@ void MainWindow::OpenGlobalConfiguration(bool profiles, bool get_started) {
         SetDefaultUIGeometry();
         RestoreUIState();
     }
+    bug_reporter->SetAutomatic(AutomaticReportsAnswer());
     InitializeHotkeys();
 
     const bool background_tone_restored = restore_background_tone();
@@ -6056,6 +6364,8 @@ void MainWindow::OpenGlobalConfiguration(bool profiles, bool get_started) {
     }
     if (UISettings::values.enable_discord_presence.GetValue() != old_discord_presence) {
         SetDiscordEnabled(UISettings::values.enable_discord_presence.GetValue());
+    } else if (discord_rpc != nullptr) {
+        discord_rpc->Update(discord_session_start);
     }
     if (UISettings::values.enable_gamemode.GetValue() != old_gamemode) {
         SetGamemodeEnabled(UISettings::values.enable_gamemode.GetValue());
@@ -6102,7 +6412,11 @@ void MainWindow::OpenGlobalConfiguration(bool profiles, bool get_started) {
 #ifdef ENABLE_UPDATE_CHECKER
     // A switch between Stable and Nightly is only offered when asked for, so changing the channel
     // checks it right away.
-    if (UISettings::values.update_channel.GetValue() != old_update_channel) {
+    if (auto* const news = bug_reporter->News()) {
+        news->SetNightly(SelectedUpdateChannel() == UpdateChecker::Channel::Nightly);
+    }
+    if (UISettings::values.update_channel.GetValue() != old_update_channel ||
+        configure_dialog.NextAction() == ConfigureDialog::FollowUp::CheckForUpdates) {
         CheckForUpdates(true);
     }
 #endif
@@ -6142,11 +6456,19 @@ void MainWindow::OpenGlobalConfiguration(bool profiles, bool get_started) {
     controller_dialog->refreshConfiguration();
     QtCommon::system->ApplySettings();
 
-    if (configure_dialog.NextAction() == ConfigureDialog::FollowUp::ReviewRecommendedSettings) {
+    switch (configure_dialog.NextAction()) {
+    case ConfigureDialog::FollowUp::ReviewRecommendedSettings:
         OnApplyRecommendedSettings();
-    }
-    if (configure_dialog.NextAction() != ConfigureDialog::FollowUp::Close) {
+        [[fallthrough]];
+    case ConfigureDialog::FollowUp::Reopen:
         QTimer::singleShot(0, this, &MainWindow::OnConfigure);
+        break;
+    case ConfigureDialog::FollowUp::ReportBug:
+        QTimer::singleShot(0, bug_reporter, &BugReporter::Open);
+        break;
+    case ConfigureDialog::FollowUp::CheckForUpdates:
+    case ConfigureDialog::FollowUp::Close:
+        break;
     }
 }
 
@@ -6343,7 +6665,7 @@ bool MainWindow::OpenModStore(QWidget* parent, u64 initial_title_id, const std::
     }
     if (nx_metadata_write_in_progress) {
         QMessageBox::information(parent, tr("Mod Store"),
-                                 tr("Wait for the NX metadata edit to finish before browsing mods."));
+                                 tr("Wait for the NX archive edit to finish before browsing mods."));
         return false;
     }
     if (game_list->IsPopulating()) {
@@ -6520,8 +6842,9 @@ void MainWindow::OpenPerGameConfiguration(u64 title_id, const std::string& file_
 
     if (result != QDialog::Accepted && !UISettings::values.configuration_applied) {
         // Artwork saved before a failed save of the rest stays saved after Cancel: show it.
-        Settings::RestoreGlobalState(QtCommon::system->IsPoweredOn());
-        if (UISettings::values.is_game_list_reload_pending.exchange(false)) {
+        const bool is_powered_on = QtCommon::system->IsPoweredOn();
+        Settings::RestoreGlobalState(is_powered_on);
+        if (!is_powered_on && UISettings::values.is_game_list_reload_pending.exchange(false)) {
             game_list->PopulateAsync(UISettings::values.game_dirs);
         }
         return;
@@ -6538,7 +6861,7 @@ void MainWindow::OpenPerGameConfiguration(u64 title_id, const std::string& file_
     const bool is_powered_on = QtCommon::system->IsPoweredOn();
     Settings::RestoreGlobalState(is_powered_on);
     QtCommon::system->HIDCore().ReloadInputDevices();
-    if (UISettings::values.is_game_list_reload_pending.exchange(false)) {
+    if (!is_powered_on && UISettings::values.is_game_list_reload_pending.exchange(false)) {
         game_list->PopulateAsync(UISettings::values.game_dirs);
     }
 
@@ -6694,8 +7017,44 @@ void MainWindow::OnInstallDecryptionKeys() {
     OnCheckFirmwareDecryption();
 }
 
+void MainWindow::MaybeAskAboutAutomaticReports() {
+    if (!startup_automatic_reports_pending || !isVisible() || boot_in_progress ||
+        emulation_running || close_pending) {
+        return;
+    }
+    if (auto* const modal = QApplication::activeModalWidget()) {
+        if (auto* const dialog = qobject_cast<QDialog*>(modal)) {
+            connect(dialog, &QDialog::finished, this, &MainWindow::MaybeAskAboutAutomaticReports,
+                    Qt::ConnectionType(Qt::QueuedConnection | Qt::SingleShotConnection |
+                                       Qt::UniqueConnection));
+        }
+        return;
+    }
+    startup_automatic_reports_pending = false;
+    const bool on = AutomaticReportsQuestion::Ask(this);
+    config->SaveAutomaticReports(on);
+    bug_reporter->SetAutomatic(AutomaticReportsAnswer());
+    MaybeShowStartupGetStarted();
+    MaybeShowStartupWhatsNew();
+    MaybeReportCrashes();
+}
+
+void MainWindow::MaybeReportCrashes() {
+    if (startup_automatic_reports_pending || startup_get_started_pending || close_pending) {
+        return;
+    }
+    bug_reporter->ReportCrashes();
+}
+
+bool MainWindow::MayShowReportNews() const {
+    return !startup_automatic_reports_pending && !startup_get_started_pending &&
+           !startup_whats_new_pending && isVisible() && !boot_in_progress && !emulation_running &&
+           !close_pending && !launcher->IsBigPictureBootRunning() &&
+           !(whats_new_dialog && whats_new_dialog->isVisible());
+}
+
 void MainWindow::MaybeShowStartupGetStarted() {
-    if (!startup_get_started_pending || !isVisible() || boot_in_progress || emulation_running ||
+    if (!startup_get_started_pending || startup_automatic_reports_pending || !isVisible() || boot_in_progress || emulation_running ||
         close_pending) {
         return;
     }
@@ -6712,10 +7071,11 @@ void MainWindow::MaybeShowStartupGetStarted() {
     startup_get_started_pending = false;
     UISettings::values.first_start = false;
     OpenGlobalConfiguration(false, true);
+    MaybeReportCrashes();
 }
 
 void MainWindow::MaybeShowStartupWhatsNew() {
-    if (!startup_whats_new_pending || !isVisible() || UISettings::values.first_start.GetValue() ||
+    if (!startup_whats_new_pending || startup_automatic_reports_pending || !isVisible() || UISettings::values.first_start.GetValue() ||
         boot_in_progress || emulation_running || close_pending) {
         return;
     }
@@ -7048,14 +7408,34 @@ void MainWindow::OnGameListEditNxMetadata(const std::string& game_path) {
 
 void MainWindow::OnGameListNxTool(const std::string& game_path,
                                   void (NxTools::*tool)(const std::string&)) {
+    (nx_tools->*tool)(game_path);
+}
+
+void MainWindow::OnGameListManageNx(
+    const std::string& game_path,
+    void (NxTools::*tool)(const std::string&, const std::function<bool()>&)) {
     // An archive edited in place must not be read by a running game.
-    if (emulation_running && tool != &NxTools::ConvertToNx &&
-        current_game_path == QString::fromStdString(game_path)) {
+    if (emulation_running && current_game_path == QString::fromStdString(game_path)) {
         ArchiveNotice(this, tr("NX Archive"),
                                  tr("Stop the game before changing its NX archive."));
         return;
     }
-    (nx_tools->*tool)(game_path);
+    (nx_tools->*tool)(game_path, [this] { return PrepareNxToolWrite(); });
+}
+
+bool MainWindow::PrepareNxToolWrite() {
+    // The archive of a running game was refused above; while another game runs, its provider
+    // entries stay and the job proceeds without the scan release (scans are already off).
+    if (emulation_running) {
+        return true;
+    }
+    // Hold boot and other NX writes off and keep the scan readers released for the whole job:
+    // its edit lock waits on the archive's shared lock. InPlaceWriteFinished restores this.
+    nx_metadata_write_in_progress = true;
+    game_list->SetScanEnabled(false);
+    // The manual provider keeps NX sessions alive through registered updates and DLC.
+    QtCommon::provider->ClearAllEntries();
+    return true;
 }
 #endif
 
@@ -7753,54 +8133,7 @@ void MainWindow::LaunchFirmwareApplet(u64 raw_program_id,
     if (auto applet_nca =
             bis_system->GetEntry(u64(program_id), FileSys::ContentRecordType::Program);
         applet_nca) {
-        if (auto const applet_id =
-                [program_id] {
-                    using namespace Service::AM;
-                    switch (program_id) {
-                    case AppletProgramId::OverlayDisplay:
-                        return AppletId::OverlayDisplay;
-                    case AppletProgramId::QLaunch:
-                        return AppletId::QLaunch;
-                    case AppletProgramId::Starter:
-                        return AppletId::Starter;
-                    case AppletProgramId::Auth:
-                        return AppletId::Auth;
-                    case AppletProgramId::Cabinet:
-                        return AppletId::Cabinet;
-                    case AppletProgramId::Controller:
-                        return AppletId::Controller;
-                    case AppletProgramId::DataErase:
-                        return AppletId::DataErase;
-                    case AppletProgramId::Error:
-                        return AppletId::Error;
-                    case AppletProgramId::NetConnect:
-                        return AppletId::NetConnect;
-                    case AppletProgramId::ProfileSelect:
-                        return AppletId::ProfileSelect;
-                    case AppletProgramId::SoftwareKeyboard:
-                        return AppletId::SoftwareKeyboard;
-                    case AppletProgramId::MiiEdit:
-                        return AppletId::MiiEdit;
-                    case AppletProgramId::Web:
-                        return AppletId::Web;
-                    case AppletProgramId::Shop:
-                        return AppletId::Shop;
-                    case AppletProgramId::PhotoViewer:
-                        return AppletId::PhotoViewer;
-                    case AppletProgramId::Settings:
-                        return AppletId::Settings;
-                    case AppletProgramId::OfflineWeb:
-                        return AppletId::OfflineWeb;
-                    case AppletProgramId::LoginShare:
-                        return AppletId::LoginShare;
-                    case AppletProgramId::WebAuth:
-                        return AppletId::WebAuth;
-                    case AppletProgramId::MyPage:
-                        return AppletId::MyPage;
-                    default:
-                        return AppletId::None;
-                    }
-                }();
+        if (auto const applet_id = AppletIdOf(program_id);
             applet_id != Service::AM::AppletId::None) {
             QtCommon::system->GetFrontendAppletHolder().SetCurrentAppletId(applet_id);
             if (cabinet_mode)
@@ -7841,9 +8174,6 @@ void MainWindow::OnCaptureScreenshot() {
                            .arg(title_id, 16, 16, QLatin1Char{'0'})
                            .arg(date);
 
-    if (!Common::FS::CreateDir(screenshot_path.toStdString()))
-        return;
-
 #ifdef _WIN32
     if (UISettings::values.enable_screenshot_save_as) {
         OnPauseGame();
@@ -7855,17 +8185,36 @@ void MainWindow::OnCaptureScreenshot() {
         }
     }
 #endif
-    render_window->CaptureScreenshot(filename);
+    auto* save = new QFutureWatcher<QString>(QtCommon::emu_thread.get());
+    connect(save, &QFutureWatcher<QString>::finished, this, [this, save, filename] {
+        save->deleteLater();
+        if (save->isCanceled() || !emulation_running || shutdown_game_in_progress ||
+            QtCommon::system->IsShuttingDown()) {
+            return;
+        }
+        const QString error = save->result();
+        QWidget* area = render_window->isVisible() ? render_window : centralWidget();
+        if (error.isEmpty()) {
+            LOG_INFO(Frontend, "Screenshot saved to \"{}\"", filename.toStdString());
+            if (UISettings::values.screenshot_flash && !RunningUnderGamescope()) {
+                Screenshot::Flash(area);
+            }
+            if (UISettings::values.screenshot_sound) {
+                Screenshot::PlayShutter();
+            }
+        } else {
+            LOG_ERROR(Frontend, "Failed to save screenshot to \"{}\": {}", filename.toStdString(),
+                      error.toStdString());
+        }
+        screenshot_notice->ShowScreenshot(area, error);
+    });
+    save->setFuture(render_window->CaptureScreenshot(filename));
 }
 
 void MainWindow::OnReportBug() {
-    if (bug_report_dialog || QtCommon::emu_thread == nullptr || !QtCommon::emu_thread->IsRunning()) {
-        return;
+    if (!shutdown_game_in_progress) {
+        bug_reporter->Open();
     }
-    BugReportDialog dialog(*QtCommon::system, this);
-    bug_report_dialog = &dialog;
-    dialog.exec();
-    bug_report_dialog = nullptr;
 }
 
 void MainWindow::KeepNextendoSessionAlive() {
@@ -7882,7 +8231,7 @@ void MainWindow::KeepNextendoSessionAlive() {
 }
 
 void MainWindow::UpdateNextendoSocial() {
-    if (!Common::Nextendo::OnlinePlayActive() || nextendo_social_watcher.isRunning()) {
+    if (!Network::LocalRedirect::OnlinePlayAllowed() || nextendo_social_watcher.isRunning()) {
         return;
     }
     nextendo_social_watcher.setFuture(
@@ -7928,7 +8277,7 @@ void MainWindow::CheckNextendoOnlineStatus() {
 
 void MainWindow::CheckNextendoGameVersion(u64 title_id,
                                          std::optional<std::string> foreground_version) {
-    if (title_id == 0 || !Common::Nextendo::OnlinePlayActive()) {
+    if (title_id == 0 || !Network::LocalRedirect::OnlinePlayAllowed()) {
         nextendo_version_check.reset();
         return;
     }
@@ -8069,6 +8418,18 @@ void MainWindow::OnEmulatorUpdateAvailable() {
     }
 
     UpdateDialog dialog(release, result.channel_switch, RunningBuildName(), this);
+    if (const auto* const news = bug_reporter->News()) {
+        const bool nightly = release.tag == UpdateChecker::NightlyTag;
+        const auto fixes = BugReports::FixesIn(
+            news->Reports(),
+            {.tag = nightly ? "nightly-" + release.commit.substr(0, 10) : release.tag,
+             .date = BugReports::NightlyDate(release.title)},
+            news->Player());
+        if (!fixes.empty()) {
+            const Spotlight::ToolsDialogLayout look(&dialog);
+            dialog.AddNote(MakeFixesNote(*news, fixes, look.tv ? 1.4 * look.scale : 1.0));
+        }
+    }
     const auto answer = dialog.exec();
     if (result.channel_switch) {
         return;
@@ -8127,6 +8488,7 @@ void MainWindow::OnApplicationChanged(u64 program_id) {
         title_name = fmt::format("{:016X}", program_id);
     }
     current_game_title = QString::fromStdString(title_name);
+    bug_reporter->SetGame(program_id, title_name, title_version);
 
     if (const auto* process = QtCommon::system->Kernel().ApplicationProcess(); process != nullptr) {
         const auto instruction_set_suffix = process->Is64Bit() ? tr("(64-bit)") : tr("(32-bit)");
@@ -8146,6 +8508,12 @@ void MainWindow::OnApplicationChanged(u64 program_id) {
     // Switch to record playtime for the running program
     if (play_time_manager)
         play_time_manager->SetProgramId(program_id);
+
+    if (discord_program_id != program_id || discord_session_start == 0) {
+        discord_program_id = program_id;
+        discord_session_start = QDateTime::currentSecsSinceEpoch();
+    }
+    discord_rpc->Update(discord_session_start);
 }
 
 void MainWindow::UpdateWindowTitle(std::string_view title_name, std::string_view title_version,
@@ -8238,6 +8606,24 @@ void MainWindow::UpdateStatusBar() {
         return;
     }
 
+    // Most games stop without a message when an allocation fails: say why, once per game.
+    constexpr u64 Told = ~u64{0};
+    if (refused_guest_memory != Told &&
+        refused_guest_memory != Common::HostMemory::RefusedCommits()) {
+        refused_guest_memory = Told;
+        QMetaObject::invokeMethod(
+            this,
+            [this] {
+                Spotlight::StartupPrompt::Notify(
+                    this, Spotlight::StartupPrompt::Tone::Error, tr("Windows is out of memory"),
+                    tr("The game asked for more memory, and Windows had none left. The game may "
+                       "freeze or close. Close other programs or make the Windows page file "
+                       "larger, then start the game again."));
+            },
+            Qt::QueuedConnection);
+    }
+
+    Common::Nx2Activity::CheckForSleep();
     UpdateOnlineSpeedLock();
     tas_action->setText(Settings::values.tas_enable.GetValue() ? GetTasStateDescription()
                                                                : QString{});
@@ -8309,6 +8695,8 @@ void MainWindow::UpdateStatusBar() {
         fullscreen_shader_active = enabled && left > 0;
     }
 
+    // The performance overlay reads both status strings from this sample.
+    UpdateFrameGenButton();
     emit statsUpdated(results, shader_notify);
 
     QString fpsText = tr("Game: %1 FPS").arg(std::round(results.average_game_fps), 0, 'f', 0);
@@ -8349,7 +8737,6 @@ void MainWindow::UpdateStatusBar() {
                                                     : QString{});
     ingame_bar->SetStats(results.average_game_fps, frame_gen_fps, results.frametime * 1000.0,
                          at_target, session_status_text);
-    UpdateFrameGenButton();
     UpdateInGameGraphicsSummary();
 }
 
@@ -8457,8 +8844,17 @@ void MainWindow::UpdateAPIText() {
     const auto renderer_status_text = ConfigurationShared::TranslateMapText(
         translator, ConfigurationShared::renderer_backend_texts_map.find(api)->second);
     renderer_status_action->setText(tr("Renderer: %1").arg(renderer_status_text));
+    ConfigurationShared::GraphicsPathStatus path;
+    if (graphics_path_action) {
+        path = ConfigurationShared::GetGraphicsPathStatus(vtx_hle_active);
+        graphics_path_action->setText(tr("Graphics path: %1").arg(path.name));
+        graphics_path_action->setToolTip(path.tooltip);
+        graphics_path_action->setEnabled(!vtx_hle_active.has_value() && !PcTrial::SettingsLocked());
+        ingame_menu->SetGraphicsPath(path.name, path.tooltip);
+    }
     ingame_bar->SetConfiguration(renderer_status_text,
-                                 Settings::IsDockedMode() ? tr("Docked") : tr("Handheld"));
+                                 Settings::IsDockedMode() ? tr("Docked") : tr("Handheld"),
+                                 path.name, path.tooltip);
 }
 
 void MainWindow::UpdateFilterText() {
@@ -8503,22 +8899,35 @@ void MainWindow::UpdateFrameGenButton() {
     const bool flyhigh_fallback = selected_type == Settings::FrameGenType::FlyHigh &&
                                   emulation_running &&
                                   frame_gen_state == VideoCore::FrameGenState::MissingFlyHigh;
-    const Settings::FrameGenType shown_type =
-        dlssg_fallback || flyhigh_fallback ? Settings::FrameGenType::OpticalFlow : selected_type;
+    const bool lsfg4_fallback = selected_type == Settings::FrameGenType::Lsfg4 &&
+                                emulation_running &&
+                                frame_gen_state == VideoCore::FrameGenState::Lsfg4Fallback;
+    const Settings::FrameGenType shown_type = dlssg_fallback || flyhigh_fallback || lsfg4_fallback
+                                                  ? Settings::FrameGenType::OpticalFlow
+                                                  : selected_type;
     const QString& type_text =
         ConfigurationShared::frame_gen_type_texts_map.find(shown_type)->second;
     const QString type = shown_type == Settings::FrameGenType::NvidiaDlssG
                              ? QStringLiteral("DLSS-G")
                              : ConfigurationShared::TranslateMapText(translator, type_text).toUpper();
-    const u32 target_rate = Settings::values.frame_gen_target_rate.GetValue();
-    const QString mode = target_rate == 0
-                             ? tr("%1 ×%2").arg(type).arg(Settings::FrameGenMultiplier())
-                             : tr("%1 Auto").arg(type);
-    const QString target = target_rate == 0
-                               ? QString()
-                               : tr(" It adds up to %1 frames per game frame to reach %2 FPS.")
-                                     .arg(Settings::MAX_FRAME_GEN_MULTIPLIER - 1)
-                                     .arg(target_rate);
+    u32 target_rate = Settings::values.frame_gen_target_rate.GetValue();
+    u32 multiplier = Settings::FrameGenMultiplier();
+#ifdef EGLANTINE_STREAMLINE
+    if (emulation_running && frame_gen_state == VideoCore::FrameGenState::NvidiaFrameGen) {
+        // DLSS-G has its own hardware limit and doesn't use the target-rate pacer.
+        multiplier = Vulkan::Streamline::FrameGenGenerated() + 1;
+        target_rate = 0;
+    }
+#endif
+    const QString mode =
+        target_rate == 0 ? tr("%1 ×%2").arg(type).arg(multiplier) : tr("%1 Auto").arg(type);
+    const QString target =
+        target_rate == 0 ? QString()
+        : shown_type == Settings::FrameGenType::Lsfg4
+            ? tr(" LSFG 4.0 adds up to one frame per game frame to reach %1 FPS.").arg(target_rate)
+            : tr(" It adds up to %1 frames per game frame to reach %2 FPS.")
+                  .arg(Settings::MAX_FRAME_GEN_MULTIPLIER - 1)
+                  .arg(target_rate);
 
     if (!emulation_running) {
         frame_gen_status_text = mode;
@@ -8540,20 +8949,26 @@ void MainWindow::UpdateFrameGenButton() {
         unavailable = tr("This build was compiled without frame generation.");
         break;
     case VideoCore::FrameGenState::UnsupportedGpu:
-        unavailable = tr("This GPU lacks Vulkan features LSFG needs (Vulkan memory model and null "
-                         "descriptors). Lichii Optical Flow Frame Generation may still work.");
+        unavailable = tr("This GPU lacks a Vulkan feature required by LSFG. "
+                         "Try Lichii Optical Flow Frame Generation.");
         break;
     case VideoCore::FrameGenState::UnsupportedSurface:
         unavailable = tr("This GPU can't write to the window's swapchain format from a shader, so "
                          "generated frames can't be presented.");
         break;
     case VideoCore::FrameGenState::MissingLosslessDll:
+#ifdef HAS_LSFG4
+        unavailable = tr("Check LSFG 3.1 in Graphics → Frame rate. Import Lossless.dll from "
+                         "your Steam copy of Lossless Scaling.");
+#else
         unavailable = tr("LSFG needs Lossless.dll from Lossless Scaling in the \"lossless\" folder "
                          "of the user directory. It is missing or could not be loaded.");
+#endif
         break;
     case VideoCore::FrameGenState::NvidiaFrameGen:
         break;
     case VideoCore::FrameGenState::MissingFlyHigh:
+    case VideoCore::FrameGenState::Lsfg4Fallback:
         break;
     }
 
@@ -8566,8 +8981,10 @@ void MainWindow::UpdateFrameGenButton() {
     }
 
     const QString fallback =
-        dlssg_fallback ? tr(" NVIDIA DLSS Frame Generation can't run for this game or setup, so "
-                            "Lichii Optical Flow Frame Generation runs instead; the log says why.")
+        dlssg_fallback   ? tr(" NVIDIA DLSS Frame Generation can't run for this game or setup, so "
+                                "Lichii Optical Flow Frame Generation runs instead; the log says why.")
+        : lsfg4_fallback ? tr(" LSFG 4.0 is unavailable. Check Lossless Scaling in Graphics, "
+                              "SDR output and the log. Lichii Optical Flow is running instead.")
         : flyhigh_fallback
             ? tr(" FlyHigh can't run yet (its model is not downloaded, or the log says why), so "
                  "Lichii Optical Flow runs instead. Use the gear next to FlyHigh to open its "
@@ -8627,7 +9044,8 @@ void MainWindow::UpdateUISettings() {
     }
     UISettings::values.state = saveState();
     UISettings::values.single_window_mode = ui->action_Single_Window_Mode->isChecked();
-    UISettings::values.fullscreen = ui->action_Fullscreen->isChecked();
+    UISettings::values.fullscreen =
+        next_start_fullscreen.value_or(ui->action_Fullscreen->isChecked());
     UISettings::values.show_status_bar = ui->action_Show_Status_Bar->isChecked();
     UISettings::values.show_perf_overlay = ui->action_Show_Performance_Overlay->isChecked();
 
@@ -8652,135 +9070,7 @@ void MainWindow::AutoAssignSingleController() {
     }
     last_controller_autodetect = now;
 
-    auto& players = Settings::values.players.GetValue();
-    if (players.empty()) {
-        return;
-    }
-
-    // In docked mode the pad the user holds is Player 1, in handheld mode it is the Handheld
-    // entry. Only a connected entry is reconciled, and Player 1 wins if both are connected.
-    const Core::HID::NpadIdType candidates[2]{Core::HID::NpadIdType::Player1,
-                                              Core::HID::NpadIdType::Handheld};
-    Settings::PlayerInput* active{};
-    Core::HID::NpadIdType active_id{};
-    for (const auto id : candidates) {
-        const auto index = Service::HID::NpadIdTypeToIndex(id);
-        if (index >= players.size() || !players[index].connected) {
-            continue;
-        }
-        active = &players[index];
-        active_id = id;
-        break;
-    }
-    if (active == nullptr) {
-        return;
-    }
-    auto& player = *active;
-    const char* const player_name =
-        active_id == Core::HID::NpadIdType::Handheld ? "Handheld" : "Player 1";
-
-    const auto is_controller_engine = [](const std::string& engine) {
-        return engine.empty() || engine == "any" || engine == "sdl" || engine == "joycon" ||
-               engine == "gcpad";
-    };
-
-    // Only take over when the buttons are controller mappings, "any" or nothing at all.
-    // Keyboard, mouse and UDP mappings are explicit choices and are left alone.
-    for (const auto& button : player.buttons) {
-        if (!is_controller_engine(Common::ParamPackage{button}.Get("engine", ""))) {
-            return;
-        }
-    }
-
-    // Leave the choice to the user when more than one controller is connected.
-    std::vector<Common::ParamPackage> controllers;
-    for (const auto& device : input_subsystem->GetInputDevices()) {
-        const auto engine = device.Get("engine", "");
-        if (engine == "sdl" || engine == "joycon" || engine == "gcpad") {
-            controllers.push_back(device);
-        }
-    }
-    if (controllers.size() != 1) {
-        controller_autodetect_key.clear();
-        return;
-    }
-    const auto& device = controllers.front();
-
-    const auto device_engine = device.Get("engine", "");
-    const auto device_guid = device.Get("guid", "");
-    const auto device_port = device.Get("port", -1);
-
-    // Re-evaluate when the pad or the saved mapping changes: a per-game profile can load stale
-    // bindings while the same pad stays connected, and this scan runs every second.
-    std::string mapping_key =
-        device_engine + "|" + device_guid + "|" + std::to_string(device_port) + "|";
-    for (const auto& button : player.buttons) {
-        mapping_key += button;
-    }
-    for (const auto& analog : player.analogs) {
-        mapping_key += analog;
-    }
-    for (const auto& motion : player.motions) {
-        mapping_key += motion;
-    }
-    if (mapping_key == controller_autodetect_key) {
-        return;
-    }
-    controller_autodetect_key = std::move(mapping_key);
-
-    // Already bound to the pad that is connected: nothing to do. A saved mapping for a pad that
-    // is no longer present falls through and is replaced.
-    for (const auto& button : player.buttons) {
-        const Common::ParamPackage param{button};
-        if (param.Get("engine", "") == device_engine && param.Get("guid", "") == device_guid &&
-            param.Get("port", -1) == device_port) {
-            return;
-        }
-    }
-
-    const auto display = device.Get("display", "controller");
-    const auto buttons = input_subsystem->GetButtonMappingForDevice(device);
-    if (buttons.empty()) {
-        return;
-    }
-    auto* controller = QtCommon::system->HIDCore().GetEmulatedController(active_id);
-    if (controller == nullptr) {
-        return;
-    }
-
-    for (const auto& [index, mapping] : buttons) {
-        auto param = mapping;
-        param.Set("display", display);
-        player.buttons[static_cast<std::size_t>(index)] = param.Serialize();
-        controller->SetButtonParam(static_cast<std::size_t>(index), param);
-    }
-    // Sticks and motion keep a non-controller source the user configured on purpose (a keyboard
-    // stick, a cemuhookudp motion server); only controller mappings are replaced.
-    for (const auto& [index, mapping] : input_subsystem->GetAnalogMappingForDevice(device)) {
-        const auto slot = static_cast<std::size_t>(index);
-        if (slot >= player.analogs.size() ||
-            !is_controller_engine(Common::ParamPackage{player.analogs[slot]}.Get("engine", ""))) {
-            continue;
-        }
-        auto param = mapping;
-        param.Set("display", display);
-        player.analogs[slot] = param.Serialize();
-        controller->SetStickParam(slot, param);
-    }
-    for (const auto& [index, mapping] : input_subsystem->GetMotionMappingForDevice(device)) {
-        const auto slot = static_cast<std::size_t>(index);
-        if (slot >= player.motions.size() ||
-            !is_controller_engine(Common::ParamPackage{player.motions[slot]}.Get("engine", ""))) {
-            continue;
-        }
-        auto param = mapping;
-        param.Set("display", display);
-        player.motions[slot] = param.Serialize();
-        controller->SetMotionParam(slot, param);
-    }
-
-    LOG_INFO(Frontend, "Auto-assigned {} to {} (engine={} guid={} port={})", player_name, display,
-             device_engine, device_guid, device_port);
+    AutoAssignController(QtCommon::system->HIDCore(), *input_subsystem, controller_autodetect_key);
 }
 
 void MainWindow::HideMouseCursor() {
@@ -8951,15 +9241,28 @@ bool MainWindow::ConfirmClose() {
         UISettings::values.confirm_before_stopping.GetValue() == ConfirmStop::Ask_Based_On_Game)
         return true;
 
-    return ConfirmCard(this, tr("Close Lichii?"),
-                       tr("The game is still running. Any unsaved progress will be lost."),
-                       tr("Close"), QStringLiteral("x"), &close_confirmation);
+    close_question.Start(
+        [this] {
+            // A SIGTERM or the end of the game can come before the card.
+            return close_pending || QtCommon::emu_thread == nullptr ||
+                   ConfirmCard(this, tr("Close Lichii?"),
+                               tr("The game is still running. Any unsaved progress will be lost."),
+                               tr("Close"), QStringLiteral("x"), &close_confirmation);
+        },
+        [this] {
+            close_pending = true;
+            close();
+        });
+    return false;
 }
 
 void MainWindow::closeEvent(QCloseEvent* event) {
+    // A spontaneous close comes from the window system (on SteamOS game mode, gamescope);
+    // a non-spontaneous one from the app itself (the Exit hotkey, the menu). Reports of the
+    // exit prompt appearing on its own (#2211) need that origin to go anywhere.
+    LOG_INFO(Frontend, "Close requested: spontaneous={}, exit locked={}", event->spontaneous(),
+             QtCommon::system ? QtCommon::system->GetExitLocked() : false);
     if (!close_pending && !ConfirmClose()) {
-        // A declined close leaves nothing pending: later closes ask again.
-        close_pending = false;
         event->ignore();
         return;
     }
@@ -8995,6 +9298,7 @@ void MainWindow::closeEvent(QCloseEvent* event) {
     if (QtCommon::emu_thread != nullptr)
         ShutdownGame();
 
+    bug_reporter->Close();
     render_window->close();
     multiplayer_state->Close();
     QtCommon::system->HIDCore().UnloadInputDevices();
@@ -9035,9 +9339,18 @@ bool MainWindow::DropAction(QDropEvent* event) {
         return false;
     }
 
-    const QMimeData* mime_data = event->mimeData();
-    const QString& filename = mime_data->urls().at(0).toLocalFile();
+    OpenFile(event->mimeData()->urls().at(0).toLocalFile());
+    return true;
+}
 
+bool MainWindow::CanOpenFile() const {
+    // boot_wait_timer runs while a game waits for the library scan. Another BootGame replaces it.
+    return isVisible() && !boot_in_progress && !boot_wait_timer.isActive() &&
+           !shutdown_game_in_progress && !close_pending && !mod_store_open &&
+           QApplication::activeModalWidget() == nullptr;
+}
+
+void MainWindow::OpenFile(const QString& filename) {
     if (emulation_running && QDir::match(AmiiboFilePatterns, QFileInfo(filename).fileName())) {
         // Amiibo
         LoadAmiibo(filename);
@@ -9048,7 +9361,6 @@ bool MainWindow::DropAction(QDropEvent* event) {
                      BootScanWait::FullScan);
         }
     }
-    return true;
 }
 
 void MainWindow::dropEvent(QDropEvent* event) {
@@ -9291,7 +9603,7 @@ void MainWindow::SetDiscordEnabled([[maybe_unused]] bool state) {
 #else
     discord_rpc = std::make_unique<DiscordRPC::NullImpl>();
 #endif
-    discord_rpc->Update();
+    discord_rpc->Update(discord_session_start);
 }
 
 void MainWindow::SetGamemodeEnabled(bool state) {

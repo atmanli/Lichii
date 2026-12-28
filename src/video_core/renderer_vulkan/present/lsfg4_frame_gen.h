@@ -29,7 +29,7 @@ public:
     Lsfg4FrameGen& operator=(const Lsfg4FrameGen&) = delete;
 
     /// Consume every real frame, including intervals when the pacer skips interpolation.
-    void Process(Scheduler& scheduler, VkImage source, u64 count, bool generate);
+    void Process(Scheduler& scheduler, VkImage source, u64 count, size_t generations);
 
     /// Copy a zero-based intermediate frame before the next Process on the same queue.
     void Generate(Scheduler& scheduler, VkImage destination, size_t generation);

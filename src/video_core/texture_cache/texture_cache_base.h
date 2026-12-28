@@ -838,9 +838,11 @@ private:
     /// Whether `image` copies from its alias before it is used (SynchronizeAliases).
     [[nodiscard]] static bool TakesAliasContents(const ImageBase& image, const ImageBase& alias);
 
-    /// The modification tick of the contents the image has when it is used: its own or its newest
-    /// alias's. It is the image's, not each layer's or level's.
-    [[nodiscard]] u64 ContentsTick(const ImageBase& image) const;
+    /// The modification tick of the contents the image has at `gpu_addr` when it is used: its own,
+    /// or that of the newest alias it copies a layer and level of `info` from. Its own is the
+    /// image's, not each layer's or level's.
+    [[nodiscard]] u64 ContentsTick(const ImageBase& image, const ImageInfo& info,
+                                   GPUVAddr gpu_addr) const;
 
     /// The image a DMA copy is for. With equal contents, one that `suits_copy(image)` accepts.
     template <typename Func>

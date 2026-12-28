@@ -6382,9 +6382,9 @@ ImageId TextureCache<P>::FindImage(const ImageInfo& info, GPUVAddr gpu_addr,
     if (image_ids.size() <= 1) [[likely]] {
         return image_id;
     }
-    return *std::ranges::max_element(image_ids, {}, [this](ImageId id) {
+    return *std::ranges::max_element(image_ids, {}, [&](ImageId id) {
         const ImageBase& image = slot_images[id];
-        return std::pair{ContentsTick(image), image.modification_tick};
+        return std::pair{ContentsTick(image, info, gpu_addr), image.modification_tick};
     });
 }
 
@@ -7410,14 +7410,26 @@ bool TextureCache<P>::TakesAliasContents(const ImageBase& image, const ImageBase
 }
 
 template <class P>
-u64 TextureCache<P>::ContentsTick(const ImageBase& image) const {
+u64 TextureCache<P>::ContentsTick(const ImageBase& image, const ImageInfo& info,
+                                  GPUVAddr gpu_addr) const {
     u64 tick = image.modification_tick;
     if (image.newest_alias_tick <= tick) {
         return tick;
     }
+    // An array can take one layer from an alias and hold older contents in the one looked up.
+    const std::optional<SubresourceBase> base = image.TryFindBase(gpu_addr);
+    const bool by_layer = base && image.info.type != ImageType::e3D;
+    const auto reaches = [&](const ImageCopy& copy) {
+        const SubresourceLayers& dst = copy.dst_subresource;
+        return dst.base_level >= base->level &&
+               dst.base_level < base->level + info.resources.levels &&
+               dst.base_layer < base->layer + info.resources.layers &&
+               base->layer < dst.base_layer + dst.num_layers;
+    };
     for (const AliasedImage& aliased : image.aliased_images) {
         const ImageBase& alias = slot_images[aliased.id];
-        if (TakesAliasContents(image, alias)) {
+        if (TakesAliasContents(image, alias) &&
+            (!by_layer || std::ranges::any_of(aliased.copies, reaches))) {
             tick = (std::max)(tick, alias.modification_tick);
         }
     }
@@ -7470,7 +7482,8 @@ ImageId TextureCache<P>::FindDMAImage(const ImageInfo& info, GPUVAddr gpu_addr, 
     // The same contents can be in several aliases, and not all of them suit the copy.
     return *std::ranges::max_element(image_ids, {}, [&](ImageId id) {
         const Image& image = slot_images[id];
-        return std::tuple{ContentsTick(image), suits_copy(image), image.modification_tick};
+        return std::tuple{ContentsTick(image, info, gpu_addr), suits_copy(image),
+                          image.modification_tick};
     });
 }
 

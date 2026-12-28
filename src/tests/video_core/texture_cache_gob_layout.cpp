@@ -6549,6 +6549,136 @@ TEST_CASE("Images that differ in their layer stride are as new as their aliases"
     }
 }
 
+TEST_CASE("An array isn't as new as an alias of a layer that isn't looked up",
+          "[video_core][texture_cache][blit_newest]") {
+    using namespace VideoCommon;
+    using Tegra::Engines::Fermi2D;
+    constexpr GPUVAddr target_addr = 0x100000;
+    constexpr GPUVAddr other_addr = 0x110000;
+    constexpr u32 extent = 64;
+    Fixture f;
+    auto& cache = *f.cache;
+    f.runtime.allow_cpu_uploads = true;
+    f.runtime.allow_framebuffers = true;
+    f.runtime.image_copies.emplace();
+    f.runtime.blits.emplace();
+
+    auto& regs = Access::Regs(cache);
+    regs.rt_control.count.Assign(1);
+    regs.rt_control.target0.Assign(0);
+    regs.rt[0].format = Tegra::RenderTargetFormat::A8B8G8R8_UNORM;
+    regs.rt[0].height = extent;
+    regs.surface_clip.height.Assign(extent);
+    const auto draw = [&](GPUVAddr address, u32 width, u32 layers, u32 layer_stride) {
+        regs.rt[0].address_low = static_cast<u32>(address);
+        regs.rt[0].width = width;
+        regs.rt[0].depth.Assign(layers);
+        regs.rt[0].array_pitch = layer_stride / 4;
+        regs.surface_clip.width.Assign(width);
+        Access::Draw(cache);
+        const auto view = Access::Targets(cache).color_buffer_ids[0];
+        REQUIRE(view);
+        return cache.GetImageView(view).image_id;
+    };
+    const ImageId single = draw(target_addr, extent, 1, 0x6000);
+    const ImageId array = draw(target_addr, extent, 4, 0x4000);
+    REQUIRE(array != single);
+    REQUIRE(draw(target_addr, extent, 1, 0x6000) == single);
+    const u32 layer = GENERATE(0U, 3U);
+    CAPTURE(layer);
+    const ImageId narrow = draw(target_addr + layer * 0x4000, 60, 1, 0x4000);
+    REQUIRE(Access::Image(cache, array).aliased_images.size() == 1);
+    REQUIRE(Access::Image(cache, array).aliased_images.front().id == narrow);
+    const ImageId newest = layer == 0 ? array : single;
+
+    SECTION("For a 2D blit") {
+        const auto surface = [&](GPUVAddr address) {
+            Fermi2D::Surface result{};
+            result.format = Tegra::RenderTargetFormat::A8B8G8R8_UNORM;
+            result.linear = Fermi2D::MemoryLayout::BlockLinear;
+            result.depth = 1;
+            result.width = extent;
+            result.height = extent;
+            result.addr_lower = static_cast<u32>(address);
+            return result;
+        };
+        Fermi2D::Config config{};
+        config.operation = Fermi2D::Operation::SrcCopy;
+        config.filter = GENERATE(Fermi2D::Filter::Point, Fermi2D::Filter::Bilinear);
+        config.dst_x1 = config.dst_y1 = config.src_x1 = config.src_y1 = extent;
+        CAPTURE(config.filter == Fermi2D::Filter::Bilinear);
+        REQUIRE(cache.BlitImage(surface(other_addr), surface(target_addr), config));
+        REQUIRE(f.runtime.blits->size() == 1);
+        CHECK(f.runtime.blits->front().src == newest);
+    }
+    SECTION("For a DMA copy") {
+        Tegra::DMA::ImageOperand image{};
+        image.bytes_per_pixel = 4;
+        image.params.width = extent;
+        image.params.height = extent;
+        image.params.depth = 1;
+        image.address = target_addr;
+        Tegra::DMA::BufferOperand buffer{};
+        buffer.pitch = extent * 4;
+        buffer.width = extent;
+        buffer.height = extent;
+        buffer.address = other_addr;
+        Tegra::DMA::ImageCopy copy{};
+        copy.length_x = extent;
+        copy.length_y = extent;
+        CHECK(Access::CallDmaImageId(cache, image, copy, buffer, true) == newest);
+    }
+}
+
+TEST_CASE("The newest of two arrays counts the aliases of what is looked up",
+          "[video_core][texture_cache][blit_newest]") {
+    // The rule alone: the alias's copy is set by hand.
+    using namespace VideoCommon;
+    constexpr GPUVAddr gpu_addr = 0x100000;
+    constexpr DAddr cpu_addr = 0x10000;
+    Fixture f;
+    auto& cache = *f.cache;
+    ImageInfo info = MakeInfo();
+    info.native_tiling = true;
+    info.resources = {.levels = 2, .layers = 3};
+    info.layer_stride = CalculateLayerStride(info);
+    info.maybe_unaligned_layer_stride = CalculateLayerSize(info);
+    const ImageId aliased = Access::Insert(cache, info, gpu_addr, cpu_addr);
+    const ImageId other = Access::Insert(cache, info, gpu_addr, cpu_addr);
+    ImageInfo target = MakeInfo();
+    target.native_tiling = true;
+    const ImageId alias = Access::Insert(cache, target, 0x200000, 0x90000);
+    Access::MarkWritten(cache, aliased);
+    Access::MarkWritten(cache, other);
+    Access::AliasNewerLayer(cache, aliased, alias, 0);
+    auto& dst = Access::Image(cache, aliased).aliased_images.front().copies.front().dst_subresource;
+
+    ImageInfo lookup = info;
+    // An image of the same format would end the search.
+    lookup.format = PixelFormat::A8B8G8R8_SRGB;
+    struct Case {
+        SubresourceExtent looked_up;
+        SubresourceLayers copied;
+        bool counts;
+    };
+    const Case c = GENERATE(Case{{1, 1}, {0, 0, 1}, true}, Case{{1, 1}, {1, 0, 1}, false},
+                            Case{{2, 1}, {1, 0, 1}, true}, Case{{1, 1}, {0, 1, 1}, false},
+                            Case{{1, 2}, {0, 1, 1}, true}, Case{{1, 2}, {0, 2, 1}, false},
+                            Case{{1, 3}, {0, 1, 2}, true});
+    CAPTURE(c.looked_up.levels, c.looked_up.layers, c.copied.base_level, c.copied.base_layer);
+    dst = c.copied;
+    lookup.resources = c.looked_up;
+    CHECK(Access::Find(cache, lookup, gpu_addr) == (c.counts ? aliased : other));
+
+    // From the second layer, and from the first one's second level.
+    dst = {0, 0, 1};
+    lookup.resources = {.levels = 1, .layers = 1};
+    CHECK(Access::Find(cache, lookup, gpu_addr + info.layer_stride) == other);
+    lookup.size = {32, 32, 1};
+    const u32 level_offset = Access::Image(cache, aliased).mip_level_offsets[1];
+    CHECK(Access::Find(cache, lookup, gpu_addr + level_offset) == other);
+}
+
 TEST_CASE("The newest of two images counts what they copy from their aliases",
           "[video_core][texture_cache][blit_newest]") {
     using namespace VideoCommon;
@@ -6572,7 +6702,8 @@ TEST_CASE("The newest of two images counts what they copy from their aliases",
 
     ImageId newest{};
     SECTION("Of two with the same contents, the one that holds them") {
-        // The other one would need a copy first.
+        // The other one would need a copy first. This checks the tie rule only: images of different
+        // layer strides don't become aliases of each other.
         const bool first_newer = GENERATE(false, true);
         CAPTURE(first_newer);
         newest = first_newer ? a : b;

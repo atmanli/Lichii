@@ -158,6 +158,10 @@ private:
     mutable std::mutex missing_system_data_lock;
     std::map<ProgramId, u64> missing_system_data;
 
+    // Serializes CreateFactories commit + missing_system_data reset + ContentProviderUnion::SetSlots
+    // publication. Lock order: factories_publish_lock -> missing_system_data_lock / factories_lock
+    // -> ContentProviderUnion::mutex (never hold factories_lock while calling SetSlots).
+    std::mutex factories_publish_lock;
     mutable std::shared_mutex factories_lock;
     std::shared_ptr<FileSys::SDMCFactory> sdmc_factory;
     std::shared_ptr<FileSys::BISFactory> bis_factory;

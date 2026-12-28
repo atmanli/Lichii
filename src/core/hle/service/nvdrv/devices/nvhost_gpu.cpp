@@ -224,6 +224,7 @@ NvResult nvhost_gpu::AllocGPFIFOEx(IoctlAllocGpfifoEx& params, DeviceFD fd) {
     u64 program_id{};
     if (auto* const session = core.GetSession(sessions[fd]); session != nullptr) {
         program_id = session->process->GetProgramId();
+        channel_state->maxwell_process = !session->process->IsSwitch2();
     }
 
     // Store program id for later lazy initialization
@@ -257,6 +258,7 @@ NvResult nvhost_gpu::AllocGPFIFOEx2(IoctlAllocGpfifoEx& params, DeviceFD fd) {
     u64 program_id{};
     if (auto* const session = core.GetSession(sessions[fd]); session != nullptr) {
         program_id = session->process->GetProgramId();
+        channel_state->maxwell_process = !session->process->IsSwitch2();
     }
 
     // Store program id for later lazy initialization
@@ -463,10 +465,10 @@ NvResult nvhost_gpu::SubmitGPFIFOImpl(IoctlSubmitGpfifo& params, Tegra::CommandL
 
     const auto bind_id = channel_state->bind_id;
 
+    if (VideoCore::g_reports_bad_commands.load(std::memory_order_relaxed)) {
+        entries.submitted_at = std::chrono::steady_clock::now();
+    }
     if (g_nx2_driver) {
-        if (VideoCore::g_reports_bad_commands.load(std::memory_order_relaxed)) {
-            entries.submitted_at = std::chrono::steady_clock::now();
-        }
         for ([[maybe_unused]] const auto& entry : entries.command_lists) {
             LOG_TRACE(Service_NVDRV, "nx2 GPFIFO entry raw={:#018x} addr={:#x} size={:#x}", entry.raw,
                      entry.addr.Value(), entry.size.Value());

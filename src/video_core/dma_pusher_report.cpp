@@ -99,24 +99,53 @@ void DmaPusher::ReportBadCommands(std::string_view what) {
         !g_nx2_ampere.load(std::memory_order_relaxed)) {
         return;
     }
-    bad_commands_report = t_parsing->DescribeBadCommands(what);
-    for (const std::string& line : bad_commands_report) {
-        LOG_WARNING(HW_GPU, "{}", line);
-    }
+    t_parsing->LogBadCommands(what);
 }
 
-std::vector<std::string> DmaPusher::DescribeBadCommands(std::string_view what) {
+void DmaPusher::NoteSemaphoreAddress(const Engines::Puller::MethodCall& call) {
+    if (t_parsing != this) {
+        return;
+    }
+    const RecentParse& parse = recent_parses[(parse_count - 1) % recent_parses.size()];
+    const size_t batch_offset = dma_state.method_count - call.method_count;
+    auto& writer = static_cast<BufferMethods>(call.method) == BufferMethods::SemaphoreAddressHigh
+                       ? semaphore_high
+                       : semaphore_low;
+    writer = {parse.address, parse.word_offset + *parse.index + batch_offset, parse.source};
+}
+
+void DmaPusher::ReportUnmappedAcquire(GPUVAddr address, u32 expected, u32 word, u32 methods_pending) {
+    if (t_parsing != this || !bad_commands_report.empty() ||
+        memory_manager.GpuToCpuAddress(address)) {
+        return;
+    }
+    const auto origin = [](const AddressWriter& writer) {
+        if (writer.source.empty()) {
+            return std::string{"not observed"};
+        }
+        if (writer.source == "prefetch") {
+            return fmt::format("prefetch word {:#x}", writer.word);
+        }
+        return fmt::format("list {:#x} word {:#x} ({})", writer.list, writer.word, writer.source);
+    };
+    LogBadCommands(fmt::format("unmapped semaphore acquire at {:#x}, expected {:#x}, read {:#x}; "
+                               "high from {}, low from {}",
+                               address, expected, word, origin(semaphore_high), origin(semaphore_low)),
+                   dma_state.method_count - methods_pending);
+}
+
+void DmaPusher::LogBadCommands(std::string_view what, size_t batch_offset) {
     const auto now = Clock::now();
     const RecentParse& parse = recent_parses[(parse_count - 1) % recent_parses.size()];
-    const size_t index = std::min(*parse.index, parse.words.size() - 1);
+    const size_t index = std::min(*parse.index + batch_offset, parse.words.size() - 1);
     const size_t size = parse.word_offset + parse.words.size();
     std::vector<std::string> lines;
     lines.push_back(fmt::format(
         "Bad commands on channel {}: {}, method {:#x} subchannel {} with {} words left, at word "
         "{:#x} of list {:#x}+{:#x} ({}, parsed from word {:#x})",
         channel_state.bind_id, what, dma_state.method, dma_state.subchannel,
-        dma_state.method_count, parse.word_offset + index, parse.address, size, parse.source,
-        parse.word_offset));
+        dma_state.method_count - batch_offset, parse.word_offset + index, parse.address, size,
+        parse.source, parse.word_offset));
 
     // The headers that led there, from the state the parser had when it started on these words.
     std::string headers;
@@ -161,7 +190,9 @@ std::vector<std::string> DmaPusher::DescribeBadCommands(std::string_view what) {
             "  Words that ran against memory now: {}; device address {:#x}, GPU-written page: {}",
             Difference(parse.words, in_memory.subspan(parse.word_offset)),
             memory_manager.GpuToCpuAddress(parse.address).value_or(0),
-            IsGpuWrittenCommands(parse.address, size * sizeof(CommandHeader))));
+            g_nx2_ampere
+                ? fmt::to_string(IsGpuWrittenCommands(parse.address, size * sizeof(CommandHeader)))
+                : "unknown"));
         const size_t copy = entry < list.submitted_offsets.size() ? list.submitted_offsets[entry]
                                                                   : list.submitted_words.size();
         if (copy + size <= list.submitted_words.size()) {
@@ -172,13 +203,38 @@ std::vector<std::string> DmaPusher::DescribeBadCommands(std::string_view what) {
                                         Difference(copy_words.subspan(parse.word_offset),
                                                    parse.words)));
         }
-        constexpr size_t Before = 8;
-        constexpr size_t Shown = 16;
-        const size_t first = index - std::min(index, Before);
+        size_t shown = 16;
+        if (parse.source == "snapshot" && parse.method_count != 0 && entry != 0 &&
+            parse_count >= 2 && !resumed_list_read) {
+            const auto& previous = recent_parses[(parse_count - 2) % recent_parses.size()];
+            const auto& header = list.command_lists[entry - 1];
+            const size_t count = header.size;
+            constexpr size_t MaxPrevious = 4;
+            if (previous.source == "GPU copy" && previous.word_offset == 0 &&
+                previous.address == header.addr && previous.words.size() == count &&
+                count <= MaxPrevious && command_headers.size() == count) {
+                const std::span<const CommandHeader> ran{command_headers};
+                std::array<CommandHeader, MaxPrevious> current{};
+                memory_manager.ReadBlockUnsafe(previous.address, current.data(), ran.size_bytes());
+                lines.push_back(fmt::format(
+                    "  Previous GPU copy:{} (entry {:#x}, started with method {:#x} subchannel {}, "
+                    "{} words left)",
+                    Words(ran, 0, count), header.raw, previous.method, previous.subchannel,
+                    previous.method_count));
+                const size_t offset = list.submitted_offsets[entry - 1];
+                if (offset + count <= list.submitted_words.size()) {
+                    lines.push_back(fmt::format("  Previous snapshot:{}",
+                                                Words(list.submitted_words, offset, count)));
+                }
+                lines.push_back(fmt::format("  Previous memory now:{}", Words(current, 0, count)));
+                shown -= 3 * MaxPrevious / 2;
+            }
+        }
+        const size_t first = index - std::min(index, shown / 2);
         lines.push_back(fmt::format("  Ran from word {:#x}:{}", parse.word_offset + first,
-                                    Words(parse.words, first, Shown)));
+                                    Words(parse.words, first, shown)));
         lines.push_back(fmt::format("  Memory now:{}",
-                                    Words(in_memory, parse.word_offset + first, Shown)));
+                                    Words(in_memory, parse.word_offset + first, shown)));
     }
 
     for (size_t i = 0; i < std::min(acquire_count, recent_acquires.size()); ++i) {
@@ -199,7 +255,10 @@ std::vector<std::string> DmaPusher::DescribeBadCommands(std::string_view what) {
             earlier.address, earlier.word_offset + earlier.words.size(), earlier.source,
             earlier.word_offset, earlier.method_count, earlier.method));
     }
-    return lines;
+    bad_commands_report = std::move(lines);
+    for (const std::string& line : bad_commands_report) {
+        LOG_WARNING(HW_GPU, "{}", line);
+    }
 }
 
 } // namespace Tegra

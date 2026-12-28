@@ -842,7 +842,9 @@ private:
     /// alias's. It is the image's, not each layer's or level's.
     [[nodiscard]] u64 ContentsTick(const ImageBase& image) const;
 
-    [[nodiscard]] ImageId FindDMAImage(const ImageInfo& info, GPUVAddr gpu_addr);
+    /// The image a DMA copy is for. With equal contents, one that `suits_copy(image)` accepts.
+    template <typename Func>
+    [[nodiscard]] ImageId FindDMAImage(const ImageInfo& info, GPUVAddr gpu_addr, Func&& suits_copy);
 
     /// Return a blit image pair from the given guest blit parameters
     [[nodiscard]] std::optional<BlitImages> GetBlitImages(

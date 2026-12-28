@@ -4901,38 +4901,44 @@ ImageId TextureCache<P>::DmaImageId(const Tegra::DMA::ImageOperand& operand,
                                     const Tegra::DMA::BufferOperand& buffer_operand,
                                     bool is_upload) {
     const ImageInfo dst_info(operand);
-    const ImageId dst_id = FindDMAImage(dst_info, operand.address);
+    const auto suits_copy = [&](const Image& image) {
+        if (False(image.flags & ImageFlagBits::GpuModified)) {
+            // No need to waste time on an image that's synced with guest
+            return false;
+        }
+        if (image.info.type == ImageType::e3D) {
+            // Don't accelerate 3D images.
+            return false;
+        }
+        const auto base = image.TryFindBase(operand.address);
+        if (!base) {
+            return false;
+        }
+        if (!IsDmaBlockLayoutCompatible(image.info, static_cast<u32>(base->level), operand)) {
+            return false;
+        }
+        const Extent3D level_size = MipSize(image.info.size, base->level);
+        if (!IsDmaImageCopyValid(image.info.format, level_size, operand, copy_info, buffer_operand,
+                                 is_upload)) {
+            return false;
+        }
+        if constexpr (requires { image.CanPackDepthStencil(); }) {
+            if (!is_upload &&
+                (GetFormatType(image.info.format) == SurfaceType::DepthStencil ||
+                 operand.remap != Tegra::DMA::RemapKind::Identity) &&
+                !image.CanPackDepthStencil()) {
+                return false;
+            }
+        }
+        return true;
+    };
+    const ImageId dst_id = FindDMAImage(dst_info, operand.address, suits_copy);
     if (!dst_id) {
         return NULL_IMAGE_ID;
     }
     auto& image = slot_images[dst_id];
-    if (False(image.flags & ImageFlagBits::GpuModified)) {
-        // No need to waste time on an image that's synced with guest
+    if (!suits_copy(image)) {
         return NULL_IMAGE_ID;
-    }
-    if (image.info.type == ImageType::e3D) {
-        // Don't accelerate 3D images.
-        return NULL_IMAGE_ID;
-    }
-    const auto base = image.TryFindBase(operand.address);
-    if (!base) {
-        return NULL_IMAGE_ID;
-    }
-    if (!IsDmaBlockLayoutCompatible(image.info, static_cast<u32>(base->level), operand)) {
-        return NULL_IMAGE_ID;
-    }
-    const Extent3D level_size = MipSize(image.info.size, base->level);
-    if (!IsDmaImageCopyValid(image.info.format, level_size, operand, copy_info, buffer_operand,
-                             is_upload)) {
-        return NULL_IMAGE_ID;
-    }
-    if constexpr (requires { image.CanPackDepthStencil(); }) {
-        if (!is_upload &&
-            (GetFormatType(image.info.format) == SurfaceType::DepthStencil ||
-             operand.remap != Tegra::DMA::RemapKind::Identity) &&
-            !image.CanPackDepthStencil()) {
-            return NULL_IMAGE_ID;
-        }
     }
     if (!is_upload && !image.info.dma_downloaded) {
         // Force a full sync.
@@ -7419,7 +7425,8 @@ u64 TextureCache<P>::ContentsTick(const ImageBase& image) const {
 }
 
 template <class P>
-ImageId TextureCache<P>::FindDMAImage(const ImageInfo& info, GPUVAddr gpu_addr) {
+template <typename Func>
+ImageId TextureCache<P>::FindDMAImage(const ImageInfo& info, GPUVAddr gpu_addr, Func&& suits_copy) {
     const std::optional<DAddr> cpu_addr = ImageCpuAddress(gpu_addr, CalculateGuestSizeInBytes(info));
     if (!cpu_addr) {
         return ImageId{};
@@ -7452,7 +7459,7 @@ ImageId TextureCache<P>::FindDMAImage(const ImageInfo& info, GPUVAddr gpu_addr) 
             }
             image_id = existing_image_id;
             image_ids.push_back(existing_image_id);
-            return true;
+            // Images that differ only in their layer stride all fit: the newest is chosen below.
         }
         return false;
     };
@@ -7460,12 +7467,11 @@ ImageId TextureCache<P>::FindDMAImage(const ImageInfo& info, GPUVAddr gpu_addr) 
     if (image_ids.size() <= 1) [[likely]] {
         return image_id;
     }
-    auto image_ids_compare = [this](ImageId a, ImageId b) {
-        auto& image_a = slot_images[a];
-        auto& image_b = slot_images[b];
-        return image_a.modification_tick < image_b.modification_tick;
-    };
-    return *std::ranges::max_element(image_ids, image_ids_compare);
+    // The same contents can be in several aliases, and not all of them suit the copy.
+    return *std::ranges::max_element(image_ids, {}, [&](ImageId id) {
+        const Image& image = slot_images[id];
+        return std::tuple{ContentsTick(image), suits_copy(image), image.modification_tick};
+    });
 }
 
 template <class P>

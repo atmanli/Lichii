@@ -166,6 +166,7 @@ class MainWindow;
 namespace Spotlight {
 class BigPictureNav;
 class Launcher;
+class PresetWindowFitter;
 class RunningTitleBar;
 } // namespace Spotlight
 
@@ -488,10 +489,12 @@ private slots:
     void ShowFullscreen();
     void HideFullscreen();
     void ToggleWindowMode();
+    void UpdateWindowSizePresetActions();
     void ResetWindowSize(u32 width, u32 height);
     void ResetWindowSize720();
     void ResetWindowSize900();
     void ResetWindowSize1080();
+    void ResetWindowSize1440();
 
     void SetGameListMode(Settings::GameListMode mode);
     void SetGridView();
@@ -716,6 +719,7 @@ private:
 
     Spotlight::InGameBar* ingame_bar = nullptr;
     Spotlight::InGameMenu* ingame_menu = nullptr;
+    Spotlight::PresetWindowFitter* preset_window_fitter = nullptr;
     Spotlight::FullscreenHint* fullscreen_hint = nullptr;
     Spotlight::FullscreenHint* fullscreen_shader_toast = nullptr;
     QMenu* quick_controls = nullptr;
@@ -851,8 +855,8 @@ private:
                         std::string arguments, const bool needs_title);
 
 protected:
-#ifdef Q_OS_WIN
     bool event(QEvent* event) override;
+#ifdef Q_OS_WIN
     bool nativeEvent(const QByteArray& event_type, void* message, qintptr* result) override;
 #endif
     void dropEvent(QDropEvent* event) override;

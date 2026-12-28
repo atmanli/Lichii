@@ -44,6 +44,7 @@
 #include "shader_recompiler/vtx/bindless_table.h"
 #include "video_core/vulkan_common/vulkan_memory_budget.h"
 #endif
+#include "video_core/vulkan_common/float_atomic_add_policy.h"
 #include "video_core/vulkan_common/graphics_pipeline_library_policy.h"
 #include "video_core/vulkan_common/integrated_vram_cap.h"
 #include "video_core/vulkan_common/nsight_aftermath_tracker.h"
@@ -931,6 +932,26 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
         break;
     }
 
+    // VK_EXT_shader_atomic_float: a float add to a storage buffer as one instruction instead of a
+    // compare-exchange loop. Decided here, after the driver workarounds above, because the
+    // shaders need descriptor aliasing for it.
+    if (extensions.shader_atomic_float) {
+        auto& feature = features.shader_atomic_float;
+        if (ShouldUseFloat32AtomicAdd(driver_id,
+                                      feature.shaderBufferFloat32AtomicAdd == VK_TRUE,
+                                      IsDescriptorAliasingSupported())) {
+            // Only this one of the extension's features is used.
+            void* const next_feature = feature.pNext;
+            feature = {};
+            feature.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT;
+            feature.pNext = next_feature;
+            feature.shaderBufferFloat32AtomicAdd = VK_TRUE;
+        } else {
+            RemoveExtensionFeature(extensions.shader_atomic_float, feature,
+                                   VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME);
+        }
+    }
+
     if (vtx_hle && !extensions.extended_dynamic_state3) {
         dynamic_state3_depth_clamp_enable = false;
         dynamic_state3_logic_op_enable = false;
@@ -1080,6 +1101,9 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
     }
 #endif
     logical = vk::Device::Create(physical, queue_cis, ExtensionListForVulkan(loaded_extensions), first_next, dld);
+    if (IsFloat32AtomicAddSupported()) {
+        LOG_INFO(Render_Vulkan, "Storage-buffer float32 atomic add enabled");
+    }
 
     graphics_queue = logical.GetQueue(graphics_family);
     present_queue = logical.GetQueue(present_family);

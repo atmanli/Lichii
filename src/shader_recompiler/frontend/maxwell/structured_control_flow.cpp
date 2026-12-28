@@ -1093,14 +1093,19 @@ private:
         using Type = IR::AbstractSyntaxNode::Type;
         std::vector<IR::Block*> demote_blocks;
         std::vector<IR::U1> demote_conds;
-        bool ends_after_demotes{}; // Whether a return comes after every demote to move
+        // Whether a return comes after every demote at most one selection deep, in loops too
+        bool ends_after_demotes{};
         u32 branch_depth{};
+        const IR::Block* selection_body{};
+        // Whether one of them isn't the body of a selection, which a demote needs to move
+        bool stays{};
         // A demote in a loop stays: its condition is one iteration's value, and a break before
         // it can leave the loop on a path that never computed it
         u32 loop_depth{};
         for (const IR::AbstractSyntaxNode& node : syntax_list) {
             if (node.type == Type::If) {
                 ++branch_depth;
+                selection_body = node.data.if_node.body;
             }
             if (node.type == Type::EndIf) {
                 --branch_depth;
@@ -1118,8 +1123,11 @@ private:
                 const IR::Opcode op{inst.GetOpcode()};
                 if (op == IR::Opcode::DemoteToHelperInvocation) {
                     // Skip reordering nested demote branches.
-                    if (branch_depth <= 1 && loop_depth == 0) {
-                        demote_blocks.push_back(node.data.block);
+                    if (branch_depth <= 1) {
+                        stays |= node.data.block != selection_body;
+                        if (loop_depth == 0) {
+                            demote_blocks.push_back(node.data.block);
+                        }
                         ends_after_demotes = false;
                     }
                     break;
@@ -1139,6 +1147,11 @@ private:
         if (!ends_after_demotes) {
             // No reached code returns, or only before one of the demotes: moved there, they would
             // use a condition that isn't known yet.
+            return;
+        }
+        if (stays) {
+            // The others stay with it. One after it would move past stores that this one doesn't
+            // keep from running, and one before it past those that a discarded invocation jumps to.
             return;
         }
         auto& asl{syntax_list};

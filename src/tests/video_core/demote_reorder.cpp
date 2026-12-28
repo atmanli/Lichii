@@ -5,7 +5,9 @@
 // finds at most one selection deep to the end of a fragment program, OR-ing their conditions.
 // A demote inside a guest loop must not move: its condition is the value of one iteration, and
 // a break before it can leave the loop on a path that never computed it. Nor must a demote with
-// code beside it in its selection: only a demote alone in its selection moves.
+// code beside it in its selection: only a demote alone in its selection moves. With a demote that
+// isn't the body of a selection, none moves: another could move past a store that it keeps from
+// running.
 // EDEN_DEMOTE_REORDER_TEST_OUTPUT=<dir> writes the modules for spirv-val.
 
 #include <algorithm>
@@ -24,6 +26,7 @@
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers.hpp>
 #include <fmt/format.h>
 
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
@@ -146,6 +149,21 @@ std::vector<u64> KillWithoutLoop() {
     return a.Code();
 }
 
+/// The same with a second KIL, on R0 == 6, between two stores.
+std::vector<u64> TwoKillsWithoutLoop() {
+    Assembler a;
+    a.LoadConst(0, 0, false);
+    a.LoadConst(2, 0x310, true);
+    a.SetPred(1, 0, 2, 5);
+    a.Kill(1);
+    a.Store(0, 0);
+    a.SetPred(1, 0, 2, 6);
+    a.Kill(1);
+    a.Store(0, 4);
+    a.Exit();
+    return a.Code();
+}
+
 /// A guest loop with a KIL on R0 == 5 in it, then after the loop (R0 = input + 3) a KIL on
 /// R0 == 9: the second one is outside the loop and still moves to the end; input 6 discards only
 /// through it.
@@ -192,6 +210,57 @@ std::vector<u64> TwoKills(bool predicated) {
     a.Label("skip");
     a.Store(0, 0);
     a.Exit();
+    return a.Code();
+}
+
+enum class Staying { AfterPredicated, AfterLoop, InLoop };
+
+/// A KIL that can't move, on every input but 3, then one alone in its selection on input 3, and a
+/// store after both: every input discards before the store.
+std::vector<u64> KillAfterStayingKill(Staying staying) {
+    Assembler a;
+    a.LoadConst(0, 0, false);
+    a.LoadConst(2, 0x310, true);
+    a.SetPred(1, 0, 2, 3);
+    a.Branch(1, "skip");
+    if (staying == Staying::AfterPredicated) {
+        a.SetPred(2, 0, 2, 2);
+        a.AddImmIf(2, 0, 0, 1);
+    } else {
+        a.AddImm(20, 255, 2);
+        a.Label("head");
+        if (staying == Staying::InLoop) {
+            a.Kill(7);
+        }
+        a.AddImm(20, 20, 0xffffffff);
+        a.SetPred(2, 20, 4, 0, true);
+        a.Branch(2, "head");
+    }
+    if (staying != Staying::InLoop) {
+        a.Kill(7);
+    }
+    a.Label("skip");
+    a.Kill(1);
+    a.Store(0, 0);
+    a.Exit();
+    return a.Code();
+}
+
+/// A KIL on R0 == 5, a store, and the only EXIT, on R0 == 3. The other inputs end in a loop with a
+/// KIL in it, which comes after the EXIT.
+std::vector<u64> KillInLoopAfterExit() {
+    Assembler a;
+    a.LoadConst(0, 0, false);
+    a.LoadConst(2, 0x310, true);
+    a.SetPred(1, 0, 2, 5);
+    a.Kill(1);
+    a.Store(0, 0);
+    a.SetPred(0, 0, 2, 3);
+    a.ExitIf(0);
+    a.Label("tail");
+    a.SetPred(1, 0, 2, 6);
+    a.Kill(1);
+    a.Branch(7, "tail");
     return a.Code();
 }
 
@@ -409,6 +478,26 @@ std::vector<u32> Emit(IR::Program& program, const std::string& name) {
     return spirv;
 }
 
+/// The blocks of the program that come before a block. A block the pass took out, whose demote it
+/// combined with another one, still links the blocks around it: those before it count instead.
+std::vector<const IR::Block*> Predecessors(const IR::Program& program, const IR::Block* block) {
+    std::vector<const IR::Block*> found;
+    std::vector<const IR::Block*> work{block};
+    std::unordered_set<const IR::Block*> visited;
+    while (!work.empty()) {
+        const IR::Block* const next{work.back()};
+        work.pop_back();
+        for (const IR::Block* const predecessor : next->ImmPredecessors()) {
+            if (!visited.insert(predecessor).second) {
+                continue;
+            }
+            const bool kept{std::ranges::find(program.blocks, predecessor) != program.blocks.end()};
+            (kept ? found : work).push_back(predecessor);
+        }
+    }
+    return found;
+}
+
 /// Operands defined in a block that does not dominate the block using them (phi operands are
 /// checked against the predecessor they come from). SPIR-V requires every definition to
 /// dominate its uses.
@@ -428,10 +517,7 @@ std::vector<std::string> DominanceProblems(const IR::Program& program) {
                 continue;
             }
             std::optional<std::unordered_set<const IR::Block*>> meet;
-            for (const IR::Block* const predecessor : block->ImmPredecessors()) {
-                if (!dominators.contains(predecessor)) {
-                    continue; // dropped as unreachable
-                }
+            for (const IR::Block* const predecessor : Predecessors(program, block)) {
                 const auto& set{dominators.at(predecessor)};
                 if (!meet) {
                     meet = set;
@@ -484,9 +570,11 @@ std::vector<std::string> DominanceProblems(const IR::Program& program) {
 /// stores are not evaluated. Unknown instructions throw, and so does a condition on an undefined
 /// value. Values stay from earlier loop iterations, so a read of a value computed in an earlier
 /// iteration but not on the current path is not caught; one never computed at all throws.
-/// With `stores`, storage buffer writes are recorded there as (offset, value).
+/// With `stores`, storage buffer writes are recorded there as (offset, value), with those made
+/// after the demote, which reach no memory. `written` gets only the ones made before it.
 bool Discards(const IR::Program& program, u32 input,
-              std::vector<std::pair<u32, u32>>* stores = nullptr) {
+              std::vector<std::pair<u32, u32>>* stores = nullptr,
+              std::vector<std::pair<u32, u32>>* written = nullptr) {
     using IR::Opcode;
     using Type = IR::AbstractSyntaxNode::Type;
     struct Val {
@@ -579,6 +667,9 @@ bool Discards(const IR::Program& program, u32 input,
                 case Opcode::WriteStorage32:
                     if (stores) {
                         stores->emplace_back(static_cast<u32>(arg(1)), static_cast<u32>(arg(2)));
+                    }
+                    if (written && !demoted) {
+                        written->emplace_back(static_cast<u32>(arg(1)), static_cast<u32>(arg(2)));
                     }
                     break;
                 case Opcode::Prologue:
@@ -729,6 +820,37 @@ TEST_CASE("Demote reordering still moves a demote outside loops to the end",
     }
 }
 
+TEST_CASE("Demote reordering moves every demote alone in its selection",
+          "[shader][demote_reorder]") {
+    ObjectPool<IR::Inst> inst_pool;
+    ObjectPool<IR::Block> block_pool;
+    const auto code = TwoKillsWithoutLoop();
+    IR::Program program = Translate(inst_pool, block_pool, code, true);
+    CHECK(DominanceProblems(program).empty());
+    // One demote for both, after the two stores
+    size_t demotes{};
+    size_t stores{};
+    for (const IR::AbstractSyntaxNode& node : program.syntax_list) {
+        if (node.type != IR::AbstractSyntaxNode::Type::Block) {
+            continue;
+        }
+        for (const IR::Inst& inst : *node.data.block) {
+            demotes += inst.GetOpcode() == IR::Opcode::DemoteToHelperInvocation ? 1 : 0;
+            if (inst.GetOpcode() == IR::Opcode::WriteStorage32) {
+                CHECK(demotes == 0);
+                ++stores;
+            }
+        }
+    }
+    CHECK(demotes == 1);
+    CHECK(stores == 2);
+    for (u32 input = 0; input < 10; ++input) {
+        INFO("input " << input);
+        CHECK(Discards(program, input) == (input == 5 || input == 6));
+    }
+    CHECK_NOTHROW(Emit(program, "two_alone_reorder"));
+}
+
 TEST_CASE("Demote reordering moves a demote after a loop and leaves the one inside it",
           "[shader][demote_reorder]") {
     ObjectPool<IR::Inst> inst_pool;
@@ -784,9 +906,60 @@ TEST_CASE("Demote reordering keeps a demote it cannot move along with one it cou
             CHECK(DominanceProblems(program).empty());
             for (u32 input = 0; input < 10; ++input) {
                 INFO("input " << input);
-                CHECK(Discards(program, input));
+                std::vector<std::pair<u32, u32>> written;
+                CHECK(Discards(program, input, nullptr, &written));
+                CHECK(Show(written).empty());
             }
         }
+    }
+}
+
+TEST_CASE("Demote reordering leaves a demote that comes after one that stays",
+          "[shader][demote_reorder]") {
+    // Moved past the store, the second demote would let input 3 write
+    for (const Staying staying : {Staying::AfterPredicated, Staying::AfterLoop, Staying::InLoop}) {
+        for (const bool reorder : {false, true}) {
+            INFO("staying " << static_cast<int>(staying) << " reorder " << reorder);
+            ObjectPool<IR::Inst> inst_pool;
+            ObjectPool<IR::Block> block_pool;
+            const auto code = KillAfterStayingKill(staying);
+            IR::Program program = Translate(inst_pool, block_pool, code, reorder);
+            CHECK(DominanceProblems(program).empty());
+            for (u32 input = 0; input < 10; ++input) {
+                INFO("input " << input);
+                std::vector<std::pair<u32, u32>> stores;
+                std::vector<std::pair<u32, u32>> written;
+                CHECK(Discards(program, input, &stores, &written));
+                CHECK(stores.size() == 1);
+                CHECK(Show(written).empty());
+            }
+            CHECK_NOTHROW(Emit(program, fmt::format("after_staying{}{}", static_cast<int>(staying),
+                                                    reorder ? "_reorder" : "")));
+        }
+    }
+}
+
+TEST_CASE("Demote reordering counts a loop's demote after the only return",
+          "[shader][demote_reorder]") {
+    for (const bool reorder : {false, true}) {
+        INFO("reorder " << reorder);
+        ObjectPool<IR::Inst> inst_pool;
+        ObjectPool<IR::Block> block_pool;
+        const auto code = KillInLoopAfterExit();
+        IR::Program program = Translate(inst_pool, block_pool, code, reorder);
+        CHECK(DominanceProblems(program).empty());
+        for (u32 input = 0; input < 10; ++input) {
+            INFO("input " << input);
+            std::vector<std::pair<u32, u32>> written;
+            // Only input 3 ends
+            if (input == 3) {
+                CHECK_FALSE(Discards(program, input, nullptr, &written));
+            } else {
+                CHECK_THROWS_WITH(Discards(program, input, nullptr, &written), "no termination");
+            }
+            CHECK(written.size() == (input == 5 ? 0 : 1));
+        }
+        CHECK_NOTHROW(Emit(program, reorder ? "loop_after_return_reorder" : "loop_after_return"));
     }
 }
 

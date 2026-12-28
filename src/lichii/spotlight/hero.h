@@ -40,10 +40,12 @@ signals:
     void HeightReset();
 
 protected:
+    void changeEvent(QEvent* event) override;
     void paintEvent(QPaintEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
 
 private:
+    void RetranslateUI();
     void SetTitle(const QString& text);
     void UpdateTitle();
     void UpdateDetails();
@@ -61,6 +63,13 @@ private:
     QHBoxLayout* metadata_row = nullptr;
     QHBoxLayout* buttons_row = nullptr;
     QString title_text;
+    QString current_game_name;
+    Lichii::LibraryPlatform current_console = Lichii::LibraryPlatform::All;
+    u64 current_playtime = 0;
+    u64 current_program_id = 0;
+    QString current_game_version;
+    bool empty_has_library = false;
+    bool empty_filtered = false;
     bool has_game = false;
     bool compact = false;
     BigPictureFormFactor form_factor = BigPictureFormFactor::Desktop;

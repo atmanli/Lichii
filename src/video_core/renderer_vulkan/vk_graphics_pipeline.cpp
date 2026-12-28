@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <iostream>
 #include <span>
 #include <vector>
@@ -2144,7 +2145,13 @@ bool GraphicsPipeline::ConfigureRender(BackHalf& half,
         const VideoCommon::SamplerId* samplers_it{samplers.data()};
         const VideoCommon::ImageViewInOut* views_it{views.data()};
         const DescriptorUpdateEntry* entries{half.entries.data()};
-        SeparateArrayRefs render_separate_refs{.arrays = {}, .draw = NextSeparateDraw()};
+        // Only separate sets and the arrays that go there read the count. It is a locked add right
+        // after the draw's uniforms went to write-combined memory, so it waits until they left
+        // the CPU.
+        const bool counts_draw =
+            separate_set_layout || std::ranges::any_of(stage_separates, std::identity{});
+        SeparateArrayRefs render_separate_refs{.arrays = {},
+                                               .draw = counts_draw ? NextSeparateDraw() : 0};
         boost::container::small_vector<DescriptorUpdateEntry, 32> captured_entries;
         std::array<std::pair<u16, u16>, NUM_STAGES> captured_ranges{};
         for (size_t stage = 0; stage < NUM_STAGES; ++stage) {

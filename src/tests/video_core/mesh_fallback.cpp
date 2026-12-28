@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdlib>
 #include <filesystem>
@@ -469,6 +470,29 @@ TEST_CASE("Mesh fallback reserves auxiliary storage buffers in the descriptor se
     // No limit is represented by zero. Reject huge inputs without addition overflow.
     REQUIRE(FitsStorageBufferSetLimit(200, 4, 0));
     REQUIRE_FALSE(FitsStorageBufferSetLimit((std::numeric_limits<size_t>::max)(), 4, 8));
+}
+
+TEST_CASE("Mesh fallback counts the storage images of the task and mesh programs together",
+          "[video_core][mesh_fallback]") {
+    using Vulkan::FitsStorageImageStageLimit;
+    Shader::Info task;
+    Shader::Info mesh;
+    task.image_descriptors.push_back({.count = 5});
+    mesh.image_descriptors.push_back({.count = 1});
+    mesh.image_descriptors.push_back({.count = 1});
+    mesh.image_buffer_descriptors.push_back({.count = 1});
+    const std::array<const Shader::Info*, 2> both{&mesh, &task};
+
+    // Each fits in seven, but they share the stage
+    REQUIRE(FitsStorageImageStageLimit(std::array<const Shader::Info*, 1>{&task}, 7));
+    REQUIRE(FitsStorageImageStageLimit(std::array<const Shader::Info*, 1>{&mesh}, 7));
+    REQUIRE_FALSE(FitsStorageImageStageLimit(both, 7));
+    REQUIRE_FALSE(FitsStorageImageStageLimit(std::array<const Shader::Info*, 2>{&task, &mesh}, 7));
+    REQUIRE(FitsStorageImageStageLimit(both, 8));
+
+    // Without an array nothing is refused, as before there were any
+    task.image_descriptors.front().count = 1;
+    REQUIRE(FitsStorageImageStageLimit(both, 1));
 }
 
 TEST_CASE("Mesh fallback draws past the buffer limits are known before they are sent",

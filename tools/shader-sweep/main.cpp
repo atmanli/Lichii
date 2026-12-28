@@ -646,6 +646,7 @@ Shader::HostTranslateInfo OfflineHost() {
     host.support_viewport_index_layer = true;
     host.support_geometry_shader_passthrough = true;
     host.support_handle_table_arrays = true;
+    host.support_storage_image_arrays = true;
     ApplyDeviceFields("host", host, [](auto field) {
         field("min_ssbo_alignment", &H::min_ssbo_alignment);
         field("max_per_stage_descriptor_sampled_images",
@@ -653,6 +654,8 @@ Shader::HostTranslateInfo OfflineHost() {
         field("max_per_stage_resources", &H::max_per_stage_resources);
         field("max_per_stage_descriptor_storage_buffers",
               &H::max_per_stage_descriptor_storage_buffers);
+        field("max_per_stage_descriptor_storage_images",
+              &H::max_per_stage_descriptor_storage_images);
         field("max_per_stage_descriptor_samplers", &H::max_per_stage_descriptor_samplers);
         field("max_descriptor_set_samplers", &H::max_descriptor_set_samplers);
         field("max_descriptor_set_uniform_buffers", &H::max_descriptor_set_uniform_buffers);
@@ -677,6 +680,7 @@ Shader::HostTranslateInfo OfflineHost() {
         field("single_lane_geometry_subgroups", &H::single_lane_geometry_subgroups);
         field("support_byte_addressed_r16", &H::support_byte_addressed_r16);
         field("support_handle_table_arrays", &H::support_handle_table_arrays);
+        field("support_storage_image_arrays", &H::support_storage_image_arrays);
         field("index_storage_buffer_array", &H::index_storage_buffer_array);
     });
     host.ApplyDescriptorLimitPolicy();
@@ -703,6 +707,7 @@ Shader::Profile OfflineProfile(const Shader::HostTranslateInfo& host) {
     profile.support_typeless_image_loads = true;
     // Handle table arrays are indexed per invocation, as with Vulkan.
     profile.support_sampled_image_array_nonuniform_indexing = true;
+    profile.support_storage_image_array_nonuniform_indexing = true;
     ApplyDeviceFields("profile", profile, [](auto field) {
         field("supported_spirv", &P::supported_spirv);
         field("support_descriptor_aliasing", &P::support_descriptor_aliasing);

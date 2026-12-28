@@ -128,6 +128,23 @@ constexpr std::array<u64, 26> AddOnePerVertex{
     0,
 };
 
+/// Writes 100 plus its workgroup's X to the first texel of the image that X picks from a table.
+constexpr u64 PickedHandles = 0x3f80; ///< In constant buffer 0: room for 16, eight bytes apart
+constexpr std::array<u64, 12> WritePicked{
+    0x001f8000fc0007e0ULL,                                   // sched
+    0xf0c8000002570002ULL,                                   // S2R R2, SR_CTAID.X
+    0x3848000000370203ULL,                                   // SHL R3, R2, 3
+    0xef94000000070305ULL | (PickedHandles << 20),           // LDC R5, c[0][R3 + handles]
+    0x001f8000fc0007e0ULL,                                   // sched
+    0x1c00000006470204ULL,                                   // IADD32I R4, R2, 100
+    0x010000000007f000ULL,                                   // MOV32I R0, 0
+    0x010000000007f001ULL,                                   // MOV32I R1, 0
+    0x001f8000fc0007e0ULL,                                   // sched
+    0xeb30000000470004ULL | (u64{5} << 39) | (u64{3} << 33), // SUST.D.2D.B32 [R0], R4, R5
+    0xe30000000007000fULL,                                   // EXIT
+    0xe2400fffff87000fULL,                                   // BRA itself, the program's end
+};
+
 /// Puts back what a pipeline cache tells the whole process about its device's dynamic state.
 struct ScopedDynamicState {
     ~ScopedDynamicState() {
@@ -459,7 +476,7 @@ struct Fixture {
     }
 
     /// Dispatches over what SetStorage set.
-    void LaunchCompute(u32 words = ImageWords) {
+    void LaunchCompute(u32 words = ImageWords, u32 constants_size = 0x1000) {
         auto& compute = channel.payload->kepler_compute;
         compute.regs.code_loc.address_high = static_cast<u32>(Program >> 32);
         compute.regs.code_loc.address_low = static_cast<u32>(Program);
@@ -474,7 +491,7 @@ struct Fixture {
         launch.const_buffer_enable_mask.Assign(1);
         launch.const_buffer_config[0].address_low = static_cast<u32>(Constants);
         launch.const_buffer_config[0].address_high.Assign(static_cast<u32>(Constants >> 32));
-        launch.const_buffer_config[0].size.Assign(0x1000);
+        launch.const_buffer_config[0].size.Assign(constants_size);
         rasterizer->DispatchCompute();
     }
 
@@ -582,6 +599,57 @@ size_t Count(const std::vector<u32>& words, u32 value) {
 }
 
 } // Anonymous namespace
+
+TEST_CASE("Each workgroup writes to the image it picks from a table",
+          "[video_core][vulkan][compute_storage_images]") {
+    const auto fixture = std::make_unique<Fixture>();
+    auto& f = *fixture;
+    const auto& device = *f.vulkan.device;
+    if (!device.IsStorageImageArrayDynamicIndexingSupported() ||
+        !device.IsStorageImageArrayNonUniformIndexingSupported()) {
+        SKIP("The device doesn't index storage image arrays");
+    }
+    // The table is an array of 16 where the device would take one of 1024 textures, and of a
+    // single image where it takes far fewer.
+    const auto limits = device.UpdateAfterBindSampledLimits().value_or(device.CoreSampledLimits());
+    if (device.GetMaxPerStageDescriptorStorageImages() < 16 ||
+        std::min({limits.per_stage_sampled_images, limits.set_sampled_images,
+                  limits.per_stage_resources}) < 1024) {
+        SKIP("The device takes too few images");
+    }
+    constexpr GPUVAddr Headers = Program + 0x4000;
+    constexpr u32 Images = 4;
+    std::memcpy(f.Bytes(Program), WritePicked.data(), sizeof(WritePicked));
+    for (u32 image = 0; image < Images; ++image) {
+        using namespace Tegra::Texture;
+        TICEntry header{};
+        header.format.Assign(TextureFormat::R32);
+        header.r_type.Assign(ComponentType::UINT);
+        header.x_source.Assign(SwizzleSource::R);
+        header.address_low = static_cast<u32>(Storage + image * ImageBytes);
+        header.header_version.Assign(TICHeaderVersion::BlockLinear);
+        header.block_height.Assign(1); // Two GOBs: the whole image
+        header.texture_type.Assign(TextureType::Texture2D);
+        header.width_minus_one.Assign(ImageWidth - 1);
+        header.height_minus_1.Assign(ImageHeight - 1);
+        std::memcpy(f.Bytes(Headers) + (image + 1) * sizeof(header), &header, sizeof(header));
+        // The last workgroup picks the first image. The rest of the table has the empty header.
+        const u32 handle = Images - image;
+        std::memcpy(f.Bytes(Constants) + PickedHandles + image * sizeof(u64), &handle,
+                    sizeof(handle));
+    }
+    auto& tic = f.channel.payload->kepler_compute.regs.tic;
+    tic.address_high = static_cast<u32>(Headers >> 32);
+    tic.address_low = static_cast<u32>(Headers);
+    tic.limit = Images;
+    f.LaunchCompute(Images, 0x4000);
+    for (u32 image = 0; image < Images; ++image) {
+        CAPTURE(image);
+        const std::vector<u32> words = f.Read(Storage + image * ImageBytes);
+        CHECK(words[0] == 100 + Images - 1 - image);
+        CHECK(Count(words, 0) == ImageWords - 1);
+    }
+}
 
 TEST_CASE("A dispatch adds to what a DMA fill left in its buffer, not to the image over it",
           "[video_core][vulkan][compute_storage_images]") {

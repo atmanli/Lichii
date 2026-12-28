@@ -1,9 +1,10 @@
 # NVIDIA DLSS presets and quality
 
-On Windows, enable NVIDIA DLSS in Graphics, then select a quality mode and model
-preset. Apply or OK updates these two choices while playing. The master DLSS
-checkbox still takes effect when a game starts. These controls apply only to the
-supported game-upscaler replacements, not every game or the window scaling filter.
+On Windows or [Linux](#linux), enable NVIDIA DLSS in Graphics, then select a
+quality mode and model preset. Apply or OK updates these two choices while playing.
+The master DLSS checkbox still takes effect when a game starts. These controls apply
+only to the supported game-upscaler replacements, not every game or the window
+scaling filter.
 
 ## Checking that DLSS runs
 
@@ -31,12 +32,37 @@ and 30 GPUs without native FP8 support. K is a useful alternative on those cards
 J can reduce ghosting compared with K at the expense of more flicker. If Fire
 Emblem: Fortune's Weave shows horizontal lines with L/M at 2x, try K.
 
-No NVIDIA DLL ships with Lichii. The Graphics download button obtains Streamline
-2.14.16 and DLSS 310.9.16 from NVIDIA after license acceptance. That runtime supports
-all the listed presets. L/M need DLSS 310.5 or newer; replace an older locally
+No NVIDIA library ships with Lichii. The Graphics download button obtains DLSS
+310.9.16, and on Windows Streamline 2.14.16, from NVIDIA after license acceptance.
+That runtime supports all the listed presets. L/M need DLSS 310.5 or newer; replace an older locally
 installed runtime with NVIDIA's current files. The panel reports the discovered
 versions. NVIDIA app overrides and downloaded models can supersede the requested
 preset, so the emulator log reports the request, not proof of the model executed.
+
+## Linux
+
+DLSS needs a GeForce RTX card, NVIDIA's own driver and an x86-64 build of Lichii.
+The driver brings everything but DLSS itself, so the download button gets a single
+file, `libnvidia-ngx-dlss.so.310.9.16`, from
+[NVIDIA's DLSS repository](https://github.com/NVIDIA/DLSS). To use another version,
+put it in the folder that **Open Folder** shows under NVIDIA's file name, and move
+the old one out of there. The driver doesn't look for the newest. The download
+button checks the size and SHA-256 of the file it fetches. A file you put there
+yourself isn't checked by Lichii, so take it from NVIDIA.
+
+NVIDIA's driver only opens folders whose path is plain ASCII. If yours has other
+letters, such as é, put the file in another folder and set `EDEN_STREAMLINE_DIR` to
+that folder.
+
+If the log says that Lichii can't load `libnvidia-ngx.so.1`, that part of NVIDIA's
+driver isn't installed. Some distributions have it in a package of its own, such as
+Debian's `libnvidia-ngx1`.
+
+NVIDIA's driver only downloads newer DLSS versions by itself if you allow it: its
+updater, `nvidia-ngx-updater`, does nothing unless `allow_ngx_updater` is `true` in
+NVIDIA's `nvidia-ngx-conf.json`. The driver's README describes that file.
+
+DLSS Frame Generation is only available on Windows.
 
 ## Quality modes
 
@@ -50,7 +76,8 @@ preset, so the emulator log reports the request, not proof of the model executed
   The request is used only when both render dimensions fit NVIDIA's queried
   dynamic-resolution range. Otherwise Automatic chooses a compatible mode and the
   log records the request, actual mode and allowed size range. If no mode accepts
-  the sizes, the existing FSR fallback runs.
+  the sizes, the existing FSR fallback runs (in Ocarina of Time, the game's own
+  upscaler).
 
 DLSS replaces a game's own upscaler, so it takes whatever resolution the game
 renders. In most games these modes therefore don't lower the rendering
@@ -68,6 +95,13 @@ DLSS off and a disabled Max Resolution add-on leave the game's scale alone. If
 DLSS turns out to be unavailable when the game starts (no NVIDIA runtime, another
 GPU), FSR 3.1 reconstructs the smaller scene instead of the game's own upscale;
 at Balanced, whose padded scene only DLSS takes, the game's own upscale runs.
+
+Ocarina keeps the upscaler it starts with until you close it. In handheld with
+the Max Resolution add-on, the game already renders at full size, and DLSS leaves
+that to the game. If **Use AMD FSR 3.1 upscaling in Ocarina of Time** is on as
+well and you start the game in handheld, FSR 3.1 runs instead of DLSS, also after
+docking. To use DLSS docked, start the game docked. With NVIDIA DLSS Frame
+Generation, which needs DLSS, DLSS stays the upscaler.
 
 Ultra Quality is not offered merely because an SDK enum exists; this integration
 does not establish runtime support for it.

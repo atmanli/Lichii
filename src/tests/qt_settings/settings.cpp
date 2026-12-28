@@ -2,8 +2,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <filesystem>
+#include <optional>
+#include <string>
 #include <system_error>
+#include <thread>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDialog>
@@ -29,6 +34,7 @@
 #include <QTemporaryDir>
 #include <QTest>
 #include <QTextDocument>
+#include <QElapsedTimer>
 #include <QThreadPool>
 #include <QTimer>
 #include <QToolTip>
@@ -59,6 +65,14 @@
 #include "lichii/configuration/configure_input_player.h"
 #include "lichii/configuration/configure_touch_from_button.h"
 #include "lichii/configuration/input_profiles.h"
+#include "lichii/configuration/nvidia_dlss_panel.h"
+#ifdef __linux__
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#include "lichii/configuration/runtime_fetch.h"
+#endif
 #include "lichii/configuration/shared_widget.h"
 #ifdef HAS_LSFG4
 #include "lichii/configuration/lsfg4_panel.h"
@@ -1296,6 +1310,149 @@ private slots:
         label.setStyleSheet(QStringLiteral("font: 600 13px \"Lexend\";"));
         label.ensurePolished();
         verify_fallback(label.font(), QStringLiteral("Lexend"));
+#endif
+    }
+
+    void RuntimeDownloadKeepsTheWindowAnswering() {
+#ifndef __linux__
+        QSKIP("Only the NVIDIA DLSS panel on Linux downloads this way");
+#else
+        httplib::Server server;
+        std::atomic<bool> release{};
+        server.Get("/file", [](const httplib::Request&, httplib::Response& response) {
+            response.set_content("NVIDIA", "application/octet-stream");
+        });
+        server.Get("/stalled", [&release](const httplib::Request&, httplib::Response& response) {
+            while (!release) {
+                std::this_thread::sleep_for(std::chrono::milliseconds{5});
+            }
+            response.set_content("late", "application/octet-stream");
+        });
+        const int port = server.bind_to_any_port("127.0.0.1");
+        std::thread serving{[&server] { server.listen_after_bind(); }};
+        SCOPE_EXIT {
+            release = true;
+            server.stop();
+            serving.join();
+        };
+        httplib::Client client{"127.0.0.1", port};
+        client.set_read_timeout(3);
+        std::string error;
+        QCOMPARE(GraphicsPanel::FetchResponsive(client, "/file", error),
+                 std::optional<std::string>{"NVIDIA"});
+        QVERIFY(!GraphicsPanel::FetchResponsive(client, "/missing", error));
+        QCOMPARE(error, std::string{"HTTP 404"});
+        // No more than the caller expects is kept, whatever the server sends.
+        QCOMPARE(GraphicsPanel::FetchResponsive(client, "/file", error, {}, 6),
+                 std::optional<std::string>{"NVIDIA"});
+        QVERIFY(!GraphicsPanel::FetchResponsive(client, "/file", error, {}, 5));
+        QCOMPARE(error, std::string{"the server sent more than 5 bytes"});
+
+        // A server that accepts and then says nothing: the window's events go on, and Cancel ends
+        // the wait long before the read times out.
+        int events = 0;
+        QTimer timer;
+        connect(&timer, &QTimer::timeout, &timer, [&events] { ++events; });
+        timer.start(10);
+        QElapsedTimer waited;
+        waited.start();
+        const auto stalled = GraphicsPanel::FetchResponsive(
+            client, "/stalled", error, [&waited](u64) { return waited.elapsed() < 300; });
+        QVERIFY(!stalled);
+        QVERIFY2(events >= 5, qPrintable(QStringLiteral("%1 timer events").arg(events)));
+        QVERIFY2(waited.elapsed() < 2000,
+                 qPrintable(QStringLiteral("waited %1 ms").arg(waited.elapsed())));
+
+        // A connection that isn't made yet can't be cut short, so a cancelled request ends with
+        // its timeout. The window's events go on until then. The listener's queue is full, which
+        // leaves further connections waiting.
+        const int listener = ::socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t length = sizeof(address);
+        QVERIFY(listener >= 0 &&
+                ::bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0 &&
+                ::listen(listener, 0) == 0 &&
+                ::getsockname(listener, reinterpret_cast<sockaddr*>(&address), &length) == 0);
+        std::vector<int> queued;
+        for (int i = 0; i < 8; ++i) {
+            queued.push_back(::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0));
+            (void)::connect(queued.back(), reinterpret_cast<sockaddr*>(&address), sizeof(address));
+        }
+        SCOPE_EXIT {
+            for (const int queued_socket : queued) {
+                ::close(queued_socket);
+            }
+            ::close(listener);
+        };
+        httplib::Client waiting{"127.0.0.1", ntohs(address.sin_port)};
+        waiting.set_connection_timeout(2);
+        events = 0;
+        qint64 last_event = 0;
+        connect(&timer, &QTimer::timeout, &timer,
+                [&waited, &last_event] { last_event = waited.elapsed(); });
+        waited.restart();
+        const auto unconnected = GraphicsPanel::FetchResponsive(
+            waiting, "/file", error, [&waited](u64) { return waited.elapsed() < 200; });
+        QVERIFY(!unconnected);
+        QCOMPARE(error, std::string{"cancelled"});
+        // Far fewer than an idle machine handles in the 2 s, and some long after the cancel.
+        QVERIFY2(events >= 10 && last_event >= 1000,
+                 qPrintable(QStringLiteral("%1 timer events in %2 ms, the last after %3 ms")
+                                .arg(events)
+                                .arg(waited.elapsed())
+                                .arg(last_event)));
+#endif
+    }
+
+    void LinuxDlssPanelFindsTheFile() {
+#if !defined(EGLANTINE_STREAMLINE) || !defined(__linux__)
+        QSKIP("NVIDIA DLSS on Linux only");
+#else
+        using namespace Common::FS;
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        const auto old_folder = GetEdenPath(EdenPath::StreamlineDir);
+        std::filesystem::create_directories(old_folder);
+        SetEdenPath(EdenPath::StreamlineDir, temp.path().toStdString());
+        // A folder the tests inherited would be searched first.
+        const bool inherited = qEnvironmentVariableIsSet("EDEN_STREAMLINE_DIR");
+        const QByteArray inherited_folder = qgetenv("EDEN_STREAMLINE_DIR");
+        qunsetenv("EDEN_STREAMLINE_DIR");
+        SCOPE_EXIT {
+            SetEdenPath(EdenPath::StreamlineDir, old_folder);
+            if (inherited) {
+                qputenv("EDEN_STREAMLINE_DIR", inherited_folder);
+            }
+        };
+        NvidiaDlssPanel panel(nullptr);
+        panel.show();
+        const auto shows = [&panel](const QString& text) {
+            const auto labels = panel.findChildren<QLabel*>();
+            return std::ranges::find(labels, text, &QLabel::text) != labels.end();
+        };
+        const auto* const download = FindButton(panel, QStringLiteral("Download"));
+        QVERIFY(download && download->isEnabled());
+        QVERIFY(shows(QStringLiteral("NVIDIA DLSS file missing.")));
+        // The Graphics page puts the quality and preset choices here.
+        QVERIFY(panel.findChild<QVBoxLayout*>(QStringLiteral("dlssRuntimeOptions")));
+
+        QFile file(temp.filePath(QStringLiteral("libnvidia-ngx-dlss.so.310.9.16")));
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        panel.hide();
+        panel.show();
+        QVERIFY(!download->isEnabled());
+        QVERIFY(shows(QStringLiteral("Installed · DLSS file found")));
+
+        // NVIDIA's driver can't open this one.
+        const std::filesystem::path accented{temp.filePath(QStringLiteral("tést")).toStdString()};
+        std::filesystem::create_directory(accented);
+        std::filesystem::copy(file.fileName().toStdString(), accented);
+        SetEdenPath(EdenPath::StreamlineDir, accented);
+        panel.Refresh();
+        QVERIFY(download->isEnabled());
+        QVERIFY(shows(QStringLiteral("NVIDIA's driver can't open the DLSS folder.")));
 #endif
     }
 

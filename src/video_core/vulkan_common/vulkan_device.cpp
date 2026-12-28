@@ -34,6 +34,7 @@
 #include "common/logging.h"
 #include "common/memory_detect.h"
 #include "common/memory_numbers.h"
+#include "common/scope_exit.h"
 #include <ranges>
 #include "common/settings.h"
 #include "common/settings_enums.h"
@@ -1090,6 +1091,12 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
     } else if (Streamline::WantsDevice()) {
         Streamline::Stop();
     }
+    // The destructor, which stops it, doesn't run when the rest of this constructor throws.
+    auto stop_streamline = SCOPE_GUARD {
+        if (streamline_attached) {
+            Streamline::Stop();
+        }
+    };
 #endif
 
     g_vma_allocate_memory = dld.vkAllocateMemory;
@@ -1101,6 +1108,9 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
 
     // Initialize GPU logging if enabled
     InitializeGPULogging();
+#ifdef EGLANTINE_STREAMLINE
+    stop_streamline.Cancel();
+#endif
 }
 
 VmaAllocator Device::CreateThreadSafeAllocator() const {

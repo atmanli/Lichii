@@ -105,7 +105,7 @@ public:
      * @param input         - Input buffer with the new info,
      *                        expected to point to a InParameterHeader.
      */
-    bool Update(const u8* input);
+    bool Update(const u8* input, u64 input_size);
 
     /**
      * Update the splitters.
@@ -141,7 +141,10 @@ public:
      * @param out_info    - Splitter to recompose.
      * @param info_header - Input parameters containing new destination ids.
      */
-    void RecomposeDestination(SplitterInfo& out_info, const SplitterInfo::InParameter* info_header);
+    bool RecomposeDestination(SplitterInfo& out_info, const SplitterInfo::InParameter* info_header);
+
+    /// Is [offset, offset + size) inside the blob given to Update?
+    bool InBlob(u64 offset, u64 size) const;
 
     /**
      * Old calculation for destinations, this is the thing the splitter bug fixes.
@@ -178,6 +181,8 @@ private:
 
     /// Workbuffer for splitters
     std::span<SplitterInfo> splitter_infos{};
+    /// Size of the guest blob being parsed.
+    u64 update_size{};
     /// Number of splitters in buffer
     s32 info_count{};
     /// Workbuffer for destinations

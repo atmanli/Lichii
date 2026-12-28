@@ -6548,7 +6548,9 @@ bool RasterizerVulkan::TryOcarinaUpscale(const ComputePipeline& pipeline, u64 na
     if (native_size && oot_backend != VideoCommon::OcarinaUpscaleBackend::Fsr) {
         return fail("the full-size pass is replaced only by FSR");
     }
-    const bool upscale_4k = pass_1440p && !native_resolution;
+    const bool upscale_4k =
+        VideoCommon::OcarinaUpscale4k(pass, *oot_backend, pass_1440p, native_resolution,
+                                      Settings::AppliedOcarinaRenderScale().has_value());
     // The DLSS render scales shrink the scene docked, the game's dynamic resolution handheld
     // (854x480 at its floor).
     const bool valid_extents = VideoCommon::OcarinaUpscaleSizesMatch(
@@ -6596,12 +6598,17 @@ bool RasterizerVulkan::TryOcarinaUpscale(const ComputePipeline& pipeline, u64 na
         const VkExtent2D output_extent = native_resolution ? extent
                                          : upscale_4k      ? VkExtent2D{3840, 2160}
                                                            : target_extent;
-        const bool recorded = oot_live_dlss->Record(color_view, depth.DepthView(), target_view,
-                                                   extent, output_extent, target_extent, oot_motion.current,
-                                                   oot_motion.previous, mesh, depth.ImageHandle(),
-                                                   render_trace_frame, jitter,
-                                                   {depth.size.width, depth.size.height});
-        if (!recorded) {
+        const auto result = oot_live_dlss->Record(
+            color_view, depth.DepthView(), target_view, extent, output_extent, target_extent,
+            oot_motion.current, oot_motion.previous, mesh, depth.ImageHandle(), render_trace_frame,
+            jitter, {depth.size.width, depth.size.height});
+        if (result == OcarinaUpscaler::RecordResult::UnsupportedSize) {
+            // Keep the guest dispatch reachable on the very next frame, even with No sharpening.
+            oot_fallback_reason = nullptr;
+            oot_fallback_retry_frame = 0;
+            return false;
+        }
+        if (result != OcarinaUpscaler::RecordResult::Recorded) {
             return fail("temporal upscaler declined the frame");
         }
         if (upscale_4k) {

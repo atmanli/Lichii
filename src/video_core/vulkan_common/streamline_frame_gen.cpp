@@ -382,6 +382,13 @@ bool ClaimFrameConstants(u32 index, const sl::Constants& constants) {
     return claimed;
 }
 
+bool FrameHistoryReset(u32 index) {
+    FrameState& frames = Frames();
+    std::scoped_lock lock{frames.constants_mutex};
+    const auto& kept = frames.frame_constants[index % KEPT_CONSTANTS];
+    return kept.index == index && kept.constants.reset == sl::eTrue;
+}
+
 sl::Result SetFrameConstants(u32 index, const sl::FrameToken& token) {
     FrameState& frames = Frames();
     sl::Constants constants;

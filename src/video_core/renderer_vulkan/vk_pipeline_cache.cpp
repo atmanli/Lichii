@@ -2118,6 +2118,14 @@ void PipelineCache::LoadPipelinesV2(u64 title_id,
                      "Shader cache v2: {} programs of another build lowered again, {} to other "
                      "code or texture bound buffer, {} pipeline records moved to it",
                      stale_count, revalidated.relinked.size(), relinked_records.size());
+            // Hand the rebuilt programs to this session before the first draw needs them.
+            std::vector<CacheV2::ProgramRecord> relowered_programs =
+                std::move(revalidated.unchanged);
+            relowered_programs.reserve(relowered_programs.size() + revalidated.relinked.size());
+            for (auto& [hash, relinked] : revalidated.relinked) {
+                relowered_programs.push_back(std::move(relinked.program));
+            }
+            cache_v2->LoadRelowered(std::move(relowered_programs));
         }
     }
     std::vector<const CacheV2::LogRecord*> plan;

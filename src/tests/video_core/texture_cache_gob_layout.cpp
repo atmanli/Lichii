@@ -249,6 +249,15 @@ struct TestRuntime {
             msaa_copies->push_back({dst.info.num_samples, src.info.num_samples, copy.extent});
         }
     }
+    struct Blit {
+        VideoCommon::ImageId dst;
+        VideoCommon::ImageId src;
+    };
+    std::optional<std::vector<Blit>> blits;
+    void BlitImage(auto*, const auto& dst, const auto& src, const auto&, const auto&, auto, auto) {
+        REQUIRE(blits.has_value());
+        blits->push_back({dst.image_id, src.image_id});
+    }
     bool ShouldReinterpret(auto&, auto&) {
         return false;
     }
@@ -6304,6 +6313,360 @@ TEST_CASE("A texture of a multisampled target's samples gets what each frame dre
     CHECK(copy.dst_samples == 2);
     CHECK(copy.src_samples == 1);
     CHECK(copy.extent == Extent3D{1920, 1080, 1});
+}
+
+TEST_CASE("A 2D blit uses the newest of two targets that differ only in their layer stride",
+          "[video_core][texture_cache][blit_newest]") {
+    using namespace VideoCommon;
+    using Tegra::Engines::Fermi2D;
+    constexpr GPUVAddr target_addr = 0x100000;
+    constexpr GPUVAddr other_addr = 0x108000;
+    constexpr u32 extent = 64;
+    Fixture f;
+    auto& cache = *f.cache;
+    f.runtime.allow_cpu_uploads = true;
+    f.runtime.allow_framebuffers = true;
+    f.runtime.blits.emplace();
+
+    auto& regs = Access::Regs(cache);
+    regs.rt_control.count.Assign(1);
+    regs.rt_control.target0.Assign(0);
+    regs.rt[0].address_low = static_cast<u32>(target_addr);
+    regs.rt[0].format = Tegra::RenderTargetFormat::A8B8G8R8_UNORM;
+    regs.rt[0].width = extent;
+    regs.rt[0].height = extent;
+    regs.rt[0].depth.Assign(1);
+    regs.surface_clip.width.Assign(extent);
+    regs.surface_clip.height.Assign(extent);
+    const auto draw = [&](u32 layer_stride) {
+        regs.rt[0].array_pitch = layer_stride / 4;
+        Access::Draw(cache);
+        const auto view = Access::Targets(cache).color_buffer_ids[0];
+        REQUIRE(view);
+        return cache.GetImageView(view).image_id;
+    };
+    // The game reuses the target's memory with another layer stride. Neither target is part of the
+    // other, so both stay cached, and nothing copies between them.
+    const ImageId first = draw(0x4000);
+    const ImageId second = draw(0x6000);
+    REQUIRE(first != second);
+    const bool draws_first_again = GENERATE(false, true);
+    CAPTURE(draws_first_again);
+    if (draws_first_again) {
+        REQUIRE(draw(0x4000) == first);
+    }
+    const ImageId newest = draws_first_again ? first : second;
+    const ImageId oldest = draws_first_again ? second : first;
+    REQUIRE(Access::ImagesIn(cache, 0x10000, 0x4000) == 2);
+    REQUIRE(Access::Image(cache, newest).modification_tick >
+            Access::Image(cache, oldest).modification_tick);
+    REQUIRE(Access::Image(cache, newest).aliased_images.empty());
+
+    // A 2D engine surface has no layer stride: both targets fit it.
+    const bool same_format = GENERATE(true, false);
+    CAPTURE(same_format);
+    const auto surface = [&](GPUVAddr address) {
+        Fermi2D::Surface result{};
+        result.format = same_format || address == target_addr
+                            ? Tegra::RenderTargetFormat::A8B8G8R8_UNORM
+                            : Tegra::RenderTargetFormat::A2B10G10R10_UNORM;
+        result.linear = Fermi2D::MemoryLayout::BlockLinear;
+        result.depth = 1;
+        result.width = extent;
+        result.height = extent;
+        result.addr_lower = static_cast<u32>(address);
+        return result;
+    };
+    Fermi2D::Config config{};
+    config.operation = Fermi2D::Operation::SrcCopy;
+    config.filter = GENERATE(Fermi2D::Filter::Point, Fermi2D::Filter::Bilinear);
+    config.dst_x1 = config.dst_y1 = config.src_x1 = config.src_y1 = extent;
+    CAPTURE(config.filter == Fermi2D::Filter::Bilinear);
+
+    SECTION("As its source") {
+        REQUIRE(cache.BlitImage(surface(other_addr), surface(target_addr), config));
+        REQUIRE(f.runtime.blits->size() == 1);
+        CHECK(f.runtime.blits->front().src == newest);
+    }
+    SECTION("As its destination") {
+        REQUIRE(cache.BlitImage(surface(target_addr), surface(other_addr), config));
+        REQUIRE(f.runtime.blits->size() == 1);
+        CHECK(f.runtime.blits->front().dst == newest);
+    }
+}
+
+TEST_CASE("A DMA copy uses the newest of two targets that differ only in their layer stride",
+          "[video_core][texture_cache][blit_newest]") {
+    using namespace VideoCommon;
+    constexpr GPUVAddr target_addr = 0x100000;
+    constexpr u32 extent = 64;
+    Fixture f;
+    auto& cache = *f.cache;
+    f.runtime.allow_cpu_uploads = true;
+    f.runtime.allow_framebuffers = true;
+
+    auto& regs = Access::Regs(cache);
+    regs.rt_control.count.Assign(1);
+    regs.rt_control.target0.Assign(0);
+    regs.rt[0].address_low = static_cast<u32>(target_addr);
+    regs.rt[0].format = Tegra::RenderTargetFormat::A8B8G8R8_UNORM;
+    regs.rt[0].width = extent;
+    regs.rt[0].height = extent;
+    regs.rt[0].depth.Assign(1);
+    regs.surface_clip.width.Assign(extent);
+    regs.surface_clip.height.Assign(extent);
+    const auto draw = [&](u32 layer_stride) {
+        regs.rt[0].array_pitch = layer_stride / 4;
+        Access::Draw(cache);
+        const auto view = Access::Targets(cache).color_buffer_ids[0];
+        REQUIRE(view);
+        return cache.GetImageView(view).image_id;
+    };
+    const ImageId first = draw(0x4000);
+    const ImageId second = draw(0x6000);
+    REQUIRE(first != second);
+    const bool draws_first_again = GENERATE(false, true);
+    CAPTURE(draws_first_again);
+    if (draws_first_again) {
+        REQUIRE(draw(0x4000) == first);
+    }
+    const ImageId newest = draws_first_again ? first : second;
+
+    Tegra::DMA::ImageOperand image{};
+    image.bytes_per_pixel = 4;
+    image.params.width = extent;
+    image.params.height = extent;
+    image.params.depth = 1;
+    image.address = target_addr;
+    Tegra::DMA::BufferOperand buffer{};
+    buffer.pitch = extent * 4;
+    buffer.width = extent;
+    buffer.height = extent;
+    buffer.address = 0x108000;
+    Tegra::DMA::ImageCopy copy{};
+    copy.length_x = extent;
+    copy.length_y = extent;
+    CHECK(Access::CallDmaImageId(cache, image, copy, buffer, true) == newest);
+    // The first download only marks the image.
+    CHECK(Access::CallDmaImageId(cache, image, copy, buffer, false) == NULL_IMAGE_ID);
+    CHECK(Access::IsDmaDownloaded(cache, newest));
+    CHECK(Access::CallDmaImageId(cache, image, copy, buffer, false) == newest);
+}
+
+TEST_CASE("Images that differ in their layer stride are as new as their aliases",
+          "[video_core][texture_cache][blit_newest]") {
+    using namespace VideoCommon;
+    using Tegra::Engines::Fermi2D;
+    constexpr GPUVAddr target_addr = 0x100000;
+    constexpr GPUVAddr other_addr = 0x108000;
+    constexpr u32 extent = 64;
+    Fixture f;
+    auto& cache = *f.cache;
+    f.runtime.allow_cpu_uploads = true;
+    f.runtime.allow_framebuffers = true;
+    f.runtime.image_copies.emplace();
+    f.runtime.blits.emplace();
+
+    auto& regs = Access::Regs(cache);
+    regs.rt_control.count.Assign(1);
+    regs.rt_control.target0.Assign(0);
+    regs.rt[0].address_low = static_cast<u32>(target_addr);
+    regs.rt[0].format = Tegra::RenderTargetFormat::A8B8G8R8_UNORM;
+    regs.rt[0].height = extent;
+    regs.rt[0].depth.Assign(1);
+    regs.surface_clip.height.Assign(extent);
+    const auto draw = [&](u32 width, u32 layer_stride) {
+        regs.rt[0].width = width;
+        regs.rt[0].array_pitch = layer_stride / 4;
+        regs.surface_clip.width.Assign(width);
+        Access::Draw(cache);
+        const auto view = Access::Targets(cache).color_buffer_ids[0];
+        REQUIRE(view);
+        return cache.GetImageView(view).image_id;
+    };
+    const ImageId first = draw(extent, 0x4000);
+    const ImageId second = draw(extent, 0x6000);
+    // A narrower one is an alias of the image with its layer stride, and of that one alone.
+    const ImageId narrow = draw(60, 0x4000);
+    REQUIRE(first != second);
+    REQUIRE(narrow != first);
+    REQUIRE(narrow != second);
+    REQUIRE(Access::Image(cache, first).aliased_images.size() == 1);
+    REQUIRE(Access::Image(cache, first).aliased_images.front().id == narrow);
+    REQUIRE(Access::Image(cache, second).aliased_images.empty());
+    // It's the newest, unless the other image is drawn again.
+    const bool draws_second_again = GENERATE(false, true);
+    CAPTURE(draws_second_again);
+    if (draws_second_again) {
+        REQUIRE(draw(extent, 0x6000) == second);
+    }
+    const ImageId newest = draws_second_again ? second : first;
+    f.runtime.image_copies->clear();
+
+    SECTION("For a 2D blit") {
+        const auto surface = [&](GPUVAddr address) {
+            Fermi2D::Surface result{};
+            result.format = Tegra::RenderTargetFormat::A8B8G8R8_UNORM;
+            result.linear = Fermi2D::MemoryLayout::BlockLinear;
+            result.depth = 1;
+            result.width = extent;
+            result.height = extent;
+            result.addr_lower = static_cast<u32>(address);
+            return result;
+        };
+        Fermi2D::Config config{};
+        config.operation = Fermi2D::Operation::SrcCopy;
+        config.filter = GENERATE(Fermi2D::Filter::Point, Fermi2D::Filter::Bilinear);
+        config.dst_x1 = config.dst_y1 = config.src_x1 = config.src_y1 = extent;
+        CAPTURE(config.filter == Fermi2D::Filter::Bilinear);
+        REQUIRE(cache.BlitImage(surface(other_addr), surface(target_addr), config));
+        REQUIRE(f.runtime.blits->size() == 1);
+        CHECK(f.runtime.blits->front().src == newest);
+        // The narrower image's pixels reach the blit's source first.
+        CHECK(f.runtime.image_copies->size() == (draws_second_again ? 0 : 1));
+    }
+    SECTION("For a DMA copy") {
+        Tegra::DMA::ImageOperand image{};
+        image.bytes_per_pixel = 4;
+        image.params.width = extent;
+        image.params.height = extent;
+        image.params.depth = 1;
+        image.address = target_addr;
+        Tegra::DMA::BufferOperand buffer{};
+        buffer.pitch = extent * 4;
+        buffer.width = extent;
+        buffer.height = extent;
+        buffer.address = other_addr;
+        Tegra::DMA::ImageCopy copy{};
+        copy.length_x = extent;
+        copy.length_y = extent;
+        CHECK(Access::CallDmaImageId(cache, image, copy, buffer, true) == newest);
+        CHECK(Access::CallDmaImageId(cache, image, copy, buffer, false) == NULL_IMAGE_ID);
+        CHECK(Access::CallDmaImageId(cache, image, copy, buffer, false) == newest);
+    }
+    SECTION("For a target without a layer stride") {
+        CHECK(draw(extent, 0) == newest);
+    }
+}
+
+TEST_CASE("The newest of two images counts what they copy from their aliases",
+          "[video_core][texture_cache][blit_newest]") {
+    using namespace VideoCommon;
+    constexpr GPUVAddr gpu_addr = 0x100000;
+    constexpr DAddr cpu_addr = 0x10000;
+    Fixture f;
+    auto& cache = *f.cache;
+    f.runtime.allow_cpu_uploads = true;
+    f.runtime.image_copies.emplace();
+    f.runtime.msaa_copies.emplace();
+    ImageInfo info = MakeInfo();
+    info.native_tiling = true;
+    info.layer_stride = CalculateGuestSizeInBytes(info);
+    ImageInfo wider = info;
+    wider.layer_stride = info.layer_stride * 2;
+    const bool wider_first = GENERATE(false, true);
+    CAPTURE(wider_first);
+    const ImageId a = Access::Insert(cache, wider_first ? wider : info, gpu_addr, cpu_addr);
+    const ImageId b = Access::Insert(cache, wider_first ? info : wider, gpu_addr, cpu_addr);
+    REQUIRE(a != b);
+
+    ImageId newest{};
+    SECTION("Of two with the same contents, the one that holds them") {
+        // The other one would need a copy first.
+        const bool first_newer = GENERATE(false, true);
+        CAPTURE(first_newer);
+        newest = first_newer ? a : b;
+        const ImageId older = first_newer ? b : a;
+        Access::MarkWritten(cache, older);
+        Access::AliasNewerLayer(cache, older, newest, 0);
+    }
+    SECTION("A multisampled alias that the CPU wrote over") {
+        ImageInfo samples = info;
+        samples.num_samples = 2;
+        const ImageId target = Access::Insert(cache, samples, 0x200000, 0x90000);
+        Access::MarkWritten(cache, a);
+        Access::MarkWritten(cache, b);
+        Access::AliasNewerLayer(cache, a, target, 0);
+        Access::Image(cache, target).flags |= ImageFlagBits::CpuModified;
+        const bool loaded = GENERATE(false, true);
+        CAPTURE(loaded);
+        // Once the image has loaded what the CPU wrote, it doesn't copy from the target.
+        Access::Image(cache, a).load_tick =
+            loaded ? Access::Image(cache, target).modification_tick : 0;
+        newest = loaded ? b : a;
+    }
+
+    ImageInfo without_stride = info;
+    without_stride.layer_stride = 0;
+    CHECK(Access::Find(cache, without_stride, gpu_addr) == newest);
+
+    Tegra::DMA::ImageOperand image{};
+    image.bytes_per_pixel = 4;
+    image.params.block_size.height.Assign(info.block.height);
+    image.params.width = info.size.width;
+    image.params.height = info.size.height;
+    image.params.depth = 1;
+    image.address = gpu_addr;
+    Tegra::DMA::BufferOperand buffer{};
+    buffer.pitch = info.size.width * 4;
+    buffer.width = info.size.width;
+    buffer.height = info.size.height;
+    buffer.address = 0x108000;
+    Tegra::DMA::ImageCopy copy{};
+    copy.length_x = info.size.width;
+    copy.length_y = info.size.height;
+    CHECK(Access::CallDmaImageId(cache, image, copy, buffer, true) == newest);
+}
+
+TEST_CASE("A DMA copy takes the alias it can copy to", "[video_core][texture_cache][blit_newest]") {
+    using namespace VideoCommon;
+    constexpr GPUVAddr gpu_addr = 0x100000;
+    constexpr DAddr cpu_addr = 0x10000;
+    Fixture f;
+    auto& cache = *f.cache;
+    ImageInfo color = MakeInfo();
+    color.format = PixelFormat::A8B8G8R8_UNORM;
+    ImageInfo depth = color;
+    depth.format = PixelFormat::D24_UNORM_S8_UINT;
+    const bool color_first = GENERATE(true, false);
+    const bool color_newer = GENERATE(true, false);
+    const bool aliased = GENERATE(true, false);
+    CAPTURE(color_first, color_newer, aliased);
+    ImageId color_id{};
+    if (color_first) {
+        color_id = Access::Insert(cache, color, gpu_addr, cpu_addr);
+    }
+    const ImageId depth_id = Access::Insert(cache, depth, gpu_addr, cpu_addr);
+    if (!color_first) {
+        color_id = Access::Insert(cache, color, gpu_addr, cpu_addr);
+    }
+    const ImageId older = color_newer ? depth_id : color_id;
+    const ImageId newer = color_newer ? color_id : depth_id;
+    Access::MarkWritten(cache, older);
+    if (aliased) {
+        Access::AliasNewerLayer(cache, older, newer, 0);
+    } else {
+        Access::MarkWritten(cache, newer);
+    }
+
+    Tegra::DMA::ImageOperand image{};
+    image.bytes_per_pixel = 4;
+    image.params.block_size.height.Assign(color.block.height);
+    image.params.width = color.size.width;
+    image.params.height = color.size.height;
+    image.params.depth = 1;
+    image.address = gpu_addr;
+    Tegra::DMA::BufferOperand buffer{};
+    buffer.pitch = color.size.width * 4;
+    buffer.width = color.size.width;
+    buffer.height = color.size.height;
+    buffer.address = 0x108000;
+    Tegra::DMA::ImageCopy copy{};
+    copy.length_x = color.size.width;
+    copy.length_y = color.size.height;
+    // Nothing copies between images that aren't aliases: the older one won't do.
+    const ImageId expected = color_newer || aliased ? color_id : NULL_IMAGE_ID;
+    CHECK(Access::CallDmaImageId(cache, image, copy, buffer, true) == expected);
 }
 
 TEST_CASE("A texture the CPU loads over an old multisampled target keeps the load",

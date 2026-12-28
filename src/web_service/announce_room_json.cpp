@@ -156,12 +156,10 @@ void RoomJson::Delete() {
     if (room_id.empty()) {
         LOG_ERROR(WebService, "Room must be registered to be deleted");
     } else {
-        // This jthread won't be destroyed until after the dtor has been ran
-        // Once the thread finishes it will stay resident on the vector -- destroyed and freed by dtor()
-        // this is still valid while in dtor, so... yeah
-        detached_tasks.emplace_back([this] {
-            client.DeleteJson(fmt::format("/lobby/{}", room_id), "", false);
-        });
+        // The threads stay in the vector until the destructor joins them, so the client is valid.
+        // The id is copied: the next room can be registered before the thread runs.
+        detached_tasks.emplace_back(
+            [this, id = room_id] { client.DeleteJson(fmt::format("/lobby/{}", id), "", false); });
     }
 }
 

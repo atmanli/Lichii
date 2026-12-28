@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -22,7 +23,11 @@ std::string ServerOrigin(std::string_view address);
 
 class Client {
 public:
-    Client(std::string host, std::string username, std::string token);
+    static constexpr std::chrono::seconds DefaultTimeout{30};
+
+    /// @param timeout The limit to connect, and for each wait to send or receive
+    Client(std::string host, std::string username, std::string token,
+           std::chrono::seconds timeout = DefaultTimeout);
     ~Client();
 
     /**

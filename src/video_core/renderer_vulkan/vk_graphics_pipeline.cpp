@@ -48,6 +48,7 @@
 #include "shader_recompiler/exception.h"
 #include "video_core/nx2_fast_draw.h"
 #include "video_core/nx2_profile.h"
+#include "video_core/nx2_render_progress.h"
 
 #if defined(__clang__) && defined(NDEBUG)
 #define LAMBDA_FORCEINLINE __attribute__((always_inline))
@@ -3896,6 +3897,7 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
                 scheduler.Record([this](vk::CommandBuffer) {
                     const VideoCommon::Nx2Profile::Scope scope{
                         VideoCommon::Nx2Profile::Zone::PipelineWait};
+                    const VideoCommon::Nx2PipelineHold hold;
                     build->Wait(!worker_only_build);
                 });
             }
@@ -3976,6 +3978,7 @@ void GraphicsPipeline::RecordBinding(const PreparedBinding& binding,
         // Wait for the pipeline to be built
         scheduler.Record([this](vk::CommandBuffer) {
             const VideoCommon::Nx2Profile::Scope scope{VideoCommon::Nx2Profile::Zone::PipelineWait};
+            const VideoCommon::Nx2PipelineHold hold;
             const auto begin = std::chrono::steady_clock::now();
             build->Wait(!worker_only_build);
             hold_time_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(

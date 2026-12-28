@@ -161,6 +161,7 @@ add_library(video_core STATIC
     nx2_lend_stats.h
     nx2_owed_words.h
     nx2_profile.h
+    nx2_render_progress.h
     nx2_render_view.cpp
     nx2_render_view.h
     nx2_stutter_trace.cpp

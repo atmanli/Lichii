@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <optional>
 #include <random>
 #include <string>
@@ -167,8 +168,8 @@ BurstResult RunBurst(RuntimeFixture& f, u32 count, u32 dim, bool tick_each, u32 
 
 // capy-ai review of #3707: before 8 decodes are queued, their staging maps sit in the open tick,
 // which the pool's recovery (#1993) does not submit. With no memory left and the stream buffer
-// full, the next texture upload threw VK_ERROR_OUT_OF_DEVICE_MEMORY. UploadStagingBuffer now
-// submits the pending decodes and retries once.
+// full, TryRequest returns empty. UploadStagingBuffer now submits the pending decodes and
+// retries TryRequest once, throwing std::bad_alloc if the retry also comes back empty.
 TEST_CASE("ASTC batch: a staging upload out of memory submits the pending decodes",
           "[astc_batch_staging]") {
     // Small card: device-local heaps limited to 256 MiB, read when the device is made.
@@ -189,7 +190,7 @@ TEST_CASE("ASTC batch: a staging upload out of memory submits the pending decode
     while (fillers.size() * big < fill_cap) {
         try {
             fillers.push_back(runtime.UploadStagingBuffer(big, true));
-        } catch (const Vulkan::vk::Exception&) {
+        } catch (const std::bad_alloc&) {
             exhausted = true;
             break;
         }
@@ -248,6 +249,17 @@ TEST_CASE("ASTC batch: a staging upload out of memory submits the pending decode
     CHECK(second->mapped_span.size() >= big);
     CHECK(f.scheduler.CurrentTick() > tick_before_decode);
 
+    // With no pending ASTC decodes left and all dedicated staging slots occupied (deferred uploads
+    // never use the stream buffer), both TryRequest attempts return empty and UploadStagingBuffer
+    // throws std::bad_alloc.
+    if (second->buffer == f.pool.StreamBuf()) {
+        fillers.push_back(runtime.UploadStagingBuffer(big, true));
+    }
+    REQUIRE_THROWS_AS(runtime.UploadStagingBuffer(big, true), std::bad_alloc);
+
+    for (auto& filler : fillers) {
+        runtime.FreeDeferredStagingBuffer(filler);
+    }
     f.scheduler.Finish();
 }
 

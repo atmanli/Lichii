@@ -237,12 +237,17 @@ public:
 
 // RoomImpl
 void Room::RoomImpl::StartLoop() {
-    room_thread.emplace([&](std::stop_token stoken) {
+    room_thread.emplace([&] {
         while (state != State::Closed) {
             ENetEvent event;
             if (enet_host_service(server, &event, 5) > 0) {
                 switch (event.type) {
                 case ENET_EVENT_TYPE_RECEIVE:
+                    // ENet delivers packets without data, which have no message id
+                    if (event.packet->dataLength == 0) {
+                        enet_packet_destroy(event.packet);
+                        break;
+                    }
                     switch (event.packet->data[0]) {
                     case IdJoinRequest:
                         HandleJoinRequest(&event);

@@ -212,8 +212,12 @@ TEST_CASE("Nextendo BCAT installs, keeps and replaces a title's cache", "[core][
     REQUIRE(ReadText(target / "vsdata" / "VSSetting_0.byaml") == "new");
     REQUIRE_FALSE(fs::exists(target / "vsdata" / "VSSetting_1.byaml"));
     REQUIRE_FALSE(fs::exists(target / "coopdata"));
-    REQUIRE(std::distance(fs::directory_iterator{target.parent_path()},
-                          fs::directory_iterator{}) == 1);
+    // The install lock file stays next to the cache it guards.
+    auto lock = target;
+    lock += ".nextendo-install.lock";
+    REQUIRE(fs::exists(lock));
+    REQUIRE(std::distance(fs::directory_iterator{target.parent_path()}, fs::directory_iterator{}) ==
+            2);
 }
 
 TEST_CASE("Nextendo BCAT reinstalls over a hash marker it can't read", "[core][bcat]") {
@@ -234,6 +238,16 @@ TEST_CASE("Nextendo BCAT reinstalls over a hash marker it can't read", "[core][b
     }
     REQUIRE(Update(Splatoon2, target, Serve(schedule)) == Outcome::Installed);
     REQUIRE(Update(Splatoon2, target, Serve(schedule)) == Outcome::Unchanged);
+}
+
+TEST_CASE("Nextendo BCAT installs when the lock file can't be opened", "[core][bcat]") {
+    const TempDir temp;
+    const auto target = temp.Target();
+    auto lock = target;
+    lock += ".nextendo-install.lock";
+    // A folder in the lock file's place can't be opened as a file.
+    fs::create_directories(lock);
+    REQUIRE(Update(Splatoon2, target, Serve(Ok(Schedule))) == Outcome::Installed);
 }
 
 TEST_CASE("Nextendo BCAT installs Violet's event for Scarlet", "[core][bcat]") {

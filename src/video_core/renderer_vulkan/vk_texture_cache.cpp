@@ -6333,6 +6333,62 @@ ImageView::ImageView(TextureCacheRuntime& runtime, const VideoCommon::ImageInfo&
     InitSamplerVariantMask();
 }
 
+namespace {
+/// One texel, which the device reads for a texture that isn't bound. The 2D one that shaders sample
+/// has the six layers of a cube.
+[[nodiscard]] vk::Image MakeNullImage(TextureCacheRuntime& runtime, VkFormat vk_format,
+                                      VkImageType image_type, VkImageUsageFlags usage) {
+    const bool cube = image_type == VK_IMAGE_TYPE_2D && usage == VK_IMAGE_USAGE_SAMPLED_BIT &&
+                      !runtime.device.HasBrokenCubeImageCompatibility();
+    return runtime.memory_allocator.CreateImage(VkImageCreateInfo{
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .flags = cube ? VkImageCreateFlags{VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT} : 0,
+        .imageType = image_type,
+        .format = vk_format,
+        .extent = {1, 1, 1},
+        .mipLevels = 1,
+        .arrayLayers = cube ? 6U : 1U,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = usage | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+    });
+}
+
+/// `images` has one for each VkImageType.
+[[nodiscard]] vk::ImageView MakeNullView(const Device& device, std::span<const vk::Image, 3> images,
+                                         VkFormat vk_format, Shader::TextureType texture_type) {
+    // No image view is bound as a texel buffer.
+    VkImageViewType view_type = texture_type == Shader::TextureType::Buffer
+                                    ? VK_IMAGE_VIEW_TYPE_1D
+                                    : ImageViewType(texture_type);
+    if (view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY && !device.IsImageCubeArraySupported()) {
+        view_type = VK_IMAGE_VIEW_TYPE_CUBE;
+    }
+    const bool cube =
+        view_type == VK_IMAGE_VIEW_TYPE_CUBE || view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
+    if (cube && device.HasBrokenCubeImageCompatibility()) {
+        view_type = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+    }
+    VkImageType image_type = VK_IMAGE_TYPE_2D;
+    if (view_type == VK_IMAGE_VIEW_TYPE_1D || view_type == VK_IMAGE_VIEW_TYPE_1D_ARRAY) {
+        image_type = VK_IMAGE_TYPE_1D;
+    } else if (view_type == VK_IMAGE_VIEW_TYPE_3D) {
+        image_type = VK_IMAGE_TYPE_3D;
+    }
+    const bool six_layers =
+        view_type == VK_IMAGE_VIEW_TYPE_CUBE || view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
+    return device.GetLogical().CreateImageView(VkImageViewCreateInfo{
+        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+        .image = *images[image_type],
+        .viewType = view_type,
+        .format = vk_format,
+        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, six_layers ? 6U : 1U},
+    });
+}
+} // Anonymous namespace
+
 ImageView::ImageView(TextureCacheRuntime& runtime, const VideoCommon::NullImageViewParams& params)
     : VideoCommon::ImageViewBase{params}, device{&runtime.device} {
     InitSamplerVariantMask();
@@ -6340,50 +6396,87 @@ ImageView::ImageView(TextureCacheRuntime& runtime, const VideoCommon::NullImageV
         return;
     }
 
-    // Handle fallback for devices without nullDescriptor
-    ImageInfo info{};
-    info.format = PixelFormat::A8B8G8R8_UNORM;
-
+    // Handle fallback for devices without nullDescriptor: a view of the type the shader declares,
+    // of an image cleared to zeros.
     null_images = std::make_unique<NullImages>();
-    null_images->one_dimensional = MakeImage(*device, runtime.memory_allocator, info, {});
-    image_handle = *null_images->one_dimensional;
+    std::vector<VkImage> cleared;
+    const auto make_images = [&](VkFormat vk_format, VkImageUsageFlags usage) {
+        NullImages::Set images;
+        for (const VkImageType image_type :
+             {VK_IMAGE_TYPE_1D, VK_IMAGE_TYPE_2D, VK_IMAGE_TYPE_3D}) {
+            vk::Image& image = images[image_type];
+            image = MakeNullImage(runtime, vk_format, image_type, usage);
+            cleared.push_back(*image);
+        }
+        return images;
+    };
+    const auto make_view = [&](const NullImages::Set& images, VkFormat vk_format,
+                               Shader::TextureType texture_type) {
+        return MakeNullView(*device, images, vk_format, texture_type);
+    };
+
+    constexpr VkFormat null_format = VK_FORMAT_A8B8G8R8_UNORM_PACK32;
+    null_images->sampled = make_images(null_format, VK_IMAGE_USAGE_SAMPLED_BIT);
+    image_handle = *null_images->sampled[VK_IMAGE_TYPE_1D];
     for (u32 i = 0; i < Shader::NUM_TEXTURE_TYPES; i++) {
-        image_views[i] = MakeView(VK_FORMAT_A8B8G8R8_UNORM_PACK32, VK_IMAGE_ASPECT_COLOR_BIT);
+        image_views[i] =
+            make_view(null_images->sampled, null_format, static_cast<Shader::TextureType>(i));
     }
 
-    info.type = ImageType::e2D;
-    null_images->two_dimensional = MakeImage(*device, runtime.memory_allocator, info, {});
-    const VkImage array_handle = *null_images->two_dimensional;
-    static constexpr VkImageSubresourceRange array_range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    image_views[static_cast<size_t>(Shader::TextureType::ColorArray2D)] =
-        device->GetLogical().CreateImageView(VkImageViewCreateInfo{
-            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-            .image = array_handle,
-            .viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY,
-            .format = VK_FORMAT_A8B8G8R8_UNORM_PACK32,
-            .subresourceRange = array_range,
-        });
-    runtime.scheduler.Record([array_handle](vk::CommandBuffer cmdbuf) {
-        VkImageMemoryBarrier barrier{
-            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-            .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-            .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-            .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image = array_handle,
-            .subresourceRange = array_range,
-        };
-        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                               0, barrier);
-        cmdbuf.ClearColorImage(array_handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                               VkClearColorValue{}, array_range);
-        barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-        barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
-                               VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, barrier);
+    // Shaders may write to these: apart from the images they sample, which stay zeros. No shader
+    // declares a storage image of another type.
+    static constexpr std::array storage_types{
+        Shader::TextureType::Color1D, Shader::TextureType::ColorArray1D,
+        Shader::TextureType::Color2D, Shader::TextureType::ColorArray2D,
+        Shader::TextureType::Color3D,
+    };
+    storage_views.emplace();
+    for (size_t i = 0; i < null_images->storage.size(); i++) {
+        const auto image_format = static_cast<Shader::ImageFormat>(i);
+        const bool typeless = image_format == Shader::ImageFormat::Typeless;
+        const VkFormat vk_format = typeless ? null_format : Format(image_format);
+        if (!device->IsFormatSupported(vk_format, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT,
+                                       FormatType::Optimal)) {
+            continue;
+        }
+        null_images->storage[i] = make_images(vk_format, VK_IMAGE_USAGE_STORAGE_BIT);
+        auto& views = typeless ? storage_views->typeless : storage_views->formats[i];
+        for (const Shader::TextureType texture_type : storage_types) {
+            views[static_cast<size_t>(texture_type)] =
+                make_view(null_images->storage[i], vk_format, texture_type);
+        }
+    }
+
+    runtime.scheduler.Record([cleared = std::move(cleared)](vk::CommandBuffer cmdbuf) {
+        static constexpr VkImageSubresourceRange whole{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0,
+                                                       VK_REMAINING_ARRAY_LAYERS};
+        std::vector<VkImageMemoryBarrier> barriers;
+        for (const VkImage image : cleared) {
+            barriers.push_back({
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = image,
+                .subresourceRange = whole,
+            });
+        }
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                               {}, {}, barriers);
+        for (const VkImage image : cleared) {
+            cmdbuf.ClearColorImage(image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VkClearColorValue{},
+                                   whole);
+        }
+        for (VkImageMemoryBarrier& barrier : barriers) {
+            barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        }
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                               0, {}, {}, barriers);
     });
 }
 
@@ -6438,6 +6531,13 @@ VkImageView ImageView::StorageView(Shader::TextureType texture_type,
                                    "samples {} layers {} levels {} size {}x{}x{}",
                                    format, type, samples, range.extent.layers,
                                    range.extent.levels, size.width, size.height, size.depth);
+    }
+    if (null_images) {
+        const auto& typeless = storage_views->typeless[static_cast<size_t>(texture_type)];
+        const auto& view =
+            storage_views
+                ->formats[static_cast<size_t>(image_format)][static_cast<size_t>(texture_type)];
+        return view ? *view : *typeless;
     }
     if (image_handle) {
         if (image_format == Shader::ImageFormat::Typeless) {

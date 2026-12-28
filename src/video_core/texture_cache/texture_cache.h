@@ -6365,7 +6365,10 @@ ImageId TextureCache<P>::FindImage(const ImageInfo& info, GPUVAddr gpu_addr,
                                  native_bgr)) {
             image_id = existing_image_id;
             image_ids.push_back(existing_image_id);
-            return !flexible_formats && existing_image.info.format == info.format;
+            // A 2D engine surface has no layer stride, nor does a target whose register is zero.
+            // They fit images that differ only in it: look at them all for the newest contents.
+            return !flexible_formats && info.layer_stride != 0 &&
+                   existing_image.info.format == info.format;
         }
         return false;
     };
@@ -6373,12 +6376,10 @@ ImageId TextureCache<P>::FindImage(const ImageInfo& info, GPUVAddr gpu_addr,
     if (image_ids.size() <= 1) [[likely]] {
         return image_id;
     }
-    auto image_ids_compare = [this](ImageId a, ImageId b) {
-        auto& image_a = slot_images[a];
-        auto& image_b = slot_images[b];
-        return image_a.modification_tick < image_b.modification_tick;
-    };
-    return *std::ranges::max_element(image_ids, image_ids_compare);
+    return *std::ranges::max_element(image_ids, {}, [this](ImageId id) {
+        const ImageBase& image = slot_images[id];
+        return std::pair{ContentsTick(image), image.modification_tick};
+    });
 }
 
 template <class P>
@@ -7391,6 +7392,30 @@ std::optional<typename TextureCache<P>::BlitImages> TextureCache<P>::GetBlitImag
         .dst_format = dst_info.format,
         .src_format = src_info.format,
     }};
+}
+
+template <class P>
+bool TextureCache<P>::TakesAliasContents(const ImageBase& image, const ImageBase& alias) {
+    // Not when the CPU wrote over that render, and this image has loaded what it wrote.
+    return image.modification_tick < alias.modification_tick &&
+           (image.info.num_samples == alias.info.num_samples ||
+            False(alias.flags & ImageFlagBits::CpuModified) ||
+            image.load_tick < alias.modification_tick);
+}
+
+template <class P>
+u64 TextureCache<P>::ContentsTick(const ImageBase& image) const {
+    u64 tick = image.modification_tick;
+    if (image.newest_alias_tick <= tick) {
+        return tick;
+    }
+    for (const AliasedImage& aliased : image.aliased_images) {
+        const ImageBase& alias = slot_images[aliased.id];
+        if (TakesAliasContents(image, alias)) {
+            tick = (std::max)(tick, alias.modification_tick);
+        }
+    }
+    return tick;
 }
 
 template <class P>
@@ -8749,10 +8774,7 @@ void TextureCache<P>::SynchronizeAliases(ImageId image_id) {
     for (const AliasedImage& aliased : image.aliased_images) {
         ImageBase& aliased_image = slot_images[aliased.id];
         if (image.modification_tick < aliased_image.modification_tick) {
-            // The CPU wrote over that render, and this image has loaded what it wrote.
-            if (image.info.num_samples != aliased_image.info.num_samples &&
-                True(aliased_image.flags & ImageFlagBits::CpuModified) &&
-                image.load_tick >= aliased_image.modification_tick) {
+            if (!TakesAliasContents(image, aliased_image)) {
                 any_replaced = true;
                 continue;
             }

@@ -835,6 +835,13 @@ private:
     /// Remove joined images from the cache
     [[nodiscard]] ImageId JoinImages(const ImageInfo& info, GPUVAddr gpu_addr, DAddr cpu_addr);
 
+    /// Whether `image` copies from its alias before it is used (SynchronizeAliases).
+    [[nodiscard]] static bool TakesAliasContents(const ImageBase& image, const ImageBase& alias);
+
+    /// The modification tick of the contents the image has when it is used: its own or its newest
+    /// alias's. It is the image's, not each layer's or level's.
+    [[nodiscard]] u64 ContentsTick(const ImageBase& image) const;
+
     [[nodiscard]] ImageId FindDMAImage(const ImageInfo& info, GPUVAddr gpu_addr);
 
     /// Return a blit image pair from the given guest blit parameters

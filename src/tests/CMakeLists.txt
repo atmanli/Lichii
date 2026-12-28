@@ -34,6 +34,7 @@ add_executable(tests
     video_core/astc_decompress_bounds.cpp
     video_core/aftermath_dump.cpp
     video_core/image_pool.cpp
+    video_core/topology_override.cpp
     video_core/cdma_pusher_teardown.cpp
     video_core/cdma_pusher_wait_stop.cpp
     video_core/clear_targets.cpp
@@ -332,6 +333,7 @@ add_executable(tests
     hid_core/gesture_sampling.cpp
     hid_core/emulated_controller_overlay.cpp
     hid_core/joycon2_pair.cpp
+    hid_core/joycon2_single.cpp
     hid_core/jcms.cpp
     hid_core/nmouse.cpp
     hid_core/npad_assignment.cpp
@@ -349,6 +351,7 @@ add_executable(tests
     video_core/format_lookup_table.cpp
     video_core/x8d24_conversion.cpp
     video_core/vulkan_depth_stencil_download.cpp
+    video_core/vulkan_rescale_depth_stencil.cpp
     video_core/ampere_ported_half_compare.cpp
     video_core/ampere_geometry_capture.cpp
     video_core/ampere_duskbloods_forms.cpp
@@ -377,6 +380,7 @@ add_executable(tests
     video_core/vk_opaque_astc_usage.cpp
     video_core/vk_staging_buffer_entries.cpp
     video_core/vk_staging_buffer_pool.cpp
+    video_core/vk_compute_buffer_copy.cpp
     video_core/vk_mesh_buffers.cpp
     video_core/vk_msaa_alias_copy.cpp
     video_core/vk_msaa_storage_usage.cpp
@@ -500,6 +504,7 @@ add_executable(tests
     core/friend_profile_image_url.cpp
     core/npns_listen_ipc.cpp
     core/cmif_out_buffer.cpp
+    core/ipc_request_bounds.cpp
     core/time_zone_fallback.cpp
     video_core/memory_tracker.cpp
     video_core/invalidation_accumulator.cpp

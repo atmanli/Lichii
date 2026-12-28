@@ -47,8 +47,8 @@
 #include "core/file_sys/common_funcs.h"
 #include "core/file_sys/content_archive.h"
 #include "core/file_sys/control_metadata.h"
-#include "core/file_sys/patch_manager.h"
 #include "core/file_sys/program_metadata.h"
+#include "core/file_sys/update_switch.h"
 #include "core/file_sys/vfs/vfs_offset.h"
 
 namespace FileSys {
@@ -856,6 +856,7 @@ NupContainer::NupContainer(VirtualFile file_, std::size_t memory_cache_cap,
     cache->spill_dir = spill_dir_.empty()
                            ? Common::FS::GetEdenPath(Common::FS::EdenPath::CacheDir) / "nup"
                            : std::move(spill_dir_);
+    cache->spill_dir = Common::FS::NativePath(cache->spill_dir, Common::FS::PathUsage::Tree);
     static std::once_flag sweep;
     std::call_once(sweep, [dir = cache->spill_dir] { RemoveSpillsOfEndedRuns(dir); });
     if (file == nullptr) {

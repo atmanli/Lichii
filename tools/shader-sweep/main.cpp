@@ -647,6 +647,10 @@ Shader::HostTranslateInfo OfflineHost() {
     host.support_geometry_shader_passthrough = true;
     host.support_handle_table_arrays = true;
     host.support_storage_image_arrays = true;
+    host.support_storage_image_extended_formats = true;
+    // The renderer sets the host and the profile from the same device features.
+    const Json profile = device_profile.value("profile", Json::object());
+    host.needs_typeless_read_formats = !profile.value("support_typeless_image_loads", true);
     ApplyDeviceFields("host", host, [](auto field) {
         field("min_ssbo_alignment", &H::min_ssbo_alignment);
         field("max_per_stage_descriptor_sampled_images",
@@ -680,8 +684,12 @@ Shader::HostTranslateInfo OfflineHost() {
         field("support_byte_addressed_r16", &H::support_byte_addressed_r16);
         field("support_handle_table_arrays", &H::support_handle_table_arrays);
         field("support_storage_image_arrays", &H::support_storage_image_arrays);
+        field("needs_typeless_read_formats", &H::needs_typeless_read_formats);
+        field("support_storage_image_extended_formats", &H::support_storage_image_extended_formats);
         field("index_storage_buffer_array", &H::index_storage_buffer_array);
     });
+    host.support_storage_image_arrays &=
+        profile.value("support_storage_image_array_nonuniform_indexing", true);
     host.ApplyDescriptorLimitPolicy();
     return host;
 }
@@ -924,6 +932,9 @@ std::vector<PipelineStage> CompileLegacyPipeline(std::span<OfflineEnvironment> e
                 Shader::Maxwell::TranslateProgram(inst_pool, block_pool, env, cfg, host);
             programs[slot] =
                 Shader::Maxwell::MergeDualVertexPrograms(programs[0], vertex_b, env, host);
+            // Each half was checked on its own; joined, they are one stage.
+            Shader::Optimization::LimitSampledTextureArrays(programs[slot], host);
+            Shader::Optimization::CheckStorageImageArrays(programs[slot], host);
         }
         stages.push_back({slot, env.ShaderStage(), {}});
     }

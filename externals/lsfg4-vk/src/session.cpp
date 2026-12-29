@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include <ff4/session.hpp>
+#include "output_range.hpp"
 #include "vk4.hpp"
 #include <cstring>
 
@@ -82,6 +83,8 @@ Session::Session(Device d, Config c, const Images& images, const std::vector<uin
     if (d.edgeGuard || d.pyramidMode == PyramidMode::tiled)
         throw std::invalid_argument("Tiled preprocessing and edge guard require FF4_BUILD_AUX_SHADERS");
 #endif
+    if (d.mixedFeatures && !d.mixedWeightDots)
+        throw std::invalid_argument("Mixed feature extraction requires mixed weight dots");
     if (d.mixedWeightDots && !supportsMixedPrecision(d))
         throw std::invalid_argument("Mixed precision requires Vulkan 1.2 and shaderFloat16");
     if (!supports(d))
@@ -91,11 +94,18 @@ Session::Session(Device d, Config c, const Images& images, const std::vector<uin
 Session::~Session() = default;
 bool Session::usesTiledPyramid() const { return state->engine.tiled; }
 VkDeviceSize Session::allocatedBytes() const { return state->engine.allocated; }
-Session::Range Session::record(VkCommandBuffer cmd, uint32_t bank, Step step, bool alt) const {
+std::size_t Session::barrierCount() const {
+    const auto& work = state->engine.work[0];
+    return std::count_if(work.begin(), work.end(), [](const auto& draw) { return draw.syncBefore; });
+}
+Session::Range Session::record(VkCommandBuffer cmd, uint32_t bank, Step step, bool alt,
+                               Timestamps timestamps) const {
+    if (timestamps.pool && timestamps.first > UINT32_MAX - 4)
+        throw std::invalid_argument("Timestamp query index overflow");
     if (!cmd || bank > 1 || (alt && !state->alternate))
         throw std::invalid_argument("Invalid command buffer, bank or input slot");
-    const unsigned n = step == Step::interpolate ? state->multiplier - 1 : 0;
-    state->engine.run(cmd, int(bank), step == Step::seed, n + 1, alt);
-    return {state->dual && n ? bank * n : 0, n};
+    const auto range = fg4::outputRange(state->multiplier, state->dual, bank, step);
+    state->engine.run(cmd, int(bank), step == Step::seed, range.count + 1, alt, timestamps);
+    return range;
 }
 } // namespace ff4

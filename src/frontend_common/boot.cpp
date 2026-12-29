@@ -8,6 +8,13 @@
 #include <sys/resource.h>
 #endif
 
+#include "core/core.h"
+#include "core/file_sys/common_funcs.h"
+#include "core/file_sys/content_archive.h"
+#include "core/file_sys/registered_cache.h"
+#include "core/file_sys/vfs/vfs.h"
+#include "core/hle/service/filesystem/filesystem.h"
+#include "core/loader/loader.h"
 #include "frontend_common/boot.h"
 
 namespace FrontendCommon {
@@ -28,6 +35,26 @@ void RaiseOpenFileLimit() {
         setrlimit(RLIMIT_NOFILE, &limit);
     }
 #endif // _WIN32
+}
+
+void SetUpContent(Core::System& system, FileSys::ManualContentProvider& provider) {
+    system.RegisterContentProvider(FileSys::ContentProviderUnionSlot::FrontendManual, &provider);
+    system.GetFileSystemController().CreateFactories(*system.GetFilesystem());
+}
+
+void AddGameContent(Core::System& system, FileSys::ManualContentProvider& provider,
+                    const std::string& path) {
+    const auto file = system.GetFilesystem()->OpenFile(path, FileSys::OpenMode::Read);
+    if (!file || provider.AddEntriesFromContainer(file)) {
+        return;
+    }
+    const auto loader = Loader::GetLoader(system, file);
+    if (u64 id{}; loader && loader->GetFileType() == Loader::FileType::NCA &&
+                  loader->ReadProgramId(id) == Loader::ResultStatus::Success &&
+                  FileSys::IsBaseApplicationTitleID(id)) {
+        provider.AddEntry(FileSys::TitleType::Application,
+                          FileSys::GetCRTypeFromNCAType(FileSys::NCA{file}.GetType()), id, file);
+    }
 }
 
 } // namespace FrontendCommon

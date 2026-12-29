@@ -66,7 +66,6 @@ extern "C" {
 #include "core/file_sys/romfs.h"
 #include "core/file_sys/submission_package.h"
 #include "core/file_sys/vfs/vfs.h"
-#include "core/file_sys/vfs/vfs_real.h"
 #include "core/frontend/applets/cabinet.h"
 #include "core/frontend/applets/controller.h"
 #include "core/frontend/applets/error.h"
@@ -82,6 +81,7 @@ extern "C" {
 #include "core/hle/service/filesystem/filesystem.h"
 #include "core/hle/service/set/system_settings_server.h"
 #include "core/loader/loader.h"
+#include "frontend_common/boot.h"
 #include "frontend_common/config.h"
 #include "frontend_common/firmware_manager.h"
 #ifdef ENABLE_UPDATE_CHECKER
@@ -118,10 +118,6 @@ std::atomic<bool> g_has_battery = {true};
 
 // playtime
 std::unique_ptr<PlayTime::PlayTimeManager> play_time_manager;
-
-EmulationSession::EmulationSession() {
-    m_vfs = std::make_shared<FileSys::RealVfsFilesystem>();
-}
 
 EmulationSession& EmulationSession::GetInstance() {
     return s_instance;
@@ -223,33 +219,7 @@ std::string EmulationSession::GetGpuDriver() {
 }
 
 void EmulationSession::ConfigureFilesystemProvider(const std::string& filepath) {
-    const auto file = m_system.GetFilesystem()->OpenFile(filepath, FileSys::OpenMode::Read);
-    if (!file) {
-        return;
-    }
-
-    if (m_manual_provider->AddEntriesFromContainer(file)) {
-        return;
-    }
-
-    auto loader = Loader::GetLoader(m_system, file);
-    if (!loader) {
-        return;
-    }
-
-    const auto file_type = loader->GetFileType();
-    if (file_type == Loader::FileType::Unknown || file_type == Loader::FileType::Error) {
-        return;
-    }
-
-    u64 program_id = 0;
-    const auto res2 = loader->ReadProgramId(program_id);
-    if (res2 == Loader::ResultStatus::Success && file_type == Loader::FileType::NCA &&
-        FileSys::IsBaseApplicationTitleID(program_id)) {
-        m_manual_provider->AddEntry(FileSys::TitleType::Application,
-                                    FileSys::GetCRTypeFromNCAType(FileSys::NCA{file}.GetType()),
-                                    program_id, file);
-    }
+    FrontendCommon::AddGameContent(m_system, *m_manual_provider, filepath);
 }
 
 void EmulationSession::ConfigureFilesystemProviderFromGameFolder(const std::string& filepath) {
@@ -270,13 +240,9 @@ void EmulationSession::InitializeSystem(bool reload) {
     }
 
     // Initialize filesystem.
-    m_system.SetFilesystem(m_vfs);
     m_system.GetUserChannel().clear();
     m_manual_provider = std::make_unique<FileSys::ManualContentProvider>();
-    m_system.SetContentProvider(std::make_unique<FileSys::ContentProviderUnion>());
-    m_system.RegisterContentProvider(FileSys::ContentProviderUnionSlot::FrontendManual,
-                                     m_manual_provider.get());
-    m_system.GetFileSystemController().CreateFactories(*m_vfs);
+    FrontendCommon::SetUpContent(m_system, *m_manual_provider);
 }
 
 void EmulationSession::SetAppletId(int applet_id) {

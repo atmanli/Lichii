@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "core/file_sys/card_image.h"
-#include "core/file_sys/common_funcs.h"
 #include "qt_common/util/content.h"
 #include "qt_common/util/game.h"
 
@@ -615,44 +614,6 @@ void InstallFirmwareZip() {
                "Check write permissions in the system temp directory and try "
                "again.\nOS reported error: %1")
                 .arg(QString::fromStdString(ec.message())));
-    }
-}
-
-void configureFilesystemProvider(const std::string& filepath) {
-    // Ensure all NCAs are registered before launching the game
-    const auto file = QtCommon::vfs->OpenFile(filepath, FileSys::OpenMode::Read);
-    if (!file) {
-        return;
-    }
-
-    auto loader = Loader::GetLoader(*QtCommon::system, file);
-    if (!loader) {
-        return;
-    }
-
-    const auto file_type = loader->GetFileType();
-    if (file_type == Loader::FileType::Unknown || file_type == Loader::FileType::Error) {
-        return;
-    }
-
-    u64 program_id = 0;
-    const auto res2 = loader->ReadProgramId(program_id);
-    if (res2 == Loader::ResultStatus::Success && file_type == Loader::FileType::NCA &&
-        FileSys::IsBaseApplicationTitleID(program_id)) {
-        QtCommon::provider->AddEntry(FileSys::TitleType::Application,
-                                     FileSys::GetCRTypeFromNCAType(FileSys::NCA{file}.GetType()),
-                                     program_id, file);
-    } else if (res2 == Loader::ResultStatus::Success) {
-        const auto nsp = Loader::OpenContainerAsNsp(file, file_type);
-        if (!nsp) {
-            return;
-        }
-        for (const auto& title : nsp->GetNCAs()) {
-            for (const auto& entry : title.second) {
-                QtCommon::provider->AddEntry(entry.first.first, entry.first.second, title.first,
-                                             entry.second->GetBaseFile());
-            }
-        }
     }
 }
 

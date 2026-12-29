@@ -57,7 +57,6 @@
 #include "core/hle/service/acc/profile_manager.h"
 #include "core/hle/service/am/applet_manager.h"
 #include "core/hle/service/bcat/backend/nextendo.h"
-#include "core/hle/service/filesystem/filesystem.h"
 #include "core/loader/loader.h"
 #include "frontend_common/boot.h"
 #include "frontend_common/config.h"
@@ -680,28 +679,9 @@ extern "C" SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
     state->system.CoreTiming().SetTimerResolutionNs(Common::Windows::GetCurrentTimerResolution());
 #endif
 
-    state->system.SetContentProvider(std::make_unique<FileSys::ContentProviderUnion>());
-    // Holds the updates and DLC an NX archive brings, as the Qt frontend does.
     static FileSys::ManualContentProvider manual_provider;
-    state->system.RegisterContentProvider(FileSys::ContentProviderUnionSlot::FrontendManual,
-                                          &manual_provider);
-    state->system.SetFilesystem(std::make_shared<FileSys::RealVfsFilesystem>());
-    state->system.GetFileSystemController().CreateFactories(*state->system.GetFilesystem());
-    // The booted NSP's or XCI's control data (NACP) comes from this provider, which the Qt game
-    // list fills; without it the game reads an empty NACP.
-    if (const auto file =
-            state->system.GetFilesystem()->OpenFile(lp.filepath, FileSys::OpenMode::Read)) {
-        switch (Loader::IdentifyFile(file)) {
-        case Loader::FileType::NSP:
-        case Loader::FileType::NSZ:
-        case Loader::FileType::XCI:
-        case Loader::FileType::XCZ:
-            void(manual_provider.AddEntriesFromContainer(file));
-            break;
-        default:
-            break;
-        }
-    }
+    FrontendCommon::SetUpContent(state->system, manual_provider);
+    FrontendCommon::AddGameContent(state->system, manual_provider, lp.filepath);
     state->system.GetUserChannel().clear();
 
     Service::AM::FrontendAppletParameters load_parameters{

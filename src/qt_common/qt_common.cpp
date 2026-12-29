@@ -5,7 +5,6 @@
 
 #include "common/memory_detect.h"
 #include "core/debugger/nx2_bug_bundle.h"
-#include "core/hle/service/filesystem/filesystem.h"
 #include "frontend_common/data_manager.h"
 #include "hid_core/hid_core.h"
 #include "network/network.h"
@@ -313,13 +312,6 @@ std::filesystem::path GetEdenCommand() {
     }
 
     return command;
-}
-
-void SetupContentProviders() {
-    system->SetContentProvider(std::make_unique<FileSys::ContentProviderUnion>());
-    system->RegisterContentProvider(FileSys::ContentProviderUnionSlot::FrontendManual,
-                                    provider.get());
-    system->GetFileSystemController().CreateFactories(*vfs);
 }
 
 void SetupHID() {

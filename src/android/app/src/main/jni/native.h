@@ -19,9 +19,6 @@
 
 class EmulationSession final {
 public:
-    explicit EmulationSession();
-    ~EmulationSession() = default;
-
     static EmulationSession& GetInstance();
     const Core::System& System() const;
     Core::System& System();
@@ -80,7 +77,6 @@ private:
     InputCommon::InputSubsystem m_input_subsystem;
     Core::PerfStatsResults m_perf_stats{};
     int m_shaders_building{0};
-    std::shared_ptr<FileSys::VfsFilesystem> m_vfs;
     Core::SystemResultStatus m_load_result{Core::SystemResultStatus::ErrorNotInitialized};
     std::atomic<bool> m_is_running = false;
     std::atomic<bool> m_is_paused = false;

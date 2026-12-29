@@ -47,10 +47,18 @@ constexpr u64 SparseGather(u64 type, bool compares) {
     return 0xC800002780070004ULL | (type << 28) | (u64{compares} << 50) | (4ULL << 20);
 }
 
+// TEX (TEX.LZ with an explicit level) of the same texture, its residency in P0. A comparison takes
+// its reference from R4.
+constexpr u64 SparseSample(u64 type, bool compares, bool explicit_lod) {
+    return 0xC000002780070004ULL | (type << 28) | (u64{compares} << 50) |
+           (u64{explicit_lod} << 55) | (4ULL << 20);
+}
+
 class HandWrittenEnvironment final : public Shader::Environment {
 public:
-    explicit HandWrittenEnvironment(const std::vector<u64>& instructions) {
-        stage = Shader::Stage::Compute;
+    explicit HandWrittenEnvironment(const std::vector<u64>& instructions,
+                                    Shader::Stage stage_ = Shader::Stage::Compute) {
+        stage = stage_;
         start_address = 0;
         u32 address = 0;
         std::size_t next = 0;
@@ -103,8 +111,9 @@ private:
     std::vector<u64> code;
 };
 
-std::vector<u32> Translate(const std::vector<u64>& instructions) {
-    HandWrittenEnvironment env{instructions};
+std::vector<u32> Translate(const std::vector<u64>& instructions,
+                           Shader::Stage stage = Shader::Stage::Compute) {
+    HandWrittenEnvironment env{instructions, stage};
     Shader::ObjectPool<Shader::IR::Inst> inst_pool{8192};
     Shader::ObjectPool<Shader::IR::Block> block_pool{32};
     Shader::ObjectPool<Shader::Maxwell::Flow::Block> flow_pool{32};
@@ -178,4 +187,28 @@ TEST_CASE("A gather from a texture that is neither 2D nor a cube is refused",
     CHECK_THROWS_AS(Translate({gather, ExitIfP0, Exit}), Shader::NotImplementedException);
     // One whose result nothing reads isn't emitted.
     CHECK_FALSE(Translate({gather, Exit}).empty());
+}
+
+TEST_CASE("A depth comparison in a 3D texture is refused", "[shader][spirv][comparison_types]") {
+    struct Type {
+        const char* name;
+        u64 encoding;
+    };
+    const Type type =
+        GENERATE(Type{"1D", 0}, Type{"1D array", 1}, Type{"2D", 2}, Type{"2D array", 3},
+                 Type{"3D", 4}, Type{"cube", 6}, Type{"cube array", 7});
+    const bool compares = GENERATE(false, true);
+    const bool explicit_lod = GENERATE(false, true);
+    // Only a fragment stage samples with an implicit level.
+    const Shader::Stage stage = GENERATE(Shader::Stage::Compute, Shader::Stage::Fragment);
+    CAPTURE(type.name, compares, explicit_lod, stage);
+    const u64 sample = SparseSample(type.encoding, compares, explicit_lod);
+    if (type.encoding != 4 || !compares) {
+        CHECK_FALSE(Translate({sample, ExitIfP0, Exit}, stage).empty());
+        return;
+    }
+    // Vulkan has no such sample, and the module would be invalid.
+    CHECK_THROWS_AS(Translate({sample, ExitIfP0, Exit}, stage), Shader::NotImplementedException);
+    // One whose result nothing reads isn't emitted.
+    CHECK_FALSE(Translate({sample, Exit}, stage).empty());
 }

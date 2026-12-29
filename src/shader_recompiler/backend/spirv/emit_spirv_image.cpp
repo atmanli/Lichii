@@ -450,6 +450,13 @@ GatherOperands SparseGatherOperands(IR::Inst* inst, const ImageOperands& image_o
     return result;
 }
 
+/// Vulkan compares depths in 1D, 2D and cube images only, and so does GLSL.
+void CheckComparisonType(const IR::TextureInstInfo& info) {
+    if (info.type == TextureType::Color3D) {
+        throw NotImplementedException("Depth comparison in a 3D texture");
+    }
+}
+
 /// SPIR-V gathers from 2D and cube images only, and so does GLSL.
 void CheckGatherType(const IR::TextureInstInfo& info) {
     switch (info.type) {
@@ -734,6 +741,7 @@ Id EmitImageSampleExplicitLod(EmitContext& ctx, IR::Inst* inst, const IR::Value&
 Id EmitImageSampleDrefImplicitLod(EmitContext& ctx, IR::Inst* inst, const IR::Value& index,
                                   Id coords, Id dref, Id bias_lc, const IR::Value& offset) {
     const auto info{inst->Flags<IR::TextureInstInfo>()};
+    CheckComparisonType(info);
     if (ctx.stage == Stage::Fragment) {
         const ImageOperands operands(ctx, info.has_bias != 0, false, info.has_lod_clamp != 0,
                                      bias_lc, offset);
@@ -755,6 +763,7 @@ Id EmitImageSampleDrefImplicitLod(EmitContext& ctx, IR::Inst* inst, const IR::Va
 Id EmitImageSampleDrefExplicitLod(EmitContext& ctx, IR::Inst* inst, const IR::Value& index,
                                   Id coords, Id dref, Id lod, const IR::Value& offset) {
     const auto info{inst->Flags<IR::TextureInstInfo>()};
+    CheckComparisonType(info);
     const ImageOperands operands(ctx, false, true, false, lod, offset);
     return Emit(&EmitContext::OpImageSparseSampleDrefExplicitLod,
                 &EmitContext::OpImageSampleDrefExplicitLod, ctx, inst, ctx.F32[1],

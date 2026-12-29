@@ -19,6 +19,7 @@
 
 #include "tests/video_core/vulkan_test_device.h"
 #include "video_core/renderer_vulkan/blit_image.h"
+#include "video_core/renderer_vulkan/present/util.h"
 #include "video_core/renderer_vulkan/vk_descriptor_pool.h"
 #include "video_core/renderer_vulkan/vk_render_pass_cache.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -377,13 +378,19 @@ TEST_CASE("A multisampled target keeps a deferred clear for the pass after the c
     const bool clears_depth = GENERATE(false, true);
     CAPTURE(clears_depth);
     ClearHarness h;
+    // The depth is read back as floats, and no other format stands in for this one.
+    if (clears_depth && !h.test.device->IsFormatSupported(
+                            VK_FORMAT_D32_SFLOAT, VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                            Vulkan::FormatType::Optimal)) {
+        SKIP("The device has no depth targets of 32 bits");
+    }
     Access::SetDriver(*h.test.device, VK_DRIVER_ID_MESA_TURNIP);
     auto info = TargetInfo();
     info.num_samples = 4;
     // In samples: TARGET_SIZE pixels a side.
     info.size = {TARGET_SIZE * 2, TARGET_SIZE * 2, 1};
     Vulkan::Image color(h.runtime, info, 0x100000, 0);
-    info.format = PixelFormat::D32_FLOAT;
+    info.format = clears_depth ? PixelFormat::D32_FLOAT : PixelFormat::D24_UNORM_S8_UINT;
     Vulkan::Image depth(h.runtime, info, 0x200000, 0);
     Core::DeviceMemory physical;
     Tegra::MaxwellDeviceMemoryManager memory{physical};
@@ -436,11 +443,10 @@ TEST_CASE("A multisampled target keeps a deferred clear for the pass after the c
     // The second pass resolved the samples it loaded.
     const auto* const shadow = h.runtime.GetValidResolveShadow(target);
     REQUIRE(shadow);
-    const auto download =
-        h.staging.Request(TARGET_SIZE * TARGET_SIZE * 4, Vulkan::MemoryUsage::Download);
+    const auto download = Vulkan::CreateWrappedBuffer(h.allocator, TARGET_SIZE * TARGET_SIZE * 4,
+                                                      Vulkan::MemoryUsage::Download);
     h.scheduler.Record([image = *shadow->image, aspect = shadow->aspect_mask,
-                        buffer = download.buffer,
-                        offset = download.offset](Vulkan::vk::CommandBuffer cmdbuf) {
+                        buffer = *download](Vulkan::vk::CommandBuffer cmdbuf) {
         cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                                0,
                                VkMemoryBarrier{
@@ -451,7 +457,7 @@ TEST_CASE("A multisampled target keeps a deferred clear for the pass after the c
                                });
         cmdbuf.CopyImageToBuffer(image, VK_IMAGE_LAYOUT_GENERAL, buffer,
                                  VkBufferImageCopy{
-                                     .bufferOffset = offset,
+                                     .bufferOffset = 0,
                                      .bufferRowLength = 0,
                                      .bufferImageHeight = 0,
                                      .imageSubresource = {aspect, 0, 0, 1},
@@ -467,14 +473,15 @@ TEST_CASE("A multisampled target keeps a deferred clear for the pass after the c
                                });
     });
     h.scheduler.Finish();
+    download.Invalidate();
     if (clears_depth) {
         std::array<float, TARGET_SIZE * TARGET_SIZE> texels;
-        std::memcpy(texels.data(), download.mapped_span.data(), sizeof(texels));
+        std::memcpy(texels.data(), download.Mapped().data(), sizeof(texels));
         CHECK(texels[0] == 0.75f);
         CHECK(std::ranges::count(texels, 0.75f) == TARGET_SIZE * TARGET_SIZE);
     } else {
         std::array<Texel, TARGET_SIZE * TARGET_SIZE> texels;
-        std::memcpy(texels.data(), download.mapped_span.data(), sizeof(texels));
+        std::memcpy(texels.data(), download.Mapped().data(), sizeof(texels));
         CHECK(texels[0] == Texel{255, 0, 0, 0});
         CHECK(std::ranges::count(texels, Texel{255, 0, 0, 0}) == TARGET_SIZE * TARGET_SIZE);
     }
@@ -492,7 +499,7 @@ TEST_CASE("The pass of a deferred clear stores its multisampled targets",
     info.num_samples = 4;
     info.size = {TARGET_SIZE * 2, TARGET_SIZE * 2, 1};
     Vulkan::Image color(h.runtime, info, 0x100000, 0);
-    info.format = PixelFormat::D32_FLOAT_S8_UINT;
+    info.format = PixelFormat::D24_UNORM_S8_UINT;
     Vulkan::Image depth(h.runtime, info, 0x200000, 0);
     Core::DeviceMemory physical;
     Tegra::MaxwellDeviceMemoryManager memory{physical};

@@ -17,6 +17,7 @@
 
 #include "common/page_table.h"
 #include "common/scope_exit.h"
+#include "common/settings.h"
 #include "core/core.h"
 #include "core/device_memory.h"
 #include "core/hle/kernel/k_process.h"
@@ -132,6 +133,62 @@ TEST_CASE("Bad commands are reported once with what led to them", "[video_core][
     const std::array wait{header(0x4, 4), 0U, static_cast<u32>(semaphore), 1U, 4U, nop, 0U};
     write(commands, wait);
 
+    SECTION("a Maxwell acquire reports an unmapped word without skipping the wait") {
+        Tegra::g_nx2_ampere.store(false);
+        const bool mapped = GENERATE(false, true);
+        const bool recording = GENERATE(false, true);
+        VideoCore::g_reports_bad_commands.store(recording);
+        struct LateRelease : NullRasterizer {
+            void ReleaseFences(bool) override {
+                REQUIRE(++releases == 1);
+                if (!memory->GpuToCpuAddress(address)) {
+                    memory->Map(address, 0x13000, 0x1000, Tegra::PTEKind::PITCH, false);
+                }
+                memory->Write<u32>(address, 0x1234U);
+            }
+            Tegra::MemoryManager* memory{};
+            GPUVAddr address{};
+            int releases{};
+        } late;
+        late.memory = &memory;
+        late.address = mapped ? semaphore : 0;
+        pusher.BindRasterizer(&late);
+        const bool batched = GENERATE(false, true);
+        const auto batch = [](Tegra::BufferMethods method) {
+            return Tegra::BuildCommandHeader(method, 2, Tegra::SubmissionMode::NonIncreasing)
+                .argument;
+        };
+        std::vector<u32> words(batched ? 6 : 0x1b);
+        words[0] = header(1, batched ? 5 : 0x1a);
+        words[5] = static_cast<u32>(late.address);
+        if (batched) {
+            words.insert(words.end(), {batch(Tegra::BufferMethods::SemaphoreAddressLow), 1U,
+                                       static_cast<u32>(late.address),
+                                       batch(Tegra::BufferMethods::SemaphoreAcquire), 0U, 0x1234U});
+        } else {
+            words[0x1a] = 0x1234U;
+        }
+        write(commands, words);
+        Tegra::CommandList list{1};
+        list.command_lists[0].addr.Assign(commands);
+        list.command_lists[0].size.Assign(static_cast<u32>(words.size()));
+        pusher.Push(std::move(list));
+        run();
+        CHECK(late.releases == 1);
+        CHECK(memory.Read<u32>(late.address) == 0x1234U);
+        if (recording && !mapped) {
+            CHECK(reports("unmapped semaphore acquire at 0x0, expected 0x1234, read 0x0"));
+            CHECK(reports("method 0x1a subchannel 0"));
+            CHECK(reports(batched ? "at word 0xb of list 0x101000+0xc"
+                                  : "at word 0x1a of list 0x101000+0x1b"));
+            CHECK(reports("high from list 0x101000 word 0x4"));
+            CHECK(reports(batched ? "low from list 0x101000 word 0x8"
+                                  : "low from list 0x101000 word 0x5"));
+            CHECK(reports("GPU-written page: unknown"));
+        } else {
+            CHECK(Access::Report().empty());
+        }
+    }
     SECTION("not for commands that make sense") {
         submit(commands, static_cast<u32>(wait.size()));
         run();
@@ -218,6 +275,59 @@ TEST_CASE("Bad commands are reported once with what led to them", "[video_core][
         run();
         CHECK(reports(first_is_bad ? "List 1 of 2" : "List 2 of 2"));
         CHECK(reports("after its GPU map") != first_is_bad);
+    }
+    SECTION("a method started in a GPU copy consumes the next snapshot's first word") {
+        struct ListRasterizer final : NullRasterizer {
+            std::array<u32, 3> words;
+            bool pending = true;
+
+            GpuWrittenList ReadGpuWrittenCommandList(DAddr, std::span<u8> out, bool,
+                                                     u64* tick) override {
+                if (std::exchange(pending, false)) {
+                    *tick = 1;
+                    return GpuWrittenList::Pending;
+                }
+                REQUIRE(out.size() == sizeof(words));
+                std::memcpy(out.data(), words.data(), out.size());
+                return GpuWrittenList::Copied;
+            }
+        } gpu;
+        gpu.words = {nop, 42U, header(0x2, 1, 1)};
+        pusher.BindRasterizer(&gpu);
+        const auto accuracy = Settings::values.current_gpu_accuracy;
+        Settings::values.current_gpu_accuracy = Settings::GpuAccuracy::Low;
+        Tegra::Nx2MarkGpuWritten(memory.GpuToCpuAddress(base).value(), sizeof(gpu.words));
+        SCOPE_EXIT {
+            Tegra::Nx2ClearGpuWrittenPages();
+            Settings::values.current_gpu_accuracy = accuracy;
+            pusher.BindRasterizer(&rasterizer);
+        };
+        const bool bad = GENERATE(true, false);
+        Tegra::CommandList list{2};
+        list.command_lists[0].addr.Assign(base);
+        list.command_lists[0].size.Assign(3);
+        list.command_lists[1].addr.Assign(commands);
+        list.command_lists[1].size.Assign(3);
+        list.submitted_offsets = {0, 3};
+        list.submitted_words = {{nop}, {11U}, {}, {nop}, {bad ? unbound : nop}, {}};
+        write(base, std::array{nop, 22U, 0U});
+        pusher.Push(std::move(list));
+        REQUIRE_FALSE(Access::Step(pusher));
+        REQUIRE(pusher.WaitsForListCopy());
+        REQUIRE(pusher.dma_state.method_count == 0);
+        REQUIRE(Access::Step(pusher));
+        REQUIRE(pusher.dma_state.method_count == 1);
+        REQUIRE(Access::Step(pusher));
+        CHECK(pusher.dma_state.method_count == 0);
+        if (bad) {
+            CHECK(reports("unbound subchannel, method 0x1d8 subchannel 5"));
+            CHECK(reports("Started with method 0x2 subchannel 1, 1 words left"));
+            CHECK(reports("Previous GPU copy: 20010002 0000002a 20012002"));
+            CHECK(reports("Previous snapshot: 20010002 0000000b 00000000"));
+            CHECK(reports("Previous memory now: 20010002 00000016 00000000"));
+        } else {
+            CHECK(Access::Report().empty());
+        }
     }
     SECTION("with the headers that led there") {
         const std::array words{nop, 0U, nop, 0U, unbound, 0x1234U};

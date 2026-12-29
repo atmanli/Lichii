@@ -118,7 +118,7 @@ Parts are added in this order while they fit; those before the screenshot are sm
 | `refused_shaders.json` | While a game runs: the shaders Lichii could not translate since it started, schema below. Their draws and dispatches are skipped. It holds no shader code. |
 | `events.txt` | What happened since Lichii started: boots, failed loads, pauses, changed settings and sleep, with times in UTC. |
 | `threads-host.txt` | Every named thread (Windows) or every thread (Linux, macOS) of Lichii, looked at three times 0.5 s apart: CPU use and each different call stack. Frames are `module+0xoffset`; resolve them with `tools/nx2/symbolize.py` and the build, platform and build ID in `bundle.json` (see [symbols.md](symbols.md)). A list of the modules with their build IDs follows the stacks. On Linux, frames are return addresses found on the stack, so a few can be left over from earlier calls. |
-| `threads-guest.txt` | Every guest thread: priority, core, state, what it waits for (condition variable or arbiter key, lock and its holder, kernel objects) and its call stack. See [What a guest thread waits for](#what-a-guest-thread-waits-for). |
+| `threads-guest.txt` | Every guest thread: priority, core, state, what it waits for (condition variable or arbiter key, lock and its holder, kernel objects) and its call stack. A suspended thread adds `(suspended: <reason>)`, such as `Debug` after a guest exception or `Process`, `Thread` and `System` for emulation and applet suspension. See [What a guest thread waits for](#what-a-guest-thread-waits-for). |
 | `stalls.txt` | Nightlies and test builds only: what every thread did during the last stalls. See [Stalls](#stalls). |
 | `crashes/<time>.txt` | Earlier sessions that ended in a crash or a lost GPU, at most five: build, game, crash lines and the last 48 KiB of the log. Lichii makes them at its next start and keeps them in `<log dir>/crash-records/`. |
 | `screenshot.png` | The presented frame, at most 1080 lines. |
@@ -147,6 +147,7 @@ t88 prio 44 core 0: Waiting (Synchronization) "MainThread"
 - Lichii names the thread that ends the wait only where the kernel knows it: a thread waited on to exit, or the holder of a lock (`lock 0x... held by t91`). Any thread or service can signal an event, so an event has none.
 - Threads that wait on the same condition variable or arbiter show the same `key`.
 - `Waiting (IPC)` waits for a service's reply or, in a thread that serves a light session, for the next request. The report doesn't say which service or session; the call stack often does.
+- A suspended thread shows its base state followed by `(suspended: <reason>)`, for example `Runnable (suspended: Debug)` after a guest exception suspended it for debugging. The scheduler holds the thread out of its queues until it is resumed. Multiple reasons are listed in the order `Process, Thread, Debug, Backtrace, Init, System`.
 
 The objects are read when the report is made. Nothing is recorded while the game runs. Like the rest of the thread list, this needs the scheduler lock, so a game that is stuck with that lock held has no `threads-guest.txt`, and `bundle.json` lists it under `incomplete`.
 
@@ -193,7 +194,7 @@ While Lichii's threads were read: 5120 entries into the game's code, 0 KiB read,
              "images": 640, "passes": 118, "draws": 2961, "dispatches": 214, "pipelines": 163,
              "programs": 151, "truncated": false },
   "frame_times": { "seconds": 10, "frames": 299, "fps": 29.9, "p99_ms": 41.2, "stutters": 3,
-                   "gpu_load_percent": 97.4 },
+                   "gpu_load_percent": 97.4, "gpu_load_window": "before_report" },
   "size_limit": 19922944,
   "bytes": 18813012,
   "parts": [ { "path": "logs/eden_log.txt", "bytes": 1203311, "note": "..." } ],
@@ -219,18 +220,24 @@ While Lichii's threads were read: 5120 entries into the game's code, 0 KiB read,
 
 ## Graphics load and display wait
 
-In `frame_times.json`, over the same seconds as the frame times:
+In `frame_times.json`:
 
 ```json
-"gpu_load": { "percent": 97.4, "busy_ms": 32.6, "frame_ms": 33.4,
+"gpu_load": { "window": "before_report", "percent": 97.4, "busy_ms": 32.6, "frame_ms": 33.4,
               "samples": [ { "s_ago": 9.412, "percent": 98.1, "busy_ms": 32.9, "frame_ms": 33.5 } ] },
 "display_wait": { "free_frame_ms": [ 0.0, 4.1, null ], "acquire_ms": [ 0.1, 12.3, null ],
                   "present_ms": [ 0.2, 0.2, null ],
                   "mean": { "free_frame_ms": 1.37, "acquire_ms": 4.13, "present_ms": 0.13 } }
 ```
 
-- **`gpu_load`**: while the performance overlay is open, Lichii times the host GPU's work for one
-  frame at each of the overlay's updates. `percent` is that work's share of the frame's time,
+- **`gpu_load`**: `window` says when Lichii timed the host GPU. `before_report` uses samples
+  from the last 10 seconds, usually from the performance overlay. Each `s_ago` counts back
+  from the report request. If none are available for a running Vulkan game, Ctrl+F12 or the
+  menu action asks for five samples after the frame capture, waiting at most one second.
+  In that case `window` is `after_report` and each `s_after` counts forward from the request.
+  The game may have moved on. Compare `busy_ms` with the sampled `frame_ms`, not the earlier
+  FPS or display waits. The debug server doesn't request extra samples.
+  `percent` is the GPU work's share of the frame's time,
   averaged over the samples. It leaves out the final copy to the window and other programs. Near 100
   the card is the limit; well below it, look at the display wait and the threads.
 - **`display_wait`**: one entry for each entry of `intervals_ms`, with the waits that ended in that
@@ -239,10 +246,9 @@ In `frame_times.json`, over the same seconds as the frame times:
   frame to be shown when the display paces the game. `present_ms` is the driver's present call. With
   a present thread, the last two hold the game back only through the first, so don't add them up.
   `null` means no such wait ended in that interval. `mean` is per game frame.
-- `"not available"` stands in place of a number or a list that Lichii couldn't measure: the
-  performance overlay was closed (`gpu_load` only), the driver has no GPU timestamps, the renderer
-  isn't Vulkan, or no frame was shown in those seconds. It is never 0 for that. `gpu_load_percent`
-  in `bundle.json` does the same.
+- `"not available"` means Lichii couldn't measure a value, for example when the driver has no
+  GPU timestamps, the renderer isn't Vulkan or no frame was shown. It is never 0 for that.
+  `bundle.json` includes `gpu_load_percent` and, when measured, `gpu_load_window`.
 
 ## mod_files.json
 

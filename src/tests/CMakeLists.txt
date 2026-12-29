@@ -957,7 +957,8 @@ if (NOT ANDROID)
                                  input_common/dualsense_haptics.cpp
                                  input_common/joycon_subcommand_response.cpp
                                  input_common/rumble_mapping.cpp
-                                 input_common/switch2_protocol.cpp)
+                                 input_common/switch2_protocol.cpp
+                                 input_common/switch_pro_motion_start.cpp)
     target_link_libraries(tests PRIVATE SDL3::SDL3)
 
     if (ENABLE_CUBEB AND CMAKE_SYSTEM_NAME STREQUAL "Linux")

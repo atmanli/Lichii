@@ -220,7 +220,9 @@ public:
     std::vector<s16> DrainInputSamples(u64 max_frames);
 
     /**
-     * Empty out the buffer queue.
+     * Empty out the buffer queue, also of the buffer that is playing. It waits for the device's
+     * callback if it is running, and the queue is empty when it returns. Must not be called from
+     * the callback, nor while another thread appends buffers.
      */
     void ClearQueue();
 
@@ -372,6 +374,10 @@ private:
     /// Signalled when ring buffer entries are consumed
     std::condition_variable_any release_cv;
     std::mutex release_mutex;
+    /// Held by the device's callback while it plays or records, and to clear the queue: the playing
+    /// buffer belongs to who holds it. Locked before release_mutex. The callback only ever waits
+    /// for a queue to be cleared, when a session stops or a new one renders its first frame.
+    std::mutex callback_mutex;
 };
 
 using SinkStreamPtr = std::unique_ptr<SinkStream>;

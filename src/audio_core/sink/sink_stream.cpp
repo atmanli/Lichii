@@ -178,6 +178,7 @@ std::vector<s16> SinkStream::DrainInputSamples(u64 max_frames) {
 }
 
 void SinkStream::ClearQueue() {
+    std::scoped_lock callback_lock{callback_mutex};
     std::scoped_lock lk{release_mutex};
 
     samples_buffer.Pop();
@@ -198,6 +199,7 @@ void SinkStream::ProcessAudioIn(std::span<const s16> input_buffer, std::size_t n
         }
         return;
     }
+    std::scoped_lock callback_lock{callback_mutex};
     const std::size_t num_channels = GetDeviceChannels();
     const std::size_t frame_size = num_channels;
     const std::size_t frame_size_bytes = frame_size * sizeof(s16);
@@ -257,6 +259,7 @@ void SinkStream::ProcessAudioOutAndRender(std::span<s16> output_buffer, std::siz
     if (num_frames == 0) {
         return;
     }
+    std::scoped_lock callback_lock{callback_mutex};
     const std::size_t num_channels = GetDeviceChannels();
     const std::size_t frame_size = num_channels;
     const std::size_t frame_size_bytes = frame_size * sizeof(s16);

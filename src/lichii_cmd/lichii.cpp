@@ -59,6 +59,7 @@
 #include "core/hle/service/bcat/backend/nextendo.h"
 #include "core/hle/service/filesystem/filesystem.h"
 #include "core/loader/loader.h"
+#include "frontend_common/boot.h"
 #include "frontend_common/config.h"
 #include "frontend_common/profile_import.h"
 #include "input_common/drivers/keyboard.h"
@@ -75,10 +76,6 @@
 #include "lichii_cmd/key_script.h"
 #include "lichii_cmd/emu_window/emu_window_sdl3_null.h"
 #include "lichii_cmd/emu_window/emu_window_sdl3_vk.h"
-
-#if defined(__unix__) || defined(__APPLE__)
-#include <sys/resource.h>
-#endif
 
 #ifdef _WIN32
 // windows.h needs to be included before shellapi.h
@@ -572,16 +569,8 @@ extern "C" SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
         freopen("CONOUT$", "wb", stdout);
         freopen("CONOUT$", "wb", stderr);
     }
-    // Raise the CRT's open-file limit like the Qt frontend: loose RomFS folders keep thousands of
-    // files open through the VFS cache.
-    _setmaxstdio(8192);
-#elif defined(__unix__) || defined(__APPLE__)
-    // Same for the open file limit (macOS shells default to 256).
-    if (struct rlimit rl; getrlimit(RLIMIT_NOFILE, &rl) == 0) {
-        rl.rlim_cur = std::min<rlim_t>(8192, rl.rlim_max);
-        setrlimit(RLIMIT_NOFILE, &rl);
-    }
 #endif
+    FrontendCommon::RaiseOpenFileLimit();
 
     try {
         FrontendCommon::CheckLegacyProfileBeforeConfig();

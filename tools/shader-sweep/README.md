@@ -124,7 +124,10 @@ correct in-game rendering.
 `--device-profile FILE` replaces the fixed profile with a device's. The file is a JSON object
 with a `host` and a `profile` object of `HostTranslateInfo` and `Shader::Profile` fields by
 name, as `PipelineCache`'s constructor sets them from a `Vulkan::Device`; fields it leaves out
-keep the fixed values, and an unknown field is an error.
+keep the fixed values, and an unknown field is an error. Two host fields follow the profile, as in
+the renderer. If the file sets `support_typeless_image_loads` to false,
+`needs_typeless_read_formats` is on unless the file sets it too. If the file sets
+`support_storage_image_array_nonuniform_indexing` to false, `support_storage_image_arrays` is off.
 `tools/nx2/radv_offline/radv_pipe --profile` writes one for a RADV device.
 
 ## Results

@@ -13,6 +13,9 @@
 #include "common/settings_input.h"
 #include "common/thread.h"
 #include "input_common/drivers/gc_adapter.h"
+#ifdef _WIN32
+#include "input_common/helpers/windows_usb_pnp.h"
+#endif
 
 namespace InputCommon {
 
@@ -226,11 +229,17 @@ void GCAdapter::AdapterScanThread(std::stop_token stop_token) {
 }
 
 bool GCAdapter::Setup() {
+#ifdef _WIN32
+    if (!WindowsUsbPnp::HasGCAdapterUsbDevice()) {
+        return false;
+    }
+#endif
     constexpr u16 nintendo_vid = 0x057e;
     constexpr u16 gc_adapter_pid = 0x0337;
     usb_adapter_handle =
         std::make_unique<LibUSBDeviceHandle>(libusb_ctx->get(), nintendo_vid, gc_adapter_pid);
     if (!usb_adapter_handle->get()) {
+        usb_adapter_handle = nullptr;
         return false;
     }
     if (!CheckDeviceAccess()) {
@@ -261,6 +270,7 @@ bool GCAdapter::Setup() {
             std::jthread([this](std::stop_token stop_token) { AdapterInputThread(stop_token); });
         return true;
     }
+    usb_adapter_handle = nullptr;
     return false;
 }
 

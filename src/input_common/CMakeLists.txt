@@ -33,6 +33,7 @@ add_library(input_common STATIC
     helpers/touch_from_buttons.h
     helpers/udp_protocol.cpp
     helpers/udp_protocol.h
+    helpers/windows_usb_pnp.h
     input_engine.cpp
     input_engine.h
     input_mapping.cpp
@@ -108,6 +109,7 @@ else()
     endif()
 
     if (WIN32)
+        target_sources(input_common PRIVATE helpers/windows_usb_pnp.cpp)
         target_link_libraries(input_common PRIVATE cfgmgr32)
     endif()
 

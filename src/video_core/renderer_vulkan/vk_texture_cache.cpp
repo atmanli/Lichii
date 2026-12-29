@@ -6242,8 +6242,8 @@ bool Image::BlitScaleHelper(bool scale_up,
             runtime->blit_image_helper.BlitColorMSAA(&*blit_framebuffer, src_view,
                 dst_region, src_region);
         } else {
-            runtime->blit_image_helper.BlitColor(&*blit_framebuffer, src_view,
-                dst_region, src_region, operation, BLIT_OPERATION);
+            runtime->blit_image_helper.BlitColor(&*blit_framebuffer, src_view, dst_region,
+                                                 src_region, operation, BLIT_OPERATION, true);
         }
     } else if ((aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0) {
         if (!blit_framebuffer)
@@ -6359,7 +6359,8 @@ bool Image::BlitScaleLayers(bool scale_up,
             if (is_color && info.num_samples > 1) {
                 helper.BlitColorMSAA(target, *src.view, to, from);
             } else if (is_color) {
-                helper.BlitColor(target, *src.view, to, from, filter, Fermi2D::Operation::SrcCopy);
+                helper.BlitColor(target, *src.view, to, from, filter, Fermi2D::Operation::SrcCopy,
+                                 true);
             } else if (info.num_samples > 1) {
                 helper.BlitDepthStencilMSAA(target, *src.view, to, from);
             } else if (draws_stencil) {

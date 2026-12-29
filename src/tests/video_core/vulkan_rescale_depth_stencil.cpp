@@ -279,7 +279,8 @@ TEST_CASE("Scaling with a draw carries every layer and level both ways",
                                  PixelFormat::S8_UINT_D24_UNORM);
     // An image with several samples has one level. No guest image with levels is known to be scaled
     // with a draw: this scales one directly.
-    const Shape shape = GENERATE(Shape{4, 3, 1}, Shape{1, 3, 1}, Shape{1, 1, 3}, Shape{1, 2, 3});
+    const Shape shape =
+        GENERATE(Shape{1, 1, 1}, Shape{4, 3, 1}, Shape{1, 3, 1}, Shape{1, 1, 3}, Shape{1, 2, 3});
     const auto setup =
         GENERATE(Settings::ResolutionSetup::Res3_2X, Settings::ResolutionSetup::Res2X);
     CAPTURE(static_cast<int>(format), shape.samples, shape.layers, shape.levels,
@@ -438,13 +439,7 @@ TEST_CASE("Scaling with a draw carries every layer and level both ways",
         const size_t size = copy.buffer_size / sizeof(u32);
         u32 wrong = 0;
         for (size_t i = 0; i < size; ++i) {
-            const size_t x = i % copy.image_extent.width;
-            const size_t y = i / copy.image_extent.width;
-            // The filter mixes the sampler's border into the texels at the edges.
-            const bool filtered = is_color && shape.samples == 1 &&
-                                  (x == 0 || x + 1 == copy.image_extent.width || y == 0 ||
-                                   y + 1 == copy.image_extent.height);
-            wrong += !filtered && before[first + i] != after[first + i];
+            wrong += before[first + i] != after[first + i];
         }
         INFO("Part " << part++ << " of " << size << " texels, first " << std::hex << after[first]
                      << ", not " << before[first]);

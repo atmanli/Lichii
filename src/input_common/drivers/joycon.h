@@ -51,8 +51,15 @@ public:
     Common::Input::NfcState ReadMifareData(const PadIdentifier& identifier,
                                            const Common::Input::MifareRequest& request,
                                            Common::Input::MifareRequest& out_data) override;
+    Common::Input::NfcState ReadMifareData(
+        const PadIdentifier& identifier,
+        std::span<const Common::Input::MifareData> requests,
+        std::span<Common::Input::MifareData> out_data) override;
     Common::Input::NfcState WriteMifareData(const PadIdentifier& identifier,
                                             const Common::Input::MifareRequest& request) override;
+    Common::Input::NfcState WriteMifareData(
+        const PadIdentifier& identifier,
+        std::span<const Common::Input::MifareData> commands) override;
 
     Common::Input::DriverResult SetPollingMode(
         const PadIdentifier& identifier, const Common::Input::PollingMode polling_mode) override;

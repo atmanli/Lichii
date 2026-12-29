@@ -67,8 +67,6 @@
 #include "video_core/gpu.h"
 #include "video_core/gpu_trace/replay.h"
 #include "video_core/gpu_trace/sample.h"
-#include "video_core/rasterizer_interface.h"
-#include "video_core/renderer_base.h"
 #include "video_core/shader_warm/shader_warm_builder.h"
 #include "lichii_cmd/emu_window/emu_window_sdl3.h"
 #include "lichii_cmd/key_script.h"
@@ -840,26 +838,10 @@ extern "C" SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
     // QLaunch launched applications (should) now reload shader cache.
     static std::mutex shader_cache_reload_mutex;
     state->system.RegisterApplicationChangedCallback([&state](u64 changed_program_id) {
-        if (!Settings::values.use_disk_shader_cache.GetValue()) {
-            return;
-        }
-
         std::scoped_lock lk{shader_cache_reload_mutex};
-
-        LOG_INFO(Frontend, "Reloading disk shader cache for {:016X}", changed_program_id);
-
-        state->system.Pause();
-        if (!state->system.GPU().WaitForIdle()) {
-            return;
+        if (FrontendCommon::ReloadDiskShaderCache(state->system, changed_program_id)) {
+            state->system.Run();
         }
-        state->system.GPU().ObtainContext();
-
-        state->system.Renderer().ReadRasterizer()->LoadDiskResources(
-            changed_program_id, std::stop_token{},
-            [](VideoCore::LoadCallbackStage, size_t, size_t) {});
-
-        state->system.GPU().ReleaseContext();
-        state->system.Run();
     });
 
     void(state->system.Run());

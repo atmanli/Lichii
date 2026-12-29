@@ -8,6 +8,7 @@
 #include <sys/resource.h>
 #endif
 
+#include "common/logging.h"
 #include "common/settings.h"
 #include "core/core.h"
 #include "core/cpu_manager.h"
@@ -22,6 +23,17 @@
 #include "video_core/renderer_base.h"
 
 namespace FrontendCommon {
+
+static void LoadDiskShaderCache(Core::System& system, u64 program_id, std::stop_token stop_loading,
+                                const VideoCore::DiskResourceLoadCallback& progress) {
+    system.GPU().ObtainContext();
+    progress(VideoCore::LoadCallbackStage::Prepare, 0, 0);
+    if (Settings::values.use_disk_shader_cache.GetValue()) {
+        system.Renderer().ReadRasterizer()->LoadDiskResources(program_id, stop_loading, progress);
+    }
+    progress(VideoCore::LoadCallbackStage::Complete, 0, 0);
+    system.GPU().ReleaseContext();
+}
 
 void RaiseOpenFileLimit() {
 #ifdef _WIN32
@@ -63,16 +75,8 @@ void AddGameContent(Core::System& system, FileSys::ManualContentProvider& provid
 
 void StartLoadedGame(Core::System& system, std::stop_token stop_loading,
                      const VideoCore::DiskResourceLoadCallback& progress) {
-    auto& gpu = system.GPU();
-    gpu.ObtainContext();
-    progress(VideoCore::LoadCallbackStage::Prepare, 0, 0);
-    if (Settings::values.use_disk_shader_cache.GetValue()) {
-        system.Renderer().ReadRasterizer()->LoadDiskResources(
-            system.GetApplicationProcessProgramID(), stop_loading, progress);
-    }
-    progress(VideoCore::LoadCallbackStage::Complete, 0, 0);
-    gpu.ReleaseContext();
-    gpu.Start();
+    LoadDiskShaderCache(system, system.GetApplicationProcessProgramID(), stop_loading, progress);
+    system.GPU().Start();
 
     // After a close during the shader cache load, the guest cores never start: starting them
     // then started the services just as they were closed, and a service left halfway (AM, with
@@ -80,6 +84,21 @@ void StartLoadedGame(Core::System& system, std::stop_token stop_loading,
     if (!stop_loading.stop_requested()) {
         system.GetCpuManager().OnGpuReady();
     }
+}
+
+bool ReloadDiskShaderCache(Core::System& system, u64 program_id, std::stop_token stop_loading,
+                           const VideoCore::DiskResourceLoadCallback& progress) {
+    if (!Settings::values.use_disk_shader_cache.GetValue()) {
+        return false;
+    }
+    LOG_INFO(Frontend, "Reloading disk shader cache for {:016X}", program_id);
+
+    system.Pause();
+    if (!system.GPU().WaitForIdle()) {
+        return false;
+    }
+    LoadDiskShaderCache(system, program_id, stop_loading, progress);
+    return true;
 }
 
 } // namespace FrontendCommon

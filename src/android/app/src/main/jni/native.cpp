@@ -441,27 +441,12 @@ void EmulationSession::RequestDiskShaderCacheReload(u64 program_id) {
 }
 
 void EmulationSession::ReloadDiskShaderCache(u64 program_id) {
-    if (!Settings::values.use_disk_shader_cache.GetValue())
-        return;
-
-    LOG_INFO(Frontend, "Reloading disk shader cache for {:016X}", program_id);
-
     {
         std::scoped_lock lock(m_mutex);
         m_ready_to_run = false;
-        m_system.Pause();
     }
-    if (!m_system.GPU().WaitForIdle()) {
-        return;
-    }
-    m_system.GPU().ObtainContext();
-
-    LoadDiskCacheProgress(VideoCore::LoadCallbackStage::Prepare, 0, 0);
-    m_system.Renderer().ReadRasterizer()->LoadDiskResources(program_id, std::stop_token{},
-                                                            LoadDiskCacheProgress);
-    LoadDiskCacheProgress(VideoCore::LoadCallbackStage::Complete, 0, 0);
-
-    m_system.GPU().ReleaseContext();
+    FrontendCommon::ReloadDiskShaderCache(m_system, program_id, m_stop_loading.get_token(),
+                                          LoadDiskCacheProgress);
 
     std::scoped_lock lock(m_mutex);
     m_ready_to_run = true;

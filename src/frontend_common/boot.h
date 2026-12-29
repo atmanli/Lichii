@@ -38,4 +38,9 @@ void AddGameContent(Core::System& system, FileSys::ManualContentProvider& provid
 void StartLoadedGame(Core::System& system, std::stop_token stop_loading = {},
                      const VideoCore::DiskResourceLoadCallback& progress = IgnoreProgress);
 
+/// Loads another program's disk shader cache, for a running game that changed programs. Returns
+/// whether it did; the system is then paused.
+bool ReloadDiskShaderCache(Core::System& system, u64 program_id, std::stop_token stop_loading = {},
+                           const VideoCore::DiskResourceLoadCallback& progress = IgnoreProgress);
+
 } // namespace FrontendCommon

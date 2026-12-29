@@ -470,6 +470,10 @@ TEST_CASE("A server on a guest core lets others run while its host threads end",
 // A game can close it while it runs, and AM's thread on the guest core then destroys it.
 TEST_CASE("A Switch 2 GPU session lets others run while its host thread ends",
           "[core][kernel][server_join]") {
+    // The only host thread of the session is the one that backs sparse regions.
+    if (const char* const lazy = std::getenv("EDEN_NX2_SPARSE_LAZY"); lazy && lazy[0] == '0') {
+        SKIP("EDEN_NX2_SPARSE_LAZY=0: the session has no host thread");
+    }
     const bool multi_core = GENERATE(true, false);
     CAPTURE(multi_core);
     const auto run = [](Core::System& system, const std::function<void()>& started,

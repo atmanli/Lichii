@@ -22,6 +22,7 @@
 #include <regex>
 #include <stop_token>
 #include <string>
+#include <system_error>
 #include "common/settings_enums.h"
 #include "core/launch_params.h"
 #ifdef __EMSCRIPTEN__
@@ -700,8 +701,13 @@ extern "C" SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
     state->system.GetFileSystemController().CreateFactories(*state->system.GetFilesystem());
     // The booted NSP's or XCI's control data (NACP) comes from this provider, which the Qt game
     // list fills; without it the game reads an empty NACP.
-    if (const auto file =
-            state->system.GetFilesystem()->OpenFile(lp.filepath, FileSys::OpenMode::Read)) {
+    // The path is made absolute so that a bare file name still leads to the game's folder.
+    std::error_code path_error;
+    const auto game_path =
+        std::filesystem::absolute(Common::FS::ToU8String(lp.filepath), path_error);
+    if (const auto file = state->system.GetFilesystem()->OpenFile(
+            path_error ? lp.filepath : Common::FS::PathToUTF8String(game_path),
+            FileSys::OpenMode::Read)) {
         switch (Loader::IdentifyFile(file)) {
         case Loader::FileType::NSP:
         case Loader::FileType::NSZ:
@@ -711,6 +717,10 @@ extern "C" SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
             break;
         default:
             break;
+        }
+        // The Qt game list finds these in its scan of the game folders.
+        if (Settings::values.ext_content_from_game_dirs.GetValue()) {
+            manual_provider.AddEntriesFromGameFolder(file);
         }
     }
     state->system.GetUserChannel().clear();

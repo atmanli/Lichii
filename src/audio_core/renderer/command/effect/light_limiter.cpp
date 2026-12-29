@@ -104,13 +104,6 @@ static void ApplyLightLimiterEffect(const LightLimiterInfo::ParameterVersion2& p
     };
 
     if (enabled) {
-        if (statistics && params.statistics_reset_required) {
-            for (u32 i = 0; i < params.channel_count; i++) {
-                statistics->channel_compression_gain_min[i] = 1.0f;
-                statistics->channel_max_sample[i] = 0;
-            }
-        }
-
         for (u32 sample_index = 0; sample_index < sample_count; sample_index++) {
             for (u32 channel = 0; channel < params.channel_count; channel++) {
                 auto sample{(Common::FixedPoint<49, 15>(inputs[channel][sample_index]) /
@@ -248,6 +241,13 @@ void LightLimiterVersion2Command::Process(const AudioRenderer::CommandListProces
     const bool apply{PrepareLightLimiterEffect(parameter, state_, effect_enabled)};
 
     auto statistics{reinterpret_cast<LightLimiterInfo::StatisticsInternal*>(result_state)};
+    // The game asks for this only once, so it is also done when the limiter cannot be applied.
+    if (effect_enabled && statistics && parameter.statistics_reset_required) {
+        for (u32 i = 0; i < parameter.channel_count; i++) {
+            statistics->channel_compression_gain_min[i] = 1.0f;
+            statistics->channel_max_sample[i] = 0;
+        }
+    }
     ApplyLightLimiterEffect(parameter, *state_, apply, input_buffers, output_buffers,
                             processor.sample_count, statistics);
 }

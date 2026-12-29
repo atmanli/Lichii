@@ -31,8 +31,9 @@ constexpr u32 SampleCount = 240;
 struct Limiter {
     explicit Limiter(LightLimiterInfo::ProcessingMode mode) {
         behavior.SetUserLibRevision(11);
-        pool.SetCpuAddress(CpuAddr(&effect), sizeof(effect));
-        pool.SetDspAddress(CpuAddr(&effect));
+        // The commands use the state and the statistics that are here.
+        pool.SetCpuAddress(CpuAddr(this), sizeof(*this));
+        pool.SetDspAddress(CpuAddr(this));
         processor.sample_count = SampleCount;
         processor.mix_buffers = mix_buffers;
         for (s8 i = 0; i < static_cast<s8>(MaxChannels); ++i) {
@@ -308,6 +309,53 @@ TEST_CASE("A light limiter starts without what the last one in its place left",
         CHECK_FALSE(other.Copies());
         REQUIRE(limiter.mix_buffers == other.mix_buffers);
     }
+}
+
+TEST_CASE("A light limiter resets its statistics when the game asks for it",
+          "[audio_core][light_limiter]") {
+    using Mode = LightLimiterInfo::ProcessingMode;
+    const Mode mode = GENERATE(Mode::Mode0, Mode::Mode1);
+    const bool valid = GENERATE(false, true);
+    const bool enabled = GENERATE(false, true);
+    const ParameterState state = GENERATE(ParameterState::Initialized, ParameterState::Updating);
+    CAPTURE(static_cast<u32>(mode), valid, enabled);
+    constexpr f32 OldGain = 0.125f;
+    constexpr f32 OldSample = 7.0f;
+
+    Limiter limiter{mode};
+    limiter.version2 = true;
+    limiter.parameter.channel_count = 2;
+    limiter.parameter.statistics_enabled = true;
+    limiter.Update(ParameterState::Initialized);
+    limiter.Render();
+    limiter.statistics.channel_compression_gain_min.fill(OldGain);
+    limiter.statistics.channel_max_sample.fill(OldSample);
+    if (!valid) {
+        limiter.parameter.look_ahead_samples_min = 0;
+    }
+    limiter.enabled = enabled;
+
+    // The input is silent, so the limiter itself changes neither.
+    limiter.Update(state);
+    limiter.Render();
+    CHECK(limiter.statistics.channel_compression_gain_min[0] == OldGain);
+    CHECK(limiter.statistics.channel_max_sample[0] == OldSample);
+
+    limiter.parameter.statistics_reset_required = true;
+    limiter.Update(state);
+    limiter.Render();
+    for (u32 i = 0; i < MaxChannels; ++i) {
+        const bool is_reset = enabled && i < limiter.parameter.channel_count;
+        CHECK(limiter.statistics.channel_compression_gain_min[i] == (is_reset ? 1.0f : OldGain));
+        CHECK(limiter.statistics.channel_max_sample[i] == (is_reset ? 0.0f : OldSample));
+    }
+
+    // Only once for each time that it asks.
+    limiter.statistics.channel_compression_gain_min.fill(OldGain);
+    limiter.statistics.channel_max_sample.fill(OldSample);
+    limiter.Render();
+    CHECK(limiter.statistics.channel_compression_gain_min[0] == OldGain);
+    CHECK(limiter.statistics.channel_max_sample[0] == OldSample);
 }
 
 TEST_CASE("A light limiter without a state does nothing", "[audio_core][light_limiter]") {

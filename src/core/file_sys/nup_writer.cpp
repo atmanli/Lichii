@@ -149,6 +149,9 @@ fs::path FindDirectory(const fs::path& parent, std::string_view name) {
     return folded_match;
 }
 
+std::vector<u8> ReadWholeFile(const fs::path& path);
+std::optional<u64> FindRawNpdmProgramId(std::span<const u8> npdm);
+
 std::optional<u64> ReadNpdmProgramId(const VirtualFile& file, bool native_only = false) {
     ProgramMetadata metadata;
     if (!file || metadata.Load(file) != Loader::ResultStatus::Success ||
@@ -162,9 +165,24 @@ u64 ReadLooseProgramId(const fs::path& exefs, bool native_only = false) {
     if (exefs.empty()) {
         return 0;
     }
+    const auto npdm_path = exefs / "main.npdm";
     RealVfsFilesystem vfs;
-    return ReadNpdmProgramId(vfs.OpenFile(ToUtf8(exefs / "main.npdm"), OpenMode::Read), native_only)
-        .value_or(0);
+    if (const auto id =
+            ReadNpdmProgramId(vfs.OpenFile(ToUtf8(npdm_path), OpenMode::Read), native_only)) {
+        return *id;
+    }
+    if (native_only) {
+        return 0;
+    }
+    return FindRawNpdmProgramId(ReadWholeFile(npdm_path)).value_or(0);
+}
+
+std::optional<u64> ReadLooseSwitch2ProgramId(const fs::path& exefs) {
+    if (exefs.empty()) {
+        return std::nullopt;
+    }
+    RealVfsFilesystem vfs;
+    return ReadNpdmProgramId(vfs.OpenFile(ToUtf8(exefs / "main.npdm"), OpenMode::Read), true);
 }
 
 fs::path FindEditionProgram(const fs::path& update, u64 base_id) {
@@ -203,16 +221,125 @@ std::optional<u64> ParseDecimal(const std::string& name) {
     return value;
 }
 
+// ExtractNup writes the first base package to base/ and further ones to base2/, base3/, ...
+bool IsExtraBaseFolder(std::string_view lower_name) {
+    if (!lower_name.starts_with("base") || lower_name.size() == 4) {
+        return false;
+    }
+    const auto number = ParseDecimal(std::string{lower_name.substr(4)});
+    return number && *number >= 2;
+}
+
+std::vector<fs::path> FindExtraBaseDirs(const fs::path& root) {
+    std::vector<std::pair<u64, fs::path>> dirs;
+    std::error_code ec;
+    for (const auto& entry : fs::directory_iterator(root, ec)) {
+        if (!entry.is_directory(ec)) {
+            continue;
+        }
+        const auto name = Lower(ToUtf8(entry.path().filename()));
+        if (IsExtraBaseFolder(name)) {
+            dirs.emplace_back(*ParseDecimal(name.substr(4)), entry.path());
+        }
+    }
+    std::ranges::sort(dirs);
+    std::vector<fs::path> out;
+    out.reserve(dirs.size());
+    for (const auto& entry : dirs) {
+        out.push_back(entry.second);
+    }
+    return out;
+}
+
+bool DirHasRegularFiles(const fs::path& dir) {
+    std::error_code ec;
+    for (auto it = fs::recursive_directory_iterator(dir, ec);
+         !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        if (it->is_regular_file(ec)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool DirHasPackableFiles(const fs::path& dir) {
+    std::error_code ec;
+    for (auto it = fs::recursive_directory_iterator(dir, ec);
+         !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        if (it->is_regular_file(ec) && it->path().filename() != ".listing") {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool HasBaseContent(const fs::path& dir) {
+    return DirHasRegularFiles(FindDirectory(dir, "exefs")) ||
+           DirHasRegularFiles(FindDirectory(dir, "romfs")) || DirHasPackableFiles(dir);
+}
+
+bool IsBootableExeFS(const fs::path& exefs) {
+    return !exefs.empty() && IsFile(exefs / "main") && IsFile(exefs / "main.npdm");
+}
+
+bool HasExeFSOrRomFSFiles(const fs::path& dir) {
+    return DirHasRegularFiles(FindDirectory(dir, "exefs")) ||
+           DirHasRegularFiles(FindDirectory(dir, "romfs"));
+}
+
+struct BaseSelection {
+    bool root_content{};
+    std::vector<fs::path> dirs;
+};
+
+BaseSelection SelectBaseDirs(const fs::path& root) {
+    const auto base = FindDirectory(root, "base");
+    const bool root_content = HasExeFSOrRomFSFiles(root);
+    const bool base_content = HasExeFSOrRomFSFiles(base);
+    const bool have_base = !base.empty() &&
+                           (base_content || (!root_content && DirHasPackableFiles(base)));
+    std::vector<fs::path> dirs;
+    if (have_base) {
+        dirs.push_back(base);
+        for (const auto& extra_base : FindExtraBaseDirs(root)) {
+            if (HasBaseContent(extra_base)) {
+                dirs.push_back(extra_base);
+            }
+        }
+    } else if (!root_content && !base.empty()) {
+        for (const auto& extra_base : FindExtraBaseDirs(root)) {
+            if (HasBaseContent(extra_base)) {
+                dirs.push_back(extra_base);
+            }
+        }
+    }
+    std::ranges::stable_sort(dirs, {}, [](const fs::path& dir) {
+        if (!IsBootableExeFS(FindDirectory(dir, "exefs"))) {
+            return 2;
+        }
+        return DirHasPackableFiles(FindDirectory(dir, "romfs")) ? 0 : 1;
+    });
+    return {root_content, std::move(dirs)};
+}
+
 // The exefs folder a dump boots from: the newest updates/<version>, else base, else the root.
 // Each must hold main, main.npdm and a romfs folder next to it or under base.
 bool HasBootableExeFS(const fs::path& root) {
-    const auto bootable = [](const fs::path& exefs) {
-        return !exefs.empty() && IsFile(exefs / "main") && IsFile(exefs / "main.npdm");
-    };
     fs::path exefs;
     fs::path update_dir;
     std::optional<u64> best_version;
     const auto base = FindDirectory(root, "base");
+    const auto has_romfs = [&](const fs::path& candidate, const fs::path& update) {
+        if (!FindDirectory(candidate.parent_path(), "romfs").empty()) {
+            return true;
+        }
+        if (update.empty()) {
+            return false;
+        }
+        return !FindDirectory(update, "romfs").empty() ||
+               !FindDirectory(base, "romfs").empty() ||
+               (base.empty() && !FindDirectory(root, "romfs").empty());
+    };
     std::optional<u64> base_id;
     if (const auto updates = FindDirectory(root, "updates"); !updates.empty()) {
         std::error_code ec;
@@ -222,14 +349,14 @@ bool HasBootableExeFS(const fs::path& root) {
                 continue;
             }
             auto candidate = FindDirectory(entry.path(), "exefs");
-            if (!bootable(candidate)) {
+            if (!IsBootableExeFS(candidate)) {
                 if (!base_id) {
                     base_id =
                         ReadLooseProgramId(FindDirectory(base.empty() ? root : base, "exefs"));
                 }
                 candidate = FindDirectory(FindEditionProgram(entry.path(), *base_id), "exefs");
             }
-            if (bootable(candidate) && (!best_version || *version > *best_version)) {
+            if (IsBootableExeFS(candidate) && (!best_version || *version > *best_version)) {
                 best_version = version;
                 exefs = candidate;
                 update_dir = entry.path();
@@ -237,17 +364,37 @@ bool HasBootableExeFS(const fs::path& root) {
         }
     }
     if (exefs.empty()) {
-        exefs = FindDirectory(base, "exefs");
+        const auto selection = SelectBaseDirs(root);
+        if (!selection.dirs.empty()) {
+            std::size_t selected = 0;
+            const auto first_exefs = FindDirectory(selection.dirs.front(), "exefs");
+            if (!ReadLooseSwitch2ProgramId(first_exefs)) {
+                const u64 first_id = ReadLooseProgramId(first_exefs);
+                if (const auto expected = NupContainer::GetEditionProgramId(first_id)) {
+                    for (std::size_t i = 1; i < selection.dirs.size(); ++i) {
+                        const auto candidate_exefs = FindDirectory(selection.dirs[i], "exefs");
+                        if (IsBootableExeFS(candidate_exefs) &&
+                            ReadLooseSwitch2ProgramId(candidate_exefs) == expected) {
+                            selected = i;
+                            break;
+                        }
+                    }
+                }
+            }
+            exefs = FindDirectory(selection.dirs[selected], "exefs");
+        } else if (selection.root_content) {
+            exefs = FindDirectory(root, "exefs");
+        } else {
+            exefs = FindDirectory(base, "exefs");
+            if (exefs.empty()) {
+                exefs = FindDirectory(root, "exefs");
+            }
+        }
     }
-    if (exefs.empty()) {
-        exefs = FindDirectory(root, "exefs");
-    }
-    if (!bootable(exefs)) {
+    if (!IsBootableExeFS(exefs)) {
         return false;
     }
-    return !FindDirectory(exefs.parent_path(), "romfs").empty() ||
-           !FindDirectory(update_dir, "romfs").empty() || !FindDirectory(base, "romfs").empty() ||
-           (base.empty() && !FindDirectory(root, "romfs").empty());
+    return has_romfs(exefs, update_dir);
 }
 
 std::optional<u64> ParseTitleId(const std::string& name) {
@@ -637,19 +784,24 @@ public:
         : dump_root{dump_root_}, excluded{std::move(excluded_)}, overrides{overrides_} {}
 
     Plan Run() {
-        const auto base = FindDirectory(dump_root, "base");
         const auto updates = FindDirectory(dump_root, "updates");
         const auto dlc = FindDirectory(dump_root, "dlc");
 
         std::optional<u64> base_title_id;
-        if (!base.empty() && HasContent(base)) {
-            base_title_id = AddPackage(KindBase, base, 0, {});
-        } else if (HasContent(dump_root)) {
+        std::error_code ec;
+        const auto selection = SelectBaseDirs(dump_root);
+        if (!selection.dirs.empty()) {
+            for (const auto& dir : selection.dirs) {
+                const auto id = AddPackage(KindBase, dir, 0, {});
+                if (!base_title_id) {
+                    base_title_id = id;
+                }
+            }
+        } else if (selection.root_content) {
             base_title_id = AddPackage(KindBase, dump_root, 0, {"base", "updates", "dlc"});
         }
 
         std::vector<std::pair<u64, fs::path>> versions;
-        std::error_code ec;
         if (!updates.empty()) {
             for (const auto& entry : fs::directory_iterator(updates, ec)) {
                 const auto version = ParseDecimal(ToUtf8(entry.path().filename()));
@@ -705,8 +857,7 @@ public:
 
 private:
     static bool HasContent(const fs::path& dir) {
-        return DirHasFiles(FindDirectory(dir, "exefs")) ||
-               DirHasFiles(FindDirectory(dir, "romfs"));
+        return HasExeFSOrRomFSFiles(dir);
     }
 
     static bool DirHasFiles(const fs::path& dir) {
@@ -1616,6 +1767,17 @@ std::optional<fs::path> DumpRootFromMain(const fs::path& main) {
     const auto name = Lower(ToUtf8(root.filename()));
     if (name == "base") {
         root = root.parent_path();
+    } else if (IsExtraBaseFolder(name)) {
+        const auto parent = root.parent_path();
+        const auto selection = SelectBaseDirs(parent);
+        const bool parent_selects_this_base =
+            std::ranges::any_of(selection.dirs, [&](const fs::path& dir) {
+                std::error_code ec;
+                return dir == root || (fs::equivalent(dir, root, ec) && !ec);
+            });
+        if (parent_selects_this_base) {
+            root = parent;
+        }
     } else {
         auto version = root;
         if (name == "program1" || name == "1") {
@@ -2230,13 +2392,16 @@ ExtractResult ExtractNup(const std::filesystem::path& archive, const std::filesy
         PackProgress progress{};
         std::vector<std::pair<size_t, fs::path>> targets;
         std::unordered_map<u64, size_t> addon_index;
+        size_t base_count = 0;
         for (size_t i = 0; i < packages.size(); ++i) {
             const auto& package = packages[i];
             fs::path dest;
             if (bare) {
                 dest = out_dir;
             } else if (package.kind == FileSys::NupContainer::PackageKind::Base) {
-                dest = out_dir / "base";
+                const size_t number = ++base_count;
+                dest = number == 1 ? out_dir / "base"
+                                   : out_dir / fmt::format("base{}", number);
             } else if (package.kind == FileSys::NupContainer::PackageKind::Update) {
                 dest = out_dir / "updates" / std::to_string(package.version);
             } else {

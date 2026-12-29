@@ -5895,18 +5895,6 @@ void RasterizerVulkan::WaitForIdle() {
         samples_slots.clear();
     }
     RENDER_LEND(WaitForIdle())
-    // Everything but wait pixel operations. This intentionally includes FRAGMENT_SHADER_BIT because
-    // fragment shaders can still write storage buffers.
-    VkPipelineStageFlags flags =
-        VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT |
-        VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_TESSELLATION_CONTROL_SHADER_BIT |
-        VK_PIPELINE_STAGE_TESSELLATION_EVALUATION_SHADER_BIT |
-        VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
-        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
-    if (device.IsExtTransformFeedbackSupported()) {
-        flags |= VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT;
-    }
-
     static const bool defer_clean_wfi = [] {
         const char* value = std::getenv("EDEN_NX2_DEFER_WFI");
         return value == nullptr || std::string_view{value} != "0";
@@ -5916,15 +5904,15 @@ void RasterizerVulkan::WaitForIdle() {
     const bool synced_queries = query_cache.NotifyWFI(!molten_defer);
 
     // Inside an active render pass with no storage/XFB writes and no synced queries, only the
-    // pass's color/depth attachments were written. Deferring via FragmentBarrier keeps the pass
-    // open unless a subsequent draw samples an active render target; EndRenderPass emits full
-    // image barriers when the pass closes.
+    // pass's color/depth attachments were written in it. Deferring via FragmentBarrier keeps the
+    // pass open unless a subsequent draw samples an active render target; EndRenderPass emits full
+    // image barriers when the pass closes. What was written before the pass gets the wait's
+    // barrier before it.
     const bool clean_rp_defer = defer_clean_wfi && !synced_queries &&
                                 scheduler.IsRenderPassActive() &&
                                 !scheduler.RenderPassHasStores() && !scheduler.RenderPassUsedXfb();
 
-    if (molten_defer || clean_rp_defer) {
-        scheduler.DeferFragmentBarrier();
+    if ((molten_defer || clean_rp_defer) && scheduler.PutOffWait()) {
         fence_manager.SignalOrdering();
         return;
     }
@@ -5932,16 +5920,10 @@ void RasterizerVulkan::WaitForIdle() {
         synced_queries ? (VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT)
                        : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     scheduler.RequestOutsideRenderPassOperationContext();
-    scheduler.Record([flags, dst_stage](vk::CommandBuffer cmdbuf) {
-        // Later work waits for the earlier work and sees its writes.
-        static constexpr VkMemoryBarrier WFI_BARRIER{
-            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-            .pNext = nullptr,
-            .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
-            .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
-        };
-        cmdbuf.PipelineBarrier(flags, dst_stage, 0, WFI_BARRIER);
+    scheduler.Record([this, dst_stage](vk::CommandBuffer cmdbuf) {
+        scheduler.RecordWaitBarrier(cmdbuf, dst_stage);
     });
+    scheduler.NoteWaitRecorded();
     fence_manager.SignalOrdering();
 }
 

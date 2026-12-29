@@ -814,6 +814,21 @@ using ImagePool = VideoCommon::ImagePool<vk::Image, ImagePoolKey>;
     }
 }
 
+/// The aspects a barrier names for an image of `host_format` whose guest format has `aspect_mask`.
+/// Without separateDepthStencilLayouts, a barrier has to name both aspects of a format with depth
+/// and stencil, also where one takes the place of the S8_UINT that the host lacks.
+[[nodiscard]] VkImageAspectFlags HostBarrierAspectMask(VkFormat host_format,
+                                                       VkImageAspectFlags aspect_mask) {
+    switch (host_format) {
+    case VK_FORMAT_D16_UNORM_S8_UINT:
+    case VK_FORMAT_D24_UNORM_S8_UINT:
+    case VK_FORMAT_D32_SFLOAT_S8_UINT:
+        return VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+    default:
+        return aspect_mask;
+    }
+}
+
 [[nodiscard]] bool IsLdrAstcFormat(VkFormat format) {
     return format >= VK_FORMAT_ASTC_4x4_UNORM_BLOCK && format <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK;
 }
@@ -1334,8 +1349,9 @@ void TryTransformSwizzleIfNeeded(PixelFormat format, std::array<SwizzleSource, 4
 }
 
 void BlitScale(Scheduler& scheduler, VkImage src_image, VkImage dst_image, const ImageInfo& info,
-               VkImageAspectFlags aspect_mask, const Settings::ResolutionScalingInfo& resolution,
-               bool up_scaling = true, bool odd_motion = false) {
+               VkImageAspectFlags aspect_mask, VkImageAspectFlags barrier_aspect_mask,
+               const Settings::ResolutionScalingInfo& resolution, bool up_scaling = true,
+               bool odd_motion = false) {
     const bool is_2d = info.type == ImageType::e2D;
     auto resources = info.resources;
     resources.levels = static_cast<s32>(HostMipCount(info));
@@ -1349,8 +1365,9 @@ void BlitScale(Scheduler& scheduler, VkImage src_image, VkImage dst_image, const
     const VkFilter vk_filter = is_bilinear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
 
     scheduler.RequestOutsideRenderPassOperationContext();
-    scheduler.Record([dst_image, src_image, extent, resources, aspect_mask, resolution, is_2d,
-                      vk_filter, up_scaling, odd_motion](vk::CommandBuffer cmdbuf) {
+    scheduler.Record([dst_image, src_image, extent, resources, aspect_mask, barrier_aspect_mask,
+                      resolution, is_2d, vk_filter, up_scaling,
+                      odd_motion](vk::CommandBuffer cmdbuf) {
         const u32 scaled_width = resolution.ScaleUp(extent.width);
         const u32 scaled_height = is_2d ? resolution.ScaleUp(extent.height) : extent.height;
         const VkOffset2D src_size{
@@ -1406,7 +1423,7 @@ void BlitScale(Scheduler& scheduler, VkImage src_image, VkImage dst_image, const
             });
         }
         const VkImageSubresourceRange subresource_range{
-            .aspectMask = aspect_mask,
+            .aspectMask = barrier_aspect_mask,
             .baseMipLevel = 0,
             .levelCount = VK_REMAINING_MIP_LEVELS,
             .baseArrayLayer = 0,
@@ -2368,8 +2385,9 @@ void TextureCacheRuntime::ReinterpretImage(Image& dst, Image& src,
     }
     boost::container::small_vector<VkBufferImageCopy, 16> vk_in_copies(copies.size());
     boost::container::small_vector<VkBufferImageCopy, 16> vk_out_copies(copies.size());
-    const VkImageAspectFlags src_aspect_mask = src.AspectMask();
-    const VkImageAspectFlags dst_aspect_mask = dst.AspectMask();
+    // For the barriers
+    const VkImageAspectFlags src_aspect_mask = src.BarrierAspectMask();
+    const VkImageAspectFlags dst_aspect_mask = dst.BarrierAspectMask();
     // A VkBufferImageCopy region may name only one aspect (VUID-VkBufferImageCopy-aspectMask-09103).
     // Combined depth-stencil images were copied with DEPTH|STENCIL in a single region, which is
     // undefined behaviour and loses the device on NVIDIA (no VK_EXT_shader_stencil_export, so every
@@ -2379,8 +2397,8 @@ void TextureCacheRuntime::ReinterpretImage(Image& dst, Image& src,
                    ? VkImageAspectFlags{VK_IMAGE_ASPECT_DEPTH_BIT}
                    : mask;
     };
-    const VkImageAspectFlags src_copy_aspect = copy_aspect(src_aspect_mask);
-    const VkImageAspectFlags dst_copy_aspect = copy_aspect(dst_aspect_mask);
+    const VkImageAspectFlags src_copy_aspect = copy_aspect(src.AspectMask());
+    const VkImageAspectFlags dst_copy_aspect = copy_aspect(dst.AspectMask());
 
     const u32 bpp_in = BytesPerBlock(src.info.format) / DefaultBlockWidth(src.info.format);
     const u32 bpp_out = BytesPerBlock(dst.info.format) / DefaultBlockWidth(dst.info.format);
@@ -2706,7 +2724,8 @@ bool TextureCacheRuntime::ReduceMotion(ImageView& motion, std::array<u32, 2> siz
     info.size = {size[0], size[1], 1};
     info.resources = {1, 1};
     BlitScale(scheduler, motion.ImageHandle(), *reduced_motion.image, info,
-              VK_IMAGE_ASPECT_COLOR_BIT, Settings::ResolutionScalingInfo{.up_scale = 2}, false, true);
+              VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_ASPECT_COLOR_BIT,
+              Settings::ResolutionScalingInfo{.up_scale = 2}, false, true);
     return true;
 }
 
@@ -3307,7 +3326,8 @@ void TextureCacheRuntime::BlitImage(Framebuffer* dst_framebuffer, ImageView& dst
         src_image == dst_image ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     scheduler.RequestOutsideRenderPassOperationContext();
     scheduler.Record([filter, dst_region, src_region, dst_image, src_image, dst_layers, src_layers,
-                      aspect_mask, is_resolve, dst_layout](vk::CommandBuffer cmdbuf) {
+                      aspect_mask = dst.BarrierAspectMask(), is_resolve,
+                      dst_layout](vk::CommandBuffer cmdbuf) {
         const std::array read_barriers{
             VkImageMemoryBarrier{
                 .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
@@ -3557,7 +3577,8 @@ void TextureCacheRuntime::CopyImage(Image& dst, Image& src,
     const VkImage dst_image = dst.Handle();
     const VkImage src_image = src.Handle();
     scheduler.RequestOutsideRenderPassOperationContext();
-    scheduler.Record([dst_image, src_image, aspect_mask, vk_copies](vk::CommandBuffer cmdbuf) {
+    scheduler.Record([dst_image, src_image, aspect_mask = dst.BarrierAspectMask(),
+                      vk_copies](vk::CommandBuffer cmdbuf) {
         RangedBarrierRange dst_range;
         RangedBarrierRange src_range;
         for (const VkImageCopy& copy : vk_copies) {
@@ -3663,7 +3684,8 @@ void TextureCacheRuntime::CopyImageMSAA(Image& dst, Image& src,
             static_cast<u32>(copy.extent.height) <= shadow->extent.height &&
             static_cast<u32>(copy.src_subresource.base_layer + copy.src_subresource.num_layers) <=
                 shadow->layers) {
-            const VkImageAspectFlags aspect_mask = shadow->aspect_mask;
+            // For the barriers: the shadow and the destination have the same format.
+            const VkImageAspectFlags aspect_mask = dst.BarrierAspectMask();
             VkPipelineStageFlags attachment_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
             VkAccessFlags attachment_write = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
             VkAccessFlags attachment_read_write =
@@ -3679,14 +3701,14 @@ void TextureCacheRuntime::CopyImageMSAA(Image& dst, Image& src,
             const VkImage dst_image = dst.Handle();
             const VkImageCopy region{
                 .srcSubresource{
-                    .aspectMask = aspect_mask,
+                    .aspectMask = shadow->aspect_mask,
                     .mipLevel = 0,
                     .baseArrayLayer = static_cast<u32>(copy.src_subresource.base_layer),
                     .layerCount = static_cast<u32>(copy.src_subresource.num_layers),
                 },
                 .srcOffset = {0, 0, 0},
                 .dstSubresource{
-                    .aspectMask = aspect_mask,
+                    .aspectMask = shadow->aspect_mask,
                     .mipLevel = static_cast<u32>(copy.dst_subresource.base_level),
                     .baseArrayLayer = static_cast<u32>(copy.dst_subresource.base_layer),
                     .layerCount = static_cast<u32>(copy.dst_subresource.num_layers),
@@ -4261,9 +4283,14 @@ void TextureCacheRuntime::TickFrame() {
 Image::Image(TextureCacheRuntime& runtime_, const ImageInfo& info_, GPUVAddr gpu_addr_,
              VAddr cpu_addr_)
     : VideoCommon::ImageBase(info_, gpu_addr_, cpu_addr_), scheduler{&runtime_.scheduler},
-      runtime{&runtime_},
-      aspect_mask(ImageAspectMask(info.format)) {
+      runtime{&runtime_}, aspect_mask(ImageAspectMask(info.format)),
+      barrier_aspect_mask(aspect_mask) {
     const Device& device = runtime_.device;
+    if (aspect_mask != VK_IMAGE_ASPECT_COLOR_BIT) {
+        barrier_aspect_mask = HostBarrierAspectMask(
+            MaxwellToVK::SurfaceFormat(device, FormatType::Optimal, false, info.format).format,
+            aspect_mask);
+    }
     const bool layered = UsesSparseLayers(device, info, gpu_addr_);
     const bool sparse_tiles = UsesSparseTiles(device, info, gpu_addr_);
     const bool unwritten = !layered && !sparse_tiles && IsUnwrittenSparse(device, info, gpu_addr_);
@@ -4650,7 +4677,9 @@ void Image::UploadMemory(VkBuffer buffer, VkDeviceSize offset,
         scheduler->RequestOutsideRenderPassOperationContext();
         auto vk_copies = TransformBufferImageCopies(copies, offset, upload_aspect_mask);
         const VkBuffer src_buffer = buffer;
-        const VkImageAspectFlags vk_aspect_mask = upload_aspect_mask;
+        // For the barriers: the scratch image has the host format of this one, with both aspects
+        // even when only its depth is copied.
+        const VkImageAspectFlags vk_aspect_mask = barrier_aspect_mask;
 
         scheduler->Record([src_buffer, temp_vk_image, vk_aspect_mask,
                            vk_copies](vk::CommandBuffer cmdbuf) {
@@ -4713,7 +4742,7 @@ void Image::UploadMemory(VkBuffer buffer, VkDeviceSize offset,
     scheduler->RequestOutsideRenderPassOperationContext();
     const VkBuffer src_buffer = buffer;
     const VkImage vk_image = *original_image;
-    const VkImageAspectFlags vk_aspect_mask = aspect_mask;
+    const VkImageAspectFlags vk_aspect_mask = barrier_aspect_mask;
     const bool compact = True(flags & ImageFlagBits::CompactLayers);
     if (compact) {
         runtime->TransitionImageLayout(*this);
@@ -5155,8 +5184,8 @@ bool Image::TryDownloadMemory(std::span<VkBuffer> buffers_span, std::span<size_t
         }
         scheduler->RequestOutsideRenderPassOperationContext();
         scheduler->Record([buffers = std::move(buffers_vector), image = *original_image,
-                               aspect_mask_ = aspect_mask,
-                               vk_copies = std::move(vk_copies)](vk::CommandBuffer cmdbuf) {
+                           aspect_mask_ = barrier_aspect_mask,
+                           vk_copies = std::move(vk_copies)](vk::CommandBuffer cmdbuf) {
             const VkImageMemoryBarrier read_barrier{
                 .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
                 .pNext = nullptr,
@@ -6115,7 +6144,8 @@ bool Image::ScaleUp(bool ignore) {
             return false;
         }
     } else {
-        BlitScale(*scheduler, *original_image, *scaled_image, info, aspect_mask, resolution);
+        BlitScale(*scheduler, *original_image, *scaled_image, info, aspect_mask,
+                  barrier_aspect_mask, resolution);
     }
     return true;
 }
@@ -6144,7 +6174,8 @@ bool Image::ScaleDown(bool ignore) {
             return false;
         }
     } else {
-        BlitScale(*scheduler, *scaled_image, *original_image, info, aspect_mask, resolution, false);
+        BlitScale(*scheduler, *scaled_image, *original_image, info, aspect_mask,
+                  barrier_aspect_mask, resolution, false);
     }
     return true;
 }
@@ -6625,6 +6656,10 @@ VkImageView ImageView::CreateLazyView(Shader::TextureType tex_type) const noexce
     }
     image_views[idx] = std::move(handle);
     return *image_views[idx];
+}
+
+VkImageAspectFlags ImageView::BarrierAspectMask() const {
+    return HostBarrierAspectMask(view_vk_format, ImageAspectMask(format));
 }
 
 ImageView::ImageView(TextureCacheRuntime& runtime, const VideoCommon::ImageViewInfo& info, ImageId image_id_, Image& image, const SlotVector<Image>& slot_imgs)
@@ -7339,6 +7374,7 @@ void Framebuffer::CreateFramebuffer(TextureCacheRuntime& runtime,
         images[num_images] = depth_buffer->ImageHandle();
         const VkImageSubresourceRange subresource_range = MakeSubresourceRange(depth_buffer);
         image_ranges[num_images] = subresource_range;
+        image_ranges[num_images].aspectMask = depth_buffer->BarrierAspectMask();
         samples = depth_buffer->Samples();
         ++num_images;
         has_depth = (subresource_range.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
@@ -8116,20 +8152,6 @@ void TextureCacheRuntime::TranscodeAstcToBcn(
     NoteAstcTranscode(false, total, decode_layer_bytes * layers, batch < layers);
 }
 
-namespace {
-/// The aspects a barrier for the whole of `image` names. Where the host has no S8_UINT, a format
-/// with depth too takes its place, and a barrier has to name both aspects of such an image
-/// (separateDepthStencilLayouts is not enabled).
-[[nodiscard]] VkImageAspectFlags BarrierAspectMask(const Device& device, const Image& image) {
-    if (image.info.format == PixelFormat::S8_UINT &&
-        MaxwellToVK::SurfaceFormat(device, FormatType::Optimal, false, image.info.format).format !=
-            VK_FORMAT_S8_UINT) {
-        return VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
-    }
-    return image.AspectMask();
-}
-} // Anonymous namespace
-
 VideoCommon::RecycledFill TextureCacheRuntime::DefineRecycledContents(Image& image, bool) {
     using VideoCommon::RecycledFill;
     const PixelFormat host_format = image.HostFormat();
@@ -8144,7 +8166,7 @@ VideoCommon::RecycledFill TextureCacheRuntime::DefineRecycledContents(Image& ima
         return RecycledFill::HadContents;
     }
     const VkImageSubresourceRange range{
-        .aspectMask = BarrierAspectMask(device, image),
+        .aspectMask = image.BarrierAspectMask(),
         .baseMipLevel = 0,
         .levelCount = VK_REMAINING_MIP_LEVELS,
         .baseArrayLayer = 0,
@@ -8207,7 +8229,7 @@ void TextureCacheRuntime::TransitionImageLayout(Image& image) {
             .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
             .image = image.Handle(),
             .subresourceRange{
-                .aspectMask = BarrierAspectMask(device, image),
+                .aspectMask = image.BarrierAspectMask(),
                 .baseMipLevel = 0,
                 .levelCount = VK_REMAINING_MIP_LEVELS,
                 .baseArrayLayer = 0,
@@ -8261,8 +8283,11 @@ void TextureCacheRuntime::ClearZeroImage(Image& image) {
         .baseArrayLayer = 0,
         .layerCount = VK_REMAINING_ARRAY_LAYERS,
     };
+    VkImageSubresourceRange barrier_range = range;
+    barrier_range.aspectMask = image.BarrierAspectMask();
     scheduler.RequestOutsideRenderPassOperationContext();
-    scheduler.Record([vk_image, aspect_mask, range, initialized](vk::CommandBuffer cmdbuf) {
+    scheduler.Record([vk_image, aspect_mask, range, barrier_range,
+                      initialized](vk::CommandBuffer cmdbuf) {
         const VkImageMemoryBarrier pre_barrier{
             .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
             .pNext = nullptr,
@@ -8275,7 +8300,7 @@ void TextureCacheRuntime::ClearZeroImage(Image& image) {
             .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
             .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
             .image = vk_image,
-            .subresourceRange = range,
+            .subresourceRange = barrier_range,
         };
         cmdbuf.PipelineBarrier(initialized ? vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER
                                            : VkPipelineStageFlags(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT),
@@ -8300,7 +8325,7 @@ void TextureCacheRuntime::ClearZeroImage(Image& image) {
             .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
             .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
             .image = vk_image,
-            .subresourceRange = range,
+            .subresourceRange = barrier_range,
         };
         cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
                                vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER, 0, post_barrier);

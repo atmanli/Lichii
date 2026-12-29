@@ -646,6 +646,11 @@ Shader::HostTranslateInfo OfflineHost() {
     host.support_viewport_index_layer = true;
     host.support_geometry_shader_passthrough = true;
     host.support_handle_table_arrays = true;
+    host.support_storage_image_arrays = true;
+    host.support_storage_image_extended_formats = true;
+    // The renderer sets the host and the profile from the same device features.
+    const Json profile = device_profile.value("profile", Json::object());
+    host.needs_typeless_read_formats = !profile.value("support_typeless_image_loads", true);
     ApplyDeviceFields("host", host, [](auto field) {
         field("min_ssbo_alignment", &H::min_ssbo_alignment);
         field("max_per_stage_descriptor_sampled_images",
@@ -653,6 +658,8 @@ Shader::HostTranslateInfo OfflineHost() {
         field("max_per_stage_resources", &H::max_per_stage_resources);
         field("max_per_stage_descriptor_storage_buffers",
               &H::max_per_stage_descriptor_storage_buffers);
+        field("max_per_stage_descriptor_storage_images",
+              &H::max_per_stage_descriptor_storage_images);
         field("max_per_stage_descriptor_samplers", &H::max_per_stage_descriptor_samplers);
         field("max_descriptor_set_samplers", &H::max_descriptor_set_samplers);
         field("max_descriptor_set_uniform_buffers", &H::max_descriptor_set_uniform_buffers);
@@ -677,8 +684,13 @@ Shader::HostTranslateInfo OfflineHost() {
         field("single_lane_geometry_subgroups", &H::single_lane_geometry_subgroups);
         field("support_byte_addressed_r16", &H::support_byte_addressed_r16);
         field("support_handle_table_arrays", &H::support_handle_table_arrays);
+        field("support_storage_image_arrays", &H::support_storage_image_arrays);
+        field("needs_typeless_read_formats", &H::needs_typeless_read_formats);
+        field("support_storage_image_extended_formats", &H::support_storage_image_extended_formats);
         field("index_storage_buffer_array", &H::index_storage_buffer_array);
     });
+    host.support_storage_image_arrays &=
+        profile.value("support_storage_image_array_nonuniform_indexing", true);
     host.ApplyDescriptorLimitPolicy();
     return host;
 }
@@ -703,6 +715,7 @@ Shader::Profile OfflineProfile(const Shader::HostTranslateInfo& host) {
     profile.support_typeless_image_loads = true;
     // Handle table arrays are indexed per invocation, as with Vulkan.
     profile.support_sampled_image_array_nonuniform_indexing = true;
+    profile.support_storage_image_array_nonuniform_indexing = true;
     ApplyDeviceFields("profile", profile, [](auto field) {
         field("supported_spirv", &P::supported_spirv);
         field("support_descriptor_aliasing", &P::support_descriptor_aliasing);
@@ -920,6 +933,9 @@ std::vector<PipelineStage> CompileLegacyPipeline(std::span<OfflineEnvironment> e
                 Shader::Maxwell::TranslateProgram(inst_pool, block_pool, env, cfg, host);
             programs[slot] =
                 Shader::Maxwell::MergeDualVertexPrograms(programs[0], vertex_b, env, host);
+            // Each half was checked on its own; joined, they are one stage.
+            Shader::Optimization::LimitSampledTextureArrays(programs[slot], host);
+            Shader::Optimization::CheckStorageImageArrays(programs[slot], host);
         }
         stages.push_back({slot, env.ShaderStage(), {}});
     }

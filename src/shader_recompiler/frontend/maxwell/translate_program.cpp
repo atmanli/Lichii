@@ -673,6 +673,7 @@ IR::Program TranslateProgram(ObjectPool<IR::Inst>& inst_pool, ObjectPool<IR::Blo
     AddNVNStorageBuffers(program, normalized_host_info);
     Optimization::ChooseStorageBufferArray(program, normalized_host_info);
     Optimization::LimitSampledTextureArrays(program, normalized_host_info);
+    Optimization::CheckStorageImageArrays(program, normalized_host_info);
     // After the passes, so an access dead code elimination removed is not refused.
     RejectSharedMemoryAccessWithoutSharedMemory(program, launch_shared_memory_size);
     return program;

@@ -307,6 +307,7 @@ try
         };
         if (const char* missing = caps.FallbackReason()) {
             Settings::SetNvnFallbackReason(missing);
+            device.NoteVtxRefused();
             LOG_WARNING(Render_Vulkan, "{} Using the emulated GPU.", missing);
         } else {
             try {
@@ -324,6 +325,7 @@ try
                 const auto reason =
                     fmt::format("VTX-HLE initialization failed: {}", exception.what());
                 Settings::SetNvnFallbackReason(reason);
+                device.NoteVtxRefused();
                 LOG_ERROR(Render_Vulkan, "{} Using the emulated GPU.", reason);
             }
         }

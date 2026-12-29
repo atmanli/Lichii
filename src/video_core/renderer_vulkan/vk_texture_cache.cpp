@@ -6129,19 +6129,36 @@ void Image::ScaleUpCopies(std::span<const BufferImageCopy> copies) {
         }
         const s32 x = copy.image_offset.x >> samples_x;
         const s32 y = copy.image_offset.y >> samples_y;
-        const Region2D src{{x, y},
-                           {x + static_cast<s32>(copy.image_extent.width >> samples_x),
-                            y + static_cast<s32>(copy.image_extent.height >> samples_y)}};
-        const auto scale = [level](s32 value, u32 from, u32 to, s32 samples) {
-            return static_cast<s32>(s64{value} * (std::max)(to >> samples >> level, 1U) /
-                                    (std::max)(from >> samples >> level, 1U));
+        Region2D src{{x, y},
+                     {x + static_cast<s32>(copy.image_extent.width >> samples_x),
+                      y + static_cast<s32>(copy.image_extent.height >> samples_y)}};
+        Region2D dst{};
+        // A scaled texel shows the one under its centre, as when all of the image is scaled. Take
+        // the scaled texels that show the copy's, and from the copy only what they show. False if
+        // none does.
+        const auto scale_axis = [level](u32 from, u32 to, s32 samples, s32& src_start, s32& src_end,
+                                        s32& dst_start, s32& dst_end) {
+            const s64 src_size = (std::max)(from >> samples >> level, 1U);
+            const s64 dst_size = (std::max)(to >> samples >> level, 1U);
+            const auto first_at = [&](s32 texel) {
+                return static_cast<s32>((2 * texel * dst_size + src_size - 1) / (2 * src_size));
+            };
+            const auto shown_by = [&](s32 scaled) {
+                return static_cast<s32>((2 * s64{scaled} + 1) * src_size / (2 * dst_size));
+            };
+            dst_start = first_at(src_start);
+            dst_end = first_at(src_end);
+            // Edges that scale to whole texels keep the scale of the image as they are.
+            if (src_start * dst_size % src_size != 0 || src_end * dst_size % src_size != 0) {
+                src_start = shown_by(dst_start);
+                src_end = shown_by(dst_end - 1) + 1;
+            }
+            return dst_start < dst_end;
         };
-        const auto scale_point = [&](const Offset2D& point) {
-            return Offset2D{scale(point.x, info.size.width, scaled_width, samples_x),
-                            scale(point.y, info.size.height, scaled_height, samples_y)};
-        };
-        const Region2D dst{scale_point(src.start), scale_point(src.end)};
-        if (dst.start.x >= dst.end.x || dst.start.y >= dst.end.y) {
+        if (!scale_axis(info.size.width, scaled_width, samples_x, src.start.x, src.end.x,
+                        dst.start.x, dst.end.x) ||
+            !scale_axis(info.size.height, scaled_height, samples_y, src.start.y, src.end.y,
+                        dst.start.y, dst.end.y)) {
             continue;
         }
         if (uses_helper) {

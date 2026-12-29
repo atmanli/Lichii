@@ -13,6 +13,7 @@
 #include <random>
 #include <span>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
@@ -1740,8 +1741,11 @@ TEST_CASE("DMA copies side by side into a scaled image leave no gap between them
     }
     REQUIRE(drawn->Image().IsRescaled());
     const std::vector<u32> actual = scaled.Read();
-    const auto scale = [](u32 at) { return Settings::values.resolution_info.ScaleUp(at); };
     const f32 factor = Settings::values.resolution_info.up_factor;
+    // The first pixel of the scaled image with its centre at a guest's pixel or after it.
+    const auto scale = [factor](u32 at) {
+        return static_cast<u32>(std::ceil(static_cast<f32>(at) * factor - 0.5f));
+    };
     // Whether a pixel of the scaled image, on one axis, shows one of the guest's next to its place.
     const auto is_near = [factor](u32 at, u32 guest) {
         return std::abs((static_cast<f32>(at) + 0.5f) / factor - (static_cast<f32>(guest) + 0.5f)) <
@@ -1771,6 +1775,182 @@ TEST_CASE("DMA copies side by side into a scaled image leave no gap between them
     CHECK(wrong == 0);
     CHECK(wrong_around == 0);
     drawn->h.scheduler->Finish();
+}
+
+TEST_CASE("A copy into a scaled image gives what scaling all of the image would",
+          "[video_core][vulkan][scaled_partial_upload]") {
+    struct Scale {
+        u32 up_scale;
+        u32 down_shift;
+    };
+    const auto [up_scale, down_shift] =
+        GENERATE(Scale{1, 2}, Scale{1, 1}, Scale{3, 2}, Scale{5, 2}, Scale{3, 1}, Scale{2, 0});
+    // Not all sizes are scaled to a whole number of texels.
+    const auto [width, height] = GENERATE(std::pair{16U, 12U}, std::pair{13U, 11U});
+    CAPTURE(up_scale, down_shift, width, height);
+    const ScaledImages scale{true, up_scale, down_shift};
+    const auto h = std::make_unique<Harness>();
+    VideoCommon::ImageInfo info;
+    info.format = VideoCore::Surface::PixelFormat::R32_UINT; // Scaled without a filter
+    info.type = VideoCommon::ImageType::e2D;
+    info.size = {width, height, 1};
+    Vulkan::Image image(*h->runtime, info, 0x10000000, 0);
+    REQUIRE_FALSE(image.OutOfMemory());
+
+    u32 next_word = 0x1000;
+    const auto upload = [&](std::span<const VkRect2D> rects, bool keeps_scaled) {
+        std::vector<u32> words;
+        std::vector<VideoCommon::BufferImageCopy> copies;
+        for (const VkRect2D& rect : rects) {
+            const u32 texels = rect.extent.width * rect.extent.height;
+            copies.push_back({
+                .buffer_offset = words.size() * sizeof(u32),
+                .buffer_size = texels * sizeof(u32),
+                .buffer_row_length = rect.extent.width,
+                .buffer_image_height = rect.extent.height,
+                .image_subresource = {0, 0, 1},
+                .image_offset = {rect.offset.x, rect.offset.y, 0},
+                .image_extent = {rect.extent.width, rect.extent.height, 1},
+            });
+            for (u32 i = 0; i < texels; ++i) {
+                words.push_back(next_word++);
+            }
+        }
+        const auto map =
+            h->staging->Request(words.size() * sizeof(u32), Vulkan::MemoryUsage::Upload);
+        std::memcpy(map.mapped_span.data(), words.data(), words.size() * sizeof(u32));
+        image.UploadMemory(map.buffer, map.offset, copies, keeps_scaled);
+    };
+    const u32 scaled_width = Settings::values.resolution_info.ScaleUp(width);
+    const u32 scaled_height = Settings::values.resolution_info.ScaleUp(height);
+    const auto read_scaled = [&] {
+        REQUIRE(image.IsRescaled());
+        const size_t bytes = size_t{scaled_width} * scaled_height * sizeof(u32);
+        const auto map = h->staging->Request(bytes, Vulkan::MemoryUsage::Download);
+        h->scheduler->RequestOutsideRenderPassOperationContext();
+        h->scheduler->Record([from = image.Handle(), buffer = map.buffer, offset = map.offset,
+                              scaled_width, scaled_height](Vulkan::vk::CommandBuffer cmdbuf) {
+            WaitForPasses(cmdbuf);
+            cmdbuf.CopyImageToBuffer(from, VK_IMAGE_LAYOUT_GENERAL, buffer,
+                                     VkBufferImageCopy{
+                                         .bufferOffset = offset,
+                                         .bufferRowLength = 0,
+                                         .bufferImageHeight = 0,
+                                         .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                         .imageOffset = {0, 0, 0},
+                                         .imageExtent = {scaled_width, scaled_height, 1},
+                                     });
+            static constexpr VkMemoryBarrier barrier{
+                .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                .pNext = nullptr,
+                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+            };
+            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0,
+                                   barrier);
+        });
+        h->scheduler->Finish();
+        std::vector<u32> words(size_t{scaled_width} * scaled_height);
+        std::memcpy(words.data(), map.mapped_span.data(), bytes);
+        return words;
+    };
+
+    std::vector<std::vector<VkRect2D>> uploads;
+    for (u32 i = 0; i < width * height; ++i) {
+        uploads.push_back({{{static_cast<s32>(i % width), static_cast<s32>(i / width)}, {1, 1}}});
+    }
+    std::mt19937 random{1224};
+    const auto below = [&random](u32 end) { return static_cast<u32>(random() % end); };
+    for (u32 i = 0; i < 200; ++i) {
+        std::vector<VkRect2D>& rects = uploads.emplace_back();
+        for (u32 rect = 0; rect <= i % 3; ++rect) {
+            const u32 x = below(width);
+            const u32 y = below(height);
+            rects.push_back({{static_cast<s32>(x), static_cast<s32>(y)},
+                             {1 + below(width - x), 1 + below(height - y)}});
+        }
+    }
+    const VkRect2D whole{{0, 0}, {width, height}};
+    uploads.push_back({whole});
+    upload(std::span{&whole, 1}, false);
+    REQUIRE(image.ScaleUp());
+    // Where the centre of a scaled texel is on the edge of two of the guest's, a driver may show
+    // either.
+    const auto on_edge = [](u32 at, u32 size, u32 scaled_size) {
+        return (2 * at + 1) * size % (2 * scaled_size) == 0;
+    };
+    u32 wrong_single = 0; ///< In copies of a texel
+    u32 wrong_place = 0;  ///< Written and shouldn't, or the other way round
+    u32 wrong_texel = 0;
+    u32 wrong_aligned = 0; ///< In copies whose edges are at whole texels of the scaled image
+    const auto is_aligned = [](u32 start, u32 length, u32 size, u32 scaled_size) {
+        return start * scaled_size % size == 0 && (start + length) * scaled_size % size == 0;
+    };
+    // Whether a scaled texel has its centre in one of the guest's, or on its edge.
+    const auto shows = [](u32 at, u32 texel, u32 size, u32 scaled_size) {
+        const u32 centre = (2 * at + 1) * size;
+        return centre >= texel * 2 * scaled_size && centre <= (texel + 1) * 2 * scaled_size;
+    };
+    for (size_t copy = 0; copy < uploads.size(); ++copy) {
+        const u32 first_word = next_word;
+        upload(uploads[copy], true);
+        const std::vector<u32> actual = read_scaled();
+        REQUIRE(image.ScaleDown(true));
+        REQUIRE(image.ScaleUp());
+        const std::vector<u32> expected = read_scaled();
+        // The guest's texel that a word was written to, and the rectangle it was in.
+        const auto place = [&](u32 word) {
+            u32 at = word - first_word;
+            for (const VkRect2D& rect : uploads[copy]) {
+                const u32 texels = rect.extent.width * rect.extent.height;
+                if (at < texels) {
+                    return std::tuple{rect.offset.x + static_cast<s32>(at % rect.extent.width),
+                                      rect.offset.y + static_cast<s32>(at / rect.extent.width),
+                                      rect};
+                }
+                at -= texels;
+            }
+            return std::tuple{-100, -100, VkRect2D{}};
+        };
+        for (size_t i = 0; i < actual.size(); ++i) {
+            // Alone: a rectangle over another one shows its words too, at a scale of its own.
+            if (actual[i] >= first_word && uploads[copy].size() == 1) {
+                const auto [x, y, rect] = place(actual[i]);
+                const u32 at_x = static_cast<u32>(i) % scaled_width;
+                const u32 at_y = static_cast<u32>(i) / scaled_width;
+                wrong_aligned +=
+                    (is_aligned(rect.offset.x, rect.extent.width, width, scaled_width) &&
+                     !shows(at_x, x, width, scaled_width)) ||
+                    (is_aligned(rect.offset.y, rect.extent.height, height, scaled_height) &&
+                     !shows(at_y, y, height, scaled_height));
+            }
+            if (actual[i] == expected[i]) {
+                continue;
+            }
+            if (on_edge(static_cast<u32>(i) % scaled_width, width, scaled_width) ||
+                on_edge(static_cast<u32>(i) / scaled_width, height, scaled_height)) {
+                continue;
+            }
+            wrong_single += copy < width * height;
+            if (actual[i] < first_word || expected[i] < first_word) {
+                ++wrong_place;
+                continue;
+            }
+            const auto [x, y, rect] = place(actual[i]);
+            const auto [wanted_x, wanted_y, wanted_rect] = place(expected[i]);
+            // The next one is allowed, except at 0.5x and 2x: the edges of a copy are whole
+            // texels, so its scale isn't exactly the image's.
+            const s32 allowed = down_shift == 0 || (up_scale == 1 && down_shift == 1) ? 0 : 1;
+            wrong_texel += std::abs(x - wanted_x) > allowed || std::abs(y - wanted_y) > allowed;
+        }
+    }
+    INFO(fmt::format("Wrong texels: {} in copies of a texel, {} that only one of the two wrote, {} "
+                     "with a texel too far from the right one, {} in aligned copies",
+                     wrong_single, wrong_place, wrong_texel, wrong_aligned));
+    CHECK(wrong_single == 0);
+    CHECK(wrong_place == 0);
+    CHECK(wrong_texel == 0);
+    CHECK(wrong_aligned == 0);
 }
 
 TEST_CASE("A DMA copy into a scaled image without memory leaves it as it was drawn",

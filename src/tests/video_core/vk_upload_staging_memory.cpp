@@ -143,6 +143,13 @@ struct UploadMemoryTestAccess {
         add(cache.render_targets.depth_buffer_id);
         return images;
     }
+    /// As after a draw to all of the bound targets.
+    static void MarkTargetsDrawn(Vulkan::TextureCache& cache) {
+        for (const ImageViewId view :
+             {cache.render_targets.color_buffer_ids[0], cache.render_targets.depth_buffer_id}) {
+            MarkDrawn(cache, cache.slot_image_views[view].image_id);
+        }
+    }
 };
 
 } // namespace VideoCommon
@@ -733,22 +740,34 @@ struct DrawnMultisampled {
     VideoCommon::ImageId id{};
 };
 
+// The engine that copies between the guest's memory and the cached images.
+struct DmaEngine {
+    DmaEngine(Harness& h, GuestTextures& guest)
+        : guest_queue{*h.device, 0x10000}, pass_queue{*h.device, 0x1000},
+          runtime{*h.device,   *h.allocator, *h.scheduler,  *h.staging,
+                  guest_queue, pass_queue,   *h.descriptors},
+          buffers{std::make_unique<Vulkan::BufferCache>(guest.device, runtime)},
+          dma{*buffers, *guest.cache, *h.scheduler} {
+        buffers->CreateChannel(guest.state);
+        buffers->BindToChannel(0);
+    }
+
+    Vulkan::GuestDescriptorQueue guest_queue;
+    Vulkan::ComputePassDescriptorQueue pass_queue;
+    Vulkan::BufferCacheRuntime runtime;
+    std::unique_ptr<Vulkan::BufferCache> buffers;
+    Vulkan::AccelerateDMA dma;
+};
+
 // DMA copies between a drawn image and the bytes after it.
-struct DmaToDrawn {
+struct DmaToDrawn : DmaEngine {
     using Drawn = DrawnMultisampled;
     static constexpr u32 Word = 0x55667788;
 
-    explicit DmaToDrawn(Drawn& drawn_)
-        : drawn{drawn_}, guest_queue{*drawn.h.device, 0x10000}, pass_queue{*drawn.h.device, 0x1000},
-          runtime{*drawn.h.device, *drawn.h.allocator, *drawn.h.scheduler, *drawn.h.staging,
-                  guest_queue,     pass_queue,         *drawn.h.descriptors},
-          buffers{std::make_unique<Vulkan::BufferCache>(drawn.guest.device, runtime)},
-          dma{*buffers, *drawn.guest.cache, *drawn.h.scheduler} {
+    explicit DmaToDrawn(Drawn& drawn) : DmaEngine{drawn.h, drawn.guest} {
         const std::vector<u32> words(Drawn::GuestBytes / sizeof(u32), Word);
         drawn.guest.device.WriteBlockUnsafe(GuestTextures::CpuAddr + Drawn::GuestBytes,
                                             words.data(), Drawn::GuestBytes);
-        buffers->CreateChannel(drawn.guest.state);
-        buffers->BindToChannel(0);
     }
 
     /// A square of `size` texels, to `origin` in both directions.
@@ -789,13 +808,6 @@ struct DmaToDrawn {
                 .height = size,
                 .address = GuestTextures::GpuAddr + Drawn::GuestBytes};
     }
-
-    Drawn& drawn;
-    Vulkan::GuestDescriptorQueue guest_queue;
-    Vulkan::ComputePassDescriptorQueue pass_queue;
-    Vulkan::BufferCacheRuntime runtime;
-    std::unique_ptr<Vulkan::BufferCache> buffers;
-    Vulkan::AccelerateDMA dma;
 };
 
 // The scaled image of a drawn one in RGBA8, bit by bit. The samples of a multisampled one are the
@@ -2079,6 +2091,241 @@ TEST_CASE("A DMA copy into a scaled image without memory leaves it as it was dra
                                   [](u32 texel) { return texel == DmaToDrawn::Word; }));
     }
     drawn->h.scheduler->Finish();
+}
+
+TEST_CASE("Every layer of a scaled target keeps its contents",
+          "[video_core][vulkan][scale_layers]") {
+    using Access = VideoCommon::UploadMemoryTestAccess;
+    const u32 samples = GENERATE(4U, 1U);
+    static constexpr u32 Size = 512;
+    static constexpr u32 Layers = 2;
+    static constexpr u32 LayerWords = Size * Size;
+    static constexpr u32 LayerBytes = LayerWords * 4;
+    static constexpr u32 Uploaded[Layers]{0xFF0000FF, 0xFF00FF00};
+    static constexpr u32 Drawn[Layers]{0xFFFF0000, 0xFFFFFFFF};
+    static constexpr f32 DrawnDepth[Layers]{0.625f, 0.875f};
+    CAPTURE(samples);
+    const ScaledImages scale{true};
+    const auto h = std::make_unique<Harness>();
+    // A color target with two layers, and a depth target with as many after it.
+    std::vector<u32> words(size_t{LayerWords} * Layers * 2);
+    // And room after them to copy from.
+    std::vector<u32> memory;
+    for (u32 layer = 0; layer < Layers; ++layer) {
+        std::fill_n(words.begin() + layer * LayerWords, LayerWords, Uploaded[layer]);
+        std::fill_n(words.begin() + (Layers + layer) * LayerWords, LayerWords,
+                    std::bit_cast<u32>(0.25f * static_cast<f32>(layer + 1)));
+    }
+    memory = words;
+    memory.resize(words.size() + LayerWords);
+    const auto guest = std::make_unique<GuestTextures>(
+        *h, std::span{reinterpret_cast<const u8*>(memory.data()), memory.size() * sizeof(u32)});
+    auto& regs = Access::Regs(*guest->cache);
+    const u32 pixel = samples == 4 ? 2 : 1;
+    regs.anti_alias_samples_mode =
+        samples == 4 ? Tegra::Texture::MsaaMode::Msaa2x2 : Tegra::Texture::MsaaMode::Msaa1x1;
+    regs.rt_control.count.Assign(1);
+    regs.rt[0].address_low = static_cast<u32>(GuestTextures::GpuAddr);
+    regs.rt[0].width = Size;
+    regs.rt[0].height = Size;
+    regs.rt[0].format = Tegra::RenderTargetFormat::A8B8G8R8_UNORM;
+    regs.rt[0].tile_mode.block_height.Assign(2);
+    regs.rt[0].depth.Assign(Layers);
+    regs.rt[0].array_pitch = LayerBytes / 4;
+    regs.zeta_enable = 1;
+    regs.zeta.address_low = static_cast<u32>(GuestTextures::GpuAddr) + LayerBytes * Layers;
+    regs.zeta.format = Tegra::DepthFormat::Z32_FLOAT;
+    regs.zeta.tile_mode.block_height.Assign(2);
+    regs.zeta.array_pitch = LayerBytes / 4;
+    regs.zeta_size.width = Size;
+    regs.zeta_size.height = Size;
+    regs.zeta_size.depth.Assign(Layers);
+    regs.surface_clip.width.Assign(Size / pixel);
+    regs.surface_clip.height.Assign(Size / pixel);
+    Access::Draw(*guest->cache);
+    const auto bound = Access::BoundImages(*guest->cache);
+    REQUIRE(bound.size() == 2);
+    for (const Vulkan::Image* const image : bound) {
+        REQUIRE(image->info.num_samples == samples);
+        REQUIRE(image->info.resources.layers == static_cast<s32>(Layers));
+        // The cache scaled them, as for any draw.
+        REQUIRE(image->IsRescaled());
+    }
+    h->scheduler->Finish();
+
+    Vulkan::Image& color = *bound[0];
+    const u32 scaled_size = Size * 2 / pixel;
+    const u32 count = scaled_size * scaled_size;
+    const Vulkan::vk::Image resolved = h->allocator->CreateImage(VkImageCreateInfo{
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .pNext = nullptr,
+        .flags = 0,
+        .imageType = VK_IMAGE_TYPE_2D,
+        .format = VK_FORMAT_A8B8G8R8_UNORM_PACK32,
+        .extent = {scaled_size, scaled_size, 1},
+        .mipLevels = 1,
+        .arrayLayers = Layers,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .queueFamilyIndexCount = 0,
+        .pQueueFamilyIndices = nullptr,
+        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+    });
+    const auto read_layers = [&] {
+        auto map = h->runtime->DownloadStagingBuffer(size_t{count} * 4 * Layers, true);
+        h->scheduler->RequestOutsideRenderPassOperationContext();
+        h->scheduler->Record([src = color.Handle(), dst = *resolved, buffer = map.buffer,
+                              offset = map.offset, samples,
+                              scaled_size](Vulkan::vk::CommandBuffer cmdbuf) {
+            const VkMemoryBarrier all{
+                .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                .pNext = nullptr,
+                .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+            };
+            const VkImageMemoryBarrier general{
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .pNext = nullptr,
+                .srcAccessMask = 0,
+                .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = dst,
+                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, Layers},
+            };
+            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                   VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, all, {}, general);
+            const VkImageSubresourceLayers layers{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, Layers};
+            if (samples == 1) {
+                cmdbuf.CopyImage(
+                    src, VK_IMAGE_LAYOUT_GENERAL, dst, VK_IMAGE_LAYOUT_GENERAL,
+                    VkImageCopy{layers, {}, layers, {}, {scaled_size, scaled_size, 1}});
+            } else {
+                cmdbuf.ResolveImage(
+                    src, VK_IMAGE_LAYOUT_GENERAL, dst, VK_IMAGE_LAYOUT_GENERAL,
+                    VkImageResolve{layers, {}, layers, {}, {scaled_size, scaled_size, 1}});
+            }
+            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                   VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, all);
+            cmdbuf.CopyImageToBuffer(
+                dst, VK_IMAGE_LAYOUT_GENERAL, buffer,
+                VkBufferImageCopy{offset, 0, 0, layers, {}, {scaled_size, scaled_size, 1}});
+            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                   VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+                                   0, all);
+        });
+        h->scheduler->Finish();
+        std::vector<u32> texels(size_t{count} * Layers);
+        std::memcpy(texels.data(), map.mapped_span.data(), texels.size() * sizeof(u32));
+        h->runtime->FreeDeferredStagingBuffer(map);
+        return texels;
+    };
+    const auto check = [](const char* what, std::span<const u32> texels, u32 layer, u32 wanted) {
+        const auto wrong = std::ssize(texels) - std::ranges::count(texels, wanted);
+        INFO(fmt::format("{}, layer {}: {} of {} wrong, the first is {:#010x}, not {:#010x}", what,
+                         layer, wrong, texels.size(), texels.front(), wanted));
+        CHECK(wrong == 0);
+    };
+    const auto check_color = [&](const char* what, const u32(&wanted)[Layers]) {
+        const std::vector<u32> texels = read_layers();
+        for (u32 layer = 0; layer < Layers; ++layer) {
+            check(what, std::span{texels}.subspan(size_t{layer} * count, count), layer,
+                  wanted[layer]);
+        }
+    };
+    check_color("Scaled up", Uploaded);
+
+    // Each layer of the scaled images is drawn with something else.
+    h->scheduler->RequestOutsideRenderPassOperationContext();
+    h->scheduler->Record([handle = color.Handle(),
+                          depth = bound[1]->Handle()](Vulkan::vk::CommandBuffer cmdbuf) {
+        const VkMemoryBarrier all{
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .pNext = nullptr,
+            .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+        };
+        for (u32 layer = 0; layer < Layers; ++layer) {
+            const auto channel = [layer](u32 shift) {
+                return static_cast<f32>((Drawn[layer] >> shift) & 0xFF) / 255.0f;
+            };
+            cmdbuf.ClearColorImage(
+                handle, VK_IMAGE_LAYOUT_GENERAL,
+                VkClearColorValue{.float32 = {channel(0), channel(8), channel(16), channel(24)}},
+                VkImageSubresourceRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, layer, 1});
+            cmdbuf.ClearDepthStencilImage(
+                depth, VK_IMAGE_LAYOUT_GENERAL, {.depth = DrawnDepth[layer], .stencil = 0},
+                VkImageSubresourceRange{VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, layer, 1});
+        }
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                               VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, all);
+    });
+    Access::MarkTargetsDrawn(*guest->cache);
+    check_color("Drawn", Drawn);
+
+    SECTION("read by the guest") {
+        std::ranges::fill(words, 0xEEEEEEEE);
+        guest->device.WriteBlockUnsafe(GuestTextures::CpuAddr, words.data(), words.size() * 4);
+        guest->cache->DownloadMemory(GuestTextures::CpuAddr, words.size() * 4);
+        guest->device.ReadBlockUnsafe(GuestTextures::CpuAddr, words.data(), words.size() * 4);
+        for (u32 layer = 0; layer < Layers; ++layer) {
+            check("Color read back", std::span{words}.subspan(layer * LayerWords, LayerWords),
+                  layer, Drawn[layer]);
+            check("Depth read back",
+                  std::span{words}.subspan((Layers + layer) * LayerWords, LayerWords), layer,
+                  std::bit_cast<u32>(DrawnDepth[layer]));
+        }
+    }
+    SECTION("copied into") {
+        // A DMA copy of the first bytes of the depth target into the corner of a layer.
+        static constexpr u32 Copied = 128;
+        const u32 into = GENERATE(0U, 1U);
+        CAPTURE(into);
+        DmaEngine dma{*h, *guest};
+        Tegra::DMA::ImageOperand image{.bytes_per_pixel = 4,
+                                       .params = {.block_size = {},
+                                                  .width = Size,
+                                                  .height = Size,
+                                                  .depth = 1,
+                                                  .layer = 0,
+                                                  .origin = {}},
+                                       .address = GuestTextures::GpuAddr + into * LayerBytes};
+        image.params.block_size.height.Assign(2);
+        static constexpr u32 Word = 0xFF00FFFF;
+        const std::vector<u32> source(Copied * Copied, Word);
+        const u64 after = u64{LayerBytes} * Layers * 2;
+        guest->device.WriteBlockUnsafe(GuestTextures::CpuAddr + after, source.data(),
+                                       source.size() * 4);
+        REQUIRE(dma.dma.BufferToImage({.length_x = Copied, .length_y = Copied},
+                                      {.pitch = Copied * 4,
+                                       .width = Copied,
+                                       .height = Copied,
+                                       .address = GuestTextures::GpuAddr + after},
+                                      image));
+        REQUIRE(color.IsRescaled());
+        const std::vector<u32> texels = read_layers();
+        const u32 square = Copied * 2 / pixel;
+        for (u32 layer = 0; layer < Layers; ++layer) {
+            u32 wrong = 0;
+            u32 wrong_around = 0;
+            for (u32 i = 0; i < count; ++i) {
+                const bool inside =
+                    layer == into && i % scaled_size < square && i / scaled_size < square;
+                const bool differs =
+                    texels[size_t{layer} * count + i] != (inside ? Word : Drawn[layer]);
+                wrong += inside && differs;
+                wrong_around += !inside && differs;
+            }
+            CAPTURE(layer);
+            CHECK(wrong == 0);
+            CHECK(wrong_around == 0);
+        }
+    }
+    h->scheduler->Finish();
 }
 
 // A compute shader that stores into an R16 image by bytes writes to an R32 copy of it, and the copy

@@ -42,12 +42,14 @@ struct ResolutionGuard {
 };
 
 /// A device, with the depth formats of AMD's drivers if asked: no 24-bit depth, and no blits into
-/// D32S8, so depth with stencil is scaled with a draw.
+/// D32S8, so depth with stencil is scaled with a draw. It can also have no blits into any format.
 struct RescaleDevice : VideoCore::Tests::VulkanTestDevice {
-    explicit RescaleDevice(bool amd_depth) {
+    explicit RescaleDevice(bool amd_depth, bool no_blits_) {
         if (!amd_depth) {
             return;
         }
+        static bool no_blits;
+        no_blits = no_blits_;
         static PFN_vkGetPhysicalDeviceFormatProperties original;
         const VkPhysicalDevice physical = device->GetPhysical();
         device.reset();
@@ -61,6 +63,10 @@ struct RescaleDevice : VideoCore::Tests::VulkanTestDevice {
                 properties->optimalTilingFeatures &=
                     ~VkFormatFeatureFlags{VK_FORMAT_FEATURE_BLIT_DST_BIT};
             }
+            if (no_blits) {
+                properties->optimalTilingFeatures &=
+                    ~VkFormatFeatureFlags{VK_FORMAT_FEATURE_BLIT_DST_BIT};
+            }
         };
         device.emplace(**instance, Vulkan::vk::PhysicalDevice(physical, dld), VK_NULL_HANDLE, dld);
         REQUIRE_FALSE(device->SupportsD24DepthBuffer());
@@ -69,7 +75,7 @@ struct RescaleDevice : VideoCore::Tests::VulkanTestDevice {
 };
 
 struct Harness {
-    explicit Harness(bool amd_depth) : test{amd_depth} {}
+    explicit Harness(bool amd_depth, bool no_blits = false) : test{amd_depth, no_blits} {}
 
     RescaleDevice test;
     Vulkan::MemoryAllocator allocator{*test.device};
@@ -256,4 +262,192 @@ TEST_CASE("Scaling an image up and down carries its contents both ways",
     // Not compared as a whole: a failure would print every texel.
     const std::vector<u32> after = Read(h, image);
     CHECK(std::ranges::equal(before, after));
+}
+
+// Only the first level of the first layer was scaled with a draw. The others were undefined in the
+// scaled image, and the guest got back what they held before they were drawn.
+TEST_CASE("Scaling with a draw carries every layer and level both ways",
+          "[video_core][vulkan][rescale][scale_layers]") {
+    static constexpr u32 LevelWidth = 62; // Its third level is rounded another way once scaled
+    static constexpr u32 LevelHeight = 30;
+    struct Shape {
+        u32 samples;
+        s32 layers;
+        s32 levels;
+    };
+    const auto format = GENERATE(PixelFormat::A8B8G8R8_UNORM, PixelFormat::D32_FLOAT,
+                                 PixelFormat::S8_UINT_D24_UNORM);
+    // An image with several samples has one level. No guest image with levels is known to be scaled
+    // with a draw: this scales one directly.
+    const Shape shape = GENERATE(Shape{4, 3, 1}, Shape{1, 3, 1}, Shape{1, 1, 3}, Shape{1, 2, 3});
+    const auto setup =
+        GENERATE(Settings::ResolutionSetup::Res3_2X, Settings::ResolutionSetup::Res2X);
+    CAPTURE(static_cast<int>(format), shape.samples, shape.layers, shape.levels,
+            static_cast<int>(setup));
+    const bool is_color = format == PixelFormat::A8B8G8R8_UNORM;
+    const bool has_stencil = format == PixelFormat::S8_UINT_D24_UNORM;
+    const ResolutionGuard resolution{setup};
+    Harness h{true, true};
+    if (has_stencil && !h.test.device->IsExtShaderStencilExportSupported()) {
+        SKIP("The draw can't write stencil");
+    }
+    if (shape.levels > 1 && h.test.device->GetDriverID() == VK_DRIVER_ID_MESA_LLVMPIPE) {
+        // Through a view of any level but the first, its samplers with unnormalized coordinates
+        // read only ones (Mesa 26.2.4).
+        SKIP("lavapipe can't sample other levels here");
+    }
+    VideoCommon::ImageInfo info = Info(format, shape.samples);
+    info.size = {LevelWidth, LevelHeight, 1};
+    info.resources = {shape.levels, shape.layers};
+    Vulkan::Image image(h.runtime, info, 0x10000000, 0);
+    h.runtime.TransitionImageLayout(image);
+
+    std::vector<VideoCommon::BufferImageCopy> copies;
+    std::vector<u32> pattern;
+    for (s32 level = 0; level < shape.levels; ++level) {
+        const u32 width = LevelWidth >> level;
+        const u32 height = LevelHeight >> level;
+        for (s32 layer = 0; layer < shape.layers; ++layer) {
+            const u32 part = static_cast<u32>(copies.size()) + 1;
+            copies.push_back({
+                .buffer_offset = pattern.size() * sizeof(u32),
+                .buffer_size = size_t{width} * height * sizeof(u32),
+                .buffer_row_length = width,
+                .buffer_image_height = height,
+                .image_subresource = {level, layer, 1},
+                .image_offset = {0, 0, 0},
+                .image_extent = {width, height, 1},
+            });
+            for (u32 i = 0; i < width * height; ++i) {
+                // One sample of color is scaled with a filter, which keeps only a flat one.
+                const u32 texel = is_color && shape.samples == 1 ? 0 : i % 61;
+                const u32 value = part * 0x100000 + texel * 0x0101 + 1;
+                pattern.push_back(format == PixelFormat::D32_FLOAT
+                                      ? std::bit_cast<u32>(static_cast<f32>(value) / 0x1000000)
+                                  : is_color ? value | 0xff000000
+                                             : (value << 8) | (part * 16 + i % 13));
+            }
+        }
+    }
+    const size_t bytes = pattern.size() * sizeof(u32);
+    const Vulkan::StagingBufferRef upload = h.staging.Request(bytes, Vulkan::MemoryUsage::Upload);
+    std::memcpy(upload.mapped_span.data(), pattern.data(), bytes);
+    image.UploadMemory(upload, copies);
+    const auto read = [&] {
+        auto download =
+            Vulkan::CreateWrappedBuffer(h.allocator, bytes, Vulkan::MemoryUsage::Download);
+        std::ranges::fill(download.Mapped().first(bytes), u8{0});
+        download.Flush();
+        image.DownloadMemory(*download, 0, copies);
+        h.scheduler.Finish();
+        download.Invalidate();
+        std::vector<u32> texels(pattern.size());
+        std::memcpy(texels.data(), download.Mapped().data(), bytes);
+        return texels;
+    };
+    const auto clear = [&h, is_color, has_stencil](VkImage handle) {
+        h.scheduler.RequestOutsideRenderPassOperationContext();
+        h.scheduler.Record([handle, is_color, has_stencil](Vulkan::vk::CommandBuffer cmdbuf) {
+            const VkImageAspectFlags aspect =
+                is_color      ? VkImageAspectFlags{VK_IMAGE_ASPECT_COLOR_BIT}
+                : has_stencil ? VkImageAspectFlags{VK_IMAGE_ASPECT_DEPTH_BIT} |
+                                    VkImageAspectFlags{VK_IMAGE_ASPECT_STENCIL_BIT}
+                              : VkImageAspectFlags{VK_IMAGE_ASPECT_DEPTH_BIT};
+            const VkImageSubresourceRange range{aspect, 0, VK_REMAINING_MIP_LEVELS, 0,
+                                                VK_REMAINING_ARRAY_LAYERS};
+            const VkMemoryBarrier barrier{
+                .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                .pNext = nullptr,
+                .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+            };
+            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                   VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, barrier);
+            if (is_color) {
+                cmdbuf.ClearColorImage(handle, VK_IMAGE_LAYOUT_GENERAL, VkClearColorValue{}, range);
+            } else {
+                cmdbuf.ClearDepthStencilImage(handle, VK_IMAGE_LAYOUT_GENERAL,
+                                              VkClearDepthStencilValue{}, range);
+            }
+            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                   VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, barrier);
+        });
+    };
+    const std::vector<u32> before = read();
+    for (size_t i = 0; i < copies.size(); ++i) {
+        // Each part has contents of its own.
+        REQUIRE(before[copies[i].buffer_offset / sizeof(u32)] != 0);
+        REQUIRE((i == 0 || before[copies[i].buffer_offset / sizeof(u32)] !=
+                               before[copies[i - 1].buffer_offset / sizeof(u32)]));
+    }
+    const VkImage original = image.Handle();
+    REQUIRE(image.ScaleUp());
+    REQUIRE(image.Handle() != original);
+    // Nor what a new image held. Each level is drawn to its last texel, where nothing is zero.
+    clear(image.Handle());
+    REQUIRE(image.ScaleDown(true));
+    REQUIRE(image.ScaleUp());
+    if (shape.samples == 1) {
+        const auto& scaling = Settings::values.resolution_info;
+        const u32 scaled_width = scaling.ScaleUp(LevelWidth);
+        const u32 scaled_height = scaling.ScaleUp(LevelHeight);
+        std::vector<VkBufferImageCopy> levels;
+        u32 texels = 0;
+        for (s32 level = 0; level < shape.levels; ++level) {
+            const VkExtent3D extent{scaled_width >> level, scaled_height >> level, 1};
+            const auto layers = static_cast<u32>(shape.layers);
+            const VkImageAspectFlags aspect =
+                is_color ? VK_IMAGE_ASPECT_COLOR_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
+            levels.push_back({.bufferOffset = texels * sizeof(u32),
+                              .bufferRowLength = 0,
+                              .bufferImageHeight = 0,
+                              .imageSubresource = {aspect, static_cast<u32>(level), 0, layers},
+                              .imageOffset = {0, 0, 0},
+                              .imageExtent = extent});
+            texels += extent.width * extent.height * layers;
+        }
+        auto scaled = Vulkan::CreateWrappedBuffer(h.allocator, texels * sizeof(u32),
+                                                  Vulkan::MemoryUsage::Download);
+        h.scheduler.RequestOutsideRenderPassOperationContext();
+        h.scheduler.Record(
+            [src = image.Handle(), dst = *scaled, levels](Vulkan::vk::CommandBuffer cmdbuf) {
+                static constexpr VkMemoryBarrier barrier{
+                    .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                    .pNext = nullptr,
+                    .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+                    .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_HOST_READ_BIT,
+                };
+                constexpr VkPipelineStageFlags all =
+                    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT;
+                cmdbuf.PipelineBarrier(all, all, 0, barrier);
+                cmdbuf.CopyImageToBuffer(src, VK_IMAGE_LAYOUT_GENERAL, dst, levels);
+                cmdbuf.PipelineBarrier(all, all, 0, barrier);
+            });
+        h.scheduler.Finish();
+        scaled.Invalidate();
+        std::vector<u32> words(texels);
+        std::memcpy(words.data(), scaled.Mapped().data(), texels * sizeof(u32));
+        CHECK(std::ranges::count(words, 0U) == 0);
+    }
+    // What is left in the original must not be what comes back.
+    clear(original);
+    const std::vector<u32> after = read();
+    u32 part = 0;
+    for (const auto& copy : copies) {
+        const size_t first = copy.buffer_offset / sizeof(u32);
+        const size_t size = copy.buffer_size / sizeof(u32);
+        u32 wrong = 0;
+        for (size_t i = 0; i < size; ++i) {
+            const size_t x = i % copy.image_extent.width;
+            const size_t y = i / copy.image_extent.width;
+            // The filter mixes the sampler's border into the texels at the edges.
+            const bool filtered = is_color && shape.samples == 1 &&
+                                  (x == 0 || x + 1 == copy.image_extent.width || y == 0 ||
+                                   y + 1 == copy.image_extent.height);
+            wrong += !filtered && before[first + i] != after[first + i];
+        }
+        INFO("Part " << part++ << " of " << size << " texels, first " << std::hex << after[first]
+                     << ", not " << before[first]);
+        CHECK(wrong == 0);
+    }
 }

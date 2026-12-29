@@ -931,10 +931,19 @@ private:
     /// Goes back to the scaled image, with the pixels of these copies from the original one.
     void ScaleUpCopies(std::span<const VideoCommon::BufferImageCopy> copies);
 
-    /// All of the image, or the destination and source regions given.
+    /// All of the image, or the destination and source regions given, of this part of it.
     bool BlitScaleHelper(
         bool scale_up,
-        const std::optional<std::pair<VideoCommon::Region2D, VideoCommon::Region2D>>& regions = {});
+        const std::optional<std::pair<VideoCommon::Region2D, VideoCommon::Region2D>>& regions = {},
+        const VideoCommon::SubresourceLayers& part = {});
+
+    /// BlitScaleHelper for an image with several layers or levels: a draw for each. If one fails,
+    /// the image stays as it was.
+    bool BlitScaleLayers(
+        bool scale_up,
+        const std::optional<std::pair<VideoCommon::Region2D, VideoCommon::Region2D>>& regions,
+        const VideoCommon::SubresourceLayers& part);
+    void MakeScaledLayers();
 
     bool NeedsScaleHelper() const;
 
@@ -1058,6 +1067,19 @@ private:
     std::optional<Framebuffer> normal_framebuffer;
     std::unique_ptr<ImageView> scale_view;
     std::unique_ptr<ImageView> normal_view;
+
+    /// One layer of one level, in both images.
+    struct ScaledLayer {
+        struct Side {
+            std::unique_ptr<ImageView> view;
+            std::optional<Framebuffer> framebuffer;
+            VkExtent2D extent{}; ///< In pixels
+        };
+        Side normal;
+        Side scaled;
+    };
+    /// For BlitScaleLayers, made when it is first needed.
+    std::vector<ScaledLayer> scaled_layers;
 };
 
 class ImageView : public VideoCommon::ImageViewBase {

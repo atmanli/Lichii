@@ -34,36 +34,47 @@ constexpr const char* UNCOMMITTED_ERROR =
            backing.UncommittedBytes(offset, size) == 0;
 }
 
+constexpr VkDeviceSize PageSize = 4096;
+
+void ReadPages(const u8* ptr, VkDeviceSize size) {
+    for (const u8* page = ptr; page < ptr + size; page += PageSize) {
+        static_cast<void>(*reinterpret_cast<const volatile u8*>(page));
+    }
+}
+
 } // Anonymous namespace
 
-void HostImporter::MakeResident(const u8* ptr, VkDeviceSize size) {
-    constexpr VkDeviceSize PageSize = 4096;
-    const auto touch = [](const u8* begin, const u8* end) {
-        for (const u8* page = begin; page < end; page += PageSize) {
-            static_cast<void>(*reinterpret_cast<const volatile u8*>(page));
-        }
-    };
+void HostImporter::MakeResident(const u8* ptr, VkDeviceSize size,
+                                const Common::HostMemory* backing) {
 #ifdef _WIN32
-    const u8* const end = ptr + size;
-    for (const u8* cursor = ptr; cursor < end;) {
-        MEMORY_BASIC_INFORMATION region{};
-        if (VirtualQuery(cursor, &region, sizeof(region)) == 0) {
-            return;
+    // The backing's own view is never protected, so its committed pages can just be read. For other
+    // pages the kernel does the read: it fails on one without memory or access, and leaves a guard
+    // page armed. VirtualQuery would tell them apart too, but it walks the whole region of equal
+    // pages to size it.
+    if (backing == nullptr || !IsCommitted(*backing, ptr, size)) {
+        for (const u8* page = ptr; page < ptr + size; page += PageSize) {
+            u8 byte;
+            SIZE_T read;
+            static_cast<void>(
+                ReadProcessMemory(GetCurrentProcess(), page, &byte, sizeof(byte), &read));
         }
-        const u8* const region_end =
-            (std::min)(static_cast<const u8*>(region.BaseAddress) + region.RegionSize, end);
-        constexpr DWORD Readable = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
-                                   PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE |
-                                   PAGE_EXECUTE_WRITECOPY;
-        if (region.State == MEM_COMMIT && (region.Protect & Readable) != 0 &&
-            (region.Protect & PAGE_GUARD) == 0) {
-            touch(cursor, region_end);
-        }
-        cursor = region_end;
+        return;
     }
-#else
-    touch(ptr, ptr + size);
 #endif
+    ReadPages(ptr, size);
+}
+
+Common::ImportView HostImporter::MapResident(const u8* ptr, VkDeviceSize size,
+                                             const Common::HostMemory* backing) {
+    Common::ImportView view = backing ? backing->MapImportView(ptr, size) : Common::ImportView{};
+    if (view) {
+        // Read through the view: the driver would probably take a fault for every page that is only
+        // resident at another address. Nothing protects this view, and its pages stay committed.
+        ReadPages(view.get(), size);
+    } else {
+        MakeResident(ptr, size, backing);
+    }
+    return view;
 }
 
 HostImporter::HostImporter(const Device& device_, VmaAllocator allocator_)
@@ -122,7 +133,10 @@ VkResult HostImporter::Import(void* ptr, VkDeviceSize size, const Common::HostMe
     }
     const auto& dld = device.GetDispatchLoader();
     const VkDevice logical = *device.GetLogical();
-    MakeResident(static_cast<const u8*>(ptr), size);
+    Common::ImportView view = MapResident(static_cast<const u8*>(ptr), size, backing);
+    if (view) {
+        ptr = view.get();
+    }
 
     VkMemoryHostPointerPropertiesEXT pointer_properties{
         .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT,
@@ -219,6 +233,7 @@ VkResult HostImporter::Import(void* ptr, VkDeviceSize size, const Common::HostMe
     }
     out.buffer = std::move(buffer);
     out.memory = std::move(memory);
+    out.view = std::move(view);
     out.size = size;
     return VK_SUCCESS;
 }
@@ -247,7 +262,8 @@ VkResult HostImporter::ImportChunk(u8* ptr, VkDeviceSize size, VkBufferUsageFlag
     const auto& dld = device.GetDispatchLoader();
     const VkDevice logical = *device.GetLogical();
     auto begin = Clock::now();
-    MakeResident(ptr, size);
+    Common::ImportView view = MapResident(ptr, size, out.pin_memory);
+    u8* const import_ptr = view ? view.get() : ptr;
     if (timing) {
         timing->resident_ns = ns_since(begin);
     }
@@ -257,8 +273,9 @@ VkResult HostImporter::ImportChunk(u8* ptr, VkDeviceSize size, VkBufferUsageFlag
         .memoryTypeBits = 0,
     };
     begin = Clock::now();
-    VkResult result = get_properties(
-        logical, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, ptr, &pointer_properties);
+    VkResult result =
+        get_properties(logical, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, import_ptr,
+                       &pointer_properties);
     if (timing) {
         timing->props_ns = ns_since(begin);
     }
@@ -313,9 +330,10 @@ VkResult HostImporter::ImportChunk(u8* ptr, VkDeviceSize size, VkBufferUsageFlag
     };
     const VkImportMemoryHostPointerInfoEXT import_info{
         .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
-        .pNext = (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) != 0 ? &address_flags : nullptr,
+        .pNext =
+            (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) != 0 ? &address_flags : nullptr,
         .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
-        .pHostPointer = ptr,
+        .pHostPointer = import_ptr,
     };
     const VkMemoryAllocateInfo allocate_info{
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
@@ -334,6 +352,7 @@ VkResult HostImporter::ImportChunk(u8* ptr, VkDeviceSize size, VkBufferUsageFlag
         return result;
     }
     out.memory = vk::DeviceMemory{raw_memory, logical, dld};
+    out.view = std::move(view);
     out.host = ptr;
     out.size = size;
     out.memory_type_bits = candidates;
@@ -418,9 +437,10 @@ bool HostImporter::ProbeSharedMapping(VkBufferUsageFlags usage, std::string& err
         return true;
     }
     static_cast<volatile u8*>(ptr)[0] = 0;
-    ImportedBuffer probe_buf;
-    const VkResult result = Import(ptr, size, nullptr, usage, probe_buf, error);
-    probe_buf = {};
+    const VkResult result = [&] {
+        ImportedBuffer probe_buf;
+        return Import(ptr, size, nullptr, usage, probe_buf, error);
+    }();
     munmap(ptr, static_cast<size_t>(size));
     close(fd);
     out_result = result;

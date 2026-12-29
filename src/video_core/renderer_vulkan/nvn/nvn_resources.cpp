@@ -640,8 +640,15 @@ void Context::Impl::BackingMain() {
             if (const auto window = (host && !InImportedChunk(host, pool->size))
                                         ? ImportWindow(pool->address, pool->size, host)
                                         : std::nullopt) {
+                // SetGuestMemory waits for the count, so guest can't go meanwhile. The HostMemory
+                // outlives this thread.
+                background_guest_reads.fetch_add(1, std::memory_order_seq_cst);
+                VC::GuestMemory* const memory = guest.load(std::memory_order_seq_cst);
+                const Common::HostMemory* const backing =
+                    memory ? memory->HostMemoryBacking() : nullptr;
+                background_guest_reads.fetch_sub(1, std::memory_order_seq_cst);
                 lock.unlock();
-                HostImporter::MakeResident(window->host, window->size);
+                HostImporter::MakeResident(window->host, window->size, backing);
                 lock.lock();
                 if (skip()) {
                     continue;

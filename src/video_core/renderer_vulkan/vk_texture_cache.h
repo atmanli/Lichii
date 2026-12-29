@@ -797,8 +797,11 @@ public:
         return !original_image && info.type != VideoCommon::ImageType::Buffer;
     }
 
+    /// With keeps_scaled, only the copies go on to the scaled image, if it is the one in use. The
+    /// rest of it stays as it is, and may be newer than the original one.
     void UploadMemory(VkBuffer buffer, VkDeviceSize offset,
-                      std::span<const VideoCommon::BufferImageCopy> copies);
+                      std::span<const VideoCommon::BufferImageCopy> copies,
+                      bool keeps_scaled = false);
 
     void UploadMemory(const StagingBufferRef& map,
                       std::span<const VideoCommon::BufferImageCopy> copies);
@@ -916,7 +919,13 @@ private:
                             std::span<const VideoCommon::BufferImageCopy> copies,
                             bool was_initialized);
 
-    bool BlitScaleHelper(bool scale_up);
+    /// Goes back to the scaled image, with the pixels of these copies from the original one.
+    void ScaleUpCopies(std::span<const VideoCommon::BufferImageCopy> copies);
+
+    /// All of the image, or the destination and source regions given.
+    bool BlitScaleHelper(
+        bool scale_up,
+        const std::optional<std::pair<VideoCommon::Region2D, VideoCommon::Region2D>>& regions = {});
 
     bool NeedsScaleHelper() const;
 

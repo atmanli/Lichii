@@ -40,6 +40,7 @@
 #include "video_core/texture_cache/image_info.h"
 #include "video_core/texture_cache/image_view_info.h"
 #include "video_core/texture_cache/util.h"
+#include "video_core/textures/decoders.h"
 
 #include "tests/common/test_log.h"
 #include "tests/core/system_test_context.h"
@@ -182,6 +183,9 @@ struct LayoutWatch {
     u32 barriers{};
     u32 wrong{};
     std::vector<u32> copied_layers;
+    // The stages the last barrier let use the image, and the barriers that didn't wait for them.
+    VkPipelineStageFlags users{};
+    u32 unwaited{};
 };
 LayoutWatch watch;
 
@@ -244,6 +248,8 @@ VKAPI_ATTR void VKAPI_CALL CmdPipelineBarrier(
             continue;
         }
         ++watch.barriers;
+        watch.unwaited += (watch.users & ~src_stages) != 0;
+        watch.users = dst_stages;
         const VkImageSubresourceRange& range = barrier.subresourceRange;
         for (u32 level = range.baseMipLevel;
              level < watch.levels && level - range.baseMipLevel < range.levelCount; ++level) {
@@ -1712,4 +1718,69 @@ TEST_CASE("Render targets keep the guest's size with stencil that can't be scale
         h->scheduler->Finish();
         cache.TickFrame();
     }
+}
+
+TEST_CASE("A block-compressed 3D image uploaded in chunks goes back to GENERAL after each",
+          "[video_core][vulkan][upload_staging_memory]") {
+    struct GpuUnswizzle {
+        GpuUnswizzle() {
+            Settings::values.gpu_unswizzle_enabled.SetValue(true);
+        }
+        ~GpuUnswizzle() {
+            Settings::values.gpu_unswizzle_enabled.SetValue(enabled);
+        }
+        const bool enabled = Settings::values.gpu_unswizzle_enabled.GetValue();
+    } setting;
+    const auto h = std::make_unique<Harness>();
+    if (!h->device->IsOptimalBcnSupported()) {
+        SKIP("The device can't sample BC");
+    }
+    constexpr u32 Slices = 64;
+    constexpr u32 ChunkSlices = 32;
+    VideoCommon::ImageInfo info;
+    info.format = VideoCore::Surface::PixelFormat::BC1_RGBA_UNORM;
+    info.type = VideoCommon::ImageType::e3D;
+    info.size = {64, 64, Slices};
+    info.block = {0, 1, 2};
+    info.resources = {1, 1};
+    std::vector<u8> guest(VideoCommon::CalculateGuestSizeInBytes(info));
+    std::mt19937 rng{3783};
+    std::ranges::generate(guest, [&] { return static_cast<u8>(rng()); });
+    std::vector<u8> expected(VideoCommon::CalculateUnswizzledSizeBytes(info));
+    Tegra::Texture::UnswizzleTexture(expected, guest, 8, info.size.width / 4, info.size.height / 4,
+                                     Slices, info.block.height, info.block.depth);
+
+    Vulkan::Image image(*h->runtime, info, 0x10000, 0);
+    auto map = h->runtime->UploadStagingBuffer(guest.size(), true);
+    std::memcpy(map.mapped_span.data(), guest.data(), guest.size());
+    watch = {.image = image.Handle(),
+             .levels = 1,
+             .layers = 1,
+             .layouts = {VK_IMAGE_LAYOUT_UNDEFINED},
+             .barriers = 0,
+             .wrong = 0,
+             .copied_layers = {},
+             .users = 0,
+             .unwaited = 0};
+    // As the texture cache does, a chunk a frame: draws use the image between them. Then all of it
+    // again, as after a guest write.
+    for (int upload = 0; upload < 2; ++upload) {
+        for (u32 z = 0; z < Slices; z += ChunkSlices) {
+            h->runtime->AccelerateImageUpload(image, map, VideoCommon::FullUploadSwizzles(info), z,
+                                              ChunkSlices);
+            h->scheduler->Finish();
+            CHECK(watch.layouts[0] == VK_IMAGE_LAYOUT_GENERAL);
+        }
+    }
+    CHECK(watch.barriers == 8);
+    CHECK(watch.wrong == 0);
+    CHECK(watch.unwaited == 0);
+    h->runtime->FreeDeferredStagingBuffer(map);
+
+    const auto copies = VideoCommon::FullDownloadCopies(info);
+    auto download = h->runtime->DownloadStagingBuffer(expected.size(), true);
+    image.DownloadMemory(download.buffer, download.offset, copies);
+    h->scheduler->Finish();
+    CHECK(std::memcmp(download.mapped_span.data(), expected.data(), expected.size()) == 0);
+    h->runtime->FreeDeferredStagingBuffer(download);
 }

@@ -254,10 +254,11 @@ TEST_CASE("The sessions that are open render as fast as the audio plays",
     // Before the sink's streams start to play.
     const auto begin = Clock::now();
     renderer.Start();
-    // Not from the beginning: a slow start would leave no time to render.
+    // Not from the beginning: a slow start would leave no time to render. At least one frame is
+    // rendered, however late this thread gets to it.
     const auto started = Clock::now();
     u32 frames = 0;
-    while (Clock::now() - started < 60 * Frame) {
+    do {
         for (const s32 session : {0, 1}) {
             if (session == 0 ? first : second) {
                 auto& list = lists[session];
@@ -267,12 +268,11 @@ TEST_CASE("The sessions that are open render as fast as the audio plays",
         }
         REQUIRE(Render(renderer));
         ++frames;
-    }
+    } while (Clock::now() - started < 60 * Frame);
     const auto played = static_cast<u32>((Clock::now() - begin) / Frame);
     renderer.Stop();
     // Those that played, and those that fit in the queue.
     INFO(frames << " frames in the time of " << played);
-    CHECK(frames > 0);
     CHECK(frames <= played + 16);
 }
 

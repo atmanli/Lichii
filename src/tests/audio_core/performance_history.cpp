@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Lichii contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
 #include <cstring>
 #include <span>
 #include <vector>
@@ -111,6 +112,71 @@ void CheckHistory(u32 revision, u32 voices, u32 detail_count) {
     }
 }
 
+/// Checks what the game reads when its buffer has room for one of the two frames that wait.
+template <typename Header, typename Entry, typename Detail>
+void CheckShortOutput(u32 revision) {
+    BehaviorInfo behavior;
+    behavior.SetUserLibRevision(revision);
+    AudioRendererParameterInternal params{};
+    params.voices = 2;
+    const u64 size =
+        PerformanceManager::GetRequiredBufferSizeForPerformanceMetricsPerFrame(behavior, params) *
+        (HistoryFrames + 1);
+    std::vector<u64> storage(size / sizeof(u64) + 1);
+    const std::span workbuffer{reinterpret_cast<u8*>(storage.data()), size};
+
+    // One entry and one detail in each frame, and the header that ends the list.
+    constexpr u64 FrameSize = sizeof(Header) + sizeof(Entry) + sizeof(Detail);
+    constexpr u64 Exact = FrameSize + sizeof(Header);
+    for (const u64 room : {Exact - 1, Exact, Exact + 1, Exact + FrameSize - 1}) {
+        INFO("room for " << room << " bytes, " << Exact << " used");
+        PerformanceManager manager;
+        manager.Initialize(workbuffer, size, params, behavior, MemoryPoolInfo{});
+        for (u32 frame = 0; frame < 2; ++frame) {
+            const auto finish = [&](const PerformanceEntryAddresses& address) {
+                const auto at = [&](u32 offset) {
+                    return reinterpret_cast<u32*>(workbuffer.data() + offset);
+                };
+                *at(static_cast<u32>(address.entry_start_time_offset)) = frame + 1;
+                *at(static_cast<u32>(address.entry_processed_time_offset)) = frame + 1;
+                ++*at(static_cast<u32>(address.header_entry_count_offset));
+            };
+            PerformanceEntryAddresses address{};
+            REQUIRE(manager.GetNextEntry(address, PerformanceEntryType::Voice, 0));
+            finish(address);
+            REQUIRE(manager.GetNextEntry(address, PerformanceDetailType::Unk4,
+                                         PerformanceEntryType::SubMix, NodeId));
+            finish(address);
+            manager.TapFrame(false, 0, 0);
+        }
+
+        std::vector<u64> output((Exact + FrameSize) / sizeof(u64) + 1);
+        const std::span out{reinterpret_cast<u8*>(output.data()), output.size() * sizeof(u64)};
+        const auto is = [](u8 value) { return [value](u8 byte) { return byte == value; }; };
+        std::ranges::fill(out, Canary);
+        if (room < Exact) {
+            CHECK(manager.CopyHistories(out.data(), room) == 0);
+            CHECK(std::ranges::all_of(out, is(Canary)));
+            continue;
+        }
+        // The next frame waits for the next time.
+        for (u32 frame = 0; frame < 2; ++frame) {
+            INFO("frame " << frame);
+            std::ranges::fill(out, Canary);
+            REQUIRE(manager.CopyHistories(out.data(), room) == FrameSize);
+            Header header;
+            std::memcpy(&header, out.data(), sizeof(header));
+            CHECK(header.frame_index == frame);
+            CHECK(header.entry_count == 1);
+            CHECK(header.detail_count == 1);
+            CHECK(header.next_offset == FrameSize);
+            CHECK(std::ranges::all_of(out.subspan(FrameSize, sizeof(Header)), is(0)));
+            CHECK(std::ranges::all_of(out.subspan(Exact), is(Canary)));
+        }
+        CHECK(manager.CopyHistories(out.data(), room) == 0);
+    }
+}
+
 } // namespace
 
 TEST_CASE("The performance history gives the game the details of each frame",
@@ -127,6 +193,18 @@ TEST_CASE("The performance history gives the game the details of each frame",
     SECTION("version 2") {
         CheckHistory<PerformanceFrameHeaderVersion2, PerformanceEntryVersion2,
                      PerformanceDetailVersion2>(5, voices, details);
+    }
+}
+
+TEST_CASE("The performance history gives the game whole frames and ends them with an empty header",
+          "[audio_core][performance_history]") {
+    SECTION("version 1") {
+        CheckShortOutput<PerformanceFrameHeaderVersion1, PerformanceEntryVersion1,
+                         PerformanceDetailVersion1>(4);
+    }
+    SECTION("version 2") {
+        CheckShortOutput<PerformanceFrameHeaderVersion2, PerformanceEntryVersion2,
+                         PerformanceDetailVersion2>(5);
     }
 }
 

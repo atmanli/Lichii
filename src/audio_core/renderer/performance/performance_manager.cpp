@@ -246,7 +246,7 @@ u32 PerformanceManagerImpl<PerformanceVersion::Version1, PerformanceFrameHeaderV
 
     // We're out of frames to output, so if there's enough left in the output buffer for another
     // header, and we output at least 1 frame, set the next header to null.
-    if (out_size > sizeof(PerformanceFrameHeaderVersion1) && out_header != nullptr) {
+    if (out_size >= sizeof(PerformanceFrameHeaderVersion1) && out_header != nullptr) {
         std::memset(out_buffer, 0, sizeof(PerformanceFrameHeaderVersion1));
     }
 
@@ -508,7 +508,7 @@ u32 PerformanceManagerImpl<PerformanceVersion::Version2, PerformanceFrameHeaderV
 
     // We're out of frames to output, so if there's enough left in the output buffer for another
     // header, and we output at least 1 frame, set the next header to null.
-    if (out_size > sizeof(PerformanceFrameHeaderVersion2) && out_header != nullptr) {
+    if (out_size >= sizeof(PerformanceFrameHeaderVersion2) && out_header != nullptr) {
         std::memset(out_buffer, 0, sizeof(PerformanceFrameHeaderVersion2));
     }
 

@@ -129,6 +129,7 @@ add_executable(tests
     audio_core/nx2_input_service.cpp
     audio_core/audio_in.cpp
     audio_core/mix_buffer_index.cpp
+    audio_core/mix_buffer_bounds.cpp
     audio_core/sysmix_sink.cpp
     audio_core/renderer_stalled_stream.cpp
     audio_core/performance_history.cpp

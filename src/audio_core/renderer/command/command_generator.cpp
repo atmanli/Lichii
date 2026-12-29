@@ -641,7 +641,8 @@ void CommandGenerator::GenerateMixCommands(MixInfo& mix_info) {
     }
 
     if (mix_info.dst_mix_id == UnusedMixId) {
-        if (mix_info.dst_splitter_id != UnusedSplitterId) {
+        // The destinations take turns with the mix's buffers, so there must be one.
+        if (mix_info.dst_splitter_id != UnusedSplitterId && mix_info.buffer_count > 0) {
             s16 dest_id{0};
             auto destination{
                 splitter_context.GetDestinationData(mix_info.dst_splitter_id, dest_id)};

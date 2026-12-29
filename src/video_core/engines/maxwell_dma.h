@@ -392,6 +392,9 @@ private:
 
     void CopyPitchToBlockLinear();
 
+    /// Whether a copy needs more than 32 bits worth of bytes, which is logged and dropped.
+    [[nodiscard]] static bool OversizedStaging(u64 bytes);
+
     /// Whether block-linear data in [address, address + size) is in the native (Switch 2) GOB
     /// order.
     bool NativeTilingAt(GPUVAddr address, size_t size);

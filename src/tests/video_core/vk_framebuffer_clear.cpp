@@ -314,6 +314,117 @@ TEST_CASE("A depth clear of another size keeps the cached draw's depth resolve",
     CHECK(resolved->extent.width == 4);
 }
 
+// A tiler can lose what a render pass doesn't store. A clear that waited for its framebuffer's next
+// pass is stored with it: whatever ends that pass, the next one loads the target.
+TEST_CASE("A multisampled target keeps a deferred clear for the pass after the clear's",
+          "[video_core][vulkan][texture_cache]") {
+    using Access = VideoCommon::FramebufferTestAccess;
+    const bool clears_depth = GENERATE(false, true);
+    CAPTURE(clears_depth);
+    ClearHarness h;
+    Access::SetDriver(*h.test.device, VK_DRIVER_ID_MESA_TURNIP);
+    auto info = TargetInfo();
+    info.num_samples = 4;
+    // In samples: TARGET_SIZE pixels a side.
+    info.size = {TARGET_SIZE * 2, TARGET_SIZE * 2, 1};
+    Vulkan::Image color(h.runtime, info, 0x100000, 0);
+    info.format = PixelFormat::D32_FLOAT;
+    Vulkan::Image depth(h.runtime, info, 0x200000, 0);
+    Core::DeviceMemory physical;
+    Tegra::MaxwellDeviceMemoryManager memory{physical};
+    auto cache = std::make_unique<Vulkan::TextureCache>(h.runtime, memory);
+    Access::Bind(*cache, color, depth);
+    const Vulkan::Framebuffer* const framebuffer = cache->GetFramebuffer();
+    REQUIRE(framebuffer->RenderArea().width == TARGET_SIZE);
+    const VkImage target = clears_depth ? depth.Handle() : color.Handle();
+    if (!h.runtime.resolve_shadows.contains(target)) {
+        h.scheduler.Finish();
+        SKIP("The device doesn't resolve this target");
+    }
+    h.runtime.TransitionImageLayout(color);
+    h.runtime.TransitionImageLayout(depth);
+
+    // What the target holds before, written inside a pass that loads and stores.
+    h.scheduler.RequestRenderpass(framebuffer);
+    h.scheduler.Record([clears_depth](Vulkan::vk::CommandBuffer cmdbuf) {
+        VkClearValue value{};
+        if (clears_depth) {
+            value.depthStencil.depth = 0.25f;
+        } else {
+            value.color.float32[2] = 1.0f;
+        }
+        const VkClearAttachment attachment{
+            .aspectMask = static_cast<VkImageAspectFlags>(clears_depth ? VK_IMAGE_ASPECT_DEPTH_BIT
+                                                                       : VK_IMAGE_ASPECT_COLOR_BIT),
+            .colorAttachment = clears_depth ? 0u : 3u,
+            .clearValue = value,
+        };
+        cmdbuf.ClearAttachments(attachment,
+                                VkClearRect{{{0, 0}, {TARGET_SIZE, TARGET_SIZE}}, 0, 1});
+    });
+    h.scheduler.RequestOutsideRenderPassOperationContext();
+
+    VkClearValue clear{};
+    if (clears_depth) {
+        clear.depthStencil.depth = 0.75f;
+        REQUIRE(h.scheduler.DeferDepthStencilClear(framebuffer, clear));
+    } else {
+        clear.color.float32[0] = 1.0f;
+        REQUIRE(h.scheduler.DeferColorClear(framebuffer, 3, clear));
+    }
+    // The first draw's pass, which a copy or a dispatch ends, and the next draw's.
+    h.scheduler.RequestRenderpass(framebuffer);
+    h.scheduler.RequestOutsideRenderPassOperationContext();
+    h.scheduler.RequestRenderpass(framebuffer);
+    h.scheduler.RequestOutsideRenderPassOperationContext();
+
+    // The second pass resolved the samples it loaded.
+    const auto* const shadow = h.runtime.GetValidResolveShadow(target);
+    REQUIRE(shadow);
+    const auto download =
+        h.staging.Request(TARGET_SIZE * TARGET_SIZE * 4, Vulkan::MemoryUsage::Download);
+    h.scheduler.Record([image = *shadow->image, aspect = shadow->aspect_mask,
+                        buffer = download.buffer,
+                        offset = download.offset](Vulkan::vk::CommandBuffer cmdbuf) {
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                               0,
+                               VkMemoryBarrier{
+                                   .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                                   .pNext = nullptr,
+                                   .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+                                   .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+                               });
+        cmdbuf.CopyImageToBuffer(image, VK_IMAGE_LAYOUT_GENERAL, buffer,
+                                 VkBufferImageCopy{
+                                     .bufferOffset = offset,
+                                     .bufferRowLength = 0,
+                                     .bufferImageHeight = 0,
+                                     .imageSubresource = {aspect, 0, 0, 1},
+                                     .imageOffset = {0, 0, 0},
+                                     .imageExtent = {TARGET_SIZE, TARGET_SIZE, 1},
+                                 });
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0,
+                               VkMemoryBarrier{
+                                   .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                                   .pNext = nullptr,
+                                   .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                                   .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+                               });
+    });
+    h.scheduler.Finish();
+    if (clears_depth) {
+        std::array<float, TARGET_SIZE * TARGET_SIZE> texels;
+        std::memcpy(texels.data(), download.mapped_span.data(), sizeof(texels));
+        CHECK(texels[0] == 0.75f);
+        CHECK(std::ranges::count(texels, 0.75f) == TARGET_SIZE * TARGET_SIZE);
+    } else {
+        std::array<Texel, TARGET_SIZE * TARGET_SIZE> texels;
+        std::memcpy(texels.data(), download.mapped_span.data(), sizeof(texels));
+        CHECK(texels[0] == Texel{255, 0, 0, 0});
+        CHECK(std::ranges::count(texels, Texel{255, 0, 0, 0}) == TARGET_SIZE * TARGET_SIZE);
+    }
+}
+
 // Slot 0 unbound and slots 1 and 2 bound: the framebuffer packs slot 2's view as its second
 // attachment, but the subpass lists colour attachments by guest slot.
 TEST_CASE("An in-pass colour clear names the guest slot of its target",

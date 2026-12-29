@@ -631,9 +631,10 @@ public:
         return render_pass_key;
     }
 
-    [[nodiscard]] VkRenderPass RenderPassVariant(u32 color_clear_mask, bool depth_stencil_clear,
-                                                 u32 color_discard_mask,
-                                                 bool depth_stencil_discard) const;
+    /// The render pass with these attachments cleared as it begins. It stores every attachment, the
+    /// multisampled ones it resolves too: anything can end it, and the next pass loads them.
+    [[nodiscard]] VkRenderPass RenderPassVariant(u32 color_clear_mask,
+                                                 bool depth_stencil_clear) const;
 
     [[nodiscard]] VkExtent2D RenderArea() const noexcept {
         return render_area;
@@ -707,14 +708,6 @@ public:
         return render_pass_key.resolve_color;
     }
 
-    [[nodiscard]] bool DiscardsMsaaColor() const noexcept {
-        return discard_msaa_color;
-    }
-
-    [[nodiscard]] bool DiscardsMsaaDepthStencil() const noexcept {
-        return discard_msaa_depth_stencil;
-    }
-
     /// Records that a render pass has begun, so its resolve attachments will hold valid contents
     /// once it ends.
     void MarkResolveShadowsUpToDate() const;
@@ -744,8 +737,6 @@ private:
     TextureCacheRuntime* runtime_ptr{nullptr};
     RenderPassKey render_pass_key{};
     RenderPassCache* render_pass_cache{nullptr};
-    bool discard_msaa_color{};
-    bool discard_msaa_depth_stencil{};
     mutable std::array<u32, NUM_MEMOIZED_RENDER_PASS_VARIANTS> variant_keys{};
     mutable std::array<VkRenderPass, NUM_MEMOIZED_RENDER_PASS_VARIANTS> variant_render_passes{};
     mutable u32 num_memoized_variants{};

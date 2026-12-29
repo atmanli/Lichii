@@ -155,11 +155,8 @@ VkRenderPass RenderPassCache::Get(const RenderPassKey& key) {
             const VkAttachmentLoadOp load_op = (key.color_clear_mask & (1u << index)) != 0
                                                    ? VK_ATTACHMENT_LOAD_OP_CLEAR
                                                    : VK_ATTACHMENT_LOAD_OP_LOAD;
-            const VkAttachmentStoreOp store_op = (key.color_discard_mask & (1u << index)) != 0
-                                                     ? VK_ATTACHMENT_STORE_OP_DONT_CARE
-                                                     : VK_ATTACHMENT_STORE_OP_STORE;
-            descriptions.push_back(
-                AttachmentDescription(*device, format, key.samples, load_op, store_op));
+            descriptions.push_back(AttachmentDescription(*device, format, key.samples, load_op,
+                                                         VK_ATTACHMENT_STORE_OP_STORE));
             num_attachments = static_cast<u32>(index + 1);
             ++num_colors;
         }
@@ -174,11 +171,8 @@ VkRenderPass RenderPassCache::Get(const RenderPassKey& key) {
         const VkAttachmentLoadOp depth_load_op = key.depth_stencil_clear
                                                      ? VK_ATTACHMENT_LOAD_OP_CLEAR
                                                      : VK_ATTACHMENT_LOAD_OP_LOAD;
-        const VkAttachmentStoreOp depth_store_op = key.depth_stencil_discard
-                                                       ? VK_ATTACHMENT_STORE_OP_DONT_CARE
-                                                       : VK_ATTACHMENT_STORE_OP_STORE;
         descriptions.push_back(AttachmentDescription(*device, key.depth_format, key.samples,
-                                                     depth_load_op, depth_store_op));
+                                                     depth_load_op, VK_ATTACHMENT_STORE_OP_STORE));
     }
     std::array<VkAttachmentReference, 8> resolve_references{};
     const bool do_resolve_color =

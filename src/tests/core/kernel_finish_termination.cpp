@@ -3,11 +3,14 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <optional>
 #include <thread>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "common/cpu_features.h"
 #include "common/scope_exit.h"
@@ -17,6 +20,8 @@
 #include "core/frontend/emu_window.h"
 #include "core/frontend/graphics_context.h"
 #include "core/hle/kernel/k_process.h"
+#include "core/hle/kernel/k_resource_limit.h"
+#include "core/hle/kernel/k_scheduler.h"
 #include "core/hle/kernel/k_scoped_resource_reservation.h"
 #include "core/hle/kernel/k_thread.h"
 #include "core/hle/kernel/k_worker_task_manager.h"
@@ -25,6 +30,29 @@
 #include "tests/core/system_test_context.h"
 
 namespace {
+
+template <auto Member, typename Tag>
+struct PrivateMember {
+    friend constexpr auto Get(Tag) {
+        return Member;
+    }
+};
+struct LimitLock {
+    friend constexpr auto Get(LimitLock);
+};
+template struct PrivateMember<&Kernel::KResourceLimit::m_lock, LimitLock>;
+
+template <typename Condition>
+bool WaitUntil(std::chrono::milliseconds limit, Condition&& condition) {
+    const auto end = std::chrono::steady_clock::now() + limit;
+    while (!condition()) {
+        if (std::chrono::steady_clock::now() >= end) {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    }
+    return true;
+}
 
 bool InThreadList(Kernel::KernelCore& kernel, Kernel::KProcess& process,
                   const Kernel::KThread* thread) {
@@ -256,4 +284,106 @@ TEST_CASE("A thread that never finishes exiting doesn't hang shutdown or exit",
     }
     system.reset();
     CHECK(std::chrono::steady_clock::now() - start < 30s);
+}
+
+// A host thread closed its own KThread, whose last step gives its thread count back to the
+// process's resource limit. If it had to wait for the limit's lock there, its KThread was already
+// free, and a thread created meanwhile got it and lost that wait: the lock went to the new thread,
+// which never asked for it.
+TEST_CASE("A host thread's end isn't lost when another thread starts meanwhile",
+          "[core][kernel][host_thread_close]") {
+    using namespace std::chrono_literals;
+    constexpr auto Count = Kernel::LimitableResource::ThreadCountMax;
+    ScopedSystemTestContext environment;
+    Core::System system;
+    system.Initialize();
+    KernelSession session{system};
+    auto& kernel = session.kernel;
+    auto* const limit = kernel.GetSystemResourceLimit();
+    Kernel::KLightLock& lock = limit->*Get(LimitLock{});
+    const bool another_starts = GENERATE(false, true);
+    CAPTURE(another_starts);
+
+    const s64 count = limit->GetCurrentValue(Count);
+    std::atomic<Kernel::KThread*> ending{};
+    std::atomic_bool end{};
+    std::jthread host_thread = kernel.RunOnHostCoreProcess("test", [&] {
+        ending = Kernel::GetCurrentThreadPointer(kernel);
+        end.wait(false);
+    });
+    SCOPE_EXIT {
+        // A check that fails before the thread is told to end would wait for it forever.
+        end = true;
+        end.notify_one();
+    };
+    REQUIRE(WaitUntil(10s, [&] { return ending != nullptr; }));
+    CHECK(limit->GetCurrentValue(Count) == count + 1);
+
+    lock.Lock();
+    end = true;
+    end.notify_one();
+    const bool waits = WaitUntil(10s, [&] {
+        Kernel::KScopedSchedulerLock sl{kernel};
+        return session.host.GetNumKernelWaiters() == 1;
+    });
+    Kernel::KThread* another{};
+    if (another_starts) {
+        another = Kernel::KThread::Create(kernel);
+        REQUIRE(Kernel::KThread::InitializeDummyThread(system, another, nullptr).IsSuccess());
+    }
+    // The same one is fine, once nothing uses it.
+    CAPTURE(another == ending);
+    lock.Unlock();
+
+    const bool ended =
+        WaitUntil(10s, [&] { return !lock.IsLocked() && limit->GetCurrentValue(Count) == count; });
+    if (!ended) {
+        // Neither the join nor the kernel's shutdown would ever return.
+        std::fprintf(stderr,
+                     "The host thread's end was lost: another_starts %d, same KThread %d, limit's "
+                     "lock taken %d\n",
+                     another_starts, another == ending, lock.IsLocked());
+        std::_Exit(EXIT_FAILURE);
+    }
+    CHECK(waits);
+    host_thread.join();
+    if (another) {
+        another->Close(kernel);
+    }
+    CHECK(session.Shutdown());
+}
+
+TEST_CASE("Kernel shutdown waits for a host thread that ended to be closed",
+          "[core][kernel][host_thread_close]") {
+    ScopedSystemTestContext environment;
+    Core::System system;
+    system.Initialize();
+    KernelSession session{system};
+    auto& kernel = session.kernel;
+    std::atomic<Kernel::KProcess*> process{};
+    std::atomic_bool end{};
+    std::jthread host_thread = kernel.RunOnHostCoreProcess("test", [&] {
+        process = Kernel::GetCurrentProcessPointer(kernel);
+        process.notify_one();
+        end.wait(false);
+    });
+    process.wait(nullptr);
+
+    // Closing the thread takes it off its process's list. Nothing else in the shutdown takes this
+    // lock: the resource limit's, which closing it takes too, is also taken to free shared memory.
+    std::atomic_bool locked{};
+    std::atomic_bool released{};
+    std::jthread holder{[&] {
+        Kernel::KScopedLightLock lk{process.load()->GetListLock()};
+        locked = true;
+        locked.notify_one();
+        std::this_thread::sleep_for(std::chrono::milliseconds{300});
+        released = true;
+    }};
+    locked.wait(false);
+    end = true;
+    end.notify_one();
+    host_thread.join();
+    CHECK(session.Shutdown());
+    CHECK(released);
 }

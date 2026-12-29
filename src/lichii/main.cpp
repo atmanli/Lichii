@@ -12,6 +12,7 @@
 #include <QApplication>
 #include <QMessageBox>
 
+#include "common/display_hdr.h"
 #include "common/driver_shader_cache.h"
 #include "common/fs/fs_paths.h"
 #include "common/fs/path_util.h"
@@ -394,6 +395,10 @@ int main(int argc, char* argv[]) {
     app.installEventFilter(&file_open_queue);
 
     try {
+#ifdef _WIN32
+        Common::DisplayHdrMonitor::RecoverPendingHdrRestore(
+            Common::FS::GetEdenPath(Common::FS::EdenPath::ConfigDir) / "hdr_restore_state.txt");
+#endif
         MainWindow main_window{has_broken_vulkan};
         main_window.show();
         file_open_queue.SetTarget([&] { return main_window.CanOpenFile(); },

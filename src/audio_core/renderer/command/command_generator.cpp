@@ -337,6 +337,9 @@ void CommandGenerator::GenerateBufferMixerCommand(const s16 buffer_offset,
     if (effect_info.IsEnabled()) {
         const auto& parameter{
             *reinterpret_cast<BufferMixerInfo::ParameterVersion1*>(effect_info.GetParameter())};
+        if (parameter.mix_count > MaxMixBuffers) {
+            return;
+        }
         for (u32 i = 0; i < parameter.mix_count; i++) {
             if (parameter.volumes[i] != 0.0f) {
                 command_buffer.GenerateMixCommand(node_id, buffer_offset + parameter.inputs[i],
@@ -376,6 +379,9 @@ void CommandGenerator::GenerateAuxCommand(const s16 buffer_offset, EffectInfoBas
     if (effect_info.GetSendBuffer() != 0 && effect_info.GetReturnBuffer() != 0) {
         const auto& parameter{
             *reinterpret_cast<AuxInfo::ParameterVersion1*>(effect_info.GetParameter())};
+        if (parameter.mix_buffer_count > MaxMixBuffers) {
+            return;
+        }
         auto channel_index{parameter.mix_buffer_count - 1};
         u32 write_offset{0};
         for (u32 i = 0; i < parameter.mix_buffer_count; i++, channel_index--) {
@@ -407,7 +413,9 @@ void CommandGenerator::GenerateBiquadFilterEffectCommand(const s16 buffer_offset
         channel_count = parameter->channel_count;
     }
 
-    if (channel_count > 0 && param_state <= EffectInfoBase::ParameterState::Updated) {
+    // The inputs, outputs and filter states are per channel.
+    if (channel_count > 0 && channel_count <= static_cast<s8>(MaxChannels) &&
+        param_state <= EffectInfoBase::ParameterState::Updated) {
         if (effect_info.IsEnabled()) {
             bool needs_init{false};
 
@@ -472,6 +480,9 @@ void CommandGenerator::GenerateCaptureCommand(const s16 buffer_offset, EffectInf
     if (effect_info.GetSendBuffer()) {
         const auto& parameter{
             *reinterpret_cast<AuxInfo::ParameterVersion1*>(effect_info.GetParameter())};
+        if (parameter.mix_buffer_count > MaxMixBuffers) {
+            return;
+        }
         auto channel_index{parameter.mix_buffer_count - 1};
         u32 write_offset{0};
         for (u32 i = 0; i < parameter.mix_buffer_count; i++, channel_index--) {

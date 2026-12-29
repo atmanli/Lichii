@@ -128,7 +128,7 @@ bool Context::Impl::DownscaleNow(Storage& s) {
         ImmediateSubmit([&](vk::CommandBuffer cmd) {
             const auto range = [](const Storage& storage) {
                 return VkImageSubresourceRange{
-                    .aspectMask = storage.aspect,
+                    .aspectMask = storage.BarrierAspect(),
                     .baseMipLevel = 0,
                     .levelCount = VK_REMAINING_MIP_LEVELS,
                     .baseArrayLayer = 0,

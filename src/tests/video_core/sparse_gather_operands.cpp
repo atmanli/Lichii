@@ -14,11 +14,13 @@
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <spirv/unified1/spirv.hpp>
 
 #include "shader_recompiler/backend/bindings.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/environment.h"
+#include "shader_recompiler/exception.h"
 #include "shader_recompiler/frontend/maxwell/control_flow.h"
 #include "shader_recompiler/frontend/maxwell/translate_program.h"
 #include "shader_recompiler/host_translate_info.h"
@@ -38,6 +40,12 @@ constexpr u64 Mov32i(u32 reg, u32 value) {
 // TLD4.R 2D, all components, from the texture at constant buffer offset 8: coordinates in R0 and
 // R1, an offset (AOFFI) in R2, the result in R4..R7, and its residency in P0.
 constexpr u64 SparseGatherWithOffset = 0xC8400027A0270004ULL;
+
+// The same without the offset, from a texture of another type. A comparison takes its reference
+// from R4, past the coordinates.
+constexpr u64 SparseGather(u64 type, bool compares) {
+    return 0xC800002780070004ULL | (type << 28) | (u64{compares} << 50) | (4ULL << 20);
+}
 
 class HandWrittenEnvironment final : public Shader::Environment {
 public:
@@ -95,6 +103,20 @@ private:
     std::vector<u64> code;
 };
 
+std::vector<u32> Translate(const std::vector<u64>& instructions) {
+    HandWrittenEnvironment env{instructions};
+    Shader::ObjectPool<Shader::IR::Inst> inst_pool{8192};
+    Shader::ObjectPool<Shader::IR::Block> block_pool{32};
+    Shader::ObjectPool<Shader::Maxwell::Flow::Block> flow_pool{32};
+    Shader::Maxwell::Flow::CFG cfg{env, flow_pool, 0};
+    Shader::IR::Program program = Shader::Maxwell::TranslateProgram(inst_pool, block_pool, env, cfg,
+                                                                    Shader::HostTranslateInfo{});
+    Shader::Profile profile{};
+    profile.supported_spirv = 0x00010300;
+    Shader::Backend::Bindings bindings;
+    return Shader::Backend::SPIRV::EmitSPIRV(profile, {}, program, bindings);
+}
+
 } // Anonymous namespace
 
 TEST_CASE("A sparse gather with an offset is emitted with all its words",
@@ -133,4 +155,27 @@ TEST_CASE("A sparse gather with an offset is emitted with all its words",
         at += count;
     }
     CHECK(gathers == 1);
+}
+
+TEST_CASE("A gather from a texture that is neither 2D nor a cube is refused",
+          "[shader][spirv][gather_types]") {
+    struct Type {
+        const char* name;
+        u64 encoding;
+        bool gathers;
+    };
+    const Type type = GENERATE(Type{"1D", 0, false}, Type{"1D array", 1, false},
+                               Type{"2D", 2, true}, Type{"2D array", 3, true}, Type{"3D", 4, false},
+                               Type{"cube", 6, true}, Type{"cube array", 7, true});
+    const bool compares = GENERATE(false, true);
+    CAPTURE(type.name, compares);
+    const u64 gather = SparseGather(type.encoding, compares);
+    if (type.gathers) {
+        CHECK_FALSE(Translate({gather, ExitIfP0, Exit}).empty());
+        return;
+    }
+    // SPIR-V has no such gather, and the module would be invalid.
+    CHECK_THROWS_AS(Translate({gather, ExitIfP0, Exit}), Shader::NotImplementedException);
+    // One whose result nothing reads isn't emitted.
+    CHECK_FALSE(Translate({gather, Exit}).empty());
 }

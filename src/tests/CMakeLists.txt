@@ -148,6 +148,7 @@ add_executable(tests
     video_core/compute_storage_images.cpp
     video_core/join_whole_copy.cpp
     video_core/padded_square.cpp
+    audio_core/voice_update_bounds.cpp
     audio_core/command_generator_bounds.cpp
     audio_core/effect_counts.cpp
     audio_core/batch_decoder.cpp

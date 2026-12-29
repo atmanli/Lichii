@@ -534,3 +534,47 @@ TEST_CASE("Audio out goes on after a flush", "[audio_core][audio_sessions]") {
     }
     game.system.Pause();
 }
+
+TEMPLATE_TEST_CASE("Audio sessions take buffers of any size", "[audio_core][audio_sessions]",
+                   Output, Input) {
+    Game game;
+    constexpr u32 Kept = 0x12345678;
+    const u64 end = game.heap + Game::HeapSize;
+    // Longer than what a stream holds, than the memory, and than any memory.
+    for (const u64 size : {u64{0x100000}, u64{0x100001}, u64{1} << 32, u64{0x3fffffff000},
+                           u64{0xfffffffffffffff0}, (std::numeric_limits<u64>::max)()}) {
+        INFO("size " << size);
+        const u64 address = end - 0x180000;
+        game.Memory().Write32(address, Kept);
+        game.Memory().Write32(address + 0xffffc, Kept);
+        game.Memory().Write32(address + 0x100000, Kept);
+        game.Memory().Write32(address - 4, Kept);
+        Session<TestType> session{game, 2};
+        REQUIRE(session.audio.Start() == ResultSuccess);
+        REQUIRE(session.Append(address, size, 1));
+        CHECK(session.audio.GetBufferCount() == 1);
+        REQUIRE(session.audio.Stop() == ResultSuccess);
+        CHECK(session.Released() == std::vector<u64>{1});
+
+        // Audio in gives silence for all that was not captured, as far as there is memory.
+        constexpr bool is_silent = std::is_same_v<TestType, Input>;
+        CHECK(game.Memory().Read32(address) == (is_silent ? 0 : Kept));
+        CHECK(game.Memory().Read32(address + 0xffffc) == (is_silent ? 0 : Kept));
+        CHECK(game.Memory().Read32(address - 4) == Kept);
+        if (size == 0x100000) {
+            CHECK(game.Memory().Read32(address + 0x100000) == Kept);
+        }
+    }
+}
+
+TEST_CASE("A buffer of audio out that is longer than the stream holds comes back",
+          "[audio_core][audio_sessions]") {
+    Game game;
+    Session<Output> session{game, 2};
+    game.system.Run();
+    REQUIRE(session.audio.Start() == ResultSuccess);
+    REQUIRE(session.Append(game.heap, 40000 * FrameSize, 1));
+    REQUIRE(session.Append(game.heap, 240 * FrameSize, 2));
+    CHECK(session.WaitReleased(2) == std::vector<u64>{1, 2});
+    game.system.Pause();
+}

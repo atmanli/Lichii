@@ -131,6 +131,15 @@ public:
     }
 
     /**
+     * Get the most frames that can wait to be played or read. Any more are lost.
+     *
+     * @return Number of frames.
+     */
+    u32 GetMaxWaitingFrames() const {
+        return static_cast<u32>(SampleRingCapacity / device_channels);
+    }
+
+    /**
      * Get the system volume.
      *
      * @return The current system volume.

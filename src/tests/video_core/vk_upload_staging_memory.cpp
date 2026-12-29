@@ -1715,10 +1715,11 @@ TEST_CASE("DMA copies side by side into a scaled image leave no gap between them
           "[video_core][vulkan][scaled_partial_upload]") {
     using Drawn = DrawnMultisampled;
     const u32 samples = GENERATE(1U, 4U);
-    const u32 down_shift = GENERATE(2U, 1U); // 0.75x and 1.5x
-    CAPTURE(samples, down_shift);
-    const auto drawn =
-        std::make_unique<Drawn>(Drawn::PixelFormat::A8B8G8R8_UNORM, true, samples, 3, down_shift);
+    const auto [up_scale, down_shift] =
+        GENERATE(std::pair{3U, 2U}, std::pair{5U, 2U}, std::pair{3U, 1U}); // 0.75x, 1.25x and 1.5x
+    CAPTURE(samples, up_scale, down_shift);
+    const auto drawn = std::make_unique<Drawn>(Drawn::PixelFormat::A8B8G8R8_UNORM, true, samples,
+                                               up_scale, down_shift);
     DmaToDrawn dma{*drawn};
     std::vector<u32> source(Drawn::Size * Drawn::Size);
     std::ranges::generate(source, [word = 0x80000000U]() mutable { return word++; });
@@ -1730,9 +1731,14 @@ TEST_CASE("DMA copies side by side into a scaled image leave no gap between them
     std::ranges::generate(before, [word = 0x40000000U]() mutable { return word++; });
     scaled.Write(before);
 
-    // In pixels. No edge but the last one is at a whole pixel of the scaled image at both scales.
-    constexpr std::array<u32, 3> columns{5, 51, 84};
-    constexpr std::array<u32, 2> rows{3, 49};
+    // In pixels. At 1.5x the first ones, and at 0.75x and 1.25x the second ones, have edges through
+    // the centre of a pixel of the scaled image.
+    struct Edges {
+        std::array<u32, 3> columns;
+        std::array<u32, 2> rows;
+    };
+    const auto [columns, rows] = GENERATE(Edges{{5, 51, 84}, {3, 49}}, Edges{{5, 50, 82}, {3, 46}});
+    CAPTURE(columns[1]);
     const u32 pixel = samples == 4 ? 2 : 1;
     for (size_t i = 0; i < 2; ++i) {
         REQUIRE(dma.CopyIn(
@@ -1751,17 +1757,31 @@ TEST_CASE("DMA copies side by side into a scaled image leave no gap between them
         return std::abs((static_cast<f32>(at) + 0.5f) / factor - (static_cast<f32>(guest) + 0.5f)) <
                2.0f;
     };
+    // Whether a pixel of the scaled image has its centre at the end of the copies, on one axis. It
+    // may show the last one of the guest's or the next.
+    const auto is_at_end = [up_scale, down_shift](u32 at, u32 end) {
+        return (2 * at + 1) << down_shift == 2 * end * up_scale;
+    };
     u32 wrong = 0;
     u32 wrong_around = 0;
+    u32 at_end = 0;
     for (u32 i = 0; i < actual.size(); ++i) {
         const u32 x = i % scaled.size;
         const u32 y = i / scaled.size;
         const u32 column = x / pixel;
         const u32 row = y / pixel;
-        if (column < scale(columns[0]) || column >= scale(columns[2]) || row < scale(rows[0]) ||
-            row >= scale(rows[1])) {
+        const bool last_column = is_at_end(column, columns[2]);
+        const bool last_row = is_at_end(row, rows[1]);
+        if (column < scale(columns[0]) || (column >= scale(columns[2]) && !last_column) ||
+            row < scale(rows[0]) || (row >= scale(rows[1]) && !last_row)) {
             wrong_around += actual[i] != before[i];
             continue;
+        }
+        if (last_column || last_row) {
+            ++at_end;
+            if (actual[i] == before[i]) {
+                continue;
+            }
         }
         const size_t copy = column < scale(columns[1]) ? 0 : 1;
         const u32 width = (columns[copy + 1] - columns[copy]) * pixel;
@@ -1770,10 +1790,42 @@ TEST_CASE("DMA copies side by side into a scaled image leave no gap between them
         const u32 guest_y = rows[0] * pixel + word / width;
         wrong += word >= width * (rows[1] - rows[0]) * pixel || guest_x % pixel != x % pixel ||
                  guest_y % pixel != y % pixel || !is_near(column, guest_x / pixel) ||
-                 !is_near(row, guest_y / pixel);
+                 !is_near(row, guest_y / pixel) ||
+                 (last_column && guest_x / pixel != columns[2] - 1) ||
+                 (last_row && guest_y / pixel != rows[1] - 1);
     }
+    // They have them only at the scales given above.
+    CHECK((at_end != 0) == ((down_shift == 1) == (rows[1] == 49)));
     CHECK(wrong == 0);
     CHECK(wrong_around == 0);
+    drawn->h.scheduler->Finish();
+}
+
+TEST_CASE("A DMA copy of part of a pixel leaves a scaled image as it was drawn",
+          "[video_core][vulkan][scaled_partial_upload]") {
+    using Drawn = DrawnMultisampled;
+    // At 1.5x, the second pixel starts at the centre of a scaled one.
+    const auto drawn = std::make_unique<Drawn>(Drawn::PixelFormat::A8B8G8R8_UNORM, true, 4, 3, 1);
+    DmaToDrawn dma{*drawn};
+    drawn->ClearOriginal();
+    ScaledTexels scaled{*drawn};
+    std::vector<u32> before(size_t{scaled.size} * scaled.size);
+    std::ranges::generate(before, [word = 0x40000000U]() mutable { return word++; });
+    scaled.Write(before);
+    // In samples: one column and one row, at the start of a pixel.
+    for (const VkRect2D& rect :
+         {VkRect2D{{2, 0}, {1, Drawn::Size}}, VkRect2D{{0, 2}, {Drawn::Size, 1}}}) {
+        CAPTURE(rect.offset.x, rect.offset.y);
+        REQUIRE(dma.CopyIn(rect));
+        REQUIRE(drawn->Image().IsRescaled());
+        const std::vector<u32> actual = scaled.Read();
+        u32 changed = 0;
+        for (size_t i = 0; i < actual.size(); ++i) {
+            changed += actual[i] != before[i];
+        }
+        CHECK(changed == 0);
+        scaled.Write(before);
+    }
     drawn->h.scheduler->Finish();
 }
 
@@ -1798,6 +1850,7 @@ TEST_CASE("A copy into a scaled image gives what scaling all of the image would"
     REQUIRE_FALSE(image.OutOfMemory());
 
     u32 next_word = 0x1000;
+    std::vector<u32> guest(size_t{width} * height); ///< What was uploaded, not what the image has
     const auto upload = [&](std::span<const VkRect2D> rects, bool keeps_scaled) {
         std::vector<u32> words;
         std::vector<VideoCommon::BufferImageCopy> copies;
@@ -1813,6 +1866,9 @@ TEST_CASE("A copy into a scaled image gives what scaling all of the image would"
                 .image_extent = {rect.extent.width, rect.extent.height, 1},
             });
             for (u32 i = 0; i < texels; ++i) {
+                const u32 x = rect.offset.x + i % rect.extent.width;
+                const u32 y = rect.offset.y + i / rect.extent.width;
+                guest[size_t{y} * width + x] = next_word;
                 words.push_back(next_word++);
             }
         }
@@ -1879,9 +1935,18 @@ TEST_CASE("A copy into a scaled image gives what scaling all of the image would"
     const auto on_edge = [](u32 at, u32 size, u32 scaled_size) {
         return (2 * at + 1) * size % (2 * scaled_size) == 0;
     };
+    // The first and the last of the guest's texels that touch the centre of a scaled one.
+    const auto touching = [&on_edge](u32 at, u32 size, u32 scaled_size) {
+        const s32 last = static_cast<s32>((2 * at + 1) * size / (2 * scaled_size));
+        return std::pair{on_edge(at, size, scaled_size) ? last - 1 : last, last};
+    };
+    // The edges of a copy are taken to whole texels, so its scale isn't exactly the image's, and a
+    // scaled texel can show the one next to the right one. Not at 0.5x and 2x.
+    const s32 allowed = down_shift == 0 || (up_scale == 1 && down_shift == 1) ? 0 : 1;
     u32 wrong_single = 0; ///< In copies of a texel
     u32 wrong_place = 0;  ///< Written and shouldn't, or the other way round
     u32 wrong_texel = 0;
+    u32 wrong_word = 0;    ///< With a word that none of the guest's texels at its centre has
     u32 wrong_aligned = 0; ///< In copies whose edges are at whole texels of the scaled image
     const auto is_aligned = [](u32 start, u32 length, u32 size, u32 scaled_size) {
         return start * scaled_size % size == 0 && (start + length) * scaled_size % size == 0;
@@ -1892,6 +1957,8 @@ TEST_CASE("A copy into a scaled image gives what scaling all of the image would"
         return centre >= texel * 2 * scaled_size && centre <= (texel + 1) * 2 * scaled_size;
     };
     for (size_t copy = 0; copy < uploads.size(); ++copy) {
+        // Nothing is left of the copy before.
+        upload(std::span{&whole, 1}, false);
         const u32 first_word = next_word;
         upload(uploads[copy], true);
         const std::vector<u32> actual = read_scaled();
@@ -1924,11 +1991,36 @@ TEST_CASE("A copy into a scaled image gives what scaling all of the image would"
                     (is_aligned(rect.offset.y, rect.extent.height, height, scaled_height) &&
                      !shows(at_y, y, height, scaled_height));
             }
-            if (actual[i] == expected[i]) {
+            const u32 column = static_cast<u32>(i) % scaled_width;
+            const u32 row = static_cast<u32>(i) / scaled_width;
+            // By what was uploaded: the image scaled again only shows this one's words. One texel
+            // further is allowed in the words of a copy whose edges aren't at whole texels of
+            // the scaled image in that direction.
+            s32 more_x = 0;
+            s32 more_y = 0;
+            if (actual[i] >= first_word) {
+                const VkRect2D rect = std::get<2>(place(actual[i]));
+                more_x =
+                    is_aligned(rect.offset.x, rect.extent.width, width, scaled_width) ? 0 : allowed;
+                more_y = is_aligned(rect.offset.y, rect.extent.height, height, scaled_height)
+                             ? 0
+                             : allowed;
+            }
+            const auto [left, right] = touching(column, width, scaled_width);
+            const auto [top, bottom] = touching(row, height, scaled_height);
+            bool found = false;
+            for (s32 y = (std::max)(top - more_y, 0);
+                 y <= (std::min)(bottom + more_y, static_cast<s32>(height) - 1); ++y) {
+                for (s32 x = (std::max)(left - more_x, 0);
+                     x <= (std::min)(right + more_x, static_cast<s32>(width) - 1); ++x) {
+                    found |= guest[size_t(y) * width + x] == actual[i];
+                }
+            }
+            wrong_word += !found;
+            if (on_edge(column, width, scaled_width) || on_edge(row, height, scaled_height)) {
                 continue;
             }
-            if (on_edge(static_cast<u32>(i) % scaled_width, width, scaled_width) ||
-                on_edge(static_cast<u32>(i) / scaled_width, height, scaled_height)) {
+            if (actual[i] == expected[i]) {
                 continue;
             }
             wrong_single += copy < width * height;
@@ -1938,19 +2030,18 @@ TEST_CASE("A copy into a scaled image gives what scaling all of the image would"
             }
             const auto [x, y, rect] = place(actual[i]);
             const auto [wanted_x, wanted_y, wanted_rect] = place(expected[i]);
-            // The next one is allowed, except at 0.5x and 2x: the edges of a copy are whole
-            // texels, so its scale isn't exactly the image's.
-            const s32 allowed = down_shift == 0 || (up_scale == 1 && down_shift == 1) ? 0 : 1;
             wrong_texel += std::abs(x - wanted_x) > allowed || std::abs(y - wanted_y) > allowed;
         }
     }
-    INFO(fmt::format("Wrong texels: {} in copies of a texel, {} that only one of the two wrote, {} "
-                     "with a texel too far from the right one, {} in aligned copies",
-                     wrong_single, wrong_place, wrong_texel, wrong_aligned));
+    INFO(fmt::format(
+        "Wrong texels: {} in copies of a texel, {} that only one of the two wrote, {} "
+        "with a texel too far from the right one, {} in aligned copies, {} with another word",
+        wrong_single, wrong_place, wrong_texel, wrong_aligned, wrong_word));
     CHECK(wrong_single == 0);
     CHECK(wrong_place == 0);
     CHECK(wrong_texel == 0);
     CHECK(wrong_aligned == 0);
+    CHECK(wrong_word == 0);
 }
 
 TEST_CASE("A DMA copy into a scaled image without memory leaves it as it was drawn",

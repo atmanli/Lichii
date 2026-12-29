@@ -206,6 +206,8 @@ public:
 
     bool CanDownloadMsaa(const VideoCommon::ImageInfo& info) const;
 
+    bool CanDownloadMsaaStencil(const VideoCommon::ImageBase& image) const;
+
     /// Null when the device has no memory for it.
     [[nodiscard]] VkImage AcquireMsaaScratchImage(const VkImageCreateInfo& image_ci);
 
@@ -450,6 +452,7 @@ public:
     } temporal_history;
 
     std::optional<DepthStencilPackPass> depth_stencil_pack_pass;
+    std::optional<DepthStencilMsaaDownloadPass> depth_stencil_msaa_download_pass;
     std::optional<DepthStencilReinterpretPass> depth_stencil_reinterpret_pass;
     std::optional<DepthStencilInterleavePass> depth_stencil_interleave_pass;
 

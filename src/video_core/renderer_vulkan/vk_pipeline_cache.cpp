@@ -942,6 +942,7 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
         .max_per_stage_descriptor_sampled_images = device.GetMaxPerStageDescriptorSampledImages(),
         .max_per_stage_resources = device.GetMaxPerStageResources(),
         .max_per_stage_descriptor_storage_buffers = device.GetMaxPerStageDescriptorStorageBuffers(),
+        .max_per_stage_descriptor_storage_images = device.GetMaxPerStageDescriptorStorageImages(),
         .max_per_stage_descriptor_samplers = device.GetMaxPerStageDescriptorSamplers(),
         .max_descriptor_set_samplers = device.GetMaxDescriptorSetSamplers(),
         .max_descriptor_set_uniform_buffers = device.GetMaxDescriptorSetUniformBuffers(),
@@ -967,6 +968,9 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
         .support_byte_addressed_r16 = true,
         // The arrays are indexed per invocation, which needs nonuniform indexing to be defined.
         .support_handle_table_arrays = device.IsSampledImageArrayNonUniformIndexingSupported(),
+        // Any invocation can pick its own element, which needs nonuniform indexing to be defined.
+        .support_storage_image_arrays = device.IsStorageImageArrayDynamicIndexingSupported() &&
+                                        device.IsStorageImageArrayNonUniformIndexingSupported(),
         .needs_lrz_disable = driver_id == VK_DRIVER_ID_QUALCOMM_PROPRIETARY,
         .needs_merge_leftover_removal = driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY,
         .needs_typeless_read_formats = !formatless_reads,
@@ -3994,9 +3998,9 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
             auto& program_va{programs[0]};
             auto program_vb{translate()};
             programs[index] = MergeDualVertexPrograms(program_va, program_vb, env, host_info);
-            // Each half fit its texture arrays to the stage limits on its own; joined, they are
-            // one stage.
+            // Each half fit its arrays to the stage limits on its own; joined, they are one stage.
             Shader::Optimization::LimitSampledTextureArrays(programs[index], host_info);
+            Shader::Optimization::CheckStorageImageArrays(programs[index], host_info);
         }
         if (recorders[index]) {
             auto translation = std::make_shared<StageCache::Translation>();
@@ -4194,6 +4198,16 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
                 compute_resources);
             return nullptr;
         }
+        const std::array<const Shader::Info*, 2> compute_infos{&mesh.info, &programs[1].info};
+        if (!FitsStorageImageStageLimit(
+                std::span{compute_infos.data(), has_task ? size_t{2} : size_t{1}},
+                host_info.max_per_stage_descriptor_storage_images)) {
+            LOG_WARNING(Render_Vulkan,
+                        "Mesh emulation skipped: storage image arrays exceed the compute stage "
+                        "limit of {}",
+                        host_info.max_per_stage_descriptor_storage_images);
+            return nullptr;
+        }
         mesh_emulation.emplace();
         mesh_emulation->output_binding = output_binding;
         mesh_emulation->primitive_id_location = primitive_id_location;
@@ -4300,6 +4314,24 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
                 "Binding {} storage buffers ({} for mesh fallback) to a descriptor set limited to {}",
                 storage_buffers + auxiliary_buffers, auxiliary_buffers, set_limit);
         }
+    }
+    // The same for storage images, only where one of them is an array.
+    size_t storage_images{};
+    bool has_image_array{};
+    for (size_t index = uses_vertex_a && uses_vertex_b ? 1 : 0; index < Maxwell::MaxShaderProgram;
+         ++index) {
+        if (key.unique_hashes[index] != 0) {
+            const Shader::Info& info{programs[index].info};
+            storage_images += Shader::NumDescriptors(info.image_descriptors) +
+                              Shader::NumDescriptors(info.image_buffer_descriptors);
+            has_image_array |= std::ranges::any_of(info.image_descriptors,
+                                                   [](const auto& desc) { return desc.count > 1; });
+        }
+    }
+    if (has_image_array && storage_images > host_info.max_descriptor_set_storage_images) {
+        throw Shader::NotImplementedException(
+            "Binding {} storage images to a descriptor set limited to {}", storage_images,
+            host_info.max_descriptor_set_storage_images);
     }
     const bool has_partial_found{
         !from_cache && !verify &&

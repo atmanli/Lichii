@@ -377,6 +377,20 @@ struct Storage : std::enable_shared_from_this<Storage> {
     Storage* scale_owner{};
     Rescale::State scale_state{Rescale::State::Native};
 
+    /// The aspects a barrier for the image names. Where the host has no S8_UINT, a format with
+    /// depth too takes its place, and a barrier has to name both aspects of such an image
+    /// (separateDepthStencilLayouts is not enabled). Copies, views and clears name `aspect`.
+    [[nodiscard]] VkImageAspectFlags BarrierAspect() const noexcept {
+        switch (host.format) {
+        case VK_FORMAT_D16_UNORM_S8_UINT:
+        case VK_FORMAT_D24_UNORM_S8_UINT:
+        case VK_FORMAT_D32_SFLOAT_S8_UINT:
+            return VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+        default:
+            return aspect;
+        }
+    }
+
     [[nodiscard]] bool HasNewerTwin() const {
         return Rescale::NativeIsStale(scale_state) && scaled && scaled->image;
     }

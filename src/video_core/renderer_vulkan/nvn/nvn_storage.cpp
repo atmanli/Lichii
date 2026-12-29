@@ -3034,7 +3034,7 @@ void Context::Impl::FlushTextureNow(CmdFlushTexture& command) {
                     .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                     .image = *s.image,
                     .subresourceRange{
-                        .aspectMask = s.aspect,
+                        .aspectMask = s.BarrierAspect(),
                         .baseMipLevel = 0,
                         .levelCount = VK_REMAINING_MIP_LEVELS,
                         .baseArrayLayer = 0,

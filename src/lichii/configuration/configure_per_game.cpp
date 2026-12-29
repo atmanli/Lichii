@@ -25,6 +25,7 @@
 #include <QAbstractButton>
 #include <QByteArray>
 #include <QCheckBox>
+#include <QComboBox>
 #include <QDesktopServices>
 #include <QDir>
 #include <QEventLoop>
@@ -790,6 +791,10 @@ void ConfigurePerGame::BuildSettings() {
     const QString content_chip = tr("Updates and DLC");
     settings_page->SetAdvancedSections(
         addons, {
+                    {tr("Mod sets"),
+                     tr("Save and switch between named groups of enabled mods"),
+                     {QStringLiteral("addon_mod_sets")},
+                     mods_chip},
                     {tr("Your own files"),
                      tr("Cheats included"),
                      {QStringLiteral("addon_own")},
@@ -1669,6 +1674,18 @@ void ConfigurePerGame::BuildAddons(int category) {
                                                 : QString::fromStdString(original_title);
     settings_page->AddAdvancedRow(category, QStringLiteral("addon_version"), name,
                                   tr("Currently detected version"), version_pill);
+
+    const int mod_set_spacing =
+        Spotlight::IsBigPictureActive() ? Spotlight::SettingsMetrics(this).Px(12, 8, 8) : 8;
+    auto* mod_set_bar = SettingsPage::ActionBar(
+        {
+            SettingsPage::BindCombo(addons_tab->ModSetComboBox()),
+            SettingsPage::BindButton(addons_tab->SaveModSetButton(), tr("Save set...")),
+            SettingsPage::BindButton(addons_tab->DeleteModSetButton(), tr("Delete set")),
+        },
+        mod_set_spacing);
+    settings_page->AddAdvancedRow(category, QStringLiteral("addon_mod_sets"), tr("Active mod set"),
+                                  tr("Applied when you save Game Settings"), mod_set_bar);
 
     const auto add_rows = [this, category](const QString& key, const QString& search_text) {
         auto* holder = new QWidget;

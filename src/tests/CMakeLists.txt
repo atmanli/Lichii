@@ -149,6 +149,7 @@ add_executable(tests
     audio_core/adpcm_decode.cpp
     audio_core/renderer_revision.cpp
     audio_core/edge_matrix.cpp
+    audio_core/delay_effect.cpp
     audio_core/mix_update_bounds.cpp
     audio_core/light_limiter_effect.cpp
     audio_core/resample.cpp

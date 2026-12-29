@@ -173,6 +173,8 @@ std::atomic<VkFormat> no_scaled_copies{};
 std::atomic<bool> no_msaa_scratch{};
 // Or there is no memory to record the draw that copies it.
 std::atomic<bool> no_framebuffers{};
+// Only for the next one.
+std::atomic<bool> no_next_framebuffer{};
 PFN_vkGetDeviceProcAddr get_device_proc_addr{};
 PFN_vkAllocateMemory allocate_memory{};
 // Image views destroyed: a decode image's go with it.
@@ -245,7 +247,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateFramebuffer(VkDevice device,
                                                  const VkFramebufferCreateInfo* info,
                                                  const VkAllocationCallbacks* callbacks,
                                                  VkFramebuffer* framebuffer) {
-    if (no_framebuffers) {
+    if (no_next_framebuffer.exchange(false) || no_framebuffers) {
         ++refusals;
         throw std::bad_alloc{};
     }
@@ -374,6 +376,7 @@ struct Harness {
         no_scaled_copies = VK_FORMAT_UNDEFINED;
         no_msaa_scratch = false;
         no_framebuffers = false;
+        no_next_framebuffer = false;
         watch = {};
     }
 
@@ -2325,6 +2328,93 @@ TEST_CASE("Every layer of a scaled target keeps its contents",
             CHECK(wrong_around == 0);
         }
     }
+    h->scheduler->Finish();
+}
+
+TEST_CASE("A guest read of a scaled image without memory to scale it down is tried again",
+          "[video_core][vulkan][scale_layers]") {
+    using Access = VideoCommon::UploadMemoryTestAccess;
+    using VideoCommon::ImageFlagBits;
+    using VideoCore::Surface::PixelFormat;
+    static constexpr u32 Size = 256;
+    static constexpr u32 Layers = 2;
+    static constexpr u32 LayerWords = Size * Size;
+    static constexpr u32 OldWord = 0x11223344;
+    const auto format = GENERATE(PixelFormat::A8B8G8R8_UNORM, PixelFormat::D32_FLOAT);
+    CAPTURE(format);
+    const bool depth = format == PixelFormat::D32_FLOAT;
+    const std::array<u32, Layers> drawn =
+        depth ? std::array{std::bit_cast<u32>(0.5f), std::bit_cast<u32>(0.75f)}
+              : std::array{0xFF0000FFU, 0xFFFF0000U};
+    const ScaledImages scale{true};
+    const auto h = std::make_unique<Harness>();
+    std::vector<u32> words(size_t{LayerWords} * Layers, OldWord);
+    const size_t guest_bytes = words.size() * sizeof(u32);
+    const auto guest = std::make_unique<GuestTextures>(
+        *h, std::span{reinterpret_cast<const u8*>(words.data()), guest_bytes});
+    auto& cache = *guest->cache;
+    VideoCommon::ImageInfo info;
+    info.format = format;
+    info.type = VideoCommon::ImageType::e2D;
+    info.size = {Size, Size, 1};
+    info.resources.layers = Layers;
+    info.num_samples = 4;
+    info.block = {0, 4, 0};
+    info.layer_stride = VideoCommon::CalculateLayerStride(info);
+    info.maybe_unaligned_layer_stride = VideoCommon::CalculateLayerSize(info);
+    REQUIRE(VideoCommon::CalculateGuestSizeInBytes(info) == guest_bytes);
+    const auto id = Access::Insert(cache, info, GuestTextures::GpuAddr, GuestTextures::CpuAddr);
+    Access::RegisterAllocation(cache, id);
+    auto& image = Access::Get(cache, id);
+    h->runtime->TransitionImageLayout(image);
+
+    // Scaled up without the views and framebuffers that the draws in both directions use.
+    refusals = 0;
+    no_next_framebuffer = true;
+    REQUIRE_FALSE(image.ScaleUp());
+    REQUIRE(refusals == 1);
+    REQUIRE(image.ScaleUp(true));
+    h->scheduler->RequestOutsideRenderPassOperationContext();
+    h->scheduler->Record([handle = image.Handle(), depth](Vulkan::vk::CommandBuffer cmdbuf) {
+        WaitForPasses(cmdbuf);
+        for (u32 layer = 0; layer < Layers; ++layer) {
+            const f32 value = layer == 0 ? 0.5f : 0.75f;
+            if (depth) {
+                cmdbuf.ClearDepthStencilImage(
+                    handle, VK_IMAGE_LAYOUT_GENERAL, {.depth = value, .stencil = 0},
+                    VkImageSubresourceRange{VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, layer, 1});
+                continue;
+            }
+            const f32 red = layer == 0 ? 1.0f : 0.0f;
+            cmdbuf.ClearColorImage(
+                handle, VK_IMAGE_LAYOUT_GENERAL,
+                VkClearColorValue{.float32 = {red, 0.0f, 1.0f - red, 1.0f}},
+                VkImageSubresourceRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, layer, 1});
+        }
+        WaitForPasses(cmdbuf);
+    });
+    Access::MarkDrawn(cache, id);
+    h->scheduler->Finish();
+    const auto wrong = [&](u32 layer, u32 word) {
+        guest->device.ReadBlockUnsafe(GuestTextures::CpuAddr, words.data(), guest_bytes);
+        const auto texels = std::span{words}.subspan(size_t{layer} * LayerWords, LayerWords);
+        return std::ssize(texels) - std::ranges::count(texels, word);
+    };
+
+    refusals = 0;
+    no_next_framebuffer = true;
+    REQUIRE_NOTHROW(cache.DownloadMemory(GuestTextures::CpuAddr, guest_bytes));
+    CHECK(refusals == 1);
+    CHECK(image.IsRescaled());
+    CHECK(True(image.flags & ImageFlagBits::GpuModified));
+    CHECK(wrong(0, OldWord) == 0);
+    CHECK(wrong(1, OldWord) == 0);
+
+    cache.DownloadMemory(GuestTextures::CpuAddr, guest_bytes);
+    CHECK(image.IsRescaled());
+    CHECK(False(image.flags & ImageFlagBits::GpuModified));
+    CHECK(wrong(0, drawn[0]) == 0);
+    CHECK(wrong(1, drawn[1]) == 0);
     h->scheduler->Finish();
 }
 

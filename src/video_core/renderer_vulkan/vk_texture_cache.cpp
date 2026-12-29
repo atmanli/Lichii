@@ -4914,8 +4914,9 @@ bool Image::TryDownloadMemory(std::span<VkBuffer> buffers_span, std::span<size_t
         }
     };
     const bool is_rescaled = True(flags & ImageFlagBits::Rescaled);
-    if (is_rescaled) {
-        ScaleDown();
+    if (is_rescaled && !ScaleDown()) {
+        // The scaled image is still the current one, and the copies are for the guest's size.
+        return false;
     }
 
     if (info.num_samples > 1) {

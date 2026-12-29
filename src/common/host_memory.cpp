@@ -35,10 +35,14 @@
 #include <vector>
 #endif
 #elif defined(__APPLE__)
-#include <sys/types.h>
-#include <sys/random.h>
-#include <mach/vm_map.h>
 #include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <mach/vm_map.h>
+#include <os/lock.h>
+#include <sys/random.h>
+#include <sys/sysctl.h>
+#include <sys/types.h>
+#include <time.h>
 #elif defined(__FreeBSD__)
 #include <sys/shm.h>
 #elif defined(__OPENORBIS__)
@@ -66,7 +70,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
+#include <optional>
 #include <random>
+#include <span>
+#include <type_traits>
 #include <utility>
 
 #include "common/alignment.h"
@@ -1062,6 +1069,37 @@ static int shm_open_anon(int flags, mode_t mode) {
 
 #ifdef __linux__
 std::atomic<int> g_guest_file{-1}; ///< The newest guest memory's
+#elif defined(__APPLE__)
+/// Guest memory with two mappings of the same shared memory
+struct GuestMapping {
+    u64 backing{};
+    u64 backing_size{};
+    u64 virtual_base{};
+    u64 virtual_size{};
+    GuestMapping* next{};
+};
+
+/// What ReadFootprint has to know. The lock is held for all of a count and while guest memory is
+/// unmapped, so a count sees each guest memory whole or not at all.
+struct GuestMappings {
+    // Not a std::mutex: guest memory can still be released when the process ends and the
+    // destructors of globals run.
+    os_unfair_lock mutex = OS_UNFAIR_LOCK_INIT;
+    GuestMapping* first{};
+    u32 in_vms{}; ///< VMs of the Hypervisor backend that have guest memory mapped too
+    bool has_count{};
+    std::optional<u64> last_count; ///< No value when that count failed
+    u64 last_count_ns{};
+
+    void lock() noexcept {
+        os_unfair_lock_lock(&mutex);
+    }
+    void unlock() noexcept {
+        os_unfair_lock_unlock(&mutex);
+    }
+};
+static_assert(std::is_trivially_destructible_v<GuestMappings>);
+constinit GuestMappings g_guest_mappings;
 #endif
 
 class HostMemory::Impl {
@@ -1184,6 +1222,14 @@ public:
         }
 #ifdef __linux__
         g_guest_file.store(fd, std::memory_order_relaxed);
+#elif defined(__APPLE__)
+        if (fd >= 0) {
+            std::scoped_lock lock{g_guest_mappings};
+            mapping = {reinterpret_cast<u64>(backing_base), backing_size,
+                       reinterpret_cast<u64>(virtual_base), virtual_size, g_guest_mappings.first};
+            g_guest_mappings.first = &mapping;
+            g_guest_mappings.has_count = false;
+        }
 #endif
         return true;
     }
@@ -1318,6 +1364,24 @@ public:
 private:
     /// Release all resources in the object
     void Release() {
+#ifdef __APPLE__
+        if (mapping.backing != 0) {
+            bool unmapped;
+            {
+                std::scoped_lock lock{g_guest_mappings};
+                GuestMapping** at = &g_guest_mappings.first;
+                while (*at != &mapping) {
+                    at = &(*at)->next;
+                }
+                *at = mapping.next;
+                g_guest_mappings.has_count = false;
+                unmapped = munmap(virtual_base, virtual_size) == 0;
+                unmapped &= munmap(backing_base, backing_size) == 0;
+            }
+            ASSERT_MSG(unmapped, "munmap failed: {}", strerror(errno));
+            virtual_base = backing_base = reinterpret_cast<u8*>(MAP_FAILED);
+        }
+#endif
         if (page_states != nullptr) {
             munmap(page_states, page_states_size);
         }
@@ -1435,6 +1499,9 @@ private:
     }
 
     int fd{-1}; // memfd file descriptor, -1 is the error value of memfd_create
+#ifdef __APPLE__
+    GuestMapping mapping{}; ///< In g_guest_mappings, unless it is empty
+#endif
     FreeRegionManager free_manager{};
     size_t host_page_size{PageAlignment};
     u32* page_states{};
@@ -2065,6 +2132,170 @@ u64 HostMemory::SharedGuestBytes() noexcept {
     return 0;
 #endif
 }
+
+#ifdef __APPLE__
+/// Makes macOS answer questions about this process's pages with what each mapping adds to its
+/// footprint, instead of with the memory behind the mapping. Not documented, but there since macOS
+/// 10.14. It stays on, for this process only: child processes start without it.
+static bool CountPagesByMapping() {
+    static const bool counts = [] {
+        int on = 1;
+        return sysctlbyname("vm.self_region_footprint", nullptr, nullptr, &on, sizeof(on)) == 0;
+    }();
+    return counts;
+}
+
+/// One entry for each host page of a range, or false when macOS doesn't tell.
+static bool QueryPages(u64 address, std::span<int> pages) {
+    mach_vm_size_t count = pages.size();
+    return mach_vm_page_range_query(mach_task_self(), address, pages.size() * vm_page_size,
+                                    reinterpret_cast<mach_vm_address_t>(pages.data()),
+                                    &count) == KERN_SUCCESS &&
+           count == pages.size();
+}
+
+/// Whether macOS has the shared memory behind a mapping as one object, from its start. Only then is
+/// the offset of another mapping's region the one in the shared memory.
+static bool IsOneObject(u64 address, u64 bytes) {
+    mach_vm_address_t at = address;
+    mach_vm_size_t size = 0;
+    vm_region_basic_info_data_64_t region{};
+    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t object = MACH_PORT_NULL;
+    return mach_vm_region(mach_task_self(), &at, &size, VM_REGION_BASIC_INFO_64,
+                          reinterpret_cast<vm_region_info_t>(&region), &count,
+                          &object) == KERN_SUCCESS &&
+           at == address && size >= bytes && region.offset == 0;
+}
+
+/// The pages of guest memory that were used through both mappings, in bytes. One that is mapped at
+/// two of the game's addresses and was never used through the other mapping isn't found.
+static std::optional<u64> CountTwiceCounted(const GuestMapping& memory) {
+    if (!IsOneObject(memory.backing, memory.backing_size)) {
+        return std::nullopt;
+    }
+    const mach_port_t self = mach_task_self();
+    const u64 page_size = vm_page_size;
+    const auto counted = [](int page) {
+        return (page & (VM_PAGE_QUERY_PAGE_PRESENT | VM_PAGE_QUERY_PAGE_PAGED_OUT)) != 0;
+    };
+    std::array<int, 1024> mapped;
+    std::array<int, 1024> behind;
+    u64 twice = 0;
+    const u64 end = memory.virtual_base + memory.virtual_size;
+    for (mach_vm_address_t next = memory.virtual_base; next < end;) {
+        mach_vm_address_t at = next;
+        mach_vm_size_t size = 0;
+        vm_region_basic_info_data_64_t region{};
+        mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t object = MACH_PORT_NULL;
+        if (mach_vm_region(self, &at, &size, VM_REGION_BASIC_INFO_64,
+                           reinterpret_cast<vm_region_info_t>(&region), &count,
+                           &object) != KERN_SUCCESS) {
+            return std::nullopt;
+        }
+        if (at >= end) {
+            break;
+        }
+        if (u64{at} + size <= next) {
+            return std::nullopt; // Not a region that goes on from here.
+        }
+        // The game's mappings can change meanwhile, so a region can start before what is left.
+        const u64 start = (std::max)(u64{at}, u64{next});
+        next = (std::min)(u64{at} + size, end);
+        if (region.protection == VM_PROT_NONE) {
+            continue; // Reserved, or can't be accessed: it counts nothing.
+        }
+        mach_vm_address_t same_at = at;
+        mach_vm_size_t same_size = 0;
+        vm_region_extended_info_data_t extended{};
+        count = VM_REGION_EXTENDED_INFO_COUNT;
+        if (mach_vm_region(self, &same_at, &same_size, VM_REGION_EXTENDED_INFO,
+                           reinterpret_cast<vm_region_info_t>(&extended), &count,
+                           &object) != KERN_SUCCESS ||
+            same_at != at || same_size != size) {
+            return std::nullopt; // The game's mappings changed in between.
+        }
+        // Pages of a file, which guest memory has when there is no shared memory, are not in the
+        // footprint.
+        if (extended.external_pager != 0 || extended.share_mode == SM_EMPTY ||
+            extended.share_mode == SM_PRIVATE) {
+            continue;
+        }
+        // Shared memory is SM_TRUESHARED. Anything else than the two, or a part that the shared
+        // memory doesn't have, isn't guest memory as it is mapped here.
+        if ((extended.share_mode != SM_SHARED && extended.share_mode != SM_TRUESHARED) ||
+            region.offset + (next - at) > memory.backing_size) {
+            return std::nullopt;
+        }
+        // Most regions are done after a few pages, once every page they count was found. What the
+        // game does meanwhile can make the number wrong either way: pages used for the first time
+        // can end the search early, or be found though the footprint was read before, and a
+        // mapping that changes after its region was read has other pages behind it.
+        u64 left = u64{extended.pages_resident} + extended.pages_swapped_out;
+        const u64 pages = (next - start) / page_size;
+        for (u64 page = 0; page < pages && left != 0; page += mapped.size()) {
+            const u64 now = (std::min)(pages - page, u64{mapped.size()});
+            const u64 offset = page * page_size;
+            const auto part = std::span{mapped}.first(now);
+            if (!QueryPages(start + offset, part)) {
+                return std::nullopt;
+            }
+            const u64 here = static_cast<u64>(std::ranges::count_if(part, counted));
+            left -= (std::min)(left, here);
+            if (here == 0) {
+                continue;
+            }
+            const u64 same = memory.backing + region.offset + (start - at) + offset;
+            if (!QueryPages(same, std::span{behind}.first(now))) {
+                return std::nullopt;
+            }
+            for (u64 i = 0; i < now; ++i) {
+                twice += counted(mapped[i]) && counted(behind[i]) ? page_size : 0;
+            }
+        }
+    }
+    return twice;
+}
+std::optional<HostMemory::Footprint> HostMemory::ReadFootprint(bool reuse) noexcept {
+    constexpr u64 Second = 1'000'000'000;
+    auto& guest = g_guest_mappings;
+    std::scoped_lock lock{guest};
+    task_vm_info_data_t task{};
+    mach_msg_type_number_t size = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&task), &size) !=
+        KERN_SUCCESS) {
+        return std::nullopt;
+    }
+    Footprint footprint{.bytes = task.phys_footprint};
+    // Nothing tells what a VM's mapping adds.
+    if (guest.in_vms != 0) {
+        return footprint;
+    }
+    if (guest.first == nullptr) {
+        footprint.twice = 0;
+        return footprint;
+    }
+    if (!reuse || !guest.has_count ||
+        clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - guest.last_count_ns >= Second) {
+        guest.last_count = CountPagesByMapping() ? std::optional<u64>{0} : std::nullopt;
+        for (const GuestMapping* memory = guest.first; memory != nullptr && guest.last_count;
+             memory = memory->next) {
+            const std::optional<u64> twice = CountTwiceCounted(*memory);
+            guest.last_count = twice ? std::optional{*guest.last_count + *twice} : std::nullopt;
+        }
+        guest.has_count = true;
+        guest.last_count_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    }
+    footprint.twice = guest.last_count;
+    return footprint;
+}
+
+void HostMemory::NoteMappedInVm(bool mapped) noexcept {
+    std::scoped_lock lock{g_guest_mappings};
+    g_guest_mappings.in_vms += mapped ? 1 : -1;
+}
+#endif
 
 u64 HostMemory::CommittedBytes() const noexcept {
 #ifdef _WIN32

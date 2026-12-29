@@ -76,6 +76,7 @@ private:
     static constexpr u64 FallbackSlotSize = 0x1000;
 
     u64 m_dram_size{};
+    bool m_has_dram{}; ///< The VM maps guest memory
     u8* m_tables{};
     u8* m_fallback_pool{};
     u64 m_next_table_offset{};

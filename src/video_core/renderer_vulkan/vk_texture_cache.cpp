@@ -6138,6 +6138,9 @@ void Image::ScaleUpCopies(std::span<const BufferImageCopy> copies) {
         // none does.
         const auto scale_axis = [level](u32 from, u32 to, s32 samples, s32& src_start, s32& src_end,
                                         s32& dst_start, s32& dst_end) {
+            if (src_start >= src_end) {
+                return false; // Part of a pixel, which the upload leaves out too.
+            }
             const s64 src_size = (std::max)(from >> samples >> level, 1U);
             const s64 dst_size = (std::max)(to >> samples >> level, 1U);
             const auto first_at = [&](s32 texel) {
@@ -6147,11 +6150,12 @@ void Image::ScaleUpCopies(std::span<const BufferImageCopy> copies) {
                 return static_cast<s32>((2 * s64{scaled} + 1) * src_size / (2 * dst_size));
             };
             dst_start = first_at(src_start);
-            dst_end = first_at(src_end);
+            // A centre on the edge between two may show either, so both of them write it.
+            dst_end = static_cast<s32>((2 * src_end * dst_size + src_size) / (2 * src_size));
             // Edges that scale to whole texels keep the scale of the image as they are.
             if (src_start * dst_size % src_size != 0 || src_end * dst_size % src_size != 0) {
-                src_start = shown_by(dst_start);
-                src_end = shown_by(dst_end - 1) + 1;
+                src_start = (std::min)(shown_by(dst_start), src_end - 1);
+                src_end = (std::min)(shown_by(dst_end - 1) + 1, src_end);
             }
             return dst_start < dst_end;
         };

@@ -7367,16 +7367,16 @@ bool AccelerateDMA::DmaBufferImageCopy(const Tegra::DMA::ImageCopy& copy_info,
 
     if constexpr (IS_IMAGE_UPLOAD) {
         texture_cache.PrepareImage(image_id, true, false);
+        const auto& info = image->info;
+        const bool is_partial = copy.image_offset.x != 0 || copy.image_offset.y != 0 ||
+                                copy.image_extent.width < info.size.width ||
+                                copy.image_extent.height < info.size.height ||
+                                info.resources.levels > 1 || info.resources.layers > 1;
         try {
-            image->UploadMemory(buffer->Handle(), offset, copy_span);
+            image->UploadMemory(buffer->Handle(), offset, copy_span, is_partial);
         } catch (const std::bad_alloc&) {
-            const auto& info = image->info;
-            if (info.num_samples > 1 &&
-                False(image->flags & VideoCommon::ImageFlagBits::CpuModified) &&
-                (copy.image_offset.x != 0 || copy.image_offset.y != 0 ||
-                 copy.image_extent.width < info.size.width ||
-                 copy.image_extent.height < info.size.height || info.resources.levels > 1 ||
-                 info.resources.layers > 1)) {
+            if (info.num_samples > 1 && is_partial &&
+                False(image->flags & VideoCommon::ImageFlagBits::CpuModified)) {
                 // The engine would write old guest memory around the copy, and the image would be
                 // loaded from that: skip the copy rather than lose what the GPU drew around it.
                 texture_cache.NoteRefusedHelper("copy into", *image);

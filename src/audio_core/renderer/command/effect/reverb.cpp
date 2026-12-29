@@ -3,6 +3,7 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <numbers>
 #include <ranges>
 
@@ -75,11 +76,17 @@ constexpr std::array<std::array<f32, ReverbInfo::MaxDelayLines>, ReverbInfo::Num
 /**
  * Update the ReverbInfo state according to the given parameters.
  *
- * @param params - Input parameters to update the state.
- * @param state  - State to be updated.
+ * @param params     - Input parameters to update the state.
+ * @param state      - State to be updated.
+ * @param initialize - The state is new: take the values asked for at once. A later update moves
+ *                     a quarter of the way to them.
  */
 static void UpdateReverbEffectParameter(const ReverbInfo::ParameterVersion2& params,
-                                        ReverbInfo::State& state) {
+                                        ReverbInfo::State& state, const bool initialize) {
+    const auto approach = [initialize](auto current, decltype(current) target) {
+        return initialize ? target : current + (target - current) / 4;
+    };
+
     const auto pow_10 = [](f32 val) -> f32 {
         return (val >= 0.0f) ? 1.0f : (val <= -5.3f) ? 0.0f : std::pow(10.0f, val);
     };
@@ -99,31 +106,28 @@ static void UpdateReverbEffectParameter(const ReverbInfo::ParameterVersion2& par
 
     for (u32 i = 0; i < ReverbInfo::MaxDelayTaps; i++) {
         int target_delay = ((pre_delay_time + EarlyDelayTimes[params.early_mode][i]) * sample_rate).to_int();
+        // TapOut takes an index below the line's sample count, and the delay is stored plus one.
+        // An empty line gives -1, which TapOut reads at the input.
         if (target_delay < 0) target_delay = 0;
-        if (target_delay > state.pre_delay_line.sample_count_max) target_delay = state.pre_delay_line.sample_count_max;
+        target_delay = (std::min)(target_delay, state.pre_delay_line.sample_count_max - 2);
 
-        int old_delay = state.early_delay_times[i] - 1;
-        int smooth_delay = old_delay + (target_delay - old_delay) / 4;
-        state.early_delay_times[i] = smooth_delay + 1;
+        state.early_delay_times[i] = approach(state.early_delay_times[i] - 1, target_delay) + 1;
 
         auto target_gain = Common::FixedPoint<50, 14>::from_base(params.early_gain) * EarlyDelayGains[params.early_mode][i];
         if (target_gain.to_float() < 0.0f) target_gain = Common::FixedPoint<50, 14>(0.0f);
         if (target_gain.to_float() > 1.0f) target_gain = Common::FixedPoint<50, 14>(1.0f);
+        if (params.channel_count == 2 && (i == 4 || i == 5)) {
+            target_gain *= Common::FixedPoint<50, 14>(0.5f);
+        }
 
-        state.early_gains[i] = state.early_gains[i] + (target_gain - state.early_gains[i]) / 4;
-    }
-
-    if (params.channel_count == 2) {
-        state.early_gains[4] *= Common::FixedPoint<50, 14>(0.5f);
-        state.early_gains[5] *= Common::FixedPoint<50, 14>(0.5f);
+        state.early_gains[i] = approach(state.early_gains[i], target_gain);
     }
 
     int target_pre_time = ((pre_delay_time + EarlyDelayTimes[params.early_mode][10]) * sample_rate).to_int();
     if (target_pre_time < 0) target_pre_time = 0;
-    if (target_pre_time > state.pre_delay_line.sample_count_max) target_pre_time = state.pre_delay_line.sample_count_max;
+    target_pre_time = (std::min)(target_pre_time, state.pre_delay_line.sample_count_max - 1);
 
-    int old_pre_time = state.pre_delay_time;
-    state.pre_delay_time = old_pre_time + (target_pre_time - old_pre_time) / 4;
+    state.pre_delay_time = approach(state.pre_delay_time, target_pre_time);
 
     if (!unk_initialized) {
         unk_value = cos((1280.0f / sample_rate).to_float());
@@ -135,23 +139,24 @@ static void UpdateReverbEffectParameter(const ReverbInfo::ParameterVersion2& par
         if (target_fdn_delay < 0) target_fdn_delay = 0;
         if (target_fdn_delay > state.fdn_delay_lines[i].sample_count_max) target_fdn_delay = state.fdn_delay_lines[i].sample_count_max;
 
-        int old_fdn = state.fdn_delay_lines[i].sample_count;
-        state.fdn_delay_lines[i].sample_count = old_fdn + (target_fdn_delay - old_fdn) / 4;
+        state.fdn_delay_lines[i].sample_count =
+            approach(state.fdn_delay_lines[i].sample_count, target_fdn_delay);
         state.fdn_delay_lines[i].buffer_end = &state.fdn_delay_lines[i].buffer[state.fdn_delay_lines[i].sample_count - 1];
 
         int target_decay_delay = (DecayDelayTimes[params.late_mode][i] * sample_rate).to_int();
         if (target_decay_delay < 0) target_decay_delay = 0;
         if (target_decay_delay > state.decay_delay_lines[i].sample_count_max) target_decay_delay = state.decay_delay_lines[i].sample_count_max;
 
-        int old_decay = state.decay_delay_lines[i].sample_count;
-        state.decay_delay_lines[i].sample_count = old_decay + (target_decay_delay - old_decay) / 4;
+        state.decay_delay_lines[i].sample_count =
+            approach(state.decay_delay_lines[i].sample_count, target_decay_delay);
         state.decay_delay_lines[i].buffer_end = &state.decay_delay_lines[i].buffer[state.decay_delay_lines[i].sample_count - 1];
 
         auto colouration = Common::FixedPoint<50, 14>::from_base(params.colouration);
         if (colouration.to_float() < 0.0f) colouration = Common::FixedPoint<50, 14>(0.0f);
         if (colouration.to_float() > 1.0f) colouration = Common::FixedPoint<50, 14>(1.0f);
 
-        state.decay_delay_lines[i].decay = state.decay_delay_lines[i].decay + (0.5999755859375f * (1.0f - colouration) - state.decay_delay_lines[i].decay) / 4;
+        state.decay_delay_lines[i].decay =
+            approach(state.decay_delay_lines[i].decay, 0.5999755859375f * (1.0f - colouration));
 
         auto decay_time_fp = Common::FixedPoint<50, 14>::from_base(params.decay_time);
         if (decay_time_fp.to_float() <= 0.0f) decay_time_fp = Common::FixedPoint<50, 14>(0.0001f);
@@ -186,8 +191,9 @@ static void UpdateReverbEffectParameter(const ReverbInfo::ParameterVersion2& par
             d = 1.0f - c;
         }
 
-        state.hf_decay_prev_gain[i] = state.hf_decay_prev_gain[i] + (c - state.hf_decay_prev_gain[i]) / 4;
-        state.hf_decay_gain[i] = state.hf_decay_gain[i] + (pow_10((b / 1000).to_float()) * d * 0.70709228515625f - state.hf_decay_gain[i]) / 4;
+        state.hf_decay_prev_gain[i] = approach(state.hf_decay_prev_gain[i], c);
+        state.hf_decay_gain[i] =
+            approach(state.hf_decay_gain[i], pow_10((b / 1000).to_float()) * d * 0.70709228515625f);
 
         state.prev_feedback_output[i] = 0;
     }
@@ -222,7 +228,7 @@ static void InitializeReverbEffect(const ReverbInfo::ParameterVersion2& params,
     const auto center_delay_time{(5 * delay).to_uint_floor()};
     state.center_delay_line.Initialize(center_delay_time, 1.0f);
 
-    UpdateReverbEffectParameter(params, state);
+    UpdateReverbEffectParameter(params, state, true);
 
     for (u32 i = 0; i < ReverbInfo::MaxDelayLines; i++) {
         std::ranges::fill(state.fdn_delay_lines[i].buffer, 0);
@@ -456,7 +462,7 @@ void ReverbCommand::Process(const AudioRenderer::CommandListProcessor& processor
 
     if (effect_enabled) {
         if (parameter.state == ReverbInfo::ParameterState::Updating) {
-            UpdateReverbEffectParameter(parameter, *state_);
+            UpdateReverbEffectParameter(parameter, *state_, false);
         } else if (parameter.state == ReverbInfo::ParameterState::Initialized) {
             InitializeReverbEffect(parameter, *state_, long_size_pre_delay_supported);
         }

@@ -1270,6 +1270,9 @@ private:
     [[nodiscard]] std::optional<Async_Buffer> TryDownloadStagingBuffer(u64 size,
                                                                        bool deferred = false);
 
+    /// Waits for the copies recorded to a download's staging buffer, made visible to the host.
+    void FinishDownload();
+
     /// Downloads copies there is no staging buffer for (TryDownloadStagingBuffer) through a
     /// smaller one, waiting for the GPU at each piece: slow, but guest memory gets every byte.
     /// `get_copy(index)` returns the buffer and the copy; its dst_offset is only used with

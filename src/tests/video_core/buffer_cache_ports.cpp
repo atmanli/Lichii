@@ -4392,6 +4392,7 @@ TEST_CASE("A download without memory for its staging buffer is done in pieces",
     // With memory: one staging buffer and one wait each, as many as there are downloads.
     const u32 downloads = path == Path::OneBuffer ? 3 : 1;
     REQUIRE(whole.runtime.finishes == downloads);
+    REQUIRE(whole.runtime.host_read_barriers == downloads);
     REQUIRE(whole.runtime.allocations == downloads);
     REQUIRE(whole.runtime.deferred_downloads == 0);
     REQUIRE(whole.runtime.refusals == 0);
@@ -4403,9 +4404,8 @@ TEST_CASE("A download without memory for its staging buffer is done in pieces",
     download(f);
     REQUIRE(f.runtime.refusals != 0);
     REQUIRE(f.runtime.finishes > downloads);
-    // The host reads each piece behind a barrier of its own. One by one, two buffers fit whole.
-    const u32 fitting = path == Path::OneBuffer ? 2 : 0;
-    REQUIRE(f.runtime.host_read_barriers == f.runtime.finishes - fitting);
+    // The host reads each piece behind a barrier of its own.
+    REQUIRE(f.runtime.host_read_barriers == f.runtime.finishes);
     REQUIRE(f.GuestMatches(PiecesFixture::Expected()));
     REQUIRE(f.Marks() == whole.Marks());
     // The pieces' staging buffer outlives the waits, and is given back once.

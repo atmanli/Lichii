@@ -668,11 +668,7 @@ void BufferCache<P>::DownloadRangesMemory(std::span<const std::pair<DAddr, u64>>
                 }
                 runtime.CopyBuffer(staging->buffer, buffer, buffer_copies, true);
             }
-            if constexpr (has_mapped) {
-                runtime.FinishForHostRead();
-            } else {
-                runtime.Finish();
-            }
+            FinishDownload();
             land(&*staging);
         }
     }
@@ -6094,6 +6090,15 @@ auto BufferCache<P>::TryDownloadStagingBuffer(u64 size, bool deferred)
 }
 
 template <class P>
+void BufferCache<P>::FinishDownload() {
+    if constexpr (requires { runtime.FinishForHostRead(); }) {
+        runtime.FinishForHostRead();
+    } else {
+        runtime.Finish();
+    }
+}
+
+template <class P>
 template <typename GetCopy>
 void BufferCache<P>::DownloadInPieces(size_t num_copies, u64 total_size_bytes, GetCopy&& get_copy,
                                       std::span<u8> held) {
@@ -6128,11 +6133,7 @@ void BufferCache<P>::DownloadInPieces(size_t num_copies, u64 total_size_bytes, G
     boost::container::small_vector<Part, 16> parts;
     u64 used = 0;
     const auto land = [&] {
-        if constexpr (requires { runtime.FinishForHostRead(); }) {
-            runtime.FinishForHostRead();
-        } else {
-            runtime.Finish();
-        }
+        FinishDownload();
         used = 0;
         if (!held.empty()) {
             for (const Part& part : parts) {
@@ -6226,7 +6227,7 @@ void BufferCache<P>::DownloadBuffersMemory(std::span<const BufferId> buffer_ids)
         buffer.MarkUsage(download.copy.src_offset, download.copy.size);
         runtime.CopyBuffer(download_staging.buffer, buffer, std::span{&download.copy, 1}, true);
     }
-    runtime.Finish();
+    FinishDownload();
     const u8* const mapped_memory = download_staging.mapped_span.data();
     DAddr landing_begin = ~DAddr{0};
     DAddr landing_end = 0;
@@ -6315,7 +6316,7 @@ void BufferCache<P>::DownloadBufferMemory(Buffer& buffer, DAddr device_addr, u64
             buffer.MarkUsage(copy.src_offset, copy.size);
         }
         runtime.CopyBuffer(download_staging.buffer, buffer, copies_span, true);
-        runtime.Finish();
+        FinishDownload();
         const VideoCore::DownloadLanding landing{landing_begin, landing_end};
         const Common::RangeSet<DAddr> cpu_written = PendingCpuWriteRanges();
         for (const BufferCopy& copy : copies) {

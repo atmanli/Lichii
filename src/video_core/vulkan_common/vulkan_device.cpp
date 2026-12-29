@@ -2337,6 +2337,11 @@ void Device::RemoveUnsuitableExtensions() {
     // and reports accelerated 16-bit dot products only before GFX11. AMD's driver exposes them
     // from RDNA2 on and reports accelerated mixed-signedness dot4 from RDNA3 on. The Mesh Shaders
     // setting picks Native or Compute instead (from community PR #814).
+    // On newer GPUs native draws work with RADV, but it submits task shaders as a gang with the
+    // graphics work, and amdgpu before Linux 7.3.4 leaks a fence for every gang (CVE-2026-99866).
+    // That fits the kernel memory a Navi 33 loses until the next reboot: over 50 MB in a few
+    // minutes of Ocarina of Time, none on the fallback (#791). VTX-HLE has no fallback, so it keeps
+    // native draws there.
     const VkDriverId mesh_driver = properties.driver.driverID;
     const auto& dot_product = properties.integer_dot_product;
     const bool rdna2_mesh =
@@ -2345,6 +2350,11 @@ void Device::RemoveUnsuitableExtensions() {
         ((mesh_driver == VK_DRIVER_ID_AMD_PROPRIETARY ||
           mesh_driver == VK_DRIVER_ID_AMD_OPEN_SOURCE) &&
          !dot_product.integerDotProduct4x8BitPackedMixedSignednessAccelerated);
+#ifdef LICHII_ENABLE_VTX_HLE
+    const bool vtx_hle_requested = vtx_requested;
+#else
+    constexpr bool vtx_hle_requested = false;
+#endif
     const Settings::MeshShaderMode mesh_mode = Settings::values.mesh_shaders.GetValue();
     if (extensions.mesh_shader && mesh_mode == Settings::MeshShaderMode::Compute) {
         LOG_INFO(Render_Vulkan, "Mesh Shaders setting: task/mesh draws use the compute fallback");
@@ -2357,6 +2367,11 @@ void Device::RemoveUnsuitableExtensions() {
                                     "native mesh draws hang the GPU there");
             extensions.mesh_shader = false;
         }
+    } else if (extensions.mesh_shader && mesh_driver == VK_DRIVER_ID_MESA_RADV &&
+               mesh_mode == Settings::MeshShaderMode::Automatic && !vtx_hle_requested) {
+        LOG_INFO(Render_Vulkan, "RADV: task/mesh draws use the compute fallback, because native "
+                                "mesh draws make the kernel leak memory");
+        extensions.mesh_shader = false;
     }
     RemoveExtensionFeatureIfUnsuitable(extensions.mesh_shader, features.mesh_shader,
                                        VK_EXT_MESH_SHADER_EXTENSION_NAME);

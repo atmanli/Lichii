@@ -745,12 +745,19 @@ NvResult nvhost_as_gpu::Remap(std::span<IoctlRemapEntry> entries) {
                 return NvResult::BadValue;
             }
 
+            const u64 handle_offset = static_cast<u64>(entry.handle_offset_big_pages)
+                                      << vm.big_page_size_bits;
+            if (handle_offset > handle->aligned_size ||
+                size > handle->aligned_size - handle_offset) {
+                LOG_WARNING(Service_NVDRV, "Remap range is outside handle {}", entry.handle);
+                return NvResult::BadValue;
+            }
+
             DAddr base = nvmap.PinHandle(entry.handle, false);
             if (base == 0) {
                 return NvResult::BadValue;
             }
-            DAddr device_address{static_cast<DAddr>(
-                base + (static_cast<u64>(entry.handle_offset_big_pages) << vm.big_page_size_bits))};
+            DAddr device_address{static_cast<DAddr>(base + handle_offset)};
 
             gmmu->Map(virtual_address, device_address, size,
                       static_cast<Tegra::PTEKind>(entry.kind), use_big_pages);
@@ -777,6 +784,12 @@ NvResult nvhost_as_gpu::MapBufferEx(IoctlMapBufferEx& params) {
     if ((params.flags & MappingFlags::Remap) != MappingFlags::None) {
         if (auto const it = mapping_map.find(params.offset); it != mapping_map.end()) {
             auto const mapping = it->second;
+            if (params.buffer_offset < 0 || static_cast<u64>(params.buffer_offset) > mapping.size ||
+                params.mapping_size > mapping.size - static_cast<u64>(params.buffer_offset)) {
+                LOG_WARNING(Service_NVDRV, "Remap range is outside the mapping: {:#x}",
+                            params.offset);
+                return NvResult::BadValue;
+            }
             if (mapping.size < params.mapping_size) {
                 LOG_WARNING(Service_NVDRV, "Cannot remap a partially mapped GPU address space region: {:#x}", params.offset);
                 return NvResult::BadValue;
@@ -796,12 +809,14 @@ NvResult nvhost_as_gpu::MapBufferEx(IoctlMapBufferEx& params) {
         return NvResult::BadValue;
     }
 
-    const DAddr base = nvmap.PinHandle(params.handle, false);
-    if (base == 0) {
+    // A mapping_size of 0 means "the whole original handle", so check that effective size.
+    const u64 map_size = params.mapping_size ? params.mapping_size : handle->orig_size;
+    if (params.buffer_offset < 0 || static_cast<u64>(params.buffer_offset) > handle->aligned_size ||
+        map_size > handle->aligned_size - static_cast<u64>(params.buffer_offset)) {
+        LOG_WARNING(Service_NVDRV, "Mapping {:#x} bytes at offset {:#x} is outside handle {}",
+                    map_size, params.buffer_offset, params.handle);
         return NvResult::BadValue;
     }
-    DAddr device_address = DAddr(base + params.buffer_offset);
-    u64 size{params.mapping_size ? params.mapping_size : handle->orig_size};
 
     bool big_page{[&]() {
         if (Common::IsAligned(handle->align, vm.big_page_size)) {
@@ -814,16 +829,38 @@ NvResult nvhost_as_gpu::MapBufferEx(IoctlMapBufferEx& params) {
         }
     }()};
 
-    if ((params.flags & MappingFlags::Fixed) != MappingFlags::None) {
-        auto alloc{allocation_map.upper_bound(params.offset)};
+    u64 size{map_size};
+    const bool fixed = (params.flags & MappingFlags::Fixed) != MappingFlags::None;
+    bool use_big_pages{big_page};
+    auto alloc{allocation_map.end()};
+    if (fixed) {
+        alloc = allocation_map.upper_bound(params.offset);
 
-        if (alloc-- == allocation_map.begin() ||
-            (params.offset - alloc->first) + size > alloc->second.size) {
+        if (alloc-- == allocation_map.begin() || size > alloc->second.size ||
+            static_cast<u64>(params.offset - alloc->first) > alloc->second.size - size) {
             ASSERT_MSG(false, "Cannot perform a fixed mapping into an unallocated region!");
             return NvResult::BadValue;
         }
 
-        const bool use_big_pages = alloc->second.big_pages && big_page;
+        use_big_pages = alloc->second.big_pages && big_page;
+    }
+
+    // A mapping covers whole pages, so the rounded length must fit too. Checked before pinning.
+    const u64 mapped_size =
+        Common::AlignUp(size, use_big_pages ? vm.big_page_size : VM::LICHII_PAGESIZE);
+    if (mapped_size > handle->aligned_size - static_cast<u64>(params.buffer_offset)) {
+        LOG_WARNING(Service_NVDRV, "Mapping {:#x} bytes at offset {:#x} is outside handle {}",
+                    mapped_size, params.buffer_offset, params.handle);
+        return NvResult::BadValue;
+    }
+
+    const DAddr base = nvmap.PinHandle(params.handle, false);
+    if (base == 0) {
+        return NvResult::BadValue;
+    }
+    DAddr device_address = DAddr(base + params.buffer_offset);
+
+    if (fixed) {
         gmmu->Map(params.offset, device_address, size, static_cast<Tegra::PTEKind>(params.kind), use_big_pages);
 
         alloc->second.mappings.push_back(params.offset);

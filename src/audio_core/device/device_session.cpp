@@ -82,6 +82,8 @@ Result DeviceSession::Start() {
             UseSilentInput();
             stream->Start();
         }
+        // Not the count of the previous stream, which would release the first buffers unplayed.
+        played_sample_count = stream->GetExpectedPlayedSampleCount();
         system.CoreTiming().ScheduleLoopingEvent(std::chrono::nanoseconds::zero(), INCREMENT_TIME,
                                                  thread_event);
         return ResultSuccess;

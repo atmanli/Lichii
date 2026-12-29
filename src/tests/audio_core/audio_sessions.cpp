@@ -352,3 +352,78 @@ TEST_CASE("Audio out does not change the memory of the game", "[audio_core][audi
         CHECK(kept == samples);
     }
 }
+
+/// Of two channels.
+constexpr u64 FrameSize = 2 * sizeof(s16);
+
+TEST_CASE("Audio out plays again after it was stopped", "[audio_core][audio_sessions]") {
+    Game game;
+    Session<Output> session{game, 2};
+    constexpr u64 Size = 2400 * FrameSize; // 50 ms
+    game.system.Run();
+    u64 tag = 0;
+    for (u32 round = 0; round < 3; ++round) {
+        INFO("round " << round);
+        REQUIRE(session.audio.Start() == ResultSuccess);
+        // As a new stream counts: with the five blocks of latency that are always added.
+        CHECK(session.audio.GetPlayedSampleCount() >= 5 * AudioCore::TargetSampleCount);
+        std::vector<u64> tags;
+        for (u32 i = 0; i < 4; ++i) {
+            tags.push_back(++tag);
+            REQUIRE(session.Append(game.heap, Size, tag));
+        }
+        CHECK(session.WaitReleased(4) == tags);
+        const u64 played = session.audio.GetPlayedSampleCount();
+        CHECK(played >= 4 * 2400);
+        CHECK(played <= 4 * 2400 + 5 * AudioCore::TargetSampleCount);
+        REQUIRE(session.audio.Stop() == ResultSuccess);
+        // Stopped, the game still sees what was played.
+        CHECK(session.audio.GetPlayedSampleCount() == played);
+    }
+    game.system.Pause();
+}
+
+TEMPLATE_TEST_CASE("Audio sessions count from zero after they are stopped",
+                   "[audio_core][audio_sessions]", Output, Input) {
+    Game game;
+    Session<TestType> session{game, 2};
+    // A null sink that plays nothing counts the latency alone: 1200 frames. So of these buffers
+    // only the first one after each start can come back.
+    constexpr u64 Size = 1000 * FrameSize;
+    using Tags = std::vector<u64>;
+    REQUIRE(session.audio.Start() == ResultSuccess);
+    for (u64 tag = 1; tag <= 6; ++tag) {
+        REQUIRE(session.Append(game.heap, Size, tag));
+    }
+    session.audio.ReleaseBuffers();
+    CHECK(session.Released() == Tags{1});
+    // Four of them are with the stream, and come back when it stops. The last one still waits.
+    session.audio.ReleaseBuffers();
+    CHECK(session.Released().empty());
+    REQUIRE(session.audio.Stop() == ResultSuccess);
+    CHECK(session.Released() == Tags{2, 3, 4});
+    CHECK(session.audio.GetBufferCount() == 2);
+
+    // One more, while it is stopped.
+    REQUIRE(session.Append(game.heap, Size, 7));
+    CHECK(session.audio.GetBufferCount() == 3);
+    REQUIRE(session.audio.Start() == ResultSuccess);
+    session.audio.ReleaseBuffers();
+    CHECK(session.Released() == Tags{5});
+    REQUIRE(session.audio.Stop() == ResultSuccess);
+    CHECK(session.Released() == Tags{6, 7});
+
+    // With nothing left, and with the ring full.
+    for (u64 tag = 8; tag < 8 + AudioCore::BufferCount; ++tag) {
+        REQUIRE(session.Append(game.heap, Size, tag));
+    }
+    CHECK_FALSE(session.Append(game.heap, Size, 100));
+    REQUIRE(session.audio.Start() == ResultSuccess);
+    session.audio.ReleaseBuffers();
+    CHECK(session.Released() == Tags{8});
+    REQUIRE(session.audio.Stop() == ResultSuccess);
+    CHECK(session.Released() == Tags{9, 10, 11});
+    REQUIRE(session.audio.Start() == ResultSuccess);
+    session.audio.ReleaseBuffers();
+    CHECK(session.Released() == Tags{12});
+}

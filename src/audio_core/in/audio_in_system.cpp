@@ -121,6 +121,7 @@ Result System::Stop() {
         if (buffers.ReleaseBuffers(system.CoreTiming(), *session, true)) {
             buffer_event->Signal(system.Kernel());
         }
+        buffers.RestartTimestamps();
         state = State::Stopped;
     }
 

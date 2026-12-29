@@ -13,6 +13,7 @@
 
 #include "audio_buffer.h"
 #include "audio_core/device/device_session.h"
+#include "common/assert.h"
 #include "core/core_timing.h"
 
 namespace AudioCore {
@@ -293,6 +294,28 @@ public:
         }
 
         return true;
+    }
+
+    /**
+     * Count the timestamps from zero again, as the next stream does. Buffers that wait to be
+     * registered keep their order and length. None can be registered.
+     */
+    void RestartTimestamps() {
+        std::scoped_lock l{lock};
+        ASSERT(registered_count == 0);
+        const auto wrap{[](s32 index) { return index < 0 ? index + static_cast<s32>(N) : index; }};
+        if (appended_count == 0) {
+            // The next buffer starts where the last one ends.
+            buffers[wrap(appended_index - 1)].end_timestamp = 0;
+        }
+        u64 timestamp{0};
+        for (s32 i = appended_count; i > 0; i--) {
+            auto& buffer{buffers[wrap(appended_index - i)]};
+            const u64 length{buffer.end_timestamp - buffer.start_timestamp};
+            buffer.start_timestamp = timestamp;
+            timestamp += length;
+            buffer.end_timestamp = timestamp;
+        }
     }
 
     u64 GetNextTimestamp() const {

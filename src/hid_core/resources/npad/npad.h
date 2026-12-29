@@ -185,18 +185,19 @@ private:
                                                Core::HID::NpadStyleTag supported) const {
             using Core::HID::NpadStyleIndex;
             using Core::HID::NpadStyleSet;
+            // Publish one style identifier. Combined legacy/Joy-Con 2 masks are lookup masks, and
+            // the SDK's GetVibrationDeviceHandles asserts a one-bit style.
             switch (type) {
             case NpadStyleIndex::JoyconDual:
                 return HasCompleteJoyDualPair() && supported.RequestsJoyDual2()
-                           ? NpadStyleSet::JoyDual | NpadStyleSet::JoyDual2
+                           ? NpadStyleSet::JoyDual2
                            : NpadStyleSet::JoyDual;
             case NpadStyleIndex::JoyconLeft:
-                return supported.RequestsJoyLeft2() ? NpadStyleSet::JoyLeft | NpadStyleSet::JoyLeft2
+                return supported.RequestsJoyLeft2() ? NpadStyleSet::JoyLeft2
                                                     : NpadStyleSet::JoyLeft;
             case NpadStyleIndex::JoyconRight:
-                return supported.RequestsJoyRight2()
-                           ? NpadStyleSet::JoyRight | NpadStyleSet::JoyRight2
-                           : NpadStyleSet::JoyRight;
+                return supported.RequestsJoyRight2() ? NpadStyleSet::JoyRight2
+                                                     : NpadStyleSet::JoyRight;
             default:
                 return NpadStyleSet::None;
             }

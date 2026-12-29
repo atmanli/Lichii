@@ -19,6 +19,7 @@
 
 #include <catch2/catch_template_test_macros.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "audio_core/common/common.h"
 #include "audio_core/in/audio_in_system.h"
@@ -44,6 +45,25 @@ namespace AudioIn = AudioCore::AudioIn;
 namespace AudioOut = AudioCore::AudioOut;
 using AudioCore::Sink::SinkBuffer;
 using AudioCore::Sink::StreamType;
+
+/// Full volume while it lives, whatever the settings are.
+class FullVolume {
+public:
+    FullVolume() {
+        Settings::values.volume.SetValue(100);
+        Settings::values.audio_muted.SetValue(false);
+    }
+    ~FullVolume() {
+        Settings::values.volume.SetValue(volume);
+        Settings::values.audio_muted.SetValue(muted);
+    }
+    FullVolume(const FullVolume&) = delete;
+    FullVolume& operator=(const FullVolume&) = delete;
+
+private:
+    const u8 volume = Settings::values.volume.GetValue();
+    const bool muted = Settings::values.audio_muted.GetValue();
+};
 
 /// An output stream which the test plays itself.
 class TestStream final : public AudioCore::Sink::SinkStream {
@@ -121,8 +141,6 @@ public:
         }
         Settings::values.renderer_backend.SetValue(backend);
         Settings::values.sink_id.SetValue(sink_id);
-        Settings::values.volume.SetValue(volume);
-        Settings::values.audio_muted.SetValue(muted);
     }
 
     Kernel::KProcess& Process() {
@@ -137,8 +155,6 @@ private:
         Settings::values.use_multi_core.SetValue(true);
         Settings::values.renderer_backend.SetValue(Settings::RendererBackend::Null);
         Settings::values.sink_id.SetValue(Settings::AudioEngine::Null);
-        Settings::values.volume.SetValue(100);
-        Settings::values.audio_muted.SetValue(false);
     }
 
     void Load() {
@@ -163,8 +179,7 @@ private:
 
     const Settings::RendererBackend backend = Settings::values.renderer_backend.GetValue();
     const Settings::AudioEngine sink_id = Settings::values.sink_id.GetValue();
-    const u8 volume = Settings::values.volume.GetValue();
-    const bool muted = Settings::values.audio_muted.GetValue();
+    const FullVolume full_volume;
     // It restores use_multi_core.
     ScopedSystemTestContext environment;
     const std::filesystem::path path;
@@ -238,8 +253,7 @@ public:
 TEST_CASE("An output stream only reads the samples it is given", "[audio_core][audio_sessions]") {
     ScopedSystemTestContext environment;
     Core::System system;
-    const u8 volume = Settings::values.volume.GetValue();
-    Settings::values.volume.SetValue(100);
+    const FullVolume full_volume;
     std::vector<s16> samples(6 * 40);
     for (size_t i = 0; i < samples.size(); ++i) {
         samples[i] = static_cast<s16>(i * 7919);
@@ -276,12 +290,12 @@ TEST_CASE("An output stream only reads the samples it is given", "[audio_core][a
     const auto two = downmix->Play(samples);
     CHECK(downmix->Play(samples) == two);
     CHECK(samples == given);
-    Settings::values.volume.SetValue(volume);
 }
 
 TEST_CASE("An output stream leaves out an incomplete frame", "[audio_core][audio_sessions]") {
     ScopedSystemTestContext environment;
     Core::System system;
+    const FullVolume full_volume;
     for (const auto& [from, to] : {std::pair{2u, 2u}, {2u, 6u}, {6u, 2u}, {6u, 6u}}) {
         for (u32 extra = 0; extra < from; ++extra) {
             INFO(from << " to " << to << " channels, " << extra << " more samples");
@@ -300,6 +314,7 @@ TEST_CASE("An output stream leaves out an incomplete frame", "[audio_core][audio
 TEST_CASE("Any volume gives samples in range", "[audio_core][audio_sessions]") {
     ScopedSystemTestContext environment;
     Core::System system;
+    const FullVolume full_volume;
     constexpr f32 Infinity = std::numeric_limits<f32>::infinity();
     constexpr f32 Max = (std::numeric_limits<f32>::max)();
     const std::array<s16, 6> samples{100, -100, 0, 0, 0, 0};
@@ -426,4 +441,96 @@ TEMPLATE_TEST_CASE("Audio sessions count from zero after they are stopped",
     REQUIRE(session.audio.Start() == ResultSuccess);
     session.audio.ReleaseBuffers();
     CHECK(session.Released() == Tags{12});
+}
+
+TEMPLATE_TEST_CASE("Audio sessions release the right buffers after a flush",
+                   "[audio_core][audio_sessions]", Output, Input) {
+    Game game;
+    using Tags = std::vector<u64>;
+    for (const u64 pending : {4, 5, 6, 32}) {
+        INFO(pending << " buffers flushed");
+        Session<TestType> session{game, 2};
+        REQUIRE(session.audio.Start() == ResultSuccess);
+        Tags flushed;
+        for (u64 tag = 1; tag <= pending; ++tag) {
+            // So short that the stream's count is past the end of all of them.
+            REQUIRE(session.Append(game.heap, 0x80, tag));
+            flushed.push_back(tag);
+        }
+        if constexpr (std::is_same_v<TestType, Output>) {
+            REQUIRE(session.audio.FlushAudioOutBuffers());
+        } else {
+            REQUIRE(session.audio.FlushAudioInBuffers());
+        }
+        CHECK(session.audio.GetBufferCount() == 0);
+        CHECK(session.Released() == flushed);
+
+        // They end long after the stream's count, so none can come back yet.
+        for (u64 tag = 101; tag <= 104; ++tag) {
+            REQUIRE(session.Append(game.heap, 0x10000, tag));
+        }
+        session.audio.ReleaseBuffers();
+        CHECK(session.Released().empty());
+        CHECK(session.audio.GetBufferCount() == 4);
+        // What audio in captured, silence here, goes to each of them when it stops.
+        const u64 last = game.heap + 0x100000;
+        game.Memory().Write32(last, 0x12345678);
+        REQUIRE(session.Append(last, sizeof(u32), 105));
+        REQUIRE(session.audio.Stop() == ResultSuccess);
+        CHECK(session.Released() == Tags{101, 102, 103, 104});
+        REQUIRE(session.audio.Start() == ResultSuccess);
+        REQUIRE(session.audio.Stop() == ResultSuccess);
+        CHECK(session.Released() == Tags{105});
+        CHECK(game.Memory().Read32(last) == (std::is_same_v<TestType, Input> ? 0 : 0x12345678));
+    }
+}
+
+TEMPLATE_TEST_CASE("Audio sessions do not count the buffers that a flush kept from the stream",
+                   "[audio_core][audio_sessions]", Output, Input) {
+    Game game;
+    Session<TestType> session{game, 2};
+    REQUIRE(session.audio.Start() == ResultSuccess);
+    // Four of them are with the stream, up to frame 800.
+    for (u64 tag = 1; tag <= 6; ++tag) {
+        REQUIRE(session.Append(game.heap, 200 * FrameSize, tag));
+    }
+    if constexpr (std::is_same_v<TestType, Output>) {
+        REQUIRE(session.audio.FlushAudioOutBuffers());
+    } else {
+        REQUIRE(session.audio.FlushAudioInBuffers());
+    }
+    CHECK(session.Released().size() == 6);
+    // The stream counts 1200 frames: these end at 1200 and 1201.
+    REQUIRE(session.Append(game.heap, 400 * FrameSize, 7));
+    REQUIRE(session.Append(game.heap, FrameSize, 8));
+    session.audio.ReleaseBuffers();
+    CHECK(session.Released() == std::vector<u64>{7});
+    CHECK(session.audio.GetBufferCount() == 1);
+}
+
+TEST_CASE("Audio out goes on after a flush", "[audio_core][audio_sessions]") {
+    // The stream only plays the first four of the flushed ones.
+    const auto [frames, flushed, added] =
+        GENERATE(table<u64, u64, u64>({{2400, 6, 2}, {1024, 32, 16}}));
+    INFO(flushed << " buffers of " << frames << " frames flushed, then " << added);
+    Game game;
+    game.system.Run();
+    Session<Output> session{game, 2};
+    REQUIRE(session.audio.Start() == ResultSuccess);
+    // The second time, the ring of buffers does not start at its first slot.
+    for (u32 round = 0; round < 2; ++round) {
+        INFO("round " << round);
+        for (u64 tag = 1; tag <= flushed; ++tag) {
+            REQUIRE(session.Append(game.heap, frames * FrameSize, tag));
+        }
+        REQUIRE(session.audio.FlushAudioOutBuffers());
+        REQUIRE(session.Released().size() == flushed);
+        std::vector<u64> tags;
+        for (u64 tag = 101; tag <= 100 + added; ++tag) {
+            REQUIRE(session.Append(game.heap, frames * FrameSize, tag));
+            tags.push_back(tag);
+        }
+        REQUIRE(session.WaitReleased(added) == tags);
+    }
+    game.system.Pause();
 }

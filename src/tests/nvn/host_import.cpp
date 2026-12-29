@@ -260,6 +260,9 @@ TEST_CASE("NVN host import: the GPU and the CPU see the same bytes", "[nvn][host
     const size_t size = fastmem ? 0x11000 : 0x5000;
     u8* const source = base + 0x3000;
     u8* const target = base + (fastmem ? 0x203000 : 0x9000);
+    if (!importer.IsAligned(source, size) || !importer.IsAligned(target, size)) {
+        SKIP("The driver imports larger blocks than the pages of this test");
+    }
     REQUIRE((memory.MapImportView(source, size) != nullptr) == fastmem);
     constexpr VkBufferUsageFlags Usage =
         VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;

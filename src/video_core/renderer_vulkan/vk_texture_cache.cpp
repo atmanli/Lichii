@@ -6165,7 +6165,10 @@ void Image::ScaleUpCopies(std::span<const BufferImageCopy> copies) {
             continue;
         }
         if (uses_helper) {
-            BlitScaleHelper(true, std::pair{dst, src}, copy.image_subresource);
+            if (!BlitScaleHelper(true, std::pair{dst, src}, copy.image_subresource)) {
+                // The scaled image is whole, but without what was copied.
+                throw std::bad_alloc{};
+            }
             continue;
         }
         const auto layers = MakeImageSubresourceLayers(copy.image_subresource, aspect_mask);

@@ -1419,6 +1419,30 @@ bool ManualContentProvider::AddEntriesFromContainer(VirtualFile file, bool only_
         });
 }
 
+void ManualContentProvider::AddEntriesFromGameFolder(const VirtualFile& game) {
+    const auto folder = game ? game->GetContainingDirectory() : nullptr;
+    if (!folder) {
+        return;
+    }
+    for (const auto& file : folder->GetFiles()) {
+        const auto name = file->GetName();
+        if (name == game->GetName()) {
+            continue;
+        }
+        switch (Loader::GuessFromFilename(name)) {
+        case Loader::FileType::NUP:
+        case Loader::FileType::NSP:
+        case Loader::FileType::NSZ:
+        case Loader::FileType::XCI:
+        case Loader::FileType::XCZ:
+            AddEntriesFromContainer(file, true);
+            break;
+        default:
+            break;
+        }
+    }
+}
+
 void ManualContentProvider::ClearAllEntries() {
     entries.clear();
     multi_version_entries.clear();

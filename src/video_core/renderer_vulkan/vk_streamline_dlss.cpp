@@ -485,6 +485,7 @@ bool StreamlineDlssUpscaler::Upscale(const Inputs& in) {
                                 in.upscale_size.height != upscale_extent.height;
     const auto settings = Settings::GetNvidiaDlssRuntimeSettings();
     const bool options_changed = extent_changed || in.hdr != hdr_input ||
+                                 in.depth_inverted != depth_inverted ||
                                  quality_mode != settings.quality ||
                                  model_preset != settings.preset;
     const bool reset = in.reset || options_changed;
@@ -497,6 +498,7 @@ bool StreamlineDlssUpscaler::Upscale(const Inputs& in) {
         upscale_extent = in.upscale_size;
     }
     hdr_input = in.hdr;
+    depth_inverted = in.depth_inverted;
     quality_mode = settings.quality;
     model_preset = settings.preset;
 
@@ -702,7 +704,7 @@ bool StreamlineDlssUpscaler::Upscale(const Inputs& in) {
                 validated.mode = ModeFor(*selection.mode);
                 evaluated_mode = *selection.mode;
                 LOG_INFO(Render_Vulkan,
-                         "NVIDIA DLSS (Streamline): {}x{} -> {}x{}, mode {}, preset {}, {}",
+                         "NVIDIA DLSS: {}x{} -> {}x{}, mode {}, preset {}, {}",
                          in.render_size.width, in.render_size.height, in.upscale_size.width,
                          in.upscale_size.height, Settings::CanonicalizeEnum(*selection.mode),
                          static_cast<int>(validated.dlaaPreset),
@@ -749,7 +751,7 @@ bool StreamlineDlssUpscaler::Upscale(const Inputs& in) {
             });
         if (result != VideoCommon::DlssEvaluationResult::Succeeded && !failed.exchange(true)) {
             LOG_ERROR(Render_Vulkan,
-                      "NVIDIA DLSS recording failed at stage {} (Streamline result {}); disabling DLSS",
+                      "NVIDIA DLSS recording failed at stage {} (result {}); disabling DLSS",
                       static_cast<int>(result), static_cast<int>(api_result));
         }
         if (result != VideoCommon::DlssEvaluationResult::Succeeded) {
@@ -766,7 +768,7 @@ bool StreamlineDlssUpscaler::Upscale(const Inputs& in) {
         sl::DLSSState state{};
         if (options_changed && get_state &&
             reinterpret_cast<PFun_slDLSSGetState*>(get_state)(viewport, state) == sl::Result::eOk) {
-            LOG_INFO(Render_Vulkan, "NVIDIA DLSS (Streamline): preset {} allocated {:.1f} MB",
+            LOG_INFO(Render_Vulkan, "NVIDIA DLSS: preset {} allocated {:.1f} MB",
                      static_cast<int>(options.dlaaPreset),
                      static_cast<double>(state.estimatedVRAMUsageInBytes) / 1e6);
         }

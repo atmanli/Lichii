@@ -83,16 +83,27 @@ public:
     }
 
     void Queue(std::span<const s16> samples) {
-        const u64 frames = samples.size() / system_channels;
+        Queue(samples, samples.size() / system_channels);
+    }
+
+    /// Queue a buffer that is longer than its samples.
+    void Queue(std::span<const s16> samples, u64 frames) {
         SinkBuffer buffer{.frames = frames, .frames_played = 0, .tag = 1, .consumed = false};
         AppendBuffer(buffer, samples);
     }
 
     std::vector<s16> Take(u64 frames) {
-        std::vector<s16> output(frames * device_channels);
+        std::vector<s16> output(frames * device_channels, Unwritten);
         ProcessAudioOutAndRender(output, frames);
         return output;
     }
+
+    bool IsReady() const override {
+        return true;
+    }
+
+    /// A sample that no test plays.
+    static constexpr s16 Unwritten = 0x7a5a;
 };
 
 /// On the heap: a stream holds its whole queue, which is more than the main thread's stack on
@@ -362,7 +373,9 @@ TEST_CASE("Audio streams keep the channels in order when they are full",
         }
         check(stream->Take(Frames), frame, Frames);
         stream->Queue(samples);
-        check(stream->Take(3 * Frames), frame, MaxFrames);
+        // The last ones repeat the last frame that there was.
+        check(stream->Take(3 * Frames), frame, 3 * Frames);
+        CHECK_FALSE(stream->HasPendingAudio());
     }
 
     // What a microphone records while the game does not read it.
@@ -376,6 +389,66 @@ TEST_CASE("Audio streams keep the channels in order when they are full",
     check(input->ReleaseBuffer(size_t{Frames} * 6), frame, Frames);
     input->ProcessAudioIn(recorded, Frames);
     check(input->ReleaseBuffer(size_t{3 * Frames} * 6), frame, MaxFrames);
+}
+
+TEST_CASE("An output stream writes every frame when samples are missing",
+          "[audio_core][audio_sessions]") {
+    ScopedSystemTestContext environment;
+    Core::System system;
+    const FullVolume full_volume;
+    const auto make = [](u32 channels, u32 first, u32 count) {
+        std::vector<s16> samples(size_t{count} * channels);
+        for (size_t i = 0; i < samples.size(); ++i) {
+            samples[i] = static_cast<s16>(first + i / channels + i % channels * 1000 + 1);
+        }
+        return samples;
+    };
+    // The frames of an output whose samples end at a frame, and what follows them.
+    const auto check = [&](std::span<const s16> output, u32 channels, u32 first, u32 count,
+                           bool is_silent) {
+        const auto played = make(channels, first, count);
+        REQUIRE(output.size() >= played.size());
+        CHECK(std::ranges::equal(output.first(played.size()), played));
+        const auto last = std::span{played}.last(channels);
+        const auto rest = output.subspan(played.size());
+        for (size_t i = 0; i < rest.size(); ++i) {
+            REQUIRE(rest[i] == (is_silent ? 0 : last[i % channels]));
+        }
+    };
+
+    SECTION("the ring was full") {
+        constexpr u32 Frames = 4096;
+        constexpr u32 MaxFrames = 0x10000 / 6;
+        const auto stream = MakeStream(system, 6, 6);
+        for (u32 i = 0; i < 3; ++i) {
+            stream->Queue(make(6, i * Frames, Frames));
+        }
+        check(stream->Take(3 * Frames), 6, 0, MaxFrames, false);
+        // The buffers count whole, so that the ones after them are released.
+        const auto last = make(6, MaxFrames - 1, 1);
+        CHECK(stream->Take(1) == last);
+        CHECK(stream->GetExpectedPlayedSampleCount() ==
+              3 * Frames + 5 * AudioCore::TargetSampleCount);
+        // And the next one is played from its start.
+        stream->Queue(make(6, 0, 240));
+        check(stream->Take(480), 6, 0, 240, false);
+    }
+    SECTION("a buffer is longer than its samples") {
+        const StreamType type = GENERATE(StreamType::Render, StreamType::Out, StreamType::Sysmix);
+        const u32 channels = GENERATE(2u, 6u);
+        CAPTURE(static_cast<u32>(type), channels);
+        const bool is_silent = type == StreamType::Sysmix;
+        const auto stream = MakeStream(system, channels, channels, type);
+        stream->Queue(make(channels, 0, 100), 300);
+        stream->Queue(make(channels, 100, 40));
+        // The samples of the second buffer come with the first one, as they always have.
+        check(stream->Take(240), channels, 0, 140, is_silent);
+        const auto rest = stream->Take(240);
+        const auto last = make(channels, 139, 1);
+        for (size_t i = 0; i < rest.size(); ++i) {
+            REQUIRE(rest[i] == (is_silent ? 0 : last[i % channels]));
+        }
+    }
 }
 
 TEST_CASE("Any volume gives samples in range", "[audio_core][audio_sessions]") {

@@ -51,6 +51,22 @@ std::size_t SinkStream::PushFrames(std::span<const s16> samples) {
     return samples_buffer.Push(samples.first(count - count % device_channels));
 }
 
+void SinkStream::FillMissingFrames(std::span<s16> output, std::size_t first_frame) {
+    const std::size_t frame_size = device_channels;
+    const auto missing = output.subspan(first_frame * frame_size);
+    if (type == StreamType::Sysmix) {
+        std::ranges::fill(missing, s16{0});
+        return;
+    }
+    if (first_frame > 0) {
+        std::ranges::copy(output.subspan((first_frame - 1) * frame_size, frame_size),
+                          last_frame.begin());
+    }
+    for (std::size_t i = 0; i < missing.size(); ++i) {
+        missing[i] = last_frame[i % frame_size];
+    }
+}
+
 void SinkStream::AppendBuffer(SinkBuffer& buffer, std::span<const s16> samples) {
     if (type == StreamType::In)
         return;
@@ -245,7 +261,9 @@ void SinkStream::ProcessAudioOutAndRender(std::span<s16> output_buffer, std::siz
     const std::size_t frame_size = num_channels;
     const std::size_t frame_size_bytes = frame_size * sizeof(s16);
     size_t frames_written{0};
+    // What the game's buffers count as played, and those of them that had samples.
     size_t actual_frames_written{0};
+    size_t rendered_frames{0};
 
     if (system.IsPaused() || system.IsShuttingDown() ||
         (type == StreamType::Sysmix && !IsReady())) {
@@ -284,13 +302,7 @@ void SinkStream::ProcessAudioOutAndRender(std::span<s16> output_buffer, std::siz
 
             if (!queue.TryPop(playing_buffer)) {
                 lk.unlock();
-                for (size_t i = frames_written; i < num_frames; i++) {
-                    if (type == StreamType::Sysmix) {
-                        std::memset(&output_buffer[i * frame_size], 0, frame_size_bytes);
-                    } else {
-                        std::memcpy(&output_buffer[i * frame_size], last_frame.data(), frame_size_bytes);
-                    }
-                }
+                FillMissingFrames(output_buffer.first(num_frames * frame_size), frames_written);
                 frames_written = num_frames;
                 continue;
             }
@@ -302,8 +314,17 @@ void SinkStream::ProcessAudioOutAndRender(std::span<s16> output_buffer, std::siz
 
         const size_t frames_available = std::min<u64>(playing_buffer.frames - playing_buffer.frames_played, num_frames - frames_written);
 
-        samples_buffer.Pop(&output_buffer[frames_written * frame_size], frames_available * frame_size);
+        const size_t frames_popped = samples_buffer.Pop(&output_buffer[frames_written * frame_size],
+                                                        frames_available * frame_size) /
+                                     frame_size;
+        if (frames_popped < frames_available) {
+            // Samples were lost when the ring was full. The buffer still counts whole, or the ones
+            // after it would never be released.
+            FillMissingFrames(output_buffer.first((frames_written + frames_available) * frame_size),
+                              frames_written + frames_popped);
+        }
 
+        rendered_frames += frames_popped;
         frames_written += frames_available;
         actual_frames_written += frames_available;
         playing_buffer.frames_played += frames_available;
@@ -315,7 +336,7 @@ void SinkStream::ProcessAudioOutAndRender(std::span<s16> output_buffer, std::siz
     std::memcpy(last_frame.data(), &output_buffer[(frames_written - 1) * frame_size], frame_size_bytes);
     activity.Add(Callbacks);
     activity.Add(Frames, num_frames);
-    activity.Add(MissingFrames, num_frames - actual_frames_written);
+    activity.Add(MissingFrames, num_frames - rendered_frames);
     activity.Set(Queued, queued_buffers.load(std::memory_order_relaxed));
     activity.Touch();
 
@@ -327,8 +348,8 @@ void SinkStream::ProcessAudioOutAndRender(std::span<s16> output_buffer, std::siz
         }
         level_frames += num_frames;
         if (meter) {
-            const u64 missing = num_frames - actual_frames_written;
-            level_rendered_frames += actual_frames_written;
+            const u64 missing = num_frames - rendered_frames;
+            level_rendered_frames += rendered_frames;
             ++level_callbacks;
             level_underrun_callbacks += missing != 0;
             level_max_missing_frames = std::max(level_max_missing_frames, missing);

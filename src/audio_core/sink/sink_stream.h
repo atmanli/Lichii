@@ -303,6 +303,15 @@ private:
      */
     std::size_t PushFrames(std::span<const s16> samples);
 
+    /**
+     * Fill the last frames of an output that there are no samples for: with silence in sysmix, and
+     * with the last frame that was played in the others.
+     *
+     * @param output      - Samples with the channels of the device.
+     * @param first_frame - First frame to fill. Those before it have been played.
+     */
+    void FillMissingFrames(std::span<s16> output, std::size_t first_frame);
+
     enum ActivityCounter : size_t { Callbacks, Frames, MissingFrames, Queued };
     /// What a bug report says about this stream
     Common::Nx2Activity::Meter activity{

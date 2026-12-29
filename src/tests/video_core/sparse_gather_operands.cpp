@@ -54,6 +54,11 @@ constexpr u64 SparseSample(u64 type, bool compares, bool explicit_lod) {
            (u64{explicit_lod} << 55) | (4ULL << 20);
 }
 
+// TLD of the same texture, with integer coordinates from R0 on and its residency in P0.
+constexpr u64 SparseFetch(u64 type) {
+    return 0xDC00002780070004ULL | (type << 28);
+}
+
 class HandWrittenEnvironment final : public Shader::Environment {
 public:
     explicit HandWrittenEnvironment(const std::vector<u64>& instructions,
@@ -211,4 +216,25 @@ TEST_CASE("A depth comparison in a 3D texture is refused", "[shader][spirv][comp
     CHECK_THROWS_AS(Translate({sample, ExitIfP0, Exit}, stage), Shader::NotImplementedException);
     // One whose result nothing reads isn't emitted.
     CHECK_FALSE(Translate({sample, Exit}, stage).empty());
+}
+
+TEST_CASE("A texel fetch from a cube texture is refused", "[shader][spirv][fetch_types]") {
+    struct Type {
+        const char* name;
+        u64 encoding;
+        bool fetches;
+    };
+    const Type type = GENERATE(Type{"1D", 0, true}, Type{"1D array", 1, true}, Type{"2D", 2, true},
+                               Type{"2D array", 3, true}, Type{"3D", 4, true},
+                               Type{"cube", 6, false}, Type{"cube array", 7, false});
+    CAPTURE(type.name);
+    const u64 fetch = SparseFetch(type.encoding);
+    if (type.fetches) {
+        CHECK_FALSE(Translate({fetch, ExitIfP0, Exit}).empty());
+        return;
+    }
+    // SPIR-V has no such fetch, and the module would be invalid.
+    CHECK_THROWS_AS(Translate({fetch, ExitIfP0, Exit}), Shader::NotImplementedException);
+    // One whose result nothing reads isn't emitted.
+    CHECK_FALSE(Translate({fetch, Exit}).empty());
 }

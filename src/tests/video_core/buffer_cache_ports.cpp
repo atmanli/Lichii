@@ -37,6 +37,7 @@
 #include "video_core/buffer_cache/indirect_buffer.h"
 #include "video_core/buffer_cache/memory_tracker_base.h"
 #include "video_core/control/channel_state.h"
+#include "video_core/fence_manager.h"
 #include "video_core/gpu.h"
 #include "video_core/nx2_owed_words.h"
 #include "video_core/query_cache/query_cache.h"
@@ -618,6 +619,9 @@ struct BufferCacheTestAccess {
     }
     static bool TrackedAsGpuModified(Cache& cache, DAddr address, u64 size) {
         return cache.memory_tracker.IsRegionGpuModified(address, size);
+    }
+    static size_t RetiredStagings(Cache& cache) {
+        return cache.async_buffers_death_ring.size();
     }
     static auto LastPiecesLog(Cache& cache) {
         return cache.last_pieces_log;
@@ -4511,4 +4515,215 @@ TEST_CASE("Downloads done in pieces log once in a while", "[buffer_ports][downlo
     Access::Download(*f.cache, range);
     REQUIRE(f.runtime.finishes == 4);
     REQUIRE(Access::LastPiecesLog(*f.cache) == logged);
+}
+
+namespace {
+/// GPU writes of all of PiecesFixture::Written, queued for the next fence.
+void WritePieces(PiecesFixture& f) {
+    for (const auto& [address, size] : PiecesFixture::Written) {
+        const auto index = address < 0x20000 ? 0 : address < 0x40000 ? 1 : 2;
+        Access::MarkWritten(*f.cache, f.ids[index], address, static_cast<u32>(size));
+    }
+}
+} // namespace
+
+TEST_CASE("A fence without memory for its downloads keeps their bytes until it pops",
+          "[buffer_ports][download_pieces]") {
+    const std::vector<u8> untouched(PiecesFixture::Size, u8{0xee});
+    PiecesFixture whole;
+    WritePieces(whole);
+    whole.cache->CommitAsyncFlushes();
+    REQUIRE(whole.runtime.finishes == 0);
+    const auto committed_marks = whole.Marks();
+    whole.runtime.Finish();
+    whole.cache->PopAsyncFlushes();
+    REQUIRE(whole.GuestMatches(PiecesFixture::Expected()));
+    REQUIRE(Access::RetiredStagings(*whole.cache) == 1);
+
+    const u64 limit = GENERATE(0x10000, 0x18000, 0x20000);
+    PiecesFixture f;
+    WritePieces(f);
+    f.runtime.max_download = limit;
+    f.cache->CommitAsyncFlushes();
+    REQUIRE(f.runtime.finishes != 0);
+    REQUIRE(f.GuestMatches(untouched));
+    REQUIRE(f.Marks() == committed_marks);
+    REQUIRE_FALSE(f.cache->HasUncommittedFlushes());
+    REQUIRE(f.cache->ShouldWaitAsyncFlushes());
+    // The next fence has memory: each pops its own.
+    f.runtime.max_download = ~u64{0};
+    std::fill_n(Access::Get(*f.cache, f.ids[0]).bytes.begin() + 0x100, 0x100, u8{0x77});
+    Access::MarkWritten(*f.cache, f.ids[0], 0x10100, 0x100);
+    f.cache->CommitAsyncFlushes();
+    f.cache->PopAsyncFlushes();
+    // The newer write's bytes are left to its own fence.
+    auto expected = PiecesFixture::Expected();
+    std::fill_n(expected.begin() + 0x100, 0x100, u8{0xee});
+    REQUIRE(f.GuestMatches(expected));
+    REQUIRE(f.cache->ShouldWaitAsyncFlushes());
+    // The pieces' staging buffer was given back at the commit, and not again.
+    REQUIRE(f.runtime.deferred_frees == 1);
+    REQUIRE(Access::RetiredStagings(*f.cache) == 0);
+    f.runtime.Finish();
+    f.cache->PopAsyncFlushes();
+    std::fill_n(expected.begin() + 0x100, 0x100, u8{0x77});
+    REQUIRE(f.GuestMatches(expected));
+    REQUIRE(f.Marks() == whole.Marks());
+    REQUIRE(Access::RetiredStagings(*f.cache) == 1);
+    REQUIRE_FALSE(f.cache->ShouldWaitAsyncFlushes());
+}
+
+TEST_CASE("Older read downloads land before those a fence did in pieces",
+          "[buffer_ports][download_pieces]") {
+    PiecesFixture f;
+    auto& buffer = Access::Get(*f.cache, f.ids[1]);
+    std::ranges::fill(buffer.bytes, u8{0x12});
+    Access::MarkWritten(*f.cache, f.ids[1], 0x20000, 0x1000);
+    f.cache->DownloadMemoryForRead(0x20000, 0x1000);
+    f.runtime.Complete(f.runtime.submitted_tick);
+    // The read's copy is still to be written to guest memory: newer bytes and their fence first.
+    std::ranges::fill(buffer.bytes, u8{0x34});
+    Access::MarkWritten(*f.cache, f.ids[1], 0x20000, 0x1ffff);
+    f.runtime.max_download = 0x10000;
+    f.cache->CommitAsyncFlushes();
+    f.cache->PopAsyncFlushes();
+    f.cache->FinishReadDownloads(0x20000, 0x1000);
+    REQUIRE(Access::ReadDownloads(*f.cache) == 0);
+    REQUIRE(f.bytes[0x10000] == 0x34);
+    REQUIRE(f.bytes[0x10fff] == 0x34);
+    REQUIRE(f.bytes[0x2fffe] == 0x34);
+    REQUIRE(f.bytes[0x2ffff] == 0xee);
+}
+
+namespace PiecesFenceTest {
+struct IdleCache {
+    std::mutex mutex;
+    bool HasUncommittedFlushes() const {
+        return false;
+    }
+    bool ShouldWaitAsyncFlushes() const {
+        return false;
+    }
+    void CommitAsyncFlushes() {}
+    void PopAsyncFlushes() {}
+};
+
+/// A texture cache whose downloads write 0x11 to guest memory [guest, guest + size) when their
+/// fence pops, as an image copied to a buffer does.
+struct TextureCache {
+    std::mutex mutex;
+    u8* guest{};
+    size_t size{};
+    bool queued{};
+    std::deque<bool> committed;
+
+    bool HasUncommittedFlushes() const {
+        return queued;
+    }
+    bool HasAsyncFlushWork() const {
+        return queued;
+    }
+    bool ShouldWaitAsyncFlushes() const {
+        return !committed.empty() && committed.front();
+    }
+    void CommitAsyncFlushes() {
+        committed.push_back(std::exchange(queued, false));
+    }
+    void PopAsyncFlushes() {
+        if (committed.front()) {
+            std::memset(guest, 0x11, size);
+        }
+        committed.pop_front();
+    }
+};
+
+struct Fence : VideoCommon::FenceBase {
+    Fence(bool stubbed, u64 tick_) : FenceBase{stubbed}, tick{tick_} {}
+    u64 tick;
+};
+
+struct Traits {
+    using FenceType = std::shared_ptr<Fence>;
+    using TextureCacheType = TextureCache;
+    using BufferCacheType = Cache;
+    using QueryCacheType = IdleCache;
+    static constexpr bool HAS_ASYNC_CHECK = true;
+};
+
+/// Its fences are signaled once their work is submitted, which the host GPU runs at once.
+class FenceManager final : public VideoCommon::FenceManager<Traits> {
+public:
+    FenceManager(PiecesFixture& f, TextureCache& texture, IdleCache& query)
+        : VideoCommon::FenceManager<Traits>{f.rasterizer, f.gpu, texture, *f.cache, query},
+          runtime{f.runtime} {}
+    ~FenceManager() override {
+        StopFenceThread();
+    }
+
+    bool hold_submissions{}; ///< The fences made meanwhile stay pending
+
+protected:
+    std::shared_ptr<Fence> CreateFence(bool stubbed) override {
+        return std::make_shared<Fence>(stubbed, queued + 1);
+    }
+    void QueueFence(std::shared_ptr<Fence>& fence) override {
+        queued = fence->tick;
+    }
+    bool IsFenceSignaled(std::shared_ptr<Fence>& fence) const override {
+        return submitted.load() >= fence->tick;
+    }
+    void WaitFence(std::shared_ptr<Fence>& fence) override {
+        for (u64 now = submitted.load(); now < fence->tick; now = submitted.load()) {
+            submitted.wait(now);
+        }
+    }
+    void SubmitDeferredWork() override {
+        if (hold_submissions) {
+            return;
+        }
+        runtime.Finish();
+        submitted.store(queued);
+        submitted.notify_all();
+    }
+
+private:
+    Runtime& runtime;
+    u64 queued{};
+    std::atomic<u64> submitted{};
+};
+} // namespace PiecesFenceTest
+
+TEST_CASE("A fence's buffer downloads land over older texture downloads, with memory or without",
+          "[buffer_ports][download_pieces]") {
+    PiecesFixture f;
+    const auto previous = Settings::values.gpu_fence_behavior.GetValue();
+    SCOPE_EXIT {
+        Settings::values.gpu_fence_behavior.SetValue(previous);
+    };
+    Settings::values.gpu_fence_behavior.SetValue(Settings::GpuFenceBehavior::Accurate);
+    f.runtime.max_download = GENERATE(~u64{0}, u64{0x10000});
+    // The texture downloads: this fence's, or those of one before it that is still pending.
+    const bool same_fence = GENERATE(true, false);
+    PiecesFenceTest::TextureCache texture;
+    texture.guest = f.bytes + 0x10000;
+    texture.size = 0x1ffff;
+    PiecesFenceTest::IdleCache query;
+    std::array<bool, 2> held{};
+    {
+        PiecesFenceTest::FenceManager manager{f, texture, query};
+        const auto expected = PiecesFixture::Expected();
+        manager.hold_submissions = true;
+        texture.queued = true;
+        if (!same_fence) {
+            manager.SignalFence([] {});
+        }
+        WritePieces(f);
+        manager.SignalFence([&] { held[0] = f.GuestMatches(expected); });
+        // A later fence with nothing to download keeps its place behind it.
+        manager.SignalFence([&] { held[1] = f.GuestMatches(expected); });
+        manager.hold_submissions = false;
+        manager.WaitPendingFences(true);
+    }
+    REQUIRE(held[0]);
+    REQUIRE(held[1]);
 }

@@ -1272,10 +1272,12 @@ private:
 
     /// Downloads copies there is no staging buffer for (TryDownloadStagingBuffer) through a
     /// smaller one, waiting for the GPU at each piece: slow, but guest memory gets every byte.
-    /// `get_copy(index)` returns the buffer and the copy; its dst_offset is not used. The
-    /// GPU-modified marks are left to the caller. Throws when not even a small piece fits.
+    /// `get_copy(index)` returns the buffer and the copy; its dst_offset is only used with
+    /// `held`: the bytes then go there and not to guest memory. The GPU-modified marks are left to
+    /// the caller. Throws when not even a small piece fits.
     template <typename GetCopy>
-    void DownloadInPieces(size_t num_copies, u64 total_size_bytes, GetCopy&& get_copy);
+    void DownloadInPieces(size_t num_copies, u64 total_size_bytes, GetCopy&& get_copy,
+                          std::span<u8> held = {});
 
     /// ClearDownload, for the downloads taken at fences only.
     void ClearFenceDownloads(DAddr device_addr, u64 size);
@@ -1816,6 +1818,9 @@ private:
     /// fence pops. A write to a range after a download was taken removes it from that download
     /// (and every other pending one): its bytes are older than the write.
     std::deque<Common::RangeSet<DAddr>> pending_download_ranges;
+    /// The bytes of the async_buffers entries downloaded in pieces, oldest first: those entries
+    /// point here and not to a staging buffer.
+    std::deque<std::vector<u8>> held_downloads;
     PendingCpuWrites pending_cpu_writes;
     std::optional<Async_Buffer> current_buffer;
     /// When DownloadInPieces last logged

@@ -2976,7 +2976,38 @@ void BufferCache<P>::CommitAsyncFlushesHigh() {
     }
     Nx2Profile::Add(Nx2Profile::Counter::DownloadBytes, total_size_bytes);
     Nx2Profile::Add(Nx2Profile::Counter::DownloadCopies, downloads.size());
-    auto download_staging = runtime.DownloadStagingBuffer(total_size_bytes, true);
+    const std::optional<Async_Buffer> staging = TryDownloadStagingBuffer(total_size_bytes, true);
+    if (!staging) {
+        // Held in ordinary memory until the fence pops, as in a staging buffer. In guest memory
+        // now, the texture downloads of this fence and of those before it would land over them.
+        std::vector<u8> bytes(total_size_bytes);
+        DownloadInPieces(
+            downloads.size(), total_size_bytes,
+            [&](size_t index) {
+                const auto& [copy, buffer_id] = downloads[index];
+                return std::pair<Buffer&, const BufferCopy&>{slot_buffers[buffer_id], copy};
+            },
+            bytes);
+        boost::container::small_vector<BufferCopy, 4> held_copies;
+        Common::RangeSet<DAddr> held_ranges;
+        for (const auto& [copy, buffer_id] : downloads) {
+            const DAddr device_addr = slot_buffers[buffer_id].CpuAddr() + copy.src_offset;
+            held_ranges.Add(device_addr, copy.size);
+            held_copies.push_back({
+                .src_offset = device_addr,
+                .dst_offset = copy.dst_offset,
+                .size = copy.size,
+            });
+        }
+        Async_Buffer held{};
+        held.mapped_span = bytes;
+        pending_downloads.emplace_back(std::move(held_copies));
+        pending_download_ranges.emplace_back(std::move(held_ranges));
+        held_downloads.emplace_back(std::move(bytes));
+        async_buffers.emplace_back(held);
+        return;
+    }
+    const Async_Buffer& download_staging = *staging;
     boost::container::small_vector<BufferCopy, 4> normalized_copies;
     Common::RangeSet<DAddr> download_ranges;
     runtime.PreCopyBarrier();
@@ -3105,7 +3136,11 @@ void BufferCache<P>::PopAsyncBuffers() {
             gpu_modified_ranges.Subtract(start, end - start);
         });
     }
-    async_buffers_death_ring.emplace_back(*async_buffer);
+    if (!held_downloads.empty() && held_downloads.front().data() == base) {
+        held_downloads.pop_front();
+    } else {
+        async_buffers_death_ring.emplace_back(*async_buffer);
+    }
     async_buffers.pop_front();
     pending_downloads.pop_front();
     pending_download_ranges.pop_front();
@@ -6060,7 +6095,8 @@ auto BufferCache<P>::TryDownloadStagingBuffer(u64 size, bool deferred)
 
 template <class P>
 template <typename GetCopy>
-void BufferCache<P>::DownloadInPieces(size_t num_copies, u64 total_size_bytes, GetCopy&& get_copy) {
+void BufferCache<P>::DownloadInPieces(size_t num_copies, u64 total_size_bytes, GetCopy&& get_copy,
+                                      std::span<u8> held) {
     constexpr u64 MinPieceBytes = 64_KiB;
     std::optional<Async_Buffer> staging;
     u64 piece_bytes = std::bit_ceil(total_size_bytes);
@@ -6087,6 +6123,7 @@ void BufferCache<P>::DownloadInPieces(size_t num_copies, u64 total_size_bytes, G
         DAddr device_addr;
         u64 offset;
         u64 size;
+        u64 held_offset;
     };
     boost::container::small_vector<Part, 16> parts;
     u64 used = 0;
@@ -6095,6 +6132,15 @@ void BufferCache<P>::DownloadInPieces(size_t num_copies, u64 total_size_bytes, G
             runtime.FinishForHostRead();
         } else {
             runtime.Finish();
+        }
+        used = 0;
+        if (!held.empty()) {
+            for (const Part& part : parts) {
+                std::memcpy(held.data() + part.held_offset,
+                            staging->mapped_span.data() + part.offset, part.size);
+            }
+            parts.clear();
+            return;
         }
         DAddr landing_begin = ~DAddr{0};
         DAddr landing_end = 0;
@@ -6109,7 +6155,6 @@ void BufferCache<P>::DownloadInPieces(size_t num_copies, u64 total_size_bytes, G
                                   staging->mapped_span.data() + part.offset, part.size);
         }
         parts.clear();
-        used = 0;
     };
     for (size_t index = 0; index < num_copies; ++index) {
         const std::pair<Buffer&, const BufferCopy&> source = get_copy(index);
@@ -6125,7 +6170,8 @@ void BufferCache<P>::DownloadInPieces(size_t num_copies, u64 total_size_bytes, G
             };
             buffer.MarkUsage(copy.src_offset, copy.size);
             runtime.CopyBuffer(staging->buffer, buffer, std::span{&copy, 1}, true);
-            parts.push_back({buffer.CpuAddr() + copy.src_offset, used, copy.size});
+            parts.push_back({buffer.CpuAddr() + copy.src_offset, used, copy.size,
+                             source.second.dst_offset + done});
             used = Common::AlignUp(used + copy.size, 64);
             done += copy.size;
         }

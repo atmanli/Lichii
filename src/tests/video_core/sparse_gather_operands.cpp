@@ -47,6 +47,12 @@ constexpr u64 SparseGather(u64 type, bool compares) {
     return 0xC800002780070004ULL | (type << 28) | (u64{compares} << 50) | (4ULL << 20);
 }
 
+// The same with an offset for each of the four taps, in R4 and R5. The reference of a comparison
+// follows them.
+constexpr u64 SparseGatherPerTap(u64 type, bool compares) {
+    return SparseGather(type, compares) | (2ULL << 54);
+}
+
 // TEX (TEX.LZ with an explicit level) of the same texture, its residency in P0. A comparison takes
 // its reference from R4.
 constexpr u64 SparseSample(u64 type, bool compares, bool explicit_lod) {
@@ -129,6 +135,23 @@ std::vector<u32> Translate(const std::vector<u64>& instructions,
     profile.supported_spirv = 0x00010300;
     Shader::Backend::Bindings bindings;
     return Shader::Backend::SPIRV::EmitSPIRV(profile, {}, program, bindings);
+}
+
+int CountGathers(const std::vector<u32>& words) {
+    int gathers = 0;
+    for (std::size_t at = 5; at < words.size() && (words[at] >> 16) != 0; at += words[at] >> 16) {
+        switch (static_cast<spv::Op>(words[at] & 0xFFFF)) {
+        case spv::Op::OpImageGather:
+        case spv::Op::OpImageDrefGather:
+        case spv::Op::OpImageSparseGather:
+        case spv::Op::OpImageSparseDrefGather:
+            ++gathers;
+            break;
+        default:
+            break;
+        }
+    }
+    return gathers;
 }
 
 } // Anonymous namespace
@@ -237,4 +260,42 @@ TEST_CASE("A texel fetch from a cube texture is refused", "[shader][spirv][fetch
     CHECK_THROWS_AS(Translate({fetch, ExitIfP0, Exit}), Shader::NotImplementedException);
     // One whose result nothing reads isn't emitted.
     CHECK_FALSE(Translate({fetch, Exit}).empty());
+}
+
+TEST_CASE("A gather with offsets from a cube texture is refused", "[shader][spirv][gather_types]") {
+    struct Type {
+        const char* name;
+        u64 encoding;
+        bool gathers;
+    };
+    const Type type = GENERATE(Type{"2D", 2, true}, Type{"2D array", 3, true},
+                               Type{"cube", 6, false}, Type{"cube array", 7, false});
+    const bool compares = GENERATE(false, true);
+    // Offsets known here go in one gather. Others make one gather for each tap, unless the
+    // residency is read.
+    const bool constant = GENERATE(false, true);
+    const bool residency = GENERATE(false, true);
+    CAPTURE(type.name, compares, constant, residency);
+    std::vector<u64> code;
+    if (constant) {
+        code = {Mov32i(4, 0x01010000), Mov32i(5, 0x00010100)};
+    }
+    const u64 gather = SparseGatherPerTap(type.encoding, compares);
+    if (residency) {
+        code.insert(code.end(), {gather, ExitIfP0, Exit});
+    } else {
+        // The gather leaves P0 alone, and its result is where a 2D texture is sampled.
+        code.insert(code.end(), {gather | (7ULL << 51), SparseSample(2, false, true) | (4ULL << 8),
+                                 ExitIfP0, Exit});
+    }
+    // The unknown ones are ignored where the residency is read: a gather a cube has.
+    if (type.gathers || (!constant && residency)) {
+        CHECK(CountGathers(Translate(code)) == (constant || residency ? 1 : 4));
+        return;
+    }
+    // SPIR-V has no such gather, and the module would be invalid.
+    CHECK_THROWS_AS(Translate(code), Shader::NotImplementedException);
+    // Nor with one offset for the four taps.
+    const u64 one_offset = SparseGather(type.encoding, compares) | (1ULL << 54);
+    CHECK_THROWS_AS(Translate({one_offset, ExitIfP0, Exit}), Shader::NotImplementedException);
 }

@@ -1891,6 +1891,7 @@ private:
     struct ReadDownload {
         u64 tick{}; ///< The submission with the copies
         Async_Buffer staging{};
+        std::vector<u8> held; ///< The bytes, when downloaded in pieces: `staging` points here
         std::shared_ptr<Nx2PendingReadTick<Async_Buffer>> pending;
         /// src_offset: the device address copied; dst_offset: where it is in `staging`.
         boost::container::small_vector<BufferCopy, 16> copies;

@@ -946,10 +946,25 @@ void BufferCache<P>::RecordReadDownload(std::span<const std::pair<DAddr, u64>> r
             return;
         }
         if (!copies.empty()) {
-            auto staging = runtime.DownloadStagingBuffer(total_size_bytes, true);
+            const std::optional<Async_Buffer> staging =
+                TryDownloadStagingBuffer(total_size_bytes, true);
+            if (staging) {
+                download.staging = *staging;
+            } else {
+                // Still written to guest memory in its turn, by the thread that waits for `tick`.
+                download.held.resize(total_size_bytes);
+                DownloadInPieces(
+                    copies.size(), total_size_bytes,
+                    [&](size_t index) {
+                        return std::pair<Buffer&, const BufferCopy&>{
+                            slot_buffers[copies[index].buffer_id], copies[index].copy};
+                    },
+                    download.held);
+                download.staging.mapped_span = download.held;
+            }
             for (Copy& entry : copies) {
                 Buffer& buffer = slot_buffers[entry.buffer_id];
-                entry.copy.dst_offset += staging.offset;
+                entry.copy.dst_offset += download.staging.offset;
                 buffer.MarkUsage(entry.copy.src_offset, entry.copy.size);
                 download.copies.push_back(BufferCopy{
                     .src_offset = buffer.CpuAddr() + entry.copy.src_offset,
@@ -959,7 +974,7 @@ void BufferCache<P>::RecordReadDownload(std::span<const std::pair<DAddr, u64>> r
             }
             std::ranges::stable_sort(copies, {}, &Copy::buffer_id);
             boost::container::small_vector<BufferCopy, 16> buffer_copies;
-            for (size_t i = 0; i < copies.size();) {
+            for (size_t i = 0; staging && i < copies.size();) {
                 const BufferId buffer_id = copies[i].buffer_id;
                 Buffer& buffer = slot_buffers[buffer_id];
                 buffer_copies.clear();
@@ -968,9 +983,8 @@ void BufferCache<P>::RecordReadDownload(std::span<const std::pair<DAddr, u64>> r
                 }
                 // Mapped buffers too: the GPU thread's later work may write them before the copy
                 // is read.
-                runtime.CopyBuffer(staging.buffer, buffer, buffer_copies, true);
+                runtime.CopyBuffer(staging->buffer, buffer, buffer_copies, true);
             }
-            download.staging = staging;
         }
         if (check && !check_copies.empty()) {
             // The same bytes again, from the same point of the GPU's work: what a synchronous
@@ -1748,8 +1762,9 @@ void BufferCache<P>::WriteReadDownloads(u64 tick, VideoCore::AsyncReadback::Land
         if (download.speculative_clean_ranges) {
             download.speculative_clean_ranges->ForEach(clean_tracker);
         }
-        // Freed by the GPU thread (TickFrame). A read check alone has none.
-        if (!download.copies.empty()) {
+        // Freed by the GPU thread (TickFrame). A read check alone has none, nor has a download done
+        // in pieces.
+        if (!download.copies.empty() && download.held.empty()) {
             async_buffers_death_ring.push_back(download.staging);
         }
         if (download.early) {

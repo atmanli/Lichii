@@ -4727,3 +4727,108 @@ TEST_CASE("A fence's buffer downloads land over older texture downloads, with me
     REQUIRE(held[0]);
     REQUIRE(held[1]);
 }
+
+TEST_CASE("A read download without memory for its staging buffer is done in pieces",
+          "[buffer_ports][download_pieces]") {
+    const bool mapped = GENERATE(false, true);
+    const std::vector<u8> untouched(PiecesFixture::Size, u8{0xee});
+    const auto record = [](PiecesFixture& f) {
+        for (const auto& [address, size] : PiecesFixture::Written) {
+            Access::Dirty(*f.cache, address, size);
+        }
+        f.cache->DownloadMemoryForRead(PiecesFixture::Base, PiecesFixture::Size);
+    };
+    PiecesFixture whole{mapped};
+    record(whole);
+    // With memory, only the reading thread waits.
+    REQUIRE(whole.runtime.finishes == 0);
+    REQUIRE(whole.runtime.allocations == 1);
+    REQUIRE(whole.runtime.refusals == 0);
+    REQUIRE(whole.runtime.host_read_barriers == 1);
+    REQUIRE(whole.GuestMatches(untouched));
+    const auto recorded_marks = whole.Marks();
+    whole.cache->FinishReadDownloads(PiecesFixture::Base, PiecesFixture::Size);
+    REQUIRE(whole.runtime.finishes == 0);
+    REQUIRE(whole.runtime.host_read_waits == 1);
+    REQUIRE(whole.GuestMatches(PiecesFixture::Expected()));
+    REQUIRE(Access::RetiredStagings(*whole.cache) == 1);
+
+    PiecesFixture f{mapped};
+    f.runtime.max_download = GENERATE(0x10000, 0x18000, 0x20000);
+    record(f);
+    REQUIRE(f.runtime.finishes != 0);
+    REQUIRE(f.GuestMatches(untouched));
+    REQUIRE(f.Marks() == recorded_marks);
+    REQUIRE(Access::ReadDownloads(*f.cache) == 1);
+    f.cache->FinishReadDownloads(PiecesFixture::Base, PiecesFixture::Size);
+    REQUIRE(Access::ReadDownloads(*f.cache) == 0);
+    REQUIRE(f.GuestMatches(PiecesFixture::Expected()));
+    REQUIRE(f.Marks() == whole.Marks());
+    // The pieces' staging buffer was given back at once, and the held bytes are not one.
+    REQUIRE(f.runtime.deferred_frees == 1);
+    REQUIRE(Access::RetiredStagings(*f.cache) == 0);
+}
+
+TEST_CASE("A read download done in pieces lands after an older one still to be written",
+          "[buffer_ports][download_pieces]") {
+    PiecesFixture f;
+    auto& buffer = Access::Get(*f.cache, f.ids[1]);
+    std::ranges::fill(buffer.bytes, u8{0x12});
+    Access::MarkWritten(*f.cache, f.ids[1], 0x20000, 0x1000);
+    f.cache->DownloadMemoryForRead(0x20000, 0x1000);
+    // The host GPU runs the copy, then newer writes. No thread wrote the copy to guest memory yet.
+    f.runtime.pending.push_back([&buffer] { std::ranges::fill(buffer.bytes, u8{0x34}); });
+    Access::MarkWritten(*f.cache, f.ids[1], 0x20000, 0x1ffff);
+    f.runtime.max_download = 0x10000;
+    f.cache->DownloadMemoryForRead(0x20000, 0x1ffff);
+    REQUIRE(Access::ReadDownloads(*f.cache) == 2);
+    REQUIRE(f.bytes[0x10000] == 0xee);
+    f.cache->FinishReadDownloads(0x20000, 0x1ffff);
+    REQUIRE(Access::ReadDownloads(*f.cache) == 0);
+    REQUIRE(f.bytes[0x10000] == 0x34);
+    REQUIRE(f.bytes[0x10fff] == 0x34);
+    REQUIRE(f.bytes[0x2fffe] == 0x34);
+    REQUIRE(f.bytes[0x2ffff] == 0xee);
+    // Only the older one had a staging buffer.
+    REQUIRE(Access::RetiredStagings(*f.cache) == 1);
+}
+
+TEST_CASE("Guest writes made after a read download done in pieces keep their bytes",
+          "[buffer_ports][download_pieces]") {
+    PiecesFixture f;
+    std::ranges::fill(Access::Get(*f.cache, f.ids[1]).bytes, u8{0x12});
+    Access::Dirty(*f.cache, 0x20000, 0x1ffff);
+    f.runtime.max_download = 0x10000;
+    f.cache->DownloadMemoryForRead(0x20000, 0x1ffff);
+    std::memset(f.bytes + 0x10100, 0xdd, 0x10);
+    const std::array<std::pair<DAddr, u64>, 1> applied{{{0x20100, 0x10}}};
+    f.cache->ClaimCpuWrites(applied);
+    f.cache->FinishReadDownloads(0x20000, 0x1ffff);
+    REQUIRE(f.bytes[0x100ff] == 0x12);
+    REQUIRE(std::all_of(f.bytes + 0x10100, f.bytes + 0x10110, [](u8 b) { return b == 0xdd; }));
+    REQUIRE(f.bytes[0x10110] == 0x12);
+}
+
+TEST_CASE("Early downloads done in pieces have the bytes of the dispatch before them",
+          "[buffer_ports][download_pieces]") {
+    PiecesFixture f;
+    const Nx2TitleScope nx2_title;
+    // Learned from two writes the guest read.
+    for (u8 frame = 1; frame <= 2; ++frame) {
+        WriteByDispatch(f, f.ids[1], 0x20000, 0x20000, frame);
+        for (DAddr page = 0x20000; page < 0x40000; page += 0x1000) {
+            ReadWord(f, page);
+        }
+    }
+    REQUIRE(f.runtime.queued_host_reads == 0);
+    REQUIRE(f.runtime.finishes == 0);
+    f.runtime.max_download = 0x10000;
+    WriteByDispatch(f, f.ids[1], 0x20000, 0x20000, 3);
+    REQUIRE(f.runtime.finishes == 2);
+    REQUIRE(f.runtime.queued_host_reads == 1);
+    REQUIRE(Access::ReadDownloads(*f.cache) == 1);
+    REQUIRE(f.bytes[0x10000] == 2);
+    f.cache->FinishReadDownloads(0x20000, 0x20000);
+    REQUIRE(std::all_of(f.bytes + 0x10000, f.bytes + 0x30000, [](u8 b) { return b == 3; }));
+    REQUIRE(Access::ReadDownloads(*f.cache) == 0);
+}

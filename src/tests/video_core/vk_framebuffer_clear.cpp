@@ -87,6 +87,61 @@ struct ClearHarness {
     Vulkan::TextureCacheRuntime runtime;
 };
 
+// Keeps what the render passes made while it lives do with their multisampled attachments.
+class RenderPassWatch {
+public:
+    struct Attachment {
+        VkAttachmentLoadOp load_op;
+        VkAttachmentStoreOp store_op;
+        VkAttachmentStoreOp stencil_store_op;
+    };
+
+    explicit RenderPassWatch(const Vulkan::Device& device)
+        : dispatch{const_cast<Vulkan::vk::DeviceDispatch&>(device.GetDispatchLoader())} {
+        passes.clear();
+        create = dispatch.vkCreateRenderPass;
+        create2 = dispatch.vkCreateRenderPass2;
+        dispatch.vkCreateRenderPass = [](VkDevice logical, const VkRenderPassCreateInfo* info,
+                                         const VkAllocationCallbacks* allocator,
+                                         VkRenderPass* pass) {
+            Keep(std::span{info->pAttachments, info->attachmentCount});
+            return create(logical, info, allocator, pass);
+        };
+        dispatch.vkCreateRenderPass2 = [](VkDevice logical, const VkRenderPassCreateInfo2* info,
+                                          const VkAllocationCallbacks* allocator,
+                                          VkRenderPass* pass) {
+            Keep(std::span{info->pAttachments, info->attachmentCount});
+            return create2(logical, info, allocator, pass);
+        };
+    }
+
+    ~RenderPassWatch() {
+        dispatch.vkCreateRenderPass = create;
+        dispatch.vkCreateRenderPass2 = create2;
+    }
+
+    RenderPassWatch(const RenderPassWatch&) = delete;
+    RenderPassWatch& operator=(const RenderPassWatch&) = delete;
+
+    static inline std::vector<std::vector<Attachment>> passes;
+
+private:
+    template <typename Description>
+    static void Keep(std::span<const Description> descriptions) {
+        auto& pass = passes.emplace_back();
+        for (const auto& description : descriptions) {
+            if (description.samples != VK_SAMPLE_COUNT_1_BIT) {
+                pass.push_back(
+                    {description.loadOp, description.storeOp, description.stencilStoreOp});
+            }
+        }
+    }
+
+    static inline PFN_vkCreateRenderPass create;
+    static inline PFN_vkCreateRenderPass2 create2;
+    Vulkan::vk::DeviceDispatch& dispatch;
+};
+
 VideoCommon::ImageInfo TargetInfo() {
     VideoCommon::ImageInfo info;
     info.format = PixelFormat::A8B8G8R8_UNORM;
@@ -423,6 +478,51 @@ TEST_CASE("A multisampled target keeps a deferred clear for the pass after the c
         CHECK(texels[0] == Texel{255, 0, 0, 0});
         CHECK(std::ranges::count(texels, Texel{255, 0, 0, 0}) == TARGET_SIZE * TARGET_SIZE);
     }
+}
+
+// A host can keep what a render pass leaves unstored, and the test above passes there regardless.
+TEST_CASE("The pass of a deferred clear stores its multisampled targets",
+          "[video_core][vulkan][texture_cache]") {
+    using Access = VideoCommon::FramebufferTestAccess;
+    const bool clears_depth = GENERATE(false, true);
+    CAPTURE(clears_depth);
+    ClearHarness h;
+    Access::SetDriver(*h.test.device, VK_DRIVER_ID_MESA_TURNIP);
+    auto info = TargetInfo();
+    info.num_samples = 4;
+    info.size = {TARGET_SIZE * 2, TARGET_SIZE * 2, 1};
+    Vulkan::Image color(h.runtime, info, 0x100000, 0);
+    info.format = PixelFormat::D32_FLOAT_S8_UINT;
+    Vulkan::Image depth(h.runtime, info, 0x200000, 0);
+    Core::DeviceMemory physical;
+    Tegra::MaxwellDeviceMemoryManager memory{physical};
+    auto cache = std::make_unique<Vulkan::TextureCache>(h.runtime, memory);
+    Access::Bind(*cache, color, depth);
+    const RenderPassWatch watch{*h.test.device};
+    const Vulkan::Framebuffer* const framebuffer = cache->GetFramebuffer();
+    h.runtime.TransitionImageLayout(color);
+    h.runtime.TransitionImageLayout(depth);
+
+    if (clears_depth) {
+        REQUIRE(h.scheduler.DeferDepthStencilClear(framebuffer, VkClearValue{}));
+    } else {
+        REQUIRE(h.scheduler.DeferColorClear(framebuffer, 3, VkClearValue{}));
+    }
+    h.scheduler.RequestRenderpass(framebuffer);
+    h.scheduler.RequestOutsideRenderPassOperationContext();
+    h.scheduler.Finish();
+
+    // Color, then depth and stencil.
+    const size_t cleared = clears_depth ? 1 : 0;
+    const auto pass = std::ranges::find_if(watch.passes, [&](const auto& attachments) {
+        return attachments.size() == 2 &&
+               attachments[cleared].load_op == VK_ATTACHMENT_LOAD_OP_CLEAR;
+    });
+    REQUIRE(pass != watch.passes.end());
+    CHECK((*pass)[1 - cleared].load_op == VK_ATTACHMENT_LOAD_OP_LOAD);
+    CHECK((*pass)[0].store_op == VK_ATTACHMENT_STORE_OP_STORE);
+    CHECK((*pass)[1].store_op == VK_ATTACHMENT_STORE_OP_STORE);
+    CHECK((*pass)[1].stencil_store_op == VK_ATTACHMENT_STORE_OP_STORE);
 }
 
 // Slot 0 unbound and slots 1 and 2 bound: the framebuffer packs slot 2's view as its second

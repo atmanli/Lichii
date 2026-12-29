@@ -24,6 +24,7 @@
 #include "audio_core/common/common.h"
 #include "audio_core/in/audio_in_system.h"
 #include "audio_core/out/audio_out_system.h"
+#include "audio_core/sink/null_sink.h"
 #include "audio_core/sink/sink_stream.h"
 #include "common/fs/path_util.h"
 #include "common/settings.h"
@@ -648,14 +649,15 @@ TEMPLATE_TEST_CASE("Audio sessions do not count the buffers that a flush kept fr
     CHECK(session.audio.GetBufferCount() == 1);
 }
 
-TEST_CASE("Audio out goes on after a flush", "[audio_core][audio_sessions]") {
-    // The stream only plays the first four of the flushed ones.
+TEMPLATE_TEST_CASE("Audio sessions go on after a flush", "[audio_core][audio_sessions]", Output,
+                   Input) {
+    // The stream only gets the first four of the flushed ones.
     const auto [frames, flushed, added] =
         GENERATE(table<u64, u64, u64>({{2400, 6, 2}, {1024, 32, 16}}));
     INFO(flushed << " buffers of " << frames << " frames flushed, then " << added);
     Game game;
     game.system.Run();
-    Session<Output> session{game, 2};
+    Session<TestType> session{game, 2};
     REQUIRE(session.audio.Start() == ResultSuccess);
     // The second time, the ring of buffers does not start at its first slot.
     for (u32 round = 0; round < 2; ++round) {
@@ -663,7 +665,11 @@ TEST_CASE("Audio out goes on after a flush", "[audio_core][audio_sessions]") {
         for (u64 tag = 1; tag <= flushed; ++tag) {
             REQUIRE(session.Append(game.heap, frames * FrameSize, tag));
         }
-        REQUIRE(session.audio.FlushAudioOutBuffers());
+        if constexpr (std::is_same_v<TestType, Output>) {
+            REQUIRE(session.audio.FlushAudioOutBuffers());
+        } else {
+            REQUIRE(session.audio.FlushAudioInBuffers());
+        }
         REQUIRE(session.Released().size() == flushed);
         std::vector<u64> tags;
         for (u64 tag = 101; tag <= 100 + added; ++tag) {
@@ -672,6 +678,37 @@ TEST_CASE("Audio out goes on after a flush", "[audio_core][audio_sessions]") {
         }
         REQUIRE(session.WaitReleased(added) == tags);
     }
+    game.system.Pause();
+}
+
+TEST_CASE("The null sink records silence in real time", "[audio_core][audio_sessions]") {
+    Game game;
+    game.system.Run();
+    AudioCore::Sink::NullSink sink{"auto"};
+    auto* const closed = sink.AcquireSinkStream(game.system, 2, "closed", StreamType::In);
+    auto* const stream = sink.AcquireSinkStream(game.system, 6, "stream", StreamType::In);
+    REQUIRE(closed->IsReady());
+    REQUIRE(stream->IsReady());
+    closed->Start();
+    stream->Start();
+    const auto wait = [stream](u64 frames) {
+        const u64 end = stream->GetExpectedPlayedSampleCount() + frames;
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        while (stream->GetExpectedPlayedSampleCount() < end &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(1ms);
+        }
+        return stream->GetExpectedPlayedSampleCount() >= end;
+    };
+    CHECK(wait(2400));
+    CHECK(closed->HasPendingAudio());
+    CHECK(stream->HasPendingAudio());
+    CHECK(stream->ReleaseBuffer(6 * 240) == std::vector<s16>(6 * 240));
+
+    // The other one goes on.
+    sink.CloseStream(closed);
+    CHECK(wait(2400));
+    sink.CloseStreams();
     game.system.Pause();
 }
 

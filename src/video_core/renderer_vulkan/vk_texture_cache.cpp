@@ -4625,7 +4625,9 @@ void Image::UploadMemory(VkBuffer buffer, VkDeviceSize offset,
         scheduler->RequestOutsideRenderPassOperationContext();
         auto vk_copies = TransformBufferImageCopies(copies, offset, upload_aspect_mask);
         const VkBuffer src_buffer = buffer;
-        const VkImageAspectFlags vk_aspect_mask = upload_aspect_mask;
+        // For the barriers: the scratch image has the host format of this one, with both aspects
+        // even when only its depth is copied.
+        const VkImageAspectFlags vk_aspect_mask = barrier_aspect_mask;
 
         scheduler->Record([src_buffer, temp_vk_image, vk_aspect_mask,
                            vk_copies](vk::CommandBuffer cmdbuf) {

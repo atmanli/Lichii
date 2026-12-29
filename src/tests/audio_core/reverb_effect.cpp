@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <span>
 #include <vector>
@@ -66,7 +67,7 @@ struct Reverb {
         EffectInfoBase::InParameterVersion2 in{};
         in.type = EffectInfoBase::Type::Reverb;
         in.is_new = state == ParameterState::Initialized;
-        in.enabled = true;
+        in.enabled = enabled;
         in.workbuffer = CpuAddr(&effect);
         in.workbuffer_size = 1;
         std::memcpy(in.specific.data(), &parameter, sizeof(parameter));
@@ -79,7 +80,7 @@ struct Reverb {
     void Render() {
         CommandBuffer commands{};
         commands.command_list = command_list;
-        commands.memory_pool = &pool;
+        commands.memory_pool = command_pool;
         commands.time_estimator = &time_estimator;
         commands.behavior = &behavior;
         commands.GenerateReverbCommand(0, effect, 0, long_pre_delay);
@@ -105,6 +106,19 @@ struct Reverb {
         return -1;
     }
 
+    /// Whether the next frame comes out as it went in.
+    bool Copies() {
+        const auto input = std::span{mix_buffers}.first(MaxChannels * SampleCount);
+        const auto output = std::span{mix_buffers}.subspan(MaxChannels * SampleCount);
+        for (size_t i = 0; i < input.size(); ++i) {
+            input[i] = static_cast<s32>(i) + 1;
+        }
+        std::ranges::fill(output, -1);
+        Render();
+        const size_t used = parameter.channel_count * SampleCount;
+        return std::ranges::equal(input.first(used), output.first(used));
+    }
+
     ReverbInfo::State& State() {
         return *reinterpret_cast<ReverbInfo::State*>(effect.GetStateBuffer());
     }
@@ -112,9 +126,11 @@ struct Reverb {
     ReverbInfo effect;
     ReverbInfo::ParameterVersion2 parameter{};
     bool long_pre_delay = true;
+    bool enabled = true;
     s32 echo{};
     BehaviorInfo behavior;
     MemoryPoolInfo pool{MemoryPoolInfo::Location::DSP};
+    MemoryPoolInfo* command_pool = &pool;
     CommandProcessingTimeEstimatorVersion5 time_estimator{SampleCount, 2};
     alignas(0x40) std::array<u8, 0x400> command_list{};
     std::vector<s32> mix_buffers = std::vector<s32>(2 * MaxChannels * SampleCount);
@@ -222,25 +238,142 @@ TEST_CASE("Reverb delays stay inside their lines", "[audio_core][reverb]") {
     }
 }
 
-TEST_CASE("Reverb delays stay inside their lines at a tiny sample rate", "[audio_core][reverb]") {
-    // Raw values, below 1 kHz: the shortest line has one sample.
-    const u32 sample_rate = GENERATE(2341, 3000, 4681, 8192, 16383);
-    const u32 early_mode = GENERATE(range(0u, ReverbInfo::NumEarlyModes));
-    const bool long_pre_delay = GENERATE(false, true);
-    CAPTURE(sample_rate, early_mode, long_pre_delay);
+TEST_CASE("Reverb delays stay inside their lines when the sample rate or the channels change",
+          "[audio_core][reverb]") {
+    const s32 late_mode = GENERATE(range(0, static_cast<s32>(ReverbInfo::NumLateModes)));
+    const f32 first = GENERATE(1.0f, 32.0f, 48.0f);
+    const f32 second = GENERATE(1.0f, 32.0f, 48.0f);
+    CAPTURE(late_mode, first, second);
 
-    Reverb reverb{2};
-    reverb.long_pre_delay = long_pre_delay;
-    reverb.parameter.early_mode = early_mode;
-    reverb.parameter.sample_rate = sample_rate;
+    Reverb reverb{1};
+    reverb.parameter.late_mode = late_mode;
+    reverb.parameter.pre_delay = ToQ14(10'000.0f);
+    reverb.parameter.sample_rate = ToQ14(first);
+    reverb.long_pre_delay = false;
     reverb.Update(ParameterState::Initialized);
     reverb.Render();
     CheckDelays(reverb);
-    for (u32 i = 0; i < 30; ++i) {
-        reverb.Update(ParameterState::Updating);
-        reverb.Render();
-        CheckDelays(reverb);
+    reverb.long_pre_delay = true;
+    for (const f32 sample_rate : {second, first}) {
+        reverb.parameter.sample_rate = ToQ14(sample_rate);
+        reverb.parameter.channel_count = sample_rate == first ? 2 : 6;
+        for (u32 i = 0; i < 40; ++i) {
+            reverb.Update(ParameterState::Updating);
+            reverb.Render();
+            CheckDelays(reverb);
+        }
     }
+}
+
+TEST_CASE("A reverb copies its input while its parameters are not valid", "[audio_core][reverb]") {
+    const u16 channels = GENERATE(1, 2, 4, 6);
+    const u32 field = GENERATE(range(0u, 7u));
+    CAPTURE(channels, field);
+
+    Reverb reverb{channels};
+    const auto valid = reverb.parameter;
+    auto invalid = valid;
+    switch (field) {
+    case 0:
+        invalid.sample_rate = GENERATE(0, 1, 47, 93, 110, 218, 399, ToQ14(1.0f) - 1);
+        break;
+    case 1:
+        invalid.sample_rate = GENERATE(ToQ14(48.0f) + 1, ToQ14(96.0f), -1);
+        break;
+    case 2:
+        invalid.early_mode = ReverbInfo::NumEarlyModes;
+        break;
+    case 3:
+        invalid.early_mode = (std::numeric_limits<u32>::max)();
+        break;
+    case 4:
+        invalid.late_mode = ReverbInfo::NumLateModes;
+        break;
+    case 5:
+        invalid.late_mode = -1;
+        break;
+    case 6:
+        invalid.late_mode = (std::numeric_limits<s32>::min)();
+        break;
+    }
+
+    // From the start: the first valid ones make the reverb.
+    reverb.parameter = invalid;
+    reverb.Update(ParameterState::Initialized);
+    CHECK(reverb.Copies());
+    CHECK(reverb.Copies());
+    reverb.Update(ParameterState::Updating);
+    CHECK(reverb.Copies());
+    reverb.parameter = valid;
+    reverb.Update(ParameterState::Updating);
+    CHECK_FALSE(reverb.Copies());
+    CheckDelays(reverb);
+    CHECK(reverb.State().early_gains[0].to_float() == Catch::Approx(0.699951f).margin(0.001));
+
+    // In an update: the reverb goes on with the next valid ones.
+    reverb.parameter = invalid;
+    reverb.Update(ParameterState::Updating);
+    CHECK(reverb.Copies());
+    CHECK(reverb.Copies());
+    CheckDelays(reverb);
+    reverb.parameter = valid;
+    reverb.Update(ParameterState::Updating);
+    CHECK_FALSE(reverb.Copies());
+    CheckDelays(reverb);
+}
+
+TEST_CASE("A reverb that was new while disabled works once enabled", "[audio_core][reverb]") {
+    const ParameterState state = GENERATE(ParameterState::Updating, ParameterState::Updated);
+    Reverb reverb{2};
+    reverb.enabled = false;
+    reverb.Update(ParameterState::Initialized);
+    CHECK(reverb.Copies());
+    reverb.enabled = true;
+    reverb.Update(state);
+    CHECK_FALSE(reverb.Copies());
+    CheckDelays(reverb);
+}
+
+TEST_CASE("A reverb starts without what the last one in its place left", "[audio_core][reverb]") {
+    const bool was_disabled = GENERATE(false, true);
+    CAPTURE(was_disabled);
+    Reverb reverb{2};
+    const auto valid = reverb.parameter;
+    reverb.Update(ParameterState::Initialized);
+    for (u32 i = 0; i < 40; ++i) {
+        CHECK_FALSE(reverb.Copies());
+    }
+
+    // A new one, that cannot start yet.
+    if (was_disabled) {
+        reverb.enabled = false;
+    } else {
+        reverb.parameter.sample_rate = 0;
+    }
+    reverb.Update(ParameterState::Initialized);
+    CHECK(reverb.Copies());
+    reverb.enabled = true;
+    reverb.parameter = valid;
+    reverb.Update(ParameterState::Updating);
+
+    Reverb other{2};
+    other.Update(ParameterState::Initialized);
+    for (u32 i = 0; i < 40; ++i) {
+        CHECK_FALSE(reverb.Copies());
+        CHECK_FALSE(other.Copies());
+        REQUIRE(reverb.mix_buffers == other.mix_buffers);
+    }
+}
+
+TEST_CASE("A reverb without a state does nothing", "[audio_core][reverb]") {
+    Reverb reverb{2};
+    reverb.enabled = GENERATE(false, true);
+    reverb.Update(ParameterState::Initialized);
+    // Nothing is mapped, so the command gets no state.
+    MemoryPoolInfo empty_pool{MemoryPoolInfo::Location::DSP};
+    reverb.command_pool = &empty_pool;
+    CHECK_FALSE(reverb.Copies());
+    CHECK(reverb.mix_buffers.back() == -1);
 }
 
 } // namespace AudioCore::Renderer

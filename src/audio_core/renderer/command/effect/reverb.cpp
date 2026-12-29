@@ -74,6 +74,23 @@ constexpr std::array<std::array<f32, ReverbInfo::MaxDelayLines>, ReverbInfo::Num
     }};
 
 /**
+ * Check the game's parameters that size the delay lines or index the tables above.
+ *
+ * @param params - Input parameters to check.
+ * @return True if the reverb can use them, otherwise false.
+ */
+static bool AreReverbParametersValid(const ReverbInfo::ParameterVersion2& params) {
+    // In kHz. The shortest delay is 1 ms and needs a sample, and the renderer runs at up to
+    // TargetSampleRate.
+    constexpr Common::FixedPoint<50, 14> min_sample_rate{1};
+    constexpr Common::FixedPoint<50, 14> max_sample_rate{TargetSampleRate / 1000};
+    const auto sample_rate{Common::FixedPoint<50, 14>::from_base(params.sample_rate)};
+    return sample_rate >= min_sample_rate && sample_rate <= max_sample_rate &&
+           params.early_mode < ReverbInfo::NumEarlyModes && params.late_mode >= 0 &&
+           params.late_mode < static_cast<s32>(ReverbInfo::NumLateModes);
+}
+
+/**
  * Update the ReverbInfo state according to the given parameters.
  *
  * @param params     - Input parameters to update the state.
@@ -107,7 +124,6 @@ static void UpdateReverbEffectParameter(const ReverbInfo::ParameterVersion2& par
     for (u32 i = 0; i < ReverbInfo::MaxDelayTaps; i++) {
         int target_delay = ((pre_delay_time + EarlyDelayTimes[params.early_mode][i]) * sample_rate).to_int();
         // TapOut takes an index below the line's sample count, and the delay is stored plus one.
-        // An empty line gives -1, which TapOut reads at the input.
         if (target_delay < 0) target_delay = 0;
         target_delay = (std::min)(target_delay, state.pre_delay_line.sample_count_max - 2);
 
@@ -450,6 +466,11 @@ void ReverbCommand::Dump([[maybe_unused]] const AudioRenderer::CommandListProces
 }
 
 void ReverbCommand::Process(const AudioRenderer::CommandListProcessor& processor) {
+    // Nothing else is set when the state could not be translated.
+    if (state == 0) {
+        return;
+    }
+
     std::array<std::span<const s32>, MaxChannels> input_buffers{};
     std::array<std::span<s32>, MaxChannels> output_buffers{};
 
@@ -460,14 +481,27 @@ void ReverbCommand::Process(const AudioRenderer::CommandListProcessor& processor
 
     auto state_{reinterpret_cast<ReverbInfo::State*>(state)};
 
-    if (effect_enabled) {
-        if (parameter.state == ReverbInfo::ParameterState::Updating) {
-            UpdateReverbEffectParameter(parameter, *state_, false);
-        } else if (parameter.state == ReverbInfo::ParameterState::Initialized) {
+    const bool apply{effect_enabled && AreReverbParametersValid(parameter)};
+    if (apply) {
+        // The effect may have been new while it was disabled or its parameters were not valid.
+        if (parameter.state == ReverbInfo::ParameterState::Initialized ||
+            state_->pre_delay_line.buffer.empty()) {
             InitializeReverbEffect(parameter, *state_, long_size_pre_delay_supported);
+        } else if (parameter.state == ReverbInfo::ParameterState::Updating) {
+            UpdateReverbEffectParameter(parameter, *state_, false);
+        }
+    } else {
+        // A new effect starts without what the last one left here.
+        if (parameter.state == ReverbInfo::ParameterState::Initialized) {
+            *state_ = {};
+        }
+        if (effect_enabled && !state_->invalid_parameters_logged) {
+            state_->invalid_parameters_logged = true;
+            LOG_ERROR(Service_Audio, "Invalid reverb parameters, sample rate {} modes {} {}",
+                      parameter.sample_rate, parameter.early_mode, parameter.late_mode);
         }
     }
-    ApplyReverbEffect(parameter, *state_, effect_enabled, input_buffers, output_buffers,
+    ApplyReverbEffect(parameter, *state_, apply, input_buffers, output_buffers,
                       processor.sample_count);
 }
 

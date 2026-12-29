@@ -5,16 +5,12 @@
 
 #include "video_core/vulkan_common/push_descriptor_policy.h"
 
-TEST_CASE("Push descriptor policy disables Mesa ANV and affected Qualcomm driver",
-          "[video_core][vulkan]") {
+TEST_CASE("Push descriptor policy disables the affected Qualcomm driver", "[video_core][vulkan]") {
     using Vulkan::ShouldDisablePushDescriptors;
 
-    // Mesa ANV (issue #3618): disabled regardless of driver version.
-    CHECK(ShouldDisablePushDescriptors(VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA, 0));
-    CHECK(ShouldDisablePushDescriptors(VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA,
-                                       VK_MAKE_VERSION(26, 3, 2)));
-    CHECK(ShouldDisablePushDescriptors(VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA,
-                                       VK_MAKE_VERSION(27, 0, 0)));
+    // Mesa ANV: enabled for the renderer's own passes.
+    CHECK_FALSE(ShouldDisablePushDescriptors(VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA,
+                                             VK_MAKE_VERSION(26, 3, 2)));
 
     // Intel proprietary Windows driver: remains enabled.
     CHECK_FALSE(ShouldDisablePushDescriptors(VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS, 0));
@@ -43,11 +39,24 @@ TEST_CASE("Push descriptor policy disables Mesa ANV and affected Qualcomm driver
                                              VK_MAKE_VERSION(26, 3, 2)));
 }
 
+TEST_CASE("Guest pipelines avoid push descriptors on Mesa ANV only", "[video_core][vulkan]") {
+    using Vulkan::ShouldAvoidPushDescriptorsInGuestPipelines;
+
+    // Issue #3618.
+    CHECK(ShouldAvoidPushDescriptorsInGuestPipelines(VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA));
+
+    CHECK_FALSE(ShouldAvoidPushDescriptorsInGuestPipelines(VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS));
+    CHECK_FALSE(ShouldAvoidPushDescriptorsInGuestPipelines(VK_DRIVER_ID_QUALCOMM_PROPRIETARY));
+    CHECK_FALSE(ShouldAvoidPushDescriptorsInGuestPipelines(VK_DRIVER_ID_NVIDIA_PROPRIETARY));
+    CHECK_FALSE(ShouldAvoidPushDescriptorsInGuestPipelines(VK_DRIVER_ID_AMD_PROPRIETARY));
+    CHECK_FALSE(ShouldAvoidPushDescriptorsInGuestPipelines(VK_DRIVER_ID_MESA_RADV));
+}
+
 TEST_CASE("Precache warm variant invalidates when push descriptor or descriptor buffer state changes",
           "[video_core][vulkan]") {
     using Vulkan::ComputePrecacheWarmVariant;
     using Vulkan::PrecacheWarmVariantInput;
-    using Vulkan::ShouldDisablePushDescriptors;
+    using Vulkan::ShouldAvoidPushDescriptorsInGuestPipelines;
 
     const PrecacheWarmVariantInput base{
         .emission_stamp = 0x123456789ABCDEF0ULL,
@@ -80,10 +89,9 @@ TEST_CASE("Precache warm variant invalidates when push descriptor or descriptor 
     CHECK(push_only != both);
     CHECK(desc_buf_only != both);
 
-    // Simulating Mesa ANV upgrading from push_descriptor=true to ShouldDisablePushDescriptors:
+    // Mesa ANV, whose guest pipelines avoid them:
     const bool anv_effective_push =
-        !ShouldDisablePushDescriptors(VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA,
-                                      VK_MAKE_VERSION(26, 3, 2));
+        !ShouldAvoidPushDescriptorsInGuestPipelines(VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA);
     CHECK_FALSE(anv_effective_push);
     CHECK(variant(anv_effective_push, false) != variant(true, false));
 }

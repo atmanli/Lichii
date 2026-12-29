@@ -153,6 +153,7 @@ add_executable(tests
     audio_core/batch_decoder.cpp
     audio_core/memory_pool_contains.cpp
     audio_core/adpcm_decode.cpp
+    audio_core/splitter_update.cpp
     audio_core/renderer_revision.cpp
     audio_core/edge_matrix.cpp
     audio_core/mix_update_bounds.cpp

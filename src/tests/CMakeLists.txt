@@ -153,6 +153,7 @@ add_executable(tests
     audio_core/light_limiter_effect.cpp
     audio_core/resample.cpp
     audio_core/sound_renderer_bounds.cpp
+    audio_core/i3dl2_reverb_effect.cpp
     audio_core/microphone.cpp
     audio_core/hardware_audio_codec.cpp
     audio_core/hardware_audio_codec_client.cpp

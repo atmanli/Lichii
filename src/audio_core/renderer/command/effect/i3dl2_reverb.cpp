@@ -3,6 +3,8 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+#include <cmath>
 #include <numbers>
 
 #include "audio_core/adsp/apps/audio_renderer/command_list_processor.h"
@@ -50,10 +52,29 @@ constexpr std::array<f32, I3dl2ReverbInfo::MaxDelayTaps> EarlyTapTimes{
     0.85166400671f,
 };
 
+constexpr f32 EarlyDelayLineTime{400.0f};
+
 constexpr std::array<f32, I3dl2ReverbInfo::MaxDelayTaps> EarlyGains{
     0.67096f, 0.61027f, 1.0f,     0.3568f,  0.68361f, 0.65978f, 0.51939f,
     0.24712f, 0.45945f, 0.45021f, 0.64196f, 0.54879f, 0.92925f, 0.3827f,
     0.72867f, 0.69794f, 0.5464f,  0.24563f, 0.45214f, 0.44042f};
+
+/**
+ * Check the game's parameters that size the delay lines, index them or divide.
+ * Delays and densities outside what the lines hold are valid, and limited when they are used.
+ *
+ * @param params - Input parameters to check.
+ * @return True if the reverb can use them, otherwise false.
+ */
+static bool AreI3dl2ReverbParametersValid(const I3dl2ReverbInfo::ParameterVersion1& params) {
+    // The renderer runs at up to TargetSampleRate. A comparison with NaN is false.
+    constexpr u32 min_sample_rate{1000};
+    return params.sample_rate >= min_sample_rate && params.sample_rate <= TargetSampleRate &&
+           !std::isnan(params.room_HF_gain) && !std::isnan(params.reflection_delay) &&
+           !std::isnan(params.late_reverb_delay_time) && !std::isnan(params.late_reverb_density) &&
+           params.late_reverb_decay_time > 0.0f && !std::isnan(params.late_reverb_HF_decay_ratio) &&
+           params.reference_HF > 0.0f && std::isfinite(params.reference_HF);
+}
 
 /**
  * Update the I3dl2ReverbInfo state according to the given parameters.
@@ -100,17 +121,25 @@ static void UpdateI3dl2ReverbEffectParameter(const I3dl2ReverbInfo::ParameterVer
         state.lowpass_2 = 1.0f - state.lowpass_1;
     }
 
-    state.early_to_late_taps =
-        (((params.reflection_delay + params.late_reverb_delay_time) * 1000.0f) * delay).to_int();
+    const auto reflection_delay{(std::max)(params.reflection_delay, 0.0f)};
+    const auto late_delay{(std::max)(params.late_reverb_delay_time, 0.0f)};
+    const auto early_tap = [&](f32 time) -> s32 {
+        // An infinite delay can make the time NaN, for which this order gives the line's time.
+        return (std::min)(((std::min)(EarlyDelayLineTime, time) * delay).to_int(),
+                          state.early_delay_line.max_delay);
+    };
+    state.early_to_late_taps = early_tap((reflection_delay + late_delay) * 1000.0f);
     state.last_reverb_echo = params.late_reverb_diffusion * 0.6f * 0.01f;
 
+    const auto density{std::clamp(params.late_reverb_density / 100.0f, 0.0f, 1.0f)};
     for (u32 i = 0; i < I3dl2ReverbInfo::MaxDelayLines; i++) {
         auto curr_delay{
-            ((MinDelayLineTimes[i] + (params.late_reverb_density / 100.0f) *
-                                         (MaxDelayLineTimes[i] - MinDelayLineTimes[i])) *
+            ((MinDelayLineTimes[i] + density * (MaxDelayLineTimes[i] - MinDelayLineTimes[i])) *
              delay)
                 .to_int()};
-        state.fdn_delay_lines[i].SetDelay(curr_delay);
+        // Rounding can give one sample more than the line has.
+        state.fdn_delay_lines[i].SetDelay(
+            (std::min)(curr_delay, state.fdn_delay_lines[i].max_delay));
 
         const auto a{
             (static_cast<f32>(state.fdn_delay_lines[i].delay + state.decay_delay_lines0[i].delay +
@@ -144,14 +173,10 @@ static void UpdateI3dl2ReverbEffectParameter(const I3dl2ReverbInfo::ParameterVer
         std::ranges::fill(state.early_delay_line.buffer, 0);
     }
 
-    const auto reflection_time{(params.late_reverb_delay_time * 0.9998f + 0.02f) * 1000.0f};
-    const auto reflection_delay{params.reflection_delay * 1000.0f};
+    const auto reflection_time{(late_delay * 0.9998f + 0.02f) * 1000.0f};
     for (u32 i = 0; i < I3dl2ReverbInfo::MaxDelayTaps; i++) {
-        auto length{((reflection_delay + reflection_time * EarlyTapTimes[i]) * delay).to_int()};
-        if (length >= state.early_delay_line.max_delay) {
-            length = state.early_delay_line.max_delay;
-        }
-        state.early_tap_steps[i] = length;
+        state.early_tap_steps[i] =
+            early_tap(reflection_delay * 1000.0f + reflection_time * EarlyTapTimes[i]);
     }
 }
 
@@ -180,7 +205,7 @@ static void InitializeI3dl2ReverbEffect(const I3dl2ReverbInfo::ParameterVersion1
     const auto center_delay_time{(5 * delay).to_uint_floor()};
     state.center_delay_line.Initialize(center_delay_time);
 
-    const auto early_delay_time{(400 * delay).to_uint_floor()};
+    const auto early_delay_time{(EarlyDelayLineTime * delay).to_uint_floor()};
     state.early_delay_line.Initialize(early_delay_time);
 
     UpdateI3dl2ReverbEffectParameter(params, state, true);
@@ -408,6 +433,11 @@ void I3dl2ReverbCommand::Dump([[maybe_unused]] const AudioRenderer::CommandListP
 }
 
 void I3dl2ReverbCommand::Process(const AudioRenderer::CommandListProcessor& processor) {
+    // Nothing else is set when the state could not be translated.
+    if (state == 0) {
+        return;
+    }
+
     std::array<std::span<const s32>, MaxChannels> input_buffers{};
     std::array<std::span<s32>, MaxChannels> output_buffers{};
 
@@ -418,14 +448,35 @@ void I3dl2ReverbCommand::Process(const AudioRenderer::CommandListProcessor& proc
 
     auto state_{reinterpret_cast<I3dl2ReverbInfo::State*>(state)};
 
-    if (effect_enabled) {
-        if (parameter.state == I3dl2ReverbInfo::ParameterState::Updating) {
-            UpdateI3dl2ReverbEffectParameter(parameter, *state_, false);
-        } else if (parameter.state == I3dl2ReverbInfo::ParameterState::Initialized) {
+    const bool apply{effect_enabled && AreI3dl2ReverbParametersValid(parameter)};
+    if (apply) {
+        // The effect may have been new while it was disabled or its parameters were not valid.
+        if (parameter.state == I3dl2ReverbInfo::ParameterState::Initialized ||
+            state_->early_delay_line.buffer.empty()) {
             InitializeI3dl2ReverbEffect(parameter, *state_);
+        } else if (parameter.state == I3dl2ReverbInfo::ParameterState::Updating) {
+            UpdateI3dl2ReverbEffectParameter(parameter, *state_, false);
+        }
+    } else {
+        // A new effect starts without what the last one left here.
+        if (parameter.state == I3dl2ReverbInfo::ParameterState::Initialized) {
+            // Kept, or a game that sends a new effect every frame would log every frame.
+            const bool logged{state_->invalid_parameters_logged};
+            *state_ = {};
+            state_->invalid_parameters_logged = logged;
+        }
+        if (effect_enabled && !state_->invalid_parameters_logged) {
+            state_->invalid_parameters_logged = true;
+            LOG_ERROR(Service_Audio,
+                      "Invalid I3DL2 reverb parameters, sample rate {} HF gain {} delays {} {} "
+                      "density {} decay {} HF ratio {} HF {}",
+                      parameter.sample_rate, parameter.room_HF_gain, parameter.reflection_delay,
+                      parameter.late_reverb_delay_time, parameter.late_reverb_density,
+                      parameter.late_reverb_decay_time, parameter.late_reverb_HF_decay_ratio,
+                      parameter.reference_HF);
         }
     }
-    ApplyI3dl2ReverbEffect(parameter, *state_, effect_enabled, input_buffers, output_buffers,
+    ApplyI3dl2ReverbEffect(parameter, *state_, apply, input_buffers, output_buffers,
                            processor.sample_count);
 }
 

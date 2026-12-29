@@ -19,6 +19,23 @@
 
 namespace Vulkan::Nvn {
 
+namespace {
+
+constexpr const char* UNCOMMITTED_ERROR =
+    "part of the guest memory is not committed yet, import not tried";
+
+/// Whether [ptr, ptr + size) is guest memory whose pages are all committed. Pages committed on a
+/// host fault, which no kernel allocation or mapping covers, count as uncommitted too.
+[[nodiscard]] bool IsCommitted(const Common::HostMemory& backing, const void* ptr,
+                               VkDeviceSize size) {
+    const auto offset = reinterpret_cast<uintptr_t>(ptr) -
+                        reinterpret_cast<uintptr_t>(backing.BackingBasePointer());
+    return offset <= backing.BackingSize() && size <= backing.BackingSize() - offset &&
+           backing.UncommittedBytes(offset, size) == 0;
+}
+
+} // Anonymous namespace
+
 void HostImporter::MakeResident(const u8* ptr, VkDeviceSize size) {
     constexpr VkDeviceSize PageSize = 4096;
     const auto touch = [](const u8* begin, const u8* end) {
@@ -85,8 +102,9 @@ bool HostImporter::IsAligned(const void* ptr, u64 size) const noexcept {
     return reinterpret_cast<uintptr_t>(ptr) % min_alignment == 0 && size % min_alignment == 0;
 }
 
-VkResult HostImporter::Import(void* ptr, VkDeviceSize size, VkBufferUsageFlags usage,
-                              ImportedBuffer& out, std::string& error) const {
+VkResult HostImporter::Import(void* ptr, VkDeviceSize size, const Common::HostMemory* backing,
+                              VkBufferUsageFlags usage, ImportedBuffer& out,
+                              std::string& error) const {
     if (!Available()) {
         error = "VK_EXT_external_memory_host is not available";
         return VK_ERROR_EXTENSION_NOT_PRESENT;
@@ -95,6 +113,12 @@ VkResult HostImporter::Import(void* ptr, VkDeviceSize size, VkBufferUsageFlags u
         error = fmt::format("pointer {:p} / size {:#x} not aligned to {:#x}", static_cast<const void*>(ptr), size,
                             min_alignment);
         return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    // A failed import may not stay there: NVIDIA's driver on Windows then failed the later ones,
+    // and allocations of host memory.
+    if (backing && !IsCommitted(*backing, ptr, size)) {
+        error = UNCOMMITTED_ERROR;
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
     const auto& dld = device.GetDispatchLoader();
     const VkDevice logical = *device.GetLogical();
@@ -215,6 +239,10 @@ VkResult HostImporter::ImportChunk(u8* ptr, VkDeviceSize size, VkBufferUsageFlag
         error = fmt::format("chunk {:p} / size {:#x} not aligned to {:#x}", static_cast<const void*>(ptr), size,
                             min_alignment);
         return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (out.pin_memory && !IsCommitted(*out.pin_memory, ptr, size)) {
+        error = UNCOMMITTED_ERROR;
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
     const auto& dld = device.GetDispatchLoader();
     const VkDevice logical = *device.GetLogical();
@@ -391,7 +419,7 @@ bool HostImporter::ProbeSharedMapping(VkBufferUsageFlags usage, std::string& err
     }
     static_cast<volatile u8*>(ptr)[0] = 0;
     ImportedBuffer probe_buf;
-    const VkResult result = Import(ptr, size, usage, probe_buf, error);
+    const VkResult result = Import(ptr, size, nullptr, usage, probe_buf, error);
     probe_buf = {};
     munmap(ptr, static_cast<size_t>(size));
     close(fd);

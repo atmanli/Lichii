@@ -198,8 +198,8 @@ bool Context::Impl::ImportSplitRuns(Pool& pool, std::string& error) {
             }
             std::string run_error;
             PinImportedHost(run.pin_memory, run.pin_host, run.pin_size, hosts[i], run.size);
-            const VkResult result =
-                importer->Import(hosts[i], run.size, pool_usage, run.imported, run_error);
+            const VkResult result = importer->Import(hosts[i], run.size, run.pin_memory, pool_usage,
+                                                     run.imported, run_error);
             if (result != VK_SUCCESS) {
                 unpin_runs();
                 error = fmt::format("run at +{:#x} ({:#x} bytes): {} ({})", run.offset, run.size,
@@ -451,7 +451,7 @@ VkResult Context::Impl::ImportPoolBuffer(Pool& pool, u8* host, std::string& erro
         const auto t = std::chrono::steady_clock::now();
         PinImportedHost(pool.pin_memory, pool.pin_host, pool.pin_size, host, size);
         const VkResult result =
-            importer->Import(host, size, pool_usage, pool.imported, error);
+            importer->Import(host, size, pool.pin_memory, pool_usage, pool.imported, error);
         if (result != VK_SUCCESS) {
             UnpinImportedHost(pool.pin_memory, pool.pin_host, pool.pin_size);
         }

@@ -4,12 +4,17 @@
 #ifdef _WIN32
 
 #include <memory>
+#include <optional>
+#include <string>
 
 #include <windows.h>
 
 #include <catch2/catch_test_macros.hpp>
 
 #include "common/host_memory.h"
+#include "common/settings.h"
+#include "tests/nvn/vulkan_fixture.h"
+#include "video_core/renderer_vulkan/nvn/nvn_host_import.h"
 
 namespace {
 
@@ -20,6 +25,28 @@ MEMORY_BASIC_INFORMATION Query(const u8* page) {
     REQUIRE(VirtualQuery(page, &info, sizeof(info)) == sizeof(info));
     return info;
 }
+
+/// A device as the direct NVN path asks for it: only then does it enable host imports.
+struct DirectVulkan {
+    DirectVulkan() {
+        Settings::SetCurrentProgramIsSwitch2(true);
+        Settings::SetNvnFallbackReason({});
+        Settings::values.graphics_path.SetValue(Settings::GraphicsPath::Hle);
+        vulkan.emplace();
+    }
+
+    struct SavedSettings {
+        ~SavedSettings() {
+            Settings::SetCurrentProgramIsSwitch2(switch2);
+            Settings::SetNvnFallbackReason(fallback);
+            Settings::values.graphics_path.SetValue(path);
+        }
+        decltype(Settings::CurrentProgramIsSwitch2()) switch2 = Settings::CurrentProgramIsSwitch2();
+        decltype(Settings::GetNvnFallbackReason()) fallback = Settings::GetNvnFallbackReason();
+        Settings::GraphicsPath path = Settings::values.graphics_path.GetValue();
+    } saved;
+    std::optional<NvnTest::HeadlessVulkan> vulkan;
+};
 
 } // Anonymous namespace
 
@@ -56,6 +83,44 @@ TEST_CASE("NVN host import: a view for the driver ends with the range it was ask
     const u8* const old = view.get();
     view.reset();
     CHECK(Query(old).State == MEM_FREE);
+}
+
+TEST_CASE("NVN host import: a range with a hole in its memory is refused", "[nvn][host_import]") {
+    const DirectVulkan direct;
+    const Vulkan::Device& device = *direct.vulkan->device;
+    const Vulkan::Nvn::HostImporter importer{device, device.GetAllocator()};
+    if (!importer.Available()) {
+        SKIP("No VK_EXT_external_memory_host");
+    }
+    constexpr size_t Granule = 0x10000;
+    Common::HostMemory memory{64 * Granule, 0x400000};
+    u8* const base = memory.BackingBasePointer();
+    REQUIRE(base != nullptr);
+    if (memory.UncommittedBytes(0, 64 * Granule) == 0) {
+        SKIP("Needs a reserved section");
+    }
+    // The second granule has no memory.
+    REQUIRE(memory.CommitBacking(0, Granule));
+    REQUIRE(memory.CommitBacking(2 * Granule, Granule));
+
+    constexpr VkBufferUsageFlags Usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    std::string error;
+    Vulkan::Nvn::ImportedBuffer buffer;
+    CHECK(importer.Import(base, 3 * Granule, &memory, Usage, buffer, error) ==
+          VK_ERROR_OUT_OF_HOST_MEMORY);
+    CHECK(error == "part of the guest memory is not committed yet, import not tried");
+    Vulkan::Nvn::ImportedChunk chunk;
+    chunk.pin_memory = &memory;
+    error.clear();
+    CHECK(importer.ImportChunk(base, 3 * Granule, Usage, chunk, error) ==
+          VK_ERROR_OUT_OF_HOST_MEMORY);
+    CHECK(error == "part of the guest memory is not committed yet, import not tried");
+    CHECK(Query(base + Granule).State == MEM_RESERVE);
+
+    // The parts with memory still import, and the whole does once it has its memory.
+    CHECK(importer.Import(base, Granule, &memory, Usage, buffer, error) == VK_SUCCESS);
+    REQUIRE(memory.CommitBacking(0, 3 * Granule));
+    CHECK(importer.ImportChunk(base, 3 * Granule, Usage, chunk, error) == VK_SUCCESS);
 }
 
 #endif

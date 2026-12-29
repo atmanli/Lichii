@@ -6,14 +6,11 @@
 #include <string>
 
 #include "common/common_types.h"
+#include "common/host_memory.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
 struct VmaAllocator_T;
 using VmaAllocator = VmaAllocator_T*;
-
-namespace Common {
-class HostMemory;
-}
 
 namespace Vulkan {
 class Device;
@@ -65,8 +62,9 @@ public:
 
     [[nodiscard]] bool IsAligned(const void* ptr, u64 size) const noexcept;
 
-    VkResult Import(void* ptr, VkDeviceSize size, VkBufferUsageFlags usage, ImportedBuffer& out,
-                    std::string& error) const;
+    /// backing: the guest memory that ptr is in, or null when it is in none.
+    VkResult Import(void* ptr, VkDeviceSize size, const Common::HostMemory* backing,
+                    VkBufferUsageFlags usage, ImportedBuffer& out, std::string& error) const;
 
     [[nodiscard]] bool ProbeSharedMapping(VkBufferUsageFlags usage, std::string& error,
                                           VkResult& out_result) const;

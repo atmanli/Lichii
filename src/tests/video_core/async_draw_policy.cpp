@@ -21,16 +21,19 @@ TEST_CASE("Translation and driver waits share the remaining native frame budget"
     BudgetClock::current = {};
     s64 remaining = 8000;
     s64 used = 0;
-    CHECK(Vulkan::WaitWithinBudget<BudgetClock>(remaining, used, [&](auto timeout) {
+    const bool in_time = Vulkan::WaitWithinBudget<BudgetClock>(remaining, used, [&](auto timeout) {
         CHECK(timeout == 8ms);
         BudgetClock::current += 3ms;
         return true;
-    }));
-    CHECK_FALSE(Vulkan::WaitWithinBudget<BudgetClock>(remaining, used, [&](auto timeout) {
-        CHECK(timeout == 5ms);
-        BudgetClock::current += 6ms;
-        return false;
-    }));
+    });
+    CHECK(in_time);
+    const bool over_budget =
+        Vulkan::WaitWithinBudget<BudgetClock>(remaining, used, [&](auto timeout) {
+            CHECK(timeout == 5ms);
+            BudgetClock::current += 6ms;
+            return false;
+        });
+    CHECK_FALSE(over_budget);
     CHECK(remaining == -1000);
     CHECK(used == 9000);
     bool called = false;
@@ -54,11 +57,12 @@ TEST_CASE("A pending translation uses a renewed frame budget and rounds partial 
     remaining = 8000; // TickFrame renews the budget while the same translation remains pending.
     CHECK(Vulkan::DecideNativePending(Vulkan::NativePendingMode::Bounded, true, remaining) ==
           Vulkan::NativeDrawAction::WaitTimed);
-    CHECK_FALSE(Vulkan::WaitWithinBudget<BudgetClock>(remaining, used, [&](auto timeout) {
+    const bool ready = Vulkan::WaitWithinBudget<BudgetClock>(remaining, used, [&](auto timeout) {
         CHECK(timeout == 8ms);
         BudgetClock::current += 2500ns;
         return false;
-    }));
+    });
+    CHECK_FALSE(ready);
     CHECK(remaining == 7997);
     CHECK(used == 103);
 }

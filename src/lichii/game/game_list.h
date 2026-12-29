@@ -21,6 +21,7 @@
 #include <QVector>
 #include <atomic>
 #include <memory>
+#include <optional>
 #include <vector>
 #include <QWidget>
 
@@ -202,7 +203,7 @@ signals:
     void PopulatingCompleted();
     void SaveConfig();
     void LibraryChanged(const QModelIndex& game, int count);
-    void LibrarySortChanged(const QString& column_name);
+    void LibrarySortChanged(std::optional<Lichii::LibrarySort> sort, const QString& column_name);
     void LibraryEnabledChanged(bool enabled);
 
 private slots:
@@ -213,6 +214,7 @@ private:
     void SetupScrollAnimation();
     void ApplyFilter();
     void ApplySort();
+    void EmitLibrarySortChanged();
     void RememberSelection();
     void UpdateLibrary();
     bool eventFilter(QObject* obj, QEvent* event) override;

@@ -29,6 +29,7 @@
 #include "core/hle/kernel/k_readable_event.h"
 #include "core/hle/kernel/k_scheduler.h"
 #include "core/hle/kernel/k_thread.h"
+#include "core/hle/kernel/k_worker_task_manager.h"
 #include "core/hle/kernel/svc.h"
 #include "core/hle/service/hle_ipc.h"
 #include "core/hle/service/nvdrv/devices/nvhost_as_gpu.h"
@@ -166,6 +167,8 @@ TEST_CASE("nx2:gpu 214 again on the same start does not make the GPU back wait f
     REQUIRE(Kernel::KThread::InitializeDummyThread(system, &client, &process).IsSuccess());
     kernel.SetCurrentEmuThread(&client);
     SCOPE_EXIT {
+        // The worker may still be closing the session's host thread, which belongs to the process.
+        CHECK(kernel.WorkerTaskManager().WaitForTasks(std::chrono::seconds{5}));
         process.UnregisterThread(kernel, &client);
         process.Close(kernel);
         kernel.SetCurrentEmuThread(&bootstrap);
@@ -301,6 +304,8 @@ TEST_CASE("nx2:gpu signals an unmap job whose session the game closed meanwhile"
     REQUIRE(Kernel::KThread::InitializeDummyThread(system, &client, &process).IsSuccess());
     kernel.SetCurrentEmuThread(&client);
     SCOPE_EXIT {
+        // The worker may still be closing the session's host thread, which belongs to the process.
+        CHECK(kernel.WorkerTaskManager().WaitForTasks(std::chrono::seconds{5}));
         handles.Finalize(kernel);
         process.UnregisterThread(kernel, &client);
         process.Close(kernel);
@@ -457,6 +462,8 @@ void WithGpuOnlyRegion(u64 program_id, const auto& exercise) {
     REQUIRE(Kernel::KThread::InitializeDummyThread(system, &client, &process).IsSuccess());
     kernel.SetCurrentEmuThread(&client);
     SCOPE_EXIT {
+        // The worker may still be closing the session's host thread, which belongs to the process.
+        CHECK(kernel.WorkerTaskManager().WaitForTasks(std::chrono::seconds{5}));
         process.UnregisterThread(kernel, &client);
         process.Close(kernel);
         kernel.SetCurrentEmuThread(&bootstrap);

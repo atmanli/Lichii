@@ -8,7 +8,9 @@
 #include <sys/resource.h>
 #endif
 
+#include "common/settings.h"
 #include "core/core.h"
+#include "core/cpu_manager.h"
 #include "core/file_sys/common_funcs.h"
 #include "core/file_sys/content_archive.h"
 #include "core/file_sys/registered_cache.h"
@@ -16,6 +18,8 @@
 #include "core/hle/service/filesystem/filesystem.h"
 #include "core/loader/loader.h"
 #include "frontend_common/boot.h"
+#include "video_core/gpu.h"
+#include "video_core/renderer_base.h"
 
 namespace FrontendCommon {
 
@@ -54,6 +58,27 @@ void AddGameContent(Core::System& system, FileSys::ManualContentProvider& provid
                   FileSys::IsBaseApplicationTitleID(id)) {
         provider.AddEntry(FileSys::TitleType::Application,
                           FileSys::GetCRTypeFromNCAType(FileSys::NCA{file}.GetType()), id, file);
+    }
+}
+
+void StartLoadedGame(Core::System& system, std::stop_token stop_loading,
+                     const VideoCore::DiskResourceLoadCallback& progress) {
+    auto& gpu = system.GPU();
+    gpu.ObtainContext();
+    progress(VideoCore::LoadCallbackStage::Prepare, 0, 0);
+    if (Settings::values.use_disk_shader_cache.GetValue()) {
+        system.Renderer().ReadRasterizer()->LoadDiskResources(
+            system.GetApplicationProcessProgramID(), stop_loading, progress);
+    }
+    progress(VideoCore::LoadCallbackStage::Complete, 0, 0);
+    gpu.ReleaseContext();
+    gpu.Start();
+
+    // After a close during the shader cache load, the guest cores never start: starting them
+    // then started the services just as they were closed, and a service left halfway (AM, with
+    // its applet manager locked) blocked the next boot. Stopped, the core threads just leave.
+    if (!stop_loading.stop_requested()) {
+        system.GetCpuManager().OnGpuReady();
     }
 }
 

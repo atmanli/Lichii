@@ -55,7 +55,6 @@ extern "C" {
 #include "frontend_common/play_time_manager.h"
 #include "core/constants.h"
 #include "core/core.h"
-#include "core/cpu_manager.h"
 #include "core/crypto/key_manager.h"
 #include "core/file_sys/card_image.h"
 #include "core/file_sys/content_archive.h"
@@ -309,8 +308,7 @@ Core::SystemResultStatus EmulationSession::InitializeEmulation(const std::string
     }
 
     // Complete initialization.
-    m_system.GPU().Start();
-    m_system.GetCpuManager().OnGpuReady();
+    m_stop_loading = {};
     m_system.RegisterExitCallback([&] {
         if (m_system.GPU().HasSyncRequestFailed()) {
             m_is_running = false;
@@ -393,17 +391,12 @@ void EmulationSession::UnPauseEmulation() {
 void EmulationSession::HaltEmulation() {
     std::scoped_lock lock(m_mutex);
     m_is_running = false;
+    m_stop_loading.request_stop();
     m_cv.notify_one();
 }
 
 void EmulationSession::RunEmulation() {
-    // Load the disk shader cache.
-    if (Settings::values.use_disk_shader_cache.GetValue()) {
-        LoadDiskCacheProgress(VideoCore::LoadCallbackStage::Prepare, 0, 0);
-        m_system.Renderer().ReadRasterizer()->LoadDiskResources(
-            m_system.GetApplicationProcessProgramID(), std::stop_token{}, LoadDiskCacheProgress);
-        LoadDiskCacheProgress(VideoCore::LoadCallbackStage::Complete, 0, 0);
-    }
+    FrontendCommon::StartLoadedGame(m_system, m_stop_loading.get_token(), LoadDiskCacheProgress);
 
     {
         std::scoped_lock lock(m_mutex);

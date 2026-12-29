@@ -47,7 +47,6 @@
 #include "common/string_util.h"
 #include "core/core.h"
 #include "core/core_timing.h"
-#include "core/cpu_manager.h"
 #include "core/crypto/key_manager.h"
 #include "core/file_sys/common_funcs.h"
 #include "core/file_sys/nup_writer.h"
@@ -805,15 +804,7 @@ extern "C" SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
         }
     }
 
-    // Core is loaded, start the GPU (makes the GPU contexts current to this thread)
-    state->system.GPU().Start();
-    state->system.GetCpuManager().OnGpuReady();
-
-    if (Settings::values.use_disk_shader_cache.GetValue()) {
-        state->system.Renderer().ReadRasterizer()->LoadDiskResources(
-            state->system.GetApplicationProcessProgramID(), join_failure.get_token(),
-            [](VideoCore::LoadCallbackStage, size_t value, size_t total) {});
-    }
+    FrontendCommon::StartLoadedGame(state->system, join_failure.get_token());
     if (join_failure.stop_requested()) {
         return SDL_APP_FAILURE;
     }

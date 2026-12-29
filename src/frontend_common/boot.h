@@ -3,7 +3,10 @@
 
 #pragma once
 
+#include <stop_token>
 #include <string>
+
+#include "video_core/rasterizer_interface.h"
 
 namespace Core {
 class System;
@@ -16,6 +19,8 @@ class ManualContentProvider;
 /// Boot steps the frontends share.
 namespace FrontendCommon {
 
+inline void IgnoreProgress(VideoCore::LoadCallbackStage, std::size_t, std::size_t) {}
+
 /// Loose RomFS folders keep thousands of files open through the VFS cache.
 void RaiseOpenFileLimit();
 
@@ -27,5 +32,10 @@ void SetUpContent(Core::System& system, FileSys::ManualContentProvider& provider
 /// `provider`. Call it before System::Load: the game's control data (NACP) comes from there.
 void AddGameContent(Core::System& system, FileSys::ManualContentProvider& provider,
                     const std::string& path);
+
+/// Loads the disk shader cache of a loaded game, then starts the GPU and, unless loading was
+/// stopped, the CPU. `progress` also gets the Prepare and Complete stages.
+void StartLoadedGame(Core::System& system, std::stop_token stop_loading = {},
+                     const VideoCore::DiskResourceLoadCallback& progress = IgnoreProgress);
 
 } // namespace FrontendCommon

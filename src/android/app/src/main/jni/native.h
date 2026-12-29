@@ -85,6 +85,7 @@ private:
     std::unique_ptr<FileSys::ManualContentProvider> m_manual_provider;
     int m_applet_id{1};
     std::optional<u64> m_pending_shader_cache_title;
+    std::stop_source m_stop_loading;
 
     // GPU driver parameters
     std::shared_ptr<Common::DynamicLibrary> m_vulkan_library;

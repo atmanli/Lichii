@@ -3,6 +3,7 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cmath>
 #include <mutex>
 
 #include "audio_core/audio_event.h"
@@ -217,6 +218,10 @@ f32 System::GetVolume() const {
 }
 
 void System::SetVolume(const f32 volume_) {
+    // Not a number is not a volume: keep the one there is.
+    if (std::isnan(volume_)) {
+        return;
+    }
     volume = volume_;
     session->SetVolume(volume_);
 }

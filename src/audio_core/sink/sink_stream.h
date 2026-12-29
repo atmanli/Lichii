@@ -19,6 +19,7 @@
 #include "common/nx2_activity.h"
 #include "common/polyfill_thread.h"
 #include "common/ring_buffer.h"
+#include "common/scratch_buffer.h"
 #include "common/thread.h"
 
 namespace Core {
@@ -193,9 +194,10 @@ public:
      * Append a new buffer and its samples to a waiting queue to play.
      *
      * @param buffer  - Audio buffer information to be queued.
-     * @param samples - The s16 samples to be queue for playback.
+     * @param samples - The s16 samples to be queue for playback. They can be the game's own
+     *                  memory, so they are never written to. A last incomplete frame is left out.
      */
-    virtual void AppendBuffer(SinkBuffer& buffer, std::span<s16> samples);
+    virtual void AppendBuffer(SinkBuffer& buffer, std::span<const s16> samples);
 
     /**
      * Release a buffer. Audio In only, will fill a buffer with recorded samples.
@@ -302,6 +304,8 @@ private:
     bool input_preview{};
     std::atomic<float> input_preview_gain{1.0f};
     std::atomic<u32> input_peak{};
+    /// Samples with the volume and channels of the device, on their way to the ring
+    Common::ScratchBuffer<s16> converted_samples;
     /// Audio buffers queued and waiting to play
     Common::SPSCQueue<SinkBuffer, 0x10000> queue;
     /// The currently-playing audio buffer

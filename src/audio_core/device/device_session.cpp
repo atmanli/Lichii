@@ -104,19 +104,20 @@ void DeviceSession::ClearBuffers() {
 
 void DeviceSession::AppendBuffers(std::span<const AudioBuffer> buffers) {
     for (const auto& buffer : buffers) {
+        const u64 frames = buffer.size / (channel_count * sizeof(s16));
         Sink::SinkBuffer new_buffer{
-            .frames = buffer.size / (channel_count * sizeof(s16)),
+            .frames = frames,
             .frames_played = 0,
             .tag = buffer.tag,
             .consumed = false,
         };
 
-        tmp_samples.resize_destructive(buffer.size / sizeof(s16));
         if (type == Sink::StreamType::In) {
-            stream->AppendBuffer(new_buffer, tmp_samples);
+            stream->AppendBuffer(new_buffer, {});
         } else {
-            Core::Memory::CpuGuestMemory<s16, Core::Memory::GuestMemoryFlags::UnsafeRead> samples(
-                handle->GetMemory(), buffer.samples, buffer.size / sizeof(s16));
+            // This can be the game's memory itself, which the stream only reads.
+            const Core::Memory::CpuGuestMemory<s16, Core::Memory::GuestMemoryFlags::UnsafeRead>
+                samples(handle->GetMemory(), buffer.samples, frames * channel_count, &tmp_samples);
             stream->AppendBuffer(new_buffer, samples);
         }
     }

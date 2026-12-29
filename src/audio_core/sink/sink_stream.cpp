@@ -6,7 +6,9 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdlib>
+#include <limits>
 #include <memory>
 #include <span>
 #include <vector>
@@ -24,58 +26,75 @@
 
 namespace AudioCore::Sink {
 
-void SinkStream::AppendBuffer(SinkBuffer& buffer, std::span<s16> samples) {
+namespace {
+
+/// The volumes come from the game: their product must be a number that samples can be scaled by.
+f32 FiniteVolume(f32 volume) {
+    // Silence times infinity.
+    if (std::isnan(volume)) {
+        return 0.0f;
+    }
+    return std::clamp(volume, std::numeric_limits<f32>::lowest(),
+                      (std::numeric_limits<f32>::max)());
+}
+
+s16 ScaleOutputSample(f32 sample, f32 volume) {
+    return static_cast<s16>(std::clamp(sample * volume, -32768.0f, 32767.0f));
+}
+
+} // Anonymous namespace
+
+void SinkStream::AppendBuffer(SinkBuffer& buffer, std::span<const s16> samples) {
     if (type == StreamType::In)
         return;
-
-    constexpr s32 min = (std::numeric_limits<s16>::min)();
-    constexpr s32 max = (std::numeric_limits<s16>::max)();
 
     auto lichii_volume = Settings::Volume();
     if (lichii_volume > 1.0f)
         lichii_volume = 0.6f + 20.0f * std::log10(lichii_volume);
-    auto const volume = system_volume * device_volume * lichii_volume;
+    auto const volume = FiniteVolume(system_volume * device_volume * lichii_volume);
+
+    const std::size_t frames = samples.size() / system_channels;
+    const std::size_t device_samples = frames * device_channels;
+    samples = samples.first(frames * system_channels);
     std::size_t pushed{};
-    const auto device_samples = samples.size() / system_channels * device_channels;
 
-    if (system_channels > device_channels) {
-        static constexpr std::array<f32, 4> tcoeff{1.0f, 0.596f, 0.354f, 0.707f};
-        for (u32 r_offs = 0, w_offs = 0; r_offs < samples.size(); r_offs += system_channels, w_offs += device_channels) {
-            std::array<f32, 6> ccoeff{0.f};
-            for (u32 i = 0; i < system_channels; ++i)
-                ccoeff[i] = f32(samples[r_offs + i]);
-
-            std::array<f32, 6> rcoeff{
-                ccoeff[u32(Channels::FrontLeft)],
-                ccoeff[u32(Channels::BackLeft)],
-                ccoeff[u32(Channels::Center)],
-                ccoeff[u32(Channels::LFE)],
-                ccoeff[u32(Channels::BackRight)],
-                ccoeff[u32(Channels::FrontRight)],
-            };
-
-            const f32 left  = rcoeff[0] * tcoeff[0] + rcoeff[2] * tcoeff[1] + rcoeff[3] * tcoeff[2] + rcoeff[1] * tcoeff[3];
-            const f32 right = rcoeff[5] * tcoeff[0] + rcoeff[2] * tcoeff[1] + rcoeff[3] * tcoeff[2] + rcoeff[4] * tcoeff[3];
-
-            samples[w_offs + 0] = s16(std::clamp(s32(left * volume),  min, max));
-            samples[w_offs + 1] = s16(std::clamp(s32(right * volume), min, max));
-        }
-
-        pushed = samples_buffer.Push(samples.subspan(0, device_samples));
-    } else if (system_channels < device_channels) {
-        std::vector<s16> new_samples(samples.size() / system_channels * device_channels);
-        for (u32 r_offs = 0, w_offs = 0; r_offs < samples.size(); r_offs += system_channels, w_offs += device_channels)
-            for (u32 channel = 0; channel < system_channels; ++channel)
-                new_samples[w_offs + channel] = s16(std::clamp(s32(f32(samples[r_offs + channel]) * volume), min, max));
-
-        pushed = samples_buffer.Push(new_samples);
-    } else {
-        if (volume != 1.0f) {
-            for (u32 i = 0; i < samples.size(); ++i)
-                samples[i] = s16(std::clamp(s32(f32(samples[i]) * volume), min, max));
-        }
-
+    if (system_channels == device_channels && volume == 1.0f) {
         pushed = samples_buffer.Push(samples);
+    } else {
+        converted_samples.resize_destructive(device_samples);
+        const std::span<s16> converted{converted_samples.data(), device_samples};
+
+        if (system_channels > device_channels) {
+            static constexpr std::array<f32, 4> tcoeff{1.0f, 0.596f, 0.354f, 0.707f};
+            for (std::size_t frame = 0; frame < frames; ++frame) {
+                std::array<f32, 6> ccoeff{0.f};
+                for (u32 i = 0; i < system_channels; ++i)
+                    ccoeff[i] = f32(samples[frame * system_channels + i]);
+
+                std::array<f32, 6> rcoeff{
+                    ccoeff[u32(Channels::FrontLeft)], ccoeff[u32(Channels::BackLeft)],
+                    ccoeff[u32(Channels::Center)],    ccoeff[u32(Channels::LFE)],
+                    ccoeff[u32(Channels::BackRight)], ccoeff[u32(Channels::FrontRight)],
+                };
+
+                const f32 left = rcoeff[0] * tcoeff[0] + rcoeff[2] * tcoeff[1] +
+                                 rcoeff[3] * tcoeff[2] + rcoeff[1] * tcoeff[3];
+                const f32 right = rcoeff[5] * tcoeff[0] + rcoeff[2] * tcoeff[1] +
+                                  rcoeff[3] * tcoeff[2] + rcoeff[4] * tcoeff[3];
+
+                converted[frame * device_channels + 0] = ScaleOutputSample(left, volume);
+                converted[frame * device_channels + 1] = ScaleOutputSample(right, volume);
+            }
+        } else {
+            // The channels that the game does not have stay silent.
+            std::ranges::fill(converted, s16{0});
+            for (std::size_t frame = 0; frame < frames; ++frame)
+                for (u32 channel = 0; channel < system_channels; ++channel)
+                    converted[frame * device_channels + channel] =
+                        ScaleOutputSample(f32(samples[frame * system_channels + channel]), volume);
+        }
+
+        pushed = samples_buffer.Push(converted);
     }
 
     if (type == StreamType::Sysmix) {
@@ -122,7 +141,7 @@ bool SinkStream::TryAppendOutputBlock(SinkBuffer& buffer, std::span<s16> samples
 std::vector<s16> SinkStream::ReleaseBuffer(u64 num_samples) {
     const auto frames = num_samples / system_channels;
     const auto captured = samples_buffer.Pop(frames * device_channels);
-    const auto volume{system_volume * device_volume};
+    const auto volume{FiniteVolume(system_volume * device_volume)};
     return ConvertInputSamples(captured, num_samples, device_channels, system_channels, volume);
 }
 
@@ -130,7 +149,7 @@ std::vector<s16> SinkStream::ReleaseBuffer(u64 num_samples) {
 std::vector<s16> SinkStream::DrainInputSamples(u64 max_frames) {
     const auto captured = samples_buffer.Pop(max_frames * device_channels);
     const auto frames = captured.size() / device_channels;
-    const auto volume = system_volume * device_volume;
+    const auto volume = FiniteVolume(system_volume * device_volume);
     return ConvertInputSamples(captured, frames * system_channels, device_channels, system_channels,
                                volume);
 }

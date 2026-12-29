@@ -1,0 +1,354 @@
+// SPDX-FileCopyrightText: Copyright 2026 Lichii contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <span>
+#include <thread>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+#include <catch2/catch_template_test_macros.hpp>
+#include <catch2/catch_test_macros.hpp>
+
+#include "audio_core/common/common.h"
+#include "audio_core/in/audio_in_system.h"
+#include "audio_core/out/audio_out_system.h"
+#include "audio_core/sink/sink_stream.h"
+#include "common/fs/path_util.h"
+#include "common/settings.h"
+#include "core/core.h"
+#include "core/core_timing.h"
+#include "core/frontend/emu_window.h"
+#include "core/frontend/graphics_context.h"
+#include "core/hle/kernel/k_event.h"
+#include "core/hle/kernel/k_process.h"
+#include "core/hle/service/am/applet_manager.h"
+#include "core/hle/service/kernel_helpers.h"
+#include "core/memory.h"
+#include "tests/core/system_test_context.h"
+
+namespace {
+
+using namespace std::chrono_literals;
+namespace AudioIn = AudioCore::AudioIn;
+namespace AudioOut = AudioCore::AudioOut;
+using AudioCore::Sink::SinkBuffer;
+using AudioCore::Sink::StreamType;
+
+/// An output stream which the test plays itself.
+class TestStream final : public AudioCore::Sink::SinkStream {
+public:
+    TestStream(Core::System& system_, u32 system_channels_, u32 device_channels_)
+        : SinkStream{system_, StreamType::Out} {
+        system_channels = system_channels_;
+        device_channels = device_channels_;
+        paused = false;
+    }
+
+    /// What the device gets for the samples of a buffer.
+    std::vector<s16> Play(std::span<const s16> samples) {
+        const u64 frames = samples.size() / system_channels;
+        SinkBuffer buffer{.frames = frames, .frames_played = 0, .tag = 1, .consumed = false};
+        AppendBuffer(buffer, samples);
+        std::vector<s16> output(frames * device_channels);
+        ProcessAudioOutAndRender(output, frames);
+        return output;
+    }
+};
+
+/// On the heap: a stream holds its whole queue, which is more than the main thread's stack on
+/// Windows.
+template <typename... Args>
+std::unique_ptr<TestStream> MakeStream(Args&&... args) {
+    return std::make_unique<TestStream>(std::forward<Args>(args)...);
+}
+
+class HiddenWindow final : public Core::Frontend::EmuWindow {
+public:
+    HiddenWindow() {
+        UpdateCurrentFramebufferLayout(1280, 720);
+    }
+    std::unique_ptr<Core::Frontend::GraphicsContext> CreateSharedContext() const override {
+        return std::make_unique<Core::Frontend::GraphicsContext>();
+    }
+    bool IsShown() const override {
+        return false;
+    }
+};
+
+/// The smallest program that loads.
+std::vector<u8> EmptyNro() {
+    std::vector<u8> nro(0x3000);
+    const auto put = [&nro](size_t offset, u32 value) {
+        std::memcpy(nro.data() + offset, &value, sizeof(value));
+    };
+    put(0x00, 0x14000000); // b #0
+    std::memcpy(nro.data() + 0x10, "NRO0", 4);
+    put(0x18, 0x3000);
+    for (u32 segment = 0; segment < 3; ++segment) {
+        put(0x20 + segment * 8, segment * 0x1000);
+        put(0x24 + segment * 8, 0x1000);
+    }
+    return nro;
+}
+
+/// A loaded system with a null sink, whose program never runs, and memory of the program.
+class Game {
+public:
+    static constexpr u64 HeapSize = 0x200000;
+
+    /// The settings first, on their own: once they are, a failure below runs the destructor.
+    Game() : Game{std::filesystem::path{"empty.nro"}} {
+        Load();
+    }
+    ~Game() {
+        if (event) {
+            context->CloseEvent(event);
+        }
+        context.reset();
+        if (loaded) {
+            system.ShutdownMainProcess();
+        }
+        Settings::values.renderer_backend.SetValue(backend);
+        Settings::values.sink_id.SetValue(sink_id);
+        Settings::values.volume.SetValue(volume);
+        Settings::values.audio_muted.SetValue(muted);
+    }
+
+    Kernel::KProcess& Process() {
+        return *system.ApplicationProcess();
+    }
+    Core::Memory::Memory& Memory() {
+        return Process().GetMemory();
+    }
+
+private:
+    explicit Game(const std::filesystem::path& name) : path{environment.Directory() / name} {
+        Settings::values.use_multi_core.SetValue(true);
+        Settings::values.renderer_backend.SetValue(Settings::RendererBackend::Null);
+        Settings::values.sink_id.SetValue(Settings::AudioEngine::Null);
+        Settings::values.volume.SetValue(100);
+        Settings::values.audio_muted.SetValue(false);
+    }
+
+    void Load() {
+        const auto nro = EmptyNro();
+        std::ofstream{path, std::ios::binary}.write(reinterpret_cast<const char*>(nro.data()),
+                                                    static_cast<std::streamsize>(nro.size()));
+        REQUIRE(system.Initialize());
+        Service::AM::FrontendAppletParameters params{
+            .applet_id = Service::AM::AppletId::Application,
+            .applet_type = Service::AM::AppletType::Application,
+        };
+        REQUIRE(system.Load(window, Common::FS::PathToUTF8String(path), params) ==
+                Core::SystemResultStatus::Success);
+        loaded = true;
+        context.emplace(system, "audio-test");
+        event = context->CreateEvent("audio-test");
+        Kernel::KProcessAddress address{};
+        REQUIRE(Process().GetPageTable().SetMaxHeapSize(HeapSize).IsSuccess());
+        REQUIRE(Process().GetPageTable().SetHeapSize(&address, HeapSize).IsSuccess());
+        heap = GetInteger(address);
+    }
+
+    const Settings::RendererBackend backend = Settings::values.renderer_backend.GetValue();
+    const Settings::AudioEngine sink_id = Settings::values.sink_id.GetValue();
+    const u8 volume = Settings::values.volume.GetValue();
+    const bool muted = Settings::values.audio_muted.GetValue();
+    // It restores use_multi_core.
+    ScopedSystemTestContext environment;
+    const std::filesystem::path path;
+    HiddenWindow window;
+    bool loaded{};
+
+public:
+    Core::System system;
+    std::optional<Service::KernelHelpers::ServiceContext> context;
+    Kernel::KEvent* event{};
+    u64 heap{};
+};
+
+struct Output {
+    using System = AudioOut::System;
+    using Parameter = AudioOut::AudioOutParameter;
+    using Buffer = AudioOut::AudioOutBuffer;
+};
+
+struct Input {
+    using System = AudioIn::System;
+    using Parameter = AudioIn::AudioInParameter;
+    using Buffer = AudioIn::AudioInBuffer;
+};
+
+/// A session of audio out or audio in.
+template <typename Type>
+class Session {
+public:
+    explicit Session(Game& game_, u16 channel_count)
+        : game{game_}, audio{game.system, game.event, 0} {
+        typename Type::Parameter params{};
+        params.channel_count = channel_count;
+        REQUIRE(audio.Initialize("", params, &game.Process(), 0) == ResultSuccess);
+    }
+
+    bool Append(u64 address, u64 size, u64 tag) {
+        typename Type::Buffer buffer{};
+        buffer.samples = address;
+        buffer.capacity = size;
+        buffer.size = size;
+        return audio.AppendBuffer(buffer, tag);
+    }
+
+    /// The tags of the buffers that the session is done with, in order.
+    std::vector<u64> Released() {
+        std::array<u64, AudioCore::BufferCount> tags{};
+        const u32 count = audio.GetReleasedBuffers(tags);
+        return {tags.begin(), tags.begin() + count};
+    }
+
+    /// Waits for that many buffers to come back, as the audio manager and the game do.
+    std::vector<u64> WaitReleased(size_t count) {
+        std::vector<u64> tags;
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        while (tags.size() < count && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(1ms);
+            audio.ReleaseBuffers();
+            audio.RegisterBuffers();
+            std::ranges::copy(Released(), std::back_inserter(tags));
+        }
+        return tags;
+    }
+
+    Game& game;
+    typename Type::System audio;
+};
+
+} // namespace
+
+TEST_CASE("An output stream only reads the samples it is given", "[audio_core][audio_sessions]") {
+    ScopedSystemTestContext environment;
+    Core::System system;
+    const u8 volume = Settings::values.volume.GetValue();
+    Settings::values.volume.SetValue(100);
+    std::vector<s16> samples(6 * 40);
+    for (size_t i = 0; i < samples.size(); ++i) {
+        samples[i] = static_cast<s16>(i * 7919);
+    }
+    samples[0] = (std::numeric_limits<s16>::min)();
+    samples[1] = (std::numeric_limits<s16>::max)();
+    const auto given = samples;
+
+    // With nothing to change, the device gets the same samples.
+    CHECK(MakeStream(system, 2, 2)->Play(samples) == given);
+    CHECK(MakeStream(system, 6, 6)->Play(samples) == given);
+
+    for (const f32 scale : {0.0f, 0.5f, 1.5f, -1.0f}) {
+        INFO("volume " << scale);
+        const auto stream = MakeStream(system, 2, 2);
+        stream->SetSystemVolume(scale);
+        auto expected = given;
+        for (s16& sample : expected) {
+            const f32 scaled = static_cast<f32>(sample) * scale;
+            sample = static_cast<s16>(std::clamp(scaled, -32768.0f, 32767.0f));
+        }
+        CHECK(stream->Play(samples) == expected);
+        CHECK(stream->Play(samples) == expected);
+        CHECK(samples == given);
+    }
+
+    const auto upmix = MakeStream(system, 2, 6);
+    const auto six = upmix->Play(samples);
+    REQUIRE(six.size() == given.size() * 3);
+    for (size_t i = 0; i < six.size(); ++i) {
+        REQUIRE(six[i] == (i % 6 < 2 ? given[i / 6 * 2 + i % 6] : 0));
+    }
+    const auto downmix = MakeStream(system, 6, 2);
+    const auto two = downmix->Play(samples);
+    CHECK(downmix->Play(samples) == two);
+    CHECK(samples == given);
+    Settings::values.volume.SetValue(volume);
+}
+
+TEST_CASE("An output stream leaves out an incomplete frame", "[audio_core][audio_sessions]") {
+    ScopedSystemTestContext environment;
+    Core::System system;
+    for (const auto& [from, to] : {std::pair{2u, 2u}, {2u, 6u}, {6u, 2u}, {6u, 6u}}) {
+        for (u32 extra = 0; extra < from; ++extra) {
+            INFO(from << " to " << to << " channels, " << extra << " more samples");
+            // The samples are the end of their memory.
+            const std::vector<s16> samples(from + extra, 100);
+            const std::vector<s16> whole(from, 100);
+            const auto stream = MakeStream(system, from, to);
+            CHECK(stream->Play(samples) == MakeStream(system, from, to)->Play(whole));
+            CHECK_FALSE(stream->HasPendingAudio());
+            CHECK(stream->Play(std::span{samples}.first(extra)).empty());
+            CHECK_FALSE(stream->HasPendingAudio());
+        }
+    }
+}
+
+TEST_CASE("Any volume gives samples in range", "[audio_core][audio_sessions]") {
+    ScopedSystemTestContext environment;
+    Core::System system;
+    constexpr f32 Infinity = std::numeric_limits<f32>::infinity();
+    constexpr f32 Max = (std::numeric_limits<f32>::max)();
+    const std::array<s16, 6> samples{100, -100, 0, 0, 0, 0};
+    for (const f32 scale : {Infinity, Max, 1e10f}) {
+        for (const auto& [from, to] : {std::pair{2u, 2u}, {2u, 6u}, {6u, 2u}}) {
+            INFO("volume " << scale << ", " << from << " to " << to << " channels");
+            const auto stream = MakeStream(system, from, to);
+            stream->SetSystemVolume(scale);
+            stream->SetDeviceVolume(2.0f);
+            const auto output = stream->Play(samples);
+            CHECK(output[0] == 32767);
+            CHECK(output[1] == -32768);
+            CHECK(std::ranges::all_of(std::span{output}.subspan(2), [](s16 v) { return v == 0; }));
+            // Infinity times silence.
+            stream->SetDeviceVolume(0.0f);
+            CHECK(std::ranges::all_of(stream->Play(samples), [](s16 v) { return v == 0; }));
+        }
+    }
+}
+
+TEMPLATE_TEST_CASE("Audio sessions keep their volume when given one that is not a number",
+                   "[audio_core][audio_sessions]", Output, Input) {
+    ScopedSystemTestContext environment;
+    Core::System system;
+    typename TestType::System audio{system, nullptr, 0};
+    audio.SetVolume(0.25f);
+    audio.SetVolume(std::numeric_limits<f32>::quiet_NaN());
+    CHECK(audio.GetVolume() == 0.25f);
+}
+
+TEST_CASE("Audio out does not change the memory of the game", "[audio_core][audio_sessions]") {
+    Game game;
+    for (const u16 channels : {u16{2}, u16{6}}) {
+        INFO(channels << " channels");
+        // The last frame is not whole.
+        std::vector<s16> samples(size_t{240} * channels + 1);
+        for (size_t i = 0; i < samples.size(); ++i) {
+            samples[i] = static_cast<s16>(1000 + i);
+        }
+        const u64 size = samples.size() * sizeof(s16);
+        game.Memory().WriteBlock(game.heap, samples.data(), size);
+        Session<Output> session{game, channels};
+        session.audio.SetVolume(0.5f);
+        REQUIRE(session.audio.Start() == ResultSuccess);
+        for (u64 tag = 1; tag <= 3; ++tag) {
+            REQUIRE(session.Append(game.heap, size, tag));
+        }
+        std::vector<s16> kept(samples.size());
+        game.Memory().ReadBlock(game.heap, kept.data(), size);
+        CHECK(kept == samples);
+    }
+}

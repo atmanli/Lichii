@@ -12,6 +12,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <span>
 #include <thread>
@@ -103,7 +104,23 @@ struct Runtime {
     bool CanReorderUpload(const Buffer&, std::span<VideoCommon::BufferCopy>) const {
         return false;
     }
-    Staging DownloadStagingBuffer(u64 size, bool = false) {
+    /// No memory for a download of more than max_download bytes.
+    std::optional<Staging> TryDownloadStagingBuffer(u64 size, bool deferred = false) {
+        if (size > max_download) {
+            ++refusals;
+            return std::nullopt;
+        }
+        deferred_downloads += deferred;
+        return AllocateStaging(size);
+    }
+    Staging DownloadStagingBuffer(u64 size, bool deferred = false) {
+        const auto staging = TryDownloadStagingBuffer(size, deferred);
+        if (!staging) {
+            throw std::bad_alloc{};
+        }
+        return *staging;
+    }
+    Staging AllocateStaging(u64 size) {
         // Kept until the end: read downloads hold theirs past the next request.
         stagings.push_back(std::make_unique<Buffer>(*this, 0, size + 128, false));
         ++allocations;
@@ -111,9 +128,11 @@ struct Runtime {
         return {staging, 128, std::span{staging->bytes}.subspan(128)};
     }
     Staging UploadStagingBuffer(u64 size) {
-        return DownloadStagingBuffer(size);
+        return AllocateStaging(size);
     }
-    void FreeDeferredStagingBuffer(Staging&) {}
+    void FreeDeferredStagingBuffer(Staging&) {
+        ++deferred_frees;
+    }
     void CopyBuffer(Buffer* dst, Buffer& src, std::span<const VideoCommon::BufferCopy> copies,
                     bool) {
         for (const auto& copy : copies) {
@@ -212,6 +231,8 @@ struct Runtime {
     u32 alignment{256};
     u32 allocations{}, downloads{}, uploads{}, finishes{}, waits{};
     u32 host_read_barriers{}, host_read_waits{}, queued_host_reads{};
+    u32 refusals{}, deferred_downloads{}, deferred_frees{};
+    u64 max_download{~u64{0}};
     u64 upload_bytes{}, waited_tick{};
     u64 submitted_tick{}, completed_tick{};
     std::vector<std::unique_ptr<Buffer>> stagings;
@@ -591,6 +612,15 @@ struct BufferCacheTestAccess {
         auto& entry = cache.nx2_list_pages[page];
         entry.draw_written = true;
         ++entry.writes;
+    }
+    static void DownloadBuffers(Cache& cache, std::span<const BufferId> ids) {
+        cache.DownloadBuffersMemory(ids);
+    }
+    static bool TrackedAsGpuModified(Cache& cache, DAddr address, u64 size) {
+        return cache.memory_tracker.IsRegionGpuModified(address, size);
+    }
+    static auto LastPiecesLog(Cache& cache) {
+        return cache.last_pieces_log;
     }
     template <class C>
     static void Download(C& cache, std::span<const std::pair<DAddr, u64>> ranges) {
@@ -4277,4 +4307,208 @@ TEST_CASE("Every posted draw marks the buffers it keeps from an earlier one as u
         channel.compute_storage_buffers[0] = range;
         expect_marks([&] { Access::DispatchStorage(*f.cache); });
     }
+}
+
+namespace {
+/// Buffers over [0x10000, 0x50000) and GPU-written ranges in them that no piece size divides. Guest
+/// memory holds 0xee before the download, and Expected() after it.
+struct PiecesFixture : Fixture {
+    static constexpr DAddr Base = 0x10000;
+    static constexpr u64 Size = 0x40000;
+    static constexpr std::array<std::pair<DAddr, u64>, 4> Written{{
+        {0x10003, 0x9001},
+        {0x20000, 0x1ffff},
+        {0x40001, 0x7},
+        {0x41005, 0xe123},
+    }};
+
+    explicit PiecesFixture(bool mapped_last = false)
+        : ids{Access::Add(*cache, 0x10000, 0x10000), Access::Add(*cache, 0x20000, 0x20000),
+              Access::Add(*cache, 0x40000, 0x10000, mapped_last)} {
+        std::memset(bytes, 0xee, Size);
+        for (const auto id : ids) {
+            auto& buffer = Access::Get(*cache, id);
+            for (u64 i = 0; i < buffer.bytes.size(); ++i) {
+                buffer.bytes[i] = Value(buffer.CpuAddr() + i);
+            }
+        }
+    }
+    static u8 Value(DAddr address) {
+        return static_cast<u8>((address * 0x9e3779b1U) >> 24);
+    }
+    static std::vector<u8> Expected() {
+        std::vector<u8> expected(Size, u8{0xee});
+        for (const auto& [address, size] : Written) {
+            for (DAddr at = address; at < address + size; ++at) {
+                expected[at - Base] = Value(at);
+            }
+        }
+        return expected;
+    }
+    bool GuestMatches(const std::vector<u8>& expected) const {
+        return std::memcmp(bytes, expected.data(), Size) == 0;
+    }
+    /// Whether each page of the fixture has GPU-modified bytes, and is tracked as having some.
+    std::vector<std::pair<bool, bool>> Marks() {
+        std::vector<std::pair<bool, bool>> marks;
+        for (DAddr page = Base; page < Base + Size; page += 0x1000) {
+            marks.emplace_back(Access::Pending(*cache, page, 0x1000),
+                               Access::TrackedAsGpuModified(*cache, page, 0x1000));
+        }
+        return marks;
+    }
+
+    std::array<VideoCommon::BufferId, 3> ids;
+};
+} // namespace
+
+TEST_CASE("A download without memory for its staging buffer is done in pieces",
+          "[buffer_ports][download_pieces]") {
+    enum class Path { Ranges, Buffers, OneBuffer };
+    const Path path = GENERATE(Path::Ranges, Path::Buffers, Path::OneBuffer);
+    const auto download = [&](PiecesFixture& f) {
+        for (const auto& [address, size] : PiecesFixture::Written) {
+            Access::Dirty(*f.cache, address, size);
+        }
+        switch (path) {
+        case Path::Ranges:
+            Access::Download(*f.cache, PiecesFixture::Written);
+            break;
+        case Path::Buffers:
+            Access::DownloadBuffers(*f.cache, f.ids);
+            break;
+        case Path::OneBuffer:
+            f.cache->DownloadMemory(PiecesFixture::Base, PiecesFixture::Size);
+            break;
+        }
+    };
+    PiecesFixture whole;
+    download(whole);
+    REQUIRE(whole.GuestMatches(PiecesFixture::Expected()));
+    // With memory: one staging buffer and one wait each, as many as there are downloads.
+    const u32 downloads = path == Path::OneBuffer ? 3 : 1;
+    REQUIRE(whole.runtime.finishes == downloads);
+    REQUIRE(whole.runtime.allocations == downloads);
+    REQUIRE(whole.runtime.deferred_downloads == 0);
+    REQUIRE(whole.runtime.refusals == 0);
+
+    // The staging pool rounds sizes up, so limits between powers of two matter too.
+    const u64 limit = GENERATE(0x10000, 0x18000, 0x1ffff);
+    PiecesFixture f;
+    f.runtime.max_download = limit;
+    download(f);
+    REQUIRE(f.runtime.refusals != 0);
+    REQUIRE(f.runtime.finishes > downloads);
+    // The host reads each piece behind a barrier of its own. One by one, two buffers fit whole.
+    const u32 fitting = path == Path::OneBuffer ? 2 : 0;
+    REQUIRE(f.runtime.host_read_barriers == f.runtime.finishes - fitting);
+    REQUIRE(f.GuestMatches(PiecesFixture::Expected()));
+    REQUIRE(f.Marks() == whole.Marks());
+    // The pieces' staging buffer outlives the waits, and is given back once.
+    REQUIRE(f.runtime.deferred_downloads == 1);
+    REQUIRE(f.runtime.deferred_frees == 1);
+}
+
+TEST_CASE("Pieces of a download take the largest staging buffer there is memory for",
+          "[buffer_ports][download_pieces]") {
+    // 0x371c0 bytes with each range padded to 64: pieces of 0x20000 or 0x10000 bytes.
+    const auto [limit, waits] = GENERATE(std::pair{0x20000U, 2U}, std::pair{0x10000U, 4U});
+    PiecesFixture f;
+    for (const auto& [address, size] : PiecesFixture::Written) {
+        Access::Dirty(*f.cache, address, size);
+    }
+    f.runtime.max_download = limit;
+    Access::Download(*f.cache, PiecesFixture::Written);
+    REQUIRE(f.runtime.finishes == waits);
+    REQUIRE(f.runtime.allocations == 1);
+    REQUIRE(f.GuestMatches(PiecesFixture::Expected()));
+}
+
+TEST_CASE("Mapped buffers of a download done in pieces reach guest memory too",
+          "[buffer_ports][download_pieces]") {
+    PiecesFixture f{true};
+    for (const auto& [address, size] : PiecesFixture::Written) {
+        Access::Dirty(*f.cache, address, size);
+    }
+    f.runtime.max_download = 0x10000;
+    Access::Download(*f.cache, PiecesFixture::Written);
+    REQUIRE(f.runtime.refusals != 0);
+    // Three pieces, then the mapped buffer.
+    REQUIRE(f.runtime.finishes == 4);
+    REQUIRE(f.GuestMatches(PiecesFixture::Expected()));
+}
+
+TEST_CASE("Guest writes collected between the pieces of a download keep their bytes",
+          "[buffer_ports][download_pieces]") {
+    PiecesFixture f;
+    GuestCpuWrites writes{*f.cache};
+    // A whole block: writes are collected in blocks of 64 bytes.
+    std::array<u8, 64> value;
+    value.fill(0x5a);
+    for (const auto& [address, size] : PiecesFixture::Written) {
+        Access::Dirty(*f.cache, address, size);
+    }
+    f.runtime.max_download = 0x10000;
+    // While the second piece is copied: one write where the first landed, one where a later one
+    // will.
+    f.runtime.before_completion = [&] {
+        if (f.runtime.finishes == 1) {
+            writes.Write(f.bytes + 0x100, 0x10100, value);
+            writes.Write(f.bytes + 0x35000, 0x45000, value);
+        }
+    };
+    Access::Download(*f.cache, PiecesFixture::Written);
+    REQUIRE(f.runtime.finishes == 4);
+    auto expected = PiecesFixture::Expected();
+    std::ranges::copy(value, expected.begin() + 0x100);
+    std::ranges::copy(value, expected.begin() + 0x35000);
+    REQUIRE(f.GuestMatches(expected));
+}
+
+TEST_CASE("A download throws when not even a small piece has memory",
+          "[buffer_ports][download_pieces]") {
+    PiecesFixture f;
+    Access::Dirty(*f.cache, 0x20000, 0x1ffff);
+    f.runtime.max_download = 0xffff;
+    const std::array<std::pair<DAddr, u64>, 1> large{{{0x20000, 0x1ffff}}};
+    REQUIRE_THROWS_AS(Access::Download(*f.cache, large), std::bad_alloc);
+    REQUIRE(f.runtime.finishes == 0);
+    // Already as small as a piece.
+    Access::Dirty(*f.cache, 0x40000, 0x1000);
+    f.runtime.max_download = 0xfff;
+    const std::array<std::pair<DAddr, u64>, 1> small{{{0x40000, 0x1000}}};
+    REQUIRE_THROWS_AS(Access::Download(*f.cache, small), std::bad_alloc);
+    REQUIRE(f.runtime.finishes == 0);
+}
+
+TEST_CASE("A download that fails between its pieces gives its staging buffer back",
+          "[buffer_ports][download_pieces]") {
+    PiecesFixture f;
+    Access::Dirty(*f.cache, 0x20000, 0x1ffff);
+    f.runtime.max_download = 0x10000;
+    f.runtime.before_completion = [&] {
+        if (f.runtime.finishes == 1) {
+            throw std::bad_alloc{};
+        }
+    };
+    const std::array<std::pair<DAddr, u64>, 1> range{{{0x20000, 0x1ffff}}};
+    REQUIRE_THROWS_AS(Access::Download(*f.cache, range), std::bad_alloc);
+    REQUIRE(f.runtime.finishes == 1);
+    REQUIRE(f.runtime.deferred_downloads == 1);
+    REQUIRE(f.runtime.deferred_frees == 1);
+}
+
+TEST_CASE("Downloads done in pieces log once in a while", "[buffer_ports][download_pieces]") {
+    PiecesFixture f;
+    f.runtime.max_download = 0x10000;
+    const std::array<std::pair<DAddr, u64>, 1> range{{{0x20000, 0x1ffff}}};
+    REQUIRE_FALSE(Access::LastPiecesLog(*f.cache));
+    Access::Dirty(*f.cache, 0x20000, 0x1ffff);
+    Access::Download(*f.cache, range);
+    const auto logged = Access::LastPiecesLog(*f.cache);
+    REQUIRE(logged);
+    Access::Dirty(*f.cache, 0x20000, 0x1ffff);
+    Access::Download(*f.cache, range);
+    REQUIRE(f.runtime.finishes == 4);
+    REQUIRE(Access::LastPiecesLog(*f.cache) == logged);
 }

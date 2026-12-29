@@ -1266,6 +1266,17 @@ private:
 
     void DownloadRangesMemory(std::span<const std::pair<DAddr, u64>> ranges);
 
+    /// A staging buffer for a download, or none when there is no memory for it.
+    [[nodiscard]] std::optional<Async_Buffer> TryDownloadStagingBuffer(u64 size,
+                                                                       bool deferred = false);
+
+    /// Downloads copies there is no staging buffer for (TryDownloadStagingBuffer) through a
+    /// smaller one, waiting for the GPU at each piece: slow, but guest memory gets every byte.
+    /// `get_copy(index)` returns the buffer and the copy; its dst_offset is not used. The
+    /// GPU-modified marks are left to the caller. Throws when not even a small piece fits.
+    template <typename GetCopy>
+    void DownloadInPieces(size_t num_copies, u64 total_size_bytes, GetCopy&& get_copy);
+
     /// ClearDownload, for the downloads taken at fences only.
     void ClearFenceDownloads(DAddr device_addr, u64 size);
 
@@ -1807,6 +1818,8 @@ private:
     std::deque<Common::RangeSet<DAddr>> pending_download_ranges;
     PendingCpuWrites pending_cpu_writes;
     std::optional<Async_Buffer> current_buffer;
+    /// When DownloadInPieces last logged
+    std::optional<std::chrono::steady_clock::time_point> last_pieces_log;
 
     /// EDEN_NX2_READ_CHECK (1 in n read downloads): what a synchronous flush of
     /// the read would have copied, copied again in the same submission, to compare guest memory

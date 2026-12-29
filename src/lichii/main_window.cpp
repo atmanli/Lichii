@@ -3201,40 +3201,6 @@ bool MainWindow::LoadROM(const QString& filename, Service::AM::FrontendAppletPar
         nullptr,                                             // Net Connect
     });
 
-    /** firmware check */
-
-    if (FirmwareManager::GameRequiresFirmware(params.program_id) && !CheckFirmwarePresence()) {
-        QMessageBox box(QMessageBox::Warning, tr("This game needs firmware"),
-                        tr("This game may use system files from firmware, and none is installed. "
-                           "Install firmware, or start without it."),
-                        QMessageBox::NoButton, this);
-        QPushButton* start = box.addButton(tr("Start anyway"), QMessageBox::ResetRole);
-        start->setProperty("kind", QStringLiteral("ghost"));
-        start->setStyleSheet(QStringLiteral("min-height: 34px; font-size: 13px;"));
-        QPushButton* install = box.addButton(tr("Install firmware\u2026"), QMessageBox::AcceptRole);
-        box.setDefaultButton(install);
-        box.exec();
-        if (box.clickedButton() != start) {
-            if (box.clickedButton() == install) {
-                switch (AskFirmwareSource(this)) {
-                case FirmwareSource::Folder:
-                    OnInstallFirmware();
-                    break;
-                case FirmwareSource::Zip:
-                    OnInstallFirmwareFromZIP();
-                    break;
-                case FirmwareSource::None:
-                    break;
-                }
-            }
-            return false;
-        }
-    }
-
-    /** Exec */
-    if (!PcTrial::Check(PcTrial::Stage::BeforeLoad, filename.toStdString())) {
-        return false;
-    }
     const Core::SystemResultStatus result{
         QtCommon::system->TryLoad(*render_window, filename.toStdString(), params)};
 
@@ -3562,7 +3528,6 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
     if (close_pending) {
         return;
     }
-    LOG_INFO(Frontend, "Lichii starting...");
     report_session.reset();
     game_list->SetReportableProgramId(0);
 
@@ -3613,7 +3578,6 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
     }
     PrepareShaderPrecache(title_id, std::filesystem::path{filename.toStdU16String()});
     speed_limit_before_hotkeys.reset();
-    Settings::LogSettings();
 
     if (!params.preselected_user_parameters.empty()) {
         const auto uid = Service::AM::ReadPreselectedUser(params.preselected_user_parameters.back());
@@ -3695,6 +3659,50 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
         }
     }
 
+    // These checks can cancel the launch; run them before rotating so a declined firmware or
+    // trial prompt leaves the previous game's log in place.
+    if (FirmwareManager::GameRequiresFirmware(params.program_id) && !CheckFirmwarePresence()) {
+        QMessageBox box(QMessageBox::Warning, tr("This game needs firmware"),
+                        tr("This game may use system files from firmware, and none is installed. "
+                           "Install firmware, or start without it."),
+                        QMessageBox::NoButton, this);
+        QPushButton* start = box.addButton(tr("Start anyway"), QMessageBox::ResetRole);
+        start->setProperty("kind", QStringLiteral("ghost"));
+        start->setStyleSheet(QStringLiteral("min-height: 34px; font-size: 13px;"));
+        QPushButton* install = box.addButton(tr("Install firmware\u2026"), QMessageBox::AcceptRole);
+        box.setDefaultButton(install);
+        box.exec();
+        if (box.clickedButton() != start) {
+            if (box.clickedButton() == install) {
+                switch (AskFirmwareSource(this)) {
+                case FirmwareSource::Folder:
+                    OnInstallFirmware();
+                    break;
+                case FirmwareSource::Zip:
+                    OnInstallFirmwareFromZIP();
+                    break;
+                case FirmwareSource::None:
+                    break;
+                }
+            }
+            return;
+        }
+    }
+    if (!PcTrial::Check(PcTrial::Stage::BeforeLoad, filename.toStdString())) {
+        return;
+    }
+
+    // Rotate only after the launch has passed its cancellation exits, and before its settings
+    // and load output, so a canceled launch leaves the previous game's log in place and the new
+    // game's log has its own settings and load lines. The previous game stays in the .old.txt copy.
+    const bool had_game = game_log_active;
+    if (Common::Log::RotateSession(game_log_active)) {
+        QtCommon::LogSessionHeader();
+    }
+    game_log_active = false;
+    LOG_INFO(Frontend, "Lichii starting...");
+    Settings::LogSettings();
+
     {
         std::string title = QtCommon::Game::ReadCustomTitle(title_id);
         std::string version;
@@ -3715,6 +3723,7 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
     if (!LoadROM(filename, params)) {
         bug_reporter->ClearGame();
         LOG_ERROR(Frontend, "Core load failed: elapsed_ms={}", load_timer.elapsed());
+        game_log_active = had_game;
         return;
     }
     LOG_INFO(Frontend, "Core load completed: elapsed_ms={}", load_timer.elapsed());
@@ -3924,6 +3933,7 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
                      .arg(QString::fromStdString(title_name), instruction_set_suffix)
                      .toStdString();
     LOG_INFO(Frontend, "Booting game: {:016X} | {} | {}", title_id, title_name, title_version);
+    game_log_active = true;
     const auto gpu_vendor = QtCommon::system->GPU().Renderer().GetDeviceVendor();
     current_game_title = display_title;
     bug_reporter->SetGame(title_id, display_title.toStdString(), title_version);

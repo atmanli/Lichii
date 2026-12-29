@@ -4832,3 +4832,33 @@ TEST_CASE("Early downloads done in pieces have the bytes of the dispatch before 
     REQUIRE(std::all_of(f.bytes + 0x10000, f.bytes + 0x30000, [](u8 b) { return b == 3; }));
     REQUIRE(Access::ReadDownloads(*f.cache) == 0);
 }
+
+TEST_CASE("Read downloads without memory for their check go unchecked",
+          "[buffer_ports][download_pieces]") {
+    PiecesFixture f;
+    Access::CheckEveryRead(*f.cache);
+    std::ranges::fill(Access::Get(*f.cache, f.ids[1]).bytes, u8{0x12});
+    Access::Dirty(*f.cache, 0x20000, 0x2000);
+    f.cache->DownloadMemoryForRead(0x20000, 0x1000);
+    REQUIRE(Access::ReadChecks(*f.cache).reads_recorded == 1);
+    // This read copies the page the one before doesn't bring, and its check both.
+    f.runtime.max_download = 0x1fff;
+    f.cache->DownloadMemoryForRead(0x20000, 0x2000);
+    REQUIRE(f.runtime.refusals == 1);
+    REQUIRE(Access::ReadDownloads(*f.cache) == 2);
+    // Nothing left to copy: a check alone.
+    f.cache->DownloadMemoryForRead(0x20000, 0x2000);
+    REQUIRE(f.runtime.refusals == 2);
+    REQUIRE(Access::ReadDownloads(*f.cache) == 2);
+    REQUIRE(f.runtime.finishes == 0);
+    f.cache->FinishReadDownloads(0x20000, 0x2000);
+    REQUIRE(Access::ReadDownloads(*f.cache) == 0);
+    REQUIRE(std::all_of(f.bytes + 0x10000, f.bytes + 0x12000, [](u8 b) { return b == 0x12; }));
+    REQUIRE_FALSE(Access::Pending(*f.cache, 0x20000, 0x2000));
+    const auto& checks = Access::ReadChecks(*f.cache);
+    REQUIRE(checks.reads_recorded == 1);
+    REQUIRE(checks.alone_recorded == 0);
+    REQUIRE(checks.checked == 1);
+    REQUIRE(checks.mismatched == 0);
+    REQUIRE(checks.uncovered == 0);
+}

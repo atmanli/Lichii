@@ -986,10 +986,18 @@ void BufferCache<P>::RecordReadDownload(std::span<const std::pair<DAddr, u64>> r
                 runtime.CopyBuffer(staging->buffer, buffer, buffer_copies, true);
             }
         }
+        std::optional<Async_Buffer> check_staging;
         if (check && !check_copies.empty()) {
+            check_staging = TryDownloadStagingBuffer(check_size, true);
+            if (!check_staging && check_only) {
+                return;
+            }
+        }
+        // Without memory for its copy, the read goes unchecked.
+        if (check_staging) {
             // The same bytes again, from the same point of the GPU's work: what a synchronous
             // flush would have written.
-            check->staging = runtime.DownloadStagingBuffer(check_size, true);
+            check->staging = *check_staging;
             for (Copy& entry : check_copies) {
                 Buffer& buffer = slot_buffers[entry.buffer_id];
                 entry.copy.dst_offset += check->staging.offset;

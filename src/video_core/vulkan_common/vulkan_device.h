@@ -864,6 +864,11 @@ FN_MAX_LIMIT_LIST
         return extensions.buffer_device_address;
     }
 
+    /// Returns true if the device supports cube array views.
+    bool IsImageCubeArraySupported() const {
+        return features.features.imageCubeArray;
+    }
+
     /// Returns true if formatless image load is supported. EDEN_NX2_NO_FORMATLESS_READS=1 turns it
     /// off, so the path of devices without it (Kepler) runs anywhere, lavapipe included.
     bool IsFormatlessImageLoadSupported() const {

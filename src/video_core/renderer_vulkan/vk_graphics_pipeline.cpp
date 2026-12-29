@@ -16,6 +16,7 @@
 #include <boost/container/static_vector.hpp>
 #include <fmt/format.h>
 
+#include "common/scope_exit.h"
 #include "video_core/renderer_vulkan/line_rasterization.h"
 #include "video_core/renderer_vulkan/pipeline_build_failure.h"
 #include "video_core/renderer_vulkan/pipeline_build_trace.h"
@@ -1150,6 +1151,13 @@ GraphicsPipeline::GraphicsPipeline(
                                          : nullptr,
                 emit_stages = std::move(emit_stages)] {
         const auto begin = std::chrono::steady_clock::now();
+        // A pipeline whose build failed is never evicted: it doesn't hold them either.
+        SCOPE_EXIT {
+            for (size_t stage = 0; stage < NUM_STAGES; ++stage) {
+                spv_modules[stage].reset();
+                spirv[stage] = std::vector<u32>{};
+            }
+        };
         try {
             if (emit_stages) {
                 spirv = emit_stages();

@@ -12,6 +12,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <span>
 #include <thread>
@@ -36,6 +37,7 @@
 #include "video_core/buffer_cache/indirect_buffer.h"
 #include "video_core/buffer_cache/memory_tracker_base.h"
 #include "video_core/control/channel_state.h"
+#include "video_core/fence_manager.h"
 #include "video_core/gpu.h"
 #include "video_core/nx2_owed_words.h"
 #include "video_core/query_cache/query_cache.h"
@@ -103,7 +105,23 @@ struct Runtime {
     bool CanReorderUpload(const Buffer&, std::span<VideoCommon::BufferCopy>) const {
         return false;
     }
-    Staging DownloadStagingBuffer(u64 size, bool = false) {
+    /// No memory for a download of more than max_download bytes.
+    std::optional<Staging> TryDownloadStagingBuffer(u64 size, bool deferred = false) {
+        if (size > max_download) {
+            ++refusals;
+            return std::nullopt;
+        }
+        deferred_downloads += deferred;
+        return AllocateStaging(size);
+    }
+    Staging DownloadStagingBuffer(u64 size, bool deferred = false) {
+        const auto staging = TryDownloadStagingBuffer(size, deferred);
+        if (!staging) {
+            throw std::bad_alloc{};
+        }
+        return *staging;
+    }
+    Staging AllocateStaging(u64 size) {
         // Kept until the end: read downloads hold theirs past the next request.
         stagings.push_back(std::make_unique<Buffer>(*this, 0, size + 128, false));
         ++allocations;
@@ -111,9 +129,11 @@ struct Runtime {
         return {staging, 128, std::span{staging->bytes}.subspan(128)};
     }
     Staging UploadStagingBuffer(u64 size) {
-        return DownloadStagingBuffer(size);
+        return AllocateStaging(size);
     }
-    void FreeDeferredStagingBuffer(Staging&) {}
+    void FreeDeferredStagingBuffer(Staging&) {
+        ++deferred_frees;
+    }
     void CopyBuffer(Buffer* dst, Buffer& src, std::span<const VideoCommon::BufferCopy> copies,
                     bool) {
         for (const auto& copy : copies) {
@@ -212,6 +232,8 @@ struct Runtime {
     u32 alignment{256};
     u32 allocations{}, downloads{}, uploads{}, finishes{}, waits{};
     u32 host_read_barriers{}, host_read_waits{}, queued_host_reads{};
+    u32 refusals{}, deferred_downloads{}, deferred_frees{};
+    u64 max_download{~u64{0}};
     u64 upload_bytes{}, waited_tick{};
     u64 submitted_tick{}, completed_tick{};
     std::vector<std::unique_ptr<Buffer>> stagings;
@@ -591,6 +613,18 @@ struct BufferCacheTestAccess {
         auto& entry = cache.nx2_list_pages[page];
         entry.draw_written = true;
         ++entry.writes;
+    }
+    static void DownloadBuffers(Cache& cache, std::span<const BufferId> ids) {
+        cache.DownloadBuffersMemory(ids);
+    }
+    static bool TrackedAsGpuModified(Cache& cache, DAddr address, u64 size) {
+        return cache.memory_tracker.IsRegionGpuModified(address, size);
+    }
+    static size_t RetiredStagings(Cache& cache) {
+        return cache.async_buffers_death_ring.size();
+    }
+    static auto LastPiecesLog(Cache& cache) {
+        return cache.last_pieces_log;
     }
     template <class C>
     static void Download(C& cache, std::span<const std::pair<DAddr, u64>> ranges) {
@@ -4277,4 +4311,554 @@ TEST_CASE("Every posted draw marks the buffers it keeps from an earlier one as u
         channel.compute_storage_buffers[0] = range;
         expect_marks([&] { Access::DispatchStorage(*f.cache); });
     }
+}
+
+namespace {
+/// Buffers over [0x10000, 0x50000) and GPU-written ranges in them that no piece size divides. Guest
+/// memory holds 0xee before the download, and Expected() after it.
+struct PiecesFixture : Fixture {
+    static constexpr DAddr Base = 0x10000;
+    static constexpr u64 Size = 0x40000;
+    static constexpr std::array<std::pair<DAddr, u64>, 4> Written{{
+        {0x10003, 0x9001},
+        {0x20000, 0x1ffff},
+        {0x40001, 0x7},
+        {0x41005, 0xe123},
+    }};
+
+    explicit PiecesFixture(bool mapped_last = false)
+        : ids{Access::Add(*cache, 0x10000, 0x10000), Access::Add(*cache, 0x20000, 0x20000),
+              Access::Add(*cache, 0x40000, 0x10000, mapped_last)} {
+        std::memset(bytes, 0xee, Size);
+        for (const auto id : ids) {
+            auto& buffer = Access::Get(*cache, id);
+            for (u64 i = 0; i < buffer.bytes.size(); ++i) {
+                buffer.bytes[i] = Value(buffer.CpuAddr() + i);
+            }
+        }
+    }
+    static u8 Value(DAddr address) {
+        return static_cast<u8>((address * 0x9e3779b1U) >> 24);
+    }
+    static std::vector<u8> Expected() {
+        std::vector<u8> expected(Size, u8{0xee});
+        for (const auto& [address, size] : Written) {
+            for (DAddr at = address; at < address + size; ++at) {
+                expected[at - Base] = Value(at);
+            }
+        }
+        return expected;
+    }
+    bool GuestMatches(const std::vector<u8>& expected) const {
+        return std::memcmp(bytes, expected.data(), Size) == 0;
+    }
+    /// Whether each page of the fixture has GPU-modified bytes, and is tracked as having some.
+    std::vector<std::pair<bool, bool>> Marks() {
+        std::vector<std::pair<bool, bool>> marks;
+        for (DAddr page = Base; page < Base + Size; page += 0x1000) {
+            marks.emplace_back(Access::Pending(*cache, page, 0x1000),
+                               Access::TrackedAsGpuModified(*cache, page, 0x1000));
+        }
+        return marks;
+    }
+
+    std::array<VideoCommon::BufferId, 3> ids;
+};
+} // namespace
+
+TEST_CASE("A download without memory for its staging buffer is done in pieces",
+          "[buffer_ports][download_pieces]") {
+    enum class Path { Ranges, Buffers, OneBuffer };
+    const Path path = GENERATE(Path::Ranges, Path::Buffers, Path::OneBuffer);
+    const auto download = [&](PiecesFixture& f) {
+        for (const auto& [address, size] : PiecesFixture::Written) {
+            Access::Dirty(*f.cache, address, size);
+        }
+        switch (path) {
+        case Path::Ranges:
+            Access::Download(*f.cache, PiecesFixture::Written);
+            break;
+        case Path::Buffers:
+            Access::DownloadBuffers(*f.cache, f.ids);
+            break;
+        case Path::OneBuffer:
+            f.cache->DownloadMemory(PiecesFixture::Base, PiecesFixture::Size);
+            break;
+        }
+    };
+    PiecesFixture whole;
+    download(whole);
+    REQUIRE(whole.GuestMatches(PiecesFixture::Expected()));
+    // With memory: one staging buffer and one wait each, as many as there are downloads.
+    const u32 downloads = path == Path::OneBuffer ? 3 : 1;
+    REQUIRE(whole.runtime.finishes == downloads);
+    REQUIRE(whole.runtime.host_read_barriers == downloads);
+    REQUIRE(whole.runtime.allocations == downloads);
+    REQUIRE(whole.runtime.deferred_downloads == 0);
+    REQUIRE(whole.runtime.refusals == 0);
+
+    // The staging pool rounds sizes up, so limits between powers of two matter too.
+    const u64 limit = GENERATE(0x10000, 0x18000, 0x1ffff);
+    PiecesFixture f;
+    f.runtime.max_download = limit;
+    download(f);
+    REQUIRE(f.runtime.refusals != 0);
+    REQUIRE(f.runtime.finishes > downloads);
+    // The host reads each piece behind a barrier of its own.
+    REQUIRE(f.runtime.host_read_barriers == f.runtime.finishes);
+    REQUIRE(f.GuestMatches(PiecesFixture::Expected()));
+    REQUIRE(f.Marks() == whole.Marks());
+    // The pieces' staging buffer outlives the waits, and is given back once.
+    REQUIRE(f.runtime.deferred_downloads == 1);
+    REQUIRE(f.runtime.deferred_frees == 1);
+}
+
+TEST_CASE("Pieces of a download take the largest staging buffer there is memory for",
+          "[buffer_ports][download_pieces]") {
+    // 0x371c0 bytes with each range padded to 64: pieces of 0x20000 or 0x10000 bytes.
+    const auto [limit, waits] = GENERATE(std::pair{0x20000U, 2U}, std::pair{0x10000U, 4U});
+    PiecesFixture f;
+    for (const auto& [address, size] : PiecesFixture::Written) {
+        Access::Dirty(*f.cache, address, size);
+    }
+    f.runtime.max_download = limit;
+    Access::Download(*f.cache, PiecesFixture::Written);
+    REQUIRE(f.runtime.finishes == waits);
+    REQUIRE(f.runtime.allocations == 1);
+    REQUIRE(f.GuestMatches(PiecesFixture::Expected()));
+}
+
+TEST_CASE("Mapped buffers of a download done in pieces reach guest memory too",
+          "[buffer_ports][download_pieces]") {
+    PiecesFixture f{true};
+    for (const auto& [address, size] : PiecesFixture::Written) {
+        Access::Dirty(*f.cache, address, size);
+    }
+    f.runtime.max_download = 0x10000;
+    Access::Download(*f.cache, PiecesFixture::Written);
+    REQUIRE(f.runtime.refusals != 0);
+    // Three pieces, then the mapped buffer.
+    REQUIRE(f.runtime.finishes == 4);
+    REQUIRE(f.GuestMatches(PiecesFixture::Expected()));
+}
+
+TEST_CASE("Guest writes collected between the pieces of a download keep their bytes",
+          "[buffer_ports][download_pieces]") {
+    PiecesFixture f;
+    GuestCpuWrites writes{*f.cache};
+    // A whole block: writes are collected in blocks of 64 bytes.
+    std::array<u8, 64> value;
+    value.fill(0x5a);
+    for (const auto& [address, size] : PiecesFixture::Written) {
+        Access::Dirty(*f.cache, address, size);
+    }
+    f.runtime.max_download = 0x10000;
+    // While the second piece is copied: one write where the first landed, one where a later one
+    // will.
+    f.runtime.before_completion = [&] {
+        if (f.runtime.finishes == 1) {
+            writes.Write(f.bytes + 0x100, 0x10100, value);
+            writes.Write(f.bytes + 0x35000, 0x45000, value);
+        }
+    };
+    Access::Download(*f.cache, PiecesFixture::Written);
+    REQUIRE(f.runtime.finishes == 4);
+    auto expected = PiecesFixture::Expected();
+    std::ranges::copy(value, expected.begin() + 0x100);
+    std::ranges::copy(value, expected.begin() + 0x35000);
+    REQUIRE(f.GuestMatches(expected));
+}
+
+TEST_CASE("A download throws when not even a small piece has memory",
+          "[buffer_ports][download_pieces]") {
+    PiecesFixture f;
+    Access::Dirty(*f.cache, 0x20000, 0x1ffff);
+    f.runtime.max_download = 0xffff;
+    const std::array<std::pair<DAddr, u64>, 1> large{{{0x20000, 0x1ffff}}};
+    REQUIRE_THROWS_AS(Access::Download(*f.cache, large), std::bad_alloc);
+    REQUIRE(f.runtime.finishes == 0);
+    // Already as small as a piece.
+    Access::Dirty(*f.cache, 0x40000, 0x1000);
+    f.runtime.max_download = 0xfff;
+    const std::array<std::pair<DAddr, u64>, 1> small{{{0x40000, 0x1000}}};
+    REQUIRE_THROWS_AS(Access::Download(*f.cache, small), std::bad_alloc);
+    REQUIRE(f.runtime.finishes == 0);
+}
+
+TEST_CASE("A download that fails between its pieces gives its staging buffer back",
+          "[buffer_ports][download_pieces]") {
+    PiecesFixture f;
+    Access::Dirty(*f.cache, 0x20000, 0x1ffff);
+    f.runtime.max_download = 0x10000;
+    f.runtime.before_completion = [&] {
+        if (f.runtime.finishes == 1) {
+            throw std::bad_alloc{};
+        }
+    };
+    const std::array<std::pair<DAddr, u64>, 1> range{{{0x20000, 0x1ffff}}};
+    REQUIRE_THROWS_AS(Access::Download(*f.cache, range), std::bad_alloc);
+    REQUIRE(f.runtime.finishes == 1);
+    REQUIRE(f.runtime.deferred_downloads == 1);
+    REQUIRE(f.runtime.deferred_frees == 1);
+}
+
+TEST_CASE("Downloads done in pieces log once in a while", "[buffer_ports][download_pieces]") {
+    PiecesFixture f;
+    f.runtime.max_download = 0x10000;
+    const std::array<std::pair<DAddr, u64>, 1> range{{{0x20000, 0x1ffff}}};
+    REQUIRE_FALSE(Access::LastPiecesLog(*f.cache));
+    Access::Dirty(*f.cache, 0x20000, 0x1ffff);
+    Access::Download(*f.cache, range);
+    const auto logged = Access::LastPiecesLog(*f.cache);
+    REQUIRE(logged);
+    Access::Dirty(*f.cache, 0x20000, 0x1ffff);
+    Access::Download(*f.cache, range);
+    REQUIRE(f.runtime.finishes == 4);
+    REQUIRE(Access::LastPiecesLog(*f.cache) == logged);
+}
+
+namespace {
+/// GPU writes of all of PiecesFixture::Written, queued for the next fence.
+void WritePieces(PiecesFixture& f) {
+    for (const auto& [address, size] : PiecesFixture::Written) {
+        const auto index = address < 0x20000 ? 0 : address < 0x40000 ? 1 : 2;
+        Access::MarkWritten(*f.cache, f.ids[index], address, static_cast<u32>(size));
+    }
+}
+} // namespace
+
+TEST_CASE("A fence without memory for its downloads keeps their bytes until it pops",
+          "[buffer_ports][download_pieces]") {
+    const std::vector<u8> untouched(PiecesFixture::Size, u8{0xee});
+    PiecesFixture whole;
+    WritePieces(whole);
+    whole.cache->CommitAsyncFlushes();
+    REQUIRE(whole.runtime.finishes == 0);
+    const auto committed_marks = whole.Marks();
+    whole.runtime.Finish();
+    whole.cache->PopAsyncFlushes();
+    REQUIRE(whole.GuestMatches(PiecesFixture::Expected()));
+    REQUIRE(Access::RetiredStagings(*whole.cache) == 1);
+
+    const u64 limit = GENERATE(0x10000, 0x18000, 0x20000);
+    PiecesFixture f;
+    WritePieces(f);
+    f.runtime.max_download = limit;
+    f.cache->CommitAsyncFlushes();
+    REQUIRE(f.runtime.finishes != 0);
+    REQUIRE(f.GuestMatches(untouched));
+    REQUIRE(f.Marks() == committed_marks);
+    REQUIRE_FALSE(f.cache->HasUncommittedFlushes());
+    REQUIRE(f.cache->ShouldWaitAsyncFlushes());
+    // The next fence has memory: each pops its own.
+    f.runtime.max_download = ~u64{0};
+    std::fill_n(Access::Get(*f.cache, f.ids[0]).bytes.begin() + 0x100, 0x100, u8{0x77});
+    Access::MarkWritten(*f.cache, f.ids[0], 0x10100, 0x100);
+    f.cache->CommitAsyncFlushes();
+    f.cache->PopAsyncFlushes();
+    // The newer write's bytes are left to its own fence.
+    auto expected = PiecesFixture::Expected();
+    std::fill_n(expected.begin() + 0x100, 0x100, u8{0xee});
+    REQUIRE(f.GuestMatches(expected));
+    REQUIRE(f.cache->ShouldWaitAsyncFlushes());
+    // The pieces' staging buffer was given back at the commit, and not again.
+    REQUIRE(f.runtime.deferred_frees == 1);
+    REQUIRE(Access::RetiredStagings(*f.cache) == 0);
+    f.runtime.Finish();
+    f.cache->PopAsyncFlushes();
+    std::fill_n(expected.begin() + 0x100, 0x100, u8{0x77});
+    REQUIRE(f.GuestMatches(expected));
+    REQUIRE(f.Marks() == whole.Marks());
+    REQUIRE(Access::RetiredStagings(*f.cache) == 1);
+    REQUIRE_FALSE(f.cache->ShouldWaitAsyncFlushes());
+}
+
+TEST_CASE("Older read downloads land before those a fence did in pieces",
+          "[buffer_ports][download_pieces]") {
+    PiecesFixture f;
+    auto& buffer = Access::Get(*f.cache, f.ids[1]);
+    std::ranges::fill(buffer.bytes, u8{0x12});
+    Access::MarkWritten(*f.cache, f.ids[1], 0x20000, 0x1000);
+    f.cache->DownloadMemoryForRead(0x20000, 0x1000);
+    f.runtime.Complete(f.runtime.submitted_tick);
+    // The read's copy is still to be written to guest memory: newer bytes and their fence first.
+    std::ranges::fill(buffer.bytes, u8{0x34});
+    Access::MarkWritten(*f.cache, f.ids[1], 0x20000, 0x1ffff);
+    f.runtime.max_download = 0x10000;
+    f.cache->CommitAsyncFlushes();
+    f.cache->PopAsyncFlushes();
+    f.cache->FinishReadDownloads(0x20000, 0x1000);
+    REQUIRE(Access::ReadDownloads(*f.cache) == 0);
+    REQUIRE(f.bytes[0x10000] == 0x34);
+    REQUIRE(f.bytes[0x10fff] == 0x34);
+    REQUIRE(f.bytes[0x2fffe] == 0x34);
+    REQUIRE(f.bytes[0x2ffff] == 0xee);
+}
+
+namespace PiecesFenceTest {
+struct IdleCache {
+    std::mutex mutex;
+    bool HasUncommittedFlushes() const {
+        return false;
+    }
+    bool ShouldWaitAsyncFlushes() const {
+        return false;
+    }
+    void CommitAsyncFlushes() {}
+    void PopAsyncFlushes() {}
+};
+
+/// A texture cache whose downloads write 0x11 to guest memory [guest, guest + size) when their
+/// fence pops, as an image copied to a buffer does.
+struct TextureCache {
+    std::mutex mutex;
+    u8* guest{};
+    size_t size{};
+    bool queued{};
+    std::deque<bool> committed;
+
+    bool HasUncommittedFlushes() const {
+        return queued;
+    }
+    bool HasAsyncFlushWork() const {
+        return queued;
+    }
+    bool ShouldWaitAsyncFlushes() const {
+        return !committed.empty() && committed.front();
+    }
+    void CommitAsyncFlushes() {
+        committed.push_back(std::exchange(queued, false));
+    }
+    void PopAsyncFlushes() {
+        if (committed.front()) {
+            std::memset(guest, 0x11, size);
+        }
+        committed.pop_front();
+    }
+};
+
+struct Fence : VideoCommon::FenceBase {
+    Fence(bool stubbed, u64 tick_) : FenceBase{stubbed}, tick{tick_} {}
+    u64 tick;
+};
+
+struct Traits {
+    using FenceType = std::shared_ptr<Fence>;
+    using TextureCacheType = TextureCache;
+    using BufferCacheType = Cache;
+    using QueryCacheType = IdleCache;
+    static constexpr bool HAS_ASYNC_CHECK = true;
+};
+
+/// Its fences are signaled once their work is submitted, which the host GPU runs at once.
+class FenceManager final : public VideoCommon::FenceManager<Traits> {
+public:
+    FenceManager(PiecesFixture& f, TextureCache& texture, IdleCache& query)
+        : VideoCommon::FenceManager<Traits>{f.rasterizer, f.gpu, texture, *f.cache, query},
+          runtime{f.runtime} {}
+    ~FenceManager() override {
+        StopFenceThread();
+    }
+
+    bool hold_submissions{}; ///< The fences made meanwhile stay pending
+
+protected:
+    std::shared_ptr<Fence> CreateFence(bool stubbed) override {
+        return std::make_shared<Fence>(stubbed, queued + 1);
+    }
+    void QueueFence(std::shared_ptr<Fence>& fence) override {
+        queued = fence->tick;
+    }
+    bool IsFenceSignaled(std::shared_ptr<Fence>& fence) const override {
+        return submitted.load() >= fence->tick;
+    }
+    void WaitFence(std::shared_ptr<Fence>& fence) override {
+        for (u64 now = submitted.load(); now < fence->tick; now = submitted.load()) {
+            submitted.wait(now);
+        }
+    }
+    void SubmitDeferredWork() override {
+        if (hold_submissions) {
+            return;
+        }
+        runtime.Finish();
+        submitted.store(queued);
+        submitted.notify_all();
+    }
+
+private:
+    Runtime& runtime;
+    u64 queued{};
+    std::atomic<u64> submitted{};
+};
+} // namespace PiecesFenceTest
+
+TEST_CASE("A fence's buffer downloads land over older texture downloads, with memory or without",
+          "[buffer_ports][download_pieces]") {
+    PiecesFixture f;
+    const auto previous = Settings::values.gpu_fence_behavior.GetValue();
+    SCOPE_EXIT {
+        Settings::values.gpu_fence_behavior.SetValue(previous);
+    };
+    Settings::values.gpu_fence_behavior.SetValue(Settings::GpuFenceBehavior::Accurate);
+    f.runtime.max_download = GENERATE(~u64{0}, u64{0x10000});
+    // The texture downloads: this fence's, or those of one before it that is still pending.
+    const bool same_fence = GENERATE(true, false);
+    PiecesFenceTest::TextureCache texture;
+    texture.guest = f.bytes + 0x10000;
+    texture.size = 0x1ffff;
+    PiecesFenceTest::IdleCache query;
+    std::array<bool, 2> held{};
+    {
+        PiecesFenceTest::FenceManager manager{f, texture, query};
+        const auto expected = PiecesFixture::Expected();
+        manager.hold_submissions = true;
+        texture.queued = true;
+        if (!same_fence) {
+            manager.SignalFence([] {});
+        }
+        WritePieces(f);
+        manager.SignalFence([&] { held[0] = f.GuestMatches(expected); });
+        // A later fence with nothing to download keeps its place behind it.
+        manager.SignalFence([&] { held[1] = f.GuestMatches(expected); });
+        manager.hold_submissions = false;
+        manager.WaitPendingFences(true);
+    }
+    REQUIRE(held[0]);
+    REQUIRE(held[1]);
+}
+
+TEST_CASE("A read download without memory for its staging buffer is done in pieces",
+          "[buffer_ports][download_pieces]") {
+    const bool mapped = GENERATE(false, true);
+    const std::vector<u8> untouched(PiecesFixture::Size, u8{0xee});
+    const auto record = [](PiecesFixture& f) {
+        for (const auto& [address, size] : PiecesFixture::Written) {
+            Access::Dirty(*f.cache, address, size);
+        }
+        f.cache->DownloadMemoryForRead(PiecesFixture::Base, PiecesFixture::Size);
+    };
+    PiecesFixture whole{mapped};
+    record(whole);
+    // With memory, only the reading thread waits.
+    REQUIRE(whole.runtime.finishes == 0);
+    REQUIRE(whole.runtime.allocations == 1);
+    REQUIRE(whole.runtime.refusals == 0);
+    REQUIRE(whole.runtime.host_read_barriers == 1);
+    REQUIRE(whole.GuestMatches(untouched));
+    const auto recorded_marks = whole.Marks();
+    whole.cache->FinishReadDownloads(PiecesFixture::Base, PiecesFixture::Size);
+    REQUIRE(whole.runtime.finishes == 0);
+    REQUIRE(whole.runtime.host_read_waits == 1);
+    REQUIRE(whole.GuestMatches(PiecesFixture::Expected()));
+    REQUIRE(Access::RetiredStagings(*whole.cache) == 1);
+
+    PiecesFixture f{mapped};
+    f.runtime.max_download = GENERATE(0x10000, 0x18000, 0x20000);
+    record(f);
+    REQUIRE(f.runtime.finishes != 0);
+    REQUIRE(f.GuestMatches(untouched));
+    REQUIRE(f.Marks() == recorded_marks);
+    REQUIRE(Access::ReadDownloads(*f.cache) == 1);
+    f.cache->FinishReadDownloads(PiecesFixture::Base, PiecesFixture::Size);
+    REQUIRE(Access::ReadDownloads(*f.cache) == 0);
+    REQUIRE(f.GuestMatches(PiecesFixture::Expected()));
+    REQUIRE(f.Marks() == whole.Marks());
+    // The pieces' staging buffer was given back at once, and the held bytes are not one.
+    REQUIRE(f.runtime.deferred_frees == 1);
+    REQUIRE(Access::RetiredStagings(*f.cache) == 0);
+}
+
+TEST_CASE("A read download done in pieces lands after an older one still to be written",
+          "[buffer_ports][download_pieces]") {
+    PiecesFixture f;
+    auto& buffer = Access::Get(*f.cache, f.ids[1]);
+    std::ranges::fill(buffer.bytes, u8{0x12});
+    Access::MarkWritten(*f.cache, f.ids[1], 0x20000, 0x1000);
+    f.cache->DownloadMemoryForRead(0x20000, 0x1000);
+    // The host GPU runs the copy, then newer writes. No thread wrote the copy to guest memory yet.
+    f.runtime.pending.push_back([&buffer] { std::ranges::fill(buffer.bytes, u8{0x34}); });
+    Access::MarkWritten(*f.cache, f.ids[1], 0x20000, 0x1ffff);
+    f.runtime.max_download = 0x10000;
+    f.cache->DownloadMemoryForRead(0x20000, 0x1ffff);
+    REQUIRE(Access::ReadDownloads(*f.cache) == 2);
+    REQUIRE(f.bytes[0x10000] == 0xee);
+    f.cache->FinishReadDownloads(0x20000, 0x1ffff);
+    REQUIRE(Access::ReadDownloads(*f.cache) == 0);
+    REQUIRE(f.bytes[0x10000] == 0x34);
+    REQUIRE(f.bytes[0x10fff] == 0x34);
+    REQUIRE(f.bytes[0x2fffe] == 0x34);
+    REQUIRE(f.bytes[0x2ffff] == 0xee);
+    // Only the older one had a staging buffer.
+    REQUIRE(Access::RetiredStagings(*f.cache) == 1);
+}
+
+TEST_CASE("Guest writes made after a read download done in pieces keep their bytes",
+          "[buffer_ports][download_pieces]") {
+    PiecesFixture f;
+    std::ranges::fill(Access::Get(*f.cache, f.ids[1]).bytes, u8{0x12});
+    Access::Dirty(*f.cache, 0x20000, 0x1ffff);
+    f.runtime.max_download = 0x10000;
+    f.cache->DownloadMemoryForRead(0x20000, 0x1ffff);
+    std::memset(f.bytes + 0x10100, 0xdd, 0x10);
+    const std::array<std::pair<DAddr, u64>, 1> applied{{{0x20100, 0x10}}};
+    f.cache->ClaimCpuWrites(applied);
+    f.cache->FinishReadDownloads(0x20000, 0x1ffff);
+    REQUIRE(f.bytes[0x100ff] == 0x12);
+    REQUIRE(std::all_of(f.bytes + 0x10100, f.bytes + 0x10110, [](u8 b) { return b == 0xdd; }));
+    REQUIRE(f.bytes[0x10110] == 0x12);
+}
+
+TEST_CASE("Early downloads done in pieces have the bytes of the dispatch before them",
+          "[buffer_ports][download_pieces]") {
+    PiecesFixture f;
+    const Nx2TitleScope nx2_title;
+    // Learned from two writes the guest read.
+    for (u8 frame = 1; frame <= 2; ++frame) {
+        WriteByDispatch(f, f.ids[1], 0x20000, 0x20000, frame);
+        for (DAddr page = 0x20000; page < 0x40000; page += 0x1000) {
+            ReadWord(f, page);
+        }
+    }
+    REQUIRE(f.runtime.queued_host_reads == 0);
+    REQUIRE(f.runtime.finishes == 0);
+    f.runtime.max_download = 0x10000;
+    WriteByDispatch(f, f.ids[1], 0x20000, 0x20000, 3);
+    REQUIRE(f.runtime.finishes == 2);
+    REQUIRE(f.runtime.queued_host_reads == 1);
+    REQUIRE(Access::ReadDownloads(*f.cache) == 1);
+    REQUIRE(f.bytes[0x10000] == 2);
+    f.cache->FinishReadDownloads(0x20000, 0x20000);
+    REQUIRE(std::all_of(f.bytes + 0x10000, f.bytes + 0x30000, [](u8 b) { return b == 3; }));
+    REQUIRE(Access::ReadDownloads(*f.cache) == 0);
+}
+
+TEST_CASE("Read downloads without memory for their check go unchecked",
+          "[buffer_ports][download_pieces]") {
+    PiecesFixture f;
+    Access::CheckEveryRead(*f.cache);
+    std::ranges::fill(Access::Get(*f.cache, f.ids[1]).bytes, u8{0x12});
+    Access::Dirty(*f.cache, 0x20000, 0x2000);
+    f.cache->DownloadMemoryForRead(0x20000, 0x1000);
+    REQUIRE(Access::ReadChecks(*f.cache).reads_recorded == 1);
+    // This read copies the page the one before doesn't bring, and its check both.
+    f.runtime.max_download = 0x1fff;
+    f.cache->DownloadMemoryForRead(0x20000, 0x2000);
+    REQUIRE(f.runtime.refusals == 1);
+    REQUIRE(Access::ReadDownloads(*f.cache) == 2);
+    // Nothing left to copy: a check alone.
+    f.cache->DownloadMemoryForRead(0x20000, 0x2000);
+    REQUIRE(f.runtime.refusals == 2);
+    REQUIRE(Access::ReadDownloads(*f.cache) == 2);
+    REQUIRE(f.runtime.finishes == 0);
+    f.cache->FinishReadDownloads(0x20000, 0x2000);
+    REQUIRE(Access::ReadDownloads(*f.cache) == 0);
+    REQUIRE(std::all_of(f.bytes + 0x10000, f.bytes + 0x12000, [](u8 b) { return b == 0x12; }));
+    REQUIRE_FALSE(Access::Pending(*f.cache, 0x20000, 0x2000));
+    const auto& checks = Access::ReadChecks(*f.cache);
+    REQUIRE(checks.reads_recorded == 1);
+    REQUIRE(checks.alone_recorded == 0);
+    REQUIRE(checks.checked == 1);
+    REQUIRE(checks.mismatched == 0);
+    REQUIRE(checks.uncovered == 0);
 }

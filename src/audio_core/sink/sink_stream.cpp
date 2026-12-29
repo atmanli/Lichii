@@ -44,6 +44,13 @@ s16 ScaleOutputSample(f32 sample, f32 volume) {
 
 } // Anonymous namespace
 
+std::size_t SinkStream::PushFrames(std::span<const s16> samples) {
+    // Only this side adds samples, so there can only be more room than this when they are pushed.
+    const std::size_t free_samples = SampleRingCapacity - samples_buffer.Size();
+    const std::size_t count = (std::min)(samples.size(), free_samples);
+    return samples_buffer.Push(samples.first(count - count % device_channels));
+}
+
 void SinkStream::AppendBuffer(SinkBuffer& buffer, std::span<const s16> samples) {
     if (type == StreamType::In)
         return;
@@ -59,7 +66,7 @@ void SinkStream::AppendBuffer(SinkBuffer& buffer, std::span<const s16> samples) 
     std::size_t pushed{};
 
     if (system_channels == device_channels && volume == 1.0f) {
-        pushed = samples_buffer.Push(samples);
+        pushed = PushFrames(samples);
     } else {
         converted_samples.resize_destructive(device_samples);
         const std::span<s16> converted{converted_samples.data(), device_samples};
@@ -94,7 +101,7 @@ void SinkStream::AppendBuffer(SinkBuffer& buffer, std::span<const s16> samples) 
                         ScaleOutputSample(f32(samples[frame * system_channels + channel]), volume);
         }
 
-        pushed = samples_buffer.Push(converted);
+        pushed = PushFrames(converted);
     }
 
     if (type == StreamType::Sysmix) {
@@ -191,7 +198,8 @@ void SinkStream::ProcessAudioIn(std::span<const s16> input_buffer, std::size_t n
             if (!queue.TryPop(playing_buffer)) {
                 // If no buffer was available we've underrun, just push the samples and
                 // continue.
-                samples_buffer.Push(&input_buffer[frames_written * frame_size], (num_frames - frames_written) * frame_size);
+                PushFrames(input_buffer.subspan(frames_written * frame_size,
+                                                (num_frames - frames_written) * frame_size));
                 frames_written = num_frames;
                 continue;
             }
@@ -203,7 +211,8 @@ void SinkStream::ProcessAudioIn(std::span<const s16> input_buffer, std::size_t n
         // amount we have left to fill
         size_t frames_available{std::min<u64>(playing_buffer.frames - playing_buffer.frames_played, num_frames - frames_written)};
 
-        samples_buffer.Push(&input_buffer[frames_written * frame_size], frames_available * frame_size);
+        PushFrames(
+            input_buffer.subspan(frames_written * frame_size, frames_available * frame_size));
 
         frames_written += frames_available;
         playing_buffer.frames_played += frames_available;

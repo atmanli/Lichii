@@ -294,6 +294,15 @@ protected:
     std::string name{};
 
 private:
+    /**
+     * Queue samples to be played or read. When not all of them fit, only whole frames are queued:
+     * part of one would move every later sample to another channel.
+     *
+     * @param samples - Samples with the channels of the device.
+     * @return Number of samples queued.
+     */
+    std::size_t PushFrames(std::span<const s16> samples);
+
     enum ActivityCounter : size_t { Callbacks, Frames, MissingFrames, Queued };
     /// What a bug report says about this stream
     Common::Nx2Activity::Meter activity{

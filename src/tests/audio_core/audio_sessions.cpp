@@ -65,11 +65,12 @@ private:
     const bool muted = Settings::values.audio_muted.GetValue();
 };
 
-/// An output stream which the test plays itself.
+/// A stream whose device is the test.
 class TestStream final : public AudioCore::Sink::SinkStream {
 public:
-    TestStream(Core::System& system_, u32 system_channels_, u32 device_channels_)
-        : SinkStream{system_, StreamType::Out} {
+    TestStream(Core::System& system_, u32 system_channels_, u32 device_channels_,
+               StreamType type_ = StreamType::Out)
+        : SinkStream{system_, type_} {
         system_channels = system_channels_;
         device_channels = device_channels_;
         paused = false;
@@ -77,9 +78,17 @@ public:
 
     /// What the device gets for the samples of a buffer.
     std::vector<s16> Play(std::span<const s16> samples) {
+        Queue(samples);
+        return Take(samples.size() / system_channels);
+    }
+
+    void Queue(std::span<const s16> samples) {
         const u64 frames = samples.size() / system_channels;
         SinkBuffer buffer{.frames = frames, .frames_played = 0, .tag = 1, .consumed = false};
         AppendBuffer(buffer, samples);
+    }
+
+    std::vector<s16> Take(u64 frames) {
         std::vector<s16> output(frames * device_channels);
         ProcessAudioOutAndRender(output, frames);
         return output;
@@ -309,6 +318,64 @@ TEST_CASE("An output stream leaves out an incomplete frame", "[audio_core][audio
             CHECK_FALSE(stream->HasPendingAudio());
         }
     }
+}
+
+TEST_CASE("Audio streams keep the channels in order when they are full",
+          "[audio_core][audio_sessions]") {
+    ScopedSystemTestContext environment;
+    Core::System system;
+    const FullVolume full_volume;
+    constexpr u32 Frames = 4096;
+    // The whole frames of six channels that a stream holds.
+    constexpr u32 MaxFrames = 0x10000 / 6;
+    struct Case {
+        u32 from;
+        u32 to;
+        f32 scale;
+    };
+    const auto check = [](std::span<const s16> output, std::span<const s16> frame, u32 count) {
+        u32 whole = 0;
+        for (size_t i = 0; i < output.size(); i += frame.size()) {
+            const auto samples = output.subspan(i, frame.size());
+            if (std::ranges::all_of(samples, [](s16 v) { return v == 0; })) {
+                continue; // No sample was left for this one.
+            }
+            REQUIRE(std::ranges::equal(samples, frame));
+            ++whole;
+        }
+        CHECK(whole == count);
+    };
+    for (const auto& [from, to, scale] : {Case{6, 6, 1.0f}, Case{6, 6, 0.5f}, Case{2, 6, 1.0f}}) {
+        INFO(from << " to " << to << " channels, volume " << scale);
+        std::vector<s16> samples(size_t{Frames} * from);
+        for (size_t i = 0; i < samples.size(); ++i) {
+            samples[i] = static_cast<s16>((i % from + 1) * 100);
+        }
+        const auto single = MakeStream(system, from, to);
+        single->SetSystemVolume(scale);
+        const auto frame = single->Play(std::span{samples}.first(from));
+
+        const auto stream = MakeStream(system, from, to);
+        stream->SetSystemVolume(scale);
+        for (u32 i = 0; i < 3; ++i) {
+            stream->Queue(samples);
+        }
+        check(stream->Take(Frames), frame, Frames);
+        stream->Queue(samples);
+        check(stream->Take(3 * Frames), frame, MaxFrames);
+    }
+
+    // What a microphone records while the game does not read it.
+    std::vector<s16> recorded(size_t{3 * Frames} * 6);
+    for (size_t i = 0; i < recorded.size(); ++i) {
+        recorded[i] = static_cast<s16>((i % 6 + 1) * 100);
+    }
+    const auto input = MakeStream(system, 6, 6, StreamType::In);
+    input->ProcessAudioIn(recorded, 3 * Frames);
+    const auto frame = std::span{recorded}.first(6);
+    check(input->ReleaseBuffer(size_t{Frames} * 6), frame, Frames);
+    input->ProcessAudioIn(recorded, Frames);
+    check(input->ReleaseBuffer(size_t{3 * Frames} * 6), frame, MaxFrames);
 }
 
 TEST_CASE("Any volume gives samples in range", "[audio_core][audio_sessions]") {

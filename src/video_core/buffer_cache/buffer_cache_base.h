@@ -508,9 +508,9 @@ public:
     }
 
     /// Whether a guest CPU read of this range has to take `mutex`: to flush GPU writes, or to
-    /// forget the read traps it took. Neither on a Switch 2 page the GPU never wrote: it is marked
-    /// as written before its traps are armed. Nor where every fence downloads the GPU writes: the
-    /// guest's reads don't need the traps then.
+    /// forget the read traps it took. Neither on a Switch 2 page the GPU never wrote: ArmReadTraps
+    /// marks pages as written before it arms them. Nor where every fence downloads the GPU writes:
+    /// the guest's reads don't need the traps then.
     bool ReadNeedsLock(DAddr device_addr, u64 size) const {
         if (!Tegra::g_nx2_ampere.load(std::memory_order_relaxed)) {
             return FlushesOnCpuRead();
@@ -1796,6 +1796,11 @@ private:
         // Only the parts not armed yet: the core visits each page it is given, and a buffer the
         // GPU rewrites every frame is mostly still armed (the guest read a few of its pages).
         read_trapped_ranges.Arm(begin, end - begin, [this](DAddr part, u64 part_size) {
+            if (Tegra::g_nx2_ampere.load(std::memory_order_relaxed)) {
+                // A read that takes one of these traps must make this cache forget it, and it only
+                // takes the lock for that on pages with the mark (ReadNeedsLock).
+                Tegra::Nx2MarkGpuWritten(part, part_size);
+            }
             device_memory.ArmReadTraps(part, part_size);
         });
     }

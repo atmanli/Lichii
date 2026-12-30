@@ -10,6 +10,20 @@
 
 namespace VideoCommon {
 
+/// What a cache believes about the core's read traps, so that it only tells the core about pages it
+/// has not armed yet.
+///
+/// The two have to change together. Whatever takes a trap in the core (a guest read, before it asks
+/// the GPU, or an unmap) must make every cache forget those pages, and so must a read area a core
+/// gets, whose reads don't ask. A page counted as armed here without its trap, or inside a core's
+/// area, is not armed at the next GPU write, and the guest reads old bytes.
+/// BufferCache::ReadNeedsLock tells the only reads that may skip this, and why.
+///
+/// So an arm that gets past this follows a read or an unmap, or is the first one: the core ends its
+/// read areas at each, even if the trap was still set. A trap set again for a write no read has
+/// flushed (Memory::RasterizerKeepReadTraps) stays forgotten here, so that the next arm still ends
+/// the areas. A further write to that image may not arm (TextureCache::MarkModification): its trap
+/// is set, and the areas leave the image out (ReadAreaLimits).
 class ReadTrapTracker {
 public:
     /// Arms this page-aligned range. Calls `arm(address, size)` for each part that was not armed

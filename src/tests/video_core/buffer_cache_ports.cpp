@@ -2101,6 +2101,17 @@ TEST_CASE("A guest read takes the buffer cache's lock only for traps or GPU writ
         CHECK(f.cache->ReadNeedsLock(0x20000, 4));
         CHECK_FALSE(f.cache->ReadNeedsLock(0x21000, 4));
     }
+    SECTION("A DMA copy arms its whole destination, with GPU-written bytes in part of the source") {
+        Tegra::g_nx2_ampere = true;
+        f.memory->EnableNativeTiling();
+        f.memory->Map(0x200000, 0x20000, 0x10000, Tegra::PTEKind::PITCH, true);
+        Access::MarkWritten(*f.cache, id, 0x20000, 0x1000);
+        REQUIRE(f.cache->DMACopy(0x200000, 0x204000, 0x2000));
+        for (const DAddr page : {DAddr{0x24000}, DAddr{0x25000}}) {
+            REQUIRE(f.process->GetMemory().IsReadTrapArmed(page, 4));
+            CHECK(f.cache->ReadNeedsLock(page, 4));
+        }
+    }
     SECTION("With another channel bound, only a software trap has to be forgotten") {
         Tegra::g_nx2_ampere = true;
         REQUIRE_FALSE(f.cache->FlushesOnCpuRead());

@@ -46,8 +46,60 @@ inline RegisterPressure PrepareRegisterPressure(const Instruction& input, u32 re
     case 0xd09:
     case 0xa45:
     case 0xc45:
+    case 0xb07: // FRND of a constant buffer value
+    case 0xc02: // MOV from a uniform register
+    case 0x326: // IPA: Rd; bits 64-71 are the attribute, not a register
         operand(16);
         break;
+    case 0x3c2: // R2UR: bits 16-23 name the uniform register written, Ra is the source
+        operand(24);
+        break;
+    case 0xc20: // FMUL with a uniform second source
+    case 0xf89: // SHFL with an immediate lane and mask
+    case 0x803: // P2R: Rd and the merge source Ra
+        operand(16);
+        operand(24);
+        break;
+    case 0x589: // SHFL with the lane in a register
+        operand(16);
+        operand(24);
+        operand(32);
+        break;
+    case 0xa19: // SHF with a constant buffer shift amount: Rd and the low and high words
+    case 0xe24: // IMAD with a uniform addend: Rd, Ra and Rb
+        operand(16);
+        operand(24);
+        operand(64);
+        break;
+    case 0x827: // IMAD.HI by an immediate or a constant buffer value: the addend is a pair
+    case 0xa27:
+        operand(16);
+        operand(24);
+        operand(64, 2);
+        break;
+    case 0xb82: // LDC with an index register: Rd (a pair when 64-bit) and the index Ra
+        operand(16, input.Bits(73, 3) == 5 ? 2 : 1);
+        operand(24);
+        break;
+    case 0xb66: { // TLD.SCR: the operand layout the lowering reads (see case 0xb66 there)
+        const u32 dimension = input.Bits(61, 3);
+        const bool level = input.Bits(87, 3) == 3, offsets = input.Bits(76, 1) != 0;
+        const bool half = input.Bits(79, 1) != 0, multisample = input.Bits(78, 1) != 0;
+        const bool array = dimension == 5, volume = dimension == 2;
+        const u32 channels = static_cast<u32>(std::popcount(input.Bits(72, 4)));
+        const bool split = input.Bits(64, 8) != 255;
+        if (channels == 0) {
+            result.valid = false;
+            return result;
+        }
+        const u32 first = half ? 1 : (std::min)(channels, 2U);
+        operand(16, first);
+        operand(24, array || volume || offsets || multisample || (level && dimension == 1) ? 2 : 1);
+        operand(32, level && (array || offsets) ? 2 : 1);
+        if (split && channels > 2)
+            operand(64, half ? 1 : channels - 2);
+        break;
+    }
     case 0xa0c:
     case 0x804:
     case 0x80b:
@@ -151,13 +203,18 @@ inline RegisterPressure PrepareRegisterPressure(const Instruction& input, u32 re
         operand(32);
         operand(64);
         break;
+    case 0xb60:
+    case 0x361:   // TEX and TEX.B, whose GPR handle is one more value after the coordinates.
     case 0xf60: { // TEX with a uniform handle. Shadow the complete packed register tuples.
         constexpr std::array<u32, 8> coordinates{1, 2, 3, 3, 2, 3, 0, 4};
         const u32 coords = coordinates[input.Bits(61, 3)];
         const u32 lod = input.Bits(87, 3);
         const bool has_lod = lod == 2 || lod == 3 || lod == 6 || lod == 7;
-        const u32 count = coords + has_lod + input.Bits(76, 1) + input.Bits(78, 1);
-        const u32 in_a = count <= 4 ? (count + 1) / 2 : coords;
+        const u32 count =
+            coords + (opcode == 0x361) + has_lod + input.Bits(76, 1) + input.Bits(78, 1);
+        // Unpacked TEX.B (bit 60 clear) keeps just the coordinates in Ra.
+        const bool unpacked = opcode == 0x361 && !input.Bits(60, 1);
+        const u32 in_a = unpacked || count > 4 ? coords : (count + 1) / 2;
         const u32 channels = static_cast<u32>(std::popcount(input.Bits(72, 4)));
         const bool half = input.Bits(79, 1) != 0;
         const u32 width = half ? 1 : 2;

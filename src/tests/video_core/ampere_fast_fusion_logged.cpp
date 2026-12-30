@@ -1812,7 +1812,9 @@ TEST_CASE("Fast Fusion captured register-lane shuffle preserves modes masks and 
         scratch.words[bit / 32] =
             (scratch.words[bit / 32] & ~(255U << (bit % 32))) | (250U << (bit % 32));
         CHECK_FALSE(LowerToMaxwell(std::array{scratch, Exit}));
-        CHECK_FALSE(LowerToMaxwell(std::array{UniformBank, scratch, Exit}));
+        // With a uniform bank the destination and the source are shadowed below it, not the lane.
+        const auto shadowed = LowerToMaxwell(std::array{UniformBank, scratch, Exit});
+        CHECK(static_cast<bool>(shadowed) == (bit != 32));
     }
     auto mirrored_lane = CapturedShuffleDown;
     mirrored_lane.words[1] = (mirrored_lane.words[1] & ~255U) | 224U;
@@ -1896,7 +1898,10 @@ TEST_CASE("Fast Fusion logged opcode support keeps nearby unsupported modes reje
     auto load = LoggedLoad;
     load.words[2] |= 0xe00U;
     CHECK_FALSE(LowerToMaxwell(std::array{load, Exit}));
-    reject(LoggedLoad, 27);
+    // Bit 91 makes the buffer a bindless one, which loads bytes too.
+    auto bindless_load = LoggedLoad;
+    bindless_load.words[2] |= 1U << 27;
+    CHECK(static_cast<bool>(LowerToMaxwell(std::array{bindless_load, Exit})));
     reject(LoggedMultiply, 10);
     reject(LoggedMultiply, 17);
     reject(CapturedMin, 10);

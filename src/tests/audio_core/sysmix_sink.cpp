@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <memory>
 #include <thread>
 #include <catch2/catch_test_macros.hpp>
@@ -214,4 +215,62 @@ TEST_CASE("null sink plays render output at the device rate", "[sysmix_sink]") {
     REQUIRE(std::chrono::steady_clock::now() - start >=
             std::chrono::milliseconds{5 * (blocks - catch_up - 1)});
     null.CloseStream(stream);
+}
+
+TEST_CASE("clearing a sink's queue waits for the block that is playing", "[sysmix_sink]") {
+    using namespace std::chrono_literals;
+    /// A stream whose callback can be held right after it starts.
+    class HeldStream final : public AudioCore::Sink::SinkStream {
+    public:
+        explicit HeldStream(Core::System& system_)
+            : SinkStream{system_, AudioCore::Sink::StreamType::Sysmix} {
+            paused = false;
+        }
+        bool IsReady() const override {
+            if (in_callback) {
+                in_callback();
+            }
+            return true;
+        }
+        std::function<void()> in_callback;
+    };
+
+    SysmixTests::Context context;
+    const auto stream = std::make_unique<HeldStream>(context.system);
+    stream->SetSystemVolume(1.0f / Settings::Volume());
+    AudioCore::Sink::SinkBuffer block{240, 0, 0, false};
+    std::array<s16, 480> samples{};
+    samples.fill(100);
+    REQUIRE(stream->TryAppendOutputBlock(block, samples));
+    REQUIRE(stream->TryAppendOutputBlock(block, samples));
+
+    std::atomic<bool> cleared{};
+    std::jthread clearer;
+    stream->in_callback = [&] {
+        clearer = std::jthread{[&] {
+            stream->ClearQueue();
+            cleared = true;
+        }};
+        // It never ends in time if it waits for this callback, as it must.
+        const auto deadline = std::chrono::steady_clock::now() + 200ms;
+        while (!cleared && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(1ms);
+        }
+        CHECK_FALSE(cleared);
+    };
+    std::array<s16, 480> output{};
+    stream->ProcessAudioOutAndRender(output, 240);
+    CHECK(output == samples);
+    clearer.join();
+    stream->in_callback = {};
+    CHECK(stream->GetQueueSize() == 0);
+    CHECK_FALSE(stream->HasPendingAudio());
+
+    // Nothing is left of the cleared ones, and the next one is played whole.
+    stream->ProcessAudioOutAndRender(output, 240);
+    CHECK(output == std::array<s16, 480>{});
+    samples.fill(200);
+    REQUIRE(stream->TryAppendOutputBlock(block, samples));
+    stream->ProcessAudioOutAndRender(output, 240);
+    CHECK(output == samples);
 }

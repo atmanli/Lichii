@@ -13,6 +13,7 @@
 
 #include "audio_buffer.h"
 #include "audio_core/device/device_session.h"
+#include "common/assert.h"
 #include "core/core_timing.h"
 
 namespace AudioCore {
@@ -201,6 +202,10 @@ public:
             }
         }
 
+        // The stream never plays, nor counts, the buffers that were not registered.
+        const bool flushes_appended{appended_count > 0};
+        const u64 next_timestamp{flushes_appended ? buffers[AppendedIndex(0)].start_timestamp : 0};
+
         while (appended_count > 0) {
             auto index{appended_index - appended_count};
             if (index < 0) {
@@ -209,6 +214,8 @@ public:
 
             buffers_flushed.push_back(buffers[index]);
 
+            // It is released without being registered: the next one to register comes after it.
+            registered_index = (registered_index + 1) % append_limit;
             appended_count--;
             released_count++;
             released_index = (released_index + 1) % append_limit;
@@ -216,6 +223,10 @@ public:
             if (buffers_flushed.size() >= buffers_to_flush) {
                 break;
             }
+        }
+
+        if (flushes_appended) {
+            MoveAppendedTimestamps(next_timestamp);
         }
 
         return static_cast<u32>(buffers_flushed.size());
@@ -295,6 +306,16 @@ public:
         return true;
     }
 
+    /**
+     * Count the timestamps from zero again, as the next stream does. Buffers that wait to be
+     * registered keep their order and length. None can be registered.
+     */
+    void RestartTimestamps() {
+        std::scoped_lock l{lock};
+        ASSERT(registered_count == 0);
+        MoveAppendedTimestamps(0);
+    }
+
     u64 GetNextTimestamp() const {
         // Iterate backwards through the buffer queue, and take the most recent buffer's end
         std::scoped_lock l{lock};
@@ -306,6 +327,28 @@ public:
     }
 
 private:
+    /// Index of a buffer that waits to be registered, or for -1 of the one before them all.
+    s32 AppendedIndex(s32 position) const {
+        const s32 index{appended_index - appended_count + position};
+        return index < 0 ? index + static_cast<s32>(N) : index;
+    }
+
+    /// Make the buffers that wait to be registered, or the next one if there are none, start at a
+    /// timestamp. They keep their order and length. Must be called with the lock held.
+    void MoveAppendedTimestamps(u64 timestamp) {
+        if (appended_count == 0) {
+            // The next buffer starts where the last one ends.
+            buffers[AppendedIndex(-1)].end_timestamp = timestamp;
+        }
+        for (s32 i = 0; i < appended_count; i++) {
+            auto& buffer{buffers[AppendedIndex(i)]};
+            const u64 length{buffer.end_timestamp - buffer.start_timestamp};
+            buffer.start_timestamp = timestamp;
+            timestamp += length;
+            buffer.end_timestamp = timestamp;
+        }
+    }
+
     /// Buffer lock
     mutable std::recursive_mutex lock{};
     /// The audio buffers

@@ -828,6 +828,11 @@ bool BuildHandleNode(const IR::Value& value, std::vector<u32>& code, int& budget
 // (g_handle_too_deep); the handle takes the earlier search unless MakeInst's index-allowed pass
 // builds it within the bound.
 constexpr int MaxHandleDepth = 256;
+// Each level leaves at most three values on the evaluator's stack while it builds an operand (the
+// second mask of a BitFieldInsert), and the deepest one keeps at most four itself, so every
+// program a build within the bound gives can be evaluated.
+constexpr size_t MaxHandlePending = 3;
+static_assert(MaxHandleDepth * MaxHandlePending + 1 <= MAX_HANDLE_PROGRAM_STACK);
 
 bool BuildHandleProgram(const IR::Value& value, std::vector<u32>& code, int& budget,
                         const IR::Block* block) {
@@ -1637,6 +1642,19 @@ TextureInst MakeInst(Environment& env, IR::Block* block, IR::Inst& inst, const H
                 g_handle_index_allowed = false;
                 index = built ? g_handle_index : IR::Value{};
                 g_handle_index = IR::Value{};
+            }
+            if (const size_t need{built ? HandleProgramStackNeed(code) : 0};
+                need > MAX_HANDLE_PROGRAM_STACK) {
+                // Can't happen while MaxHandlePending holds
+                static std::atomic<int> refusals{};
+                if (refusals.fetch_add(1, std::memory_order_relaxed) < 32) {
+                    LOG_WARNING(Shader,
+                                "Bindless {} handle program needs {} stack entries, over {}: "
+                                "not used",
+                                inst.GetOpcode(), need, MAX_HANDLE_PROGRAM_STACK);
+                }
+                g_handle_failure = IR::Opcode::Void; // No operation stopped the build
+                built = false;
             }
             if (!built) {
                 if (host_info.nvn_bindless_table && env.ShaderStage() != Stage::Compute &&

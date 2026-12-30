@@ -2569,7 +2569,7 @@ TEST_CASE("Legacy compute launch rejects a shader capture error",
     compute.CallMethod(f.system, KEPLER_COMPUTE_REG_INDEX(launch_desc_loc),
                        static_cast<u32>(MappedPages::gpu_address >> 8), true);
     const auto launch = [&] {
-        compute.CallMethod(f.system, KEPLER_COMPUTE_REG_INDEX(launch), 0, true);
+        compute.CallMethod(f.system, KEPLER_COMPUTE_REG_INDEX(launch), 3, true);
     };
     u32 captures{};
     rasterizer.dispatch_compute = [&] {
@@ -2582,6 +2582,62 @@ TEST_CASE("Legacy compute launch rejects a shader capture error",
     rasterizer.dispatch_compute = [&] { ++captures; };
     REQUIRE_NOTHROW(launch());
     CHECK(captures == 2);
+}
+
+TEST_CASE("Legacy compute launch runs only a scheduled QMD",
+          "[video_core][legacy_compute_capture]") {
+    Fixture f;
+    MappedPages pages{f};
+    FencedReports rasterizer{f.memory};
+    Tegra::Engines::KeplerCompute compute{f.memory};
+    compute.BindRasterizer(&rasterizer);
+    compute.CallMethod(f.system, KEPLER_COMPUTE_REG_INDEX(launch_desc_loc),
+                       static_cast<u32>(MappedPages::gpu_address >> 8), true);
+    u32 dispatches{};
+    rasterizer.dispatch_compute = [&] { ++dispatches; };
+    const auto signal = [&](u32 argument) {
+        compute.CallMethod(f.system, KEPLER_COMPUTE_REG_INDEX(launch), argument, true);
+        return std::exchange(dispatches, 0);
+    };
+    // Bit 0 invalidates the QMD, bit 1 schedules it.
+    CHECK(signal(0) == 0);
+    CHECK(signal(1) == 0);
+    CHECK(signal(2) == 1);
+    CHECK(signal(3) == 1);
+
+    // An indirect grid: the GPU wrote what is uploaded to the shader's constants and to the QMD.
+    constexpr GPUVAddr grid = MappedPages::gpu_address + LAUNCH_REG_INDEX(grid_dim_x) * sizeof(u32);
+    constexpr GPUVAddr constants = MappedPages::gpu_address + 0x800;
+    constexpr GPUVAddr arguments = MappedPages::gpu_address + 0x1000;
+    const auto upload_grid = [&] {
+        for (const GPUVAddr target : {constants, grid}) {
+            const auto call = [&](u32 method, u32 argument) {
+                compute.CallMethod(f.system, method, argument, true);
+            };
+            call(KEPLER_COMPUTE_REG_INDEX(upload.line_length_in), sizeof(u32));
+            call(KEPLER_COMPUTE_REG_INDEX(upload.line_count), 1);
+            call(KEPLER_COMPUTE_REG_INDEX(upload.dest.address_high),
+                 static_cast<u32>(target >> 32));
+            call(KEPLER_COMPUTE_REG_INDEX(upload.dest.address_low), static_cast<u32>(target));
+            call(KEPLER_COMPUTE_REG_INDEX(exec_upload), 1);
+            compute.current_dma_segment = arguments;
+            compute.current_dirty = true;
+            call(KEPLER_COMPUTE_REG_INDEX(data_upload), 1);
+        }
+    };
+    std::optional<GPUVAddr> source;
+    rasterizer.dispatch_compute = [&] {
+        ++dispatches;
+        source = compute.GetIndirectComputeAddress();
+    };
+    upload_grid();
+    CHECK(signal(3) == 1);
+    CHECK(source == std::optional<GPUVAddr>{arguments});
+    // An invalidation alone drops the uploads before it, as a launch does.
+    upload_grid();
+    CHECK(signal(1) == 0);
+    CHECK(signal(3) == 1);
+    CHECK(source == std::optional<GPUVAddr>{});
 }
 
 TEST_CASE("Split tells guest memory writes from what only the GPU caches hold",

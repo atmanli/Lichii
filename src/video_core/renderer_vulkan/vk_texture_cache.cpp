@@ -60,6 +60,7 @@
 #include "video_core/texture_cache/formatter.h"
 #include "video_core/texture_cache/image_pool.h"
 #include "video_core/texture_cache/samples_helper.h"
+#include "video_core/texture_cache/texture_ahead.h"
 #include "video_core/texture_cache/util.h"
 #include "video_core/dlss_contract.h"
 #include "video_core/dlss_evaluation.h"
@@ -674,7 +675,8 @@ using ImagePool = VideoCommon::ImagePool<vk::Image, ImagePoolKey>;
                                   std::optional<VkFormat> format_override = {},
                                   bool unbacked = false, bool aliased = false,
                                   bool may_fail = false, ImagePoolKey* pool_key = nullptr,
-                                  bool* taken = nullptr, bool may_take = true) {
+                                  bool* taken = nullptr, bool may_take = true,
+                                  u64 preparation_limit = 0) {
     if (taken != nullptr) {
         // Each make says whether its own image came from the pool.
         *taken = false;
@@ -723,6 +725,9 @@ using ImagePool = VideoCommon::ImagePool<vk::Image, ImagePoolKey>;
         VideoCore::Surface::GetFormatType(info.format) ==
             VideoCore::Surface::SurfaceType::ColorTexture) {
         image_ci.pNext = &compression_control;
+    }
+    if (preparation_limit != 0) {
+        return unbacked ? vk::Image{} : allocator.TryCreateImage(image_ci, false, preparation_limit);
     }
     if (unbacked) {
         if (vk::Image image = allocator.CreateUnbackedImage(image_ci, aliased)) {
@@ -3872,6 +3877,13 @@ u32 TextureCacheRuntime::GetMaxScaledExtent() const noexcept {
                        device.GetMaxFramebufferHeight()});
 }
 
+bool TextureCacheRuntime::CanPrepareTexture(const VideoCommon::ImageInfo& info) const {
+    // Even a fused transcode can fall back to a two-pass upload if its output buffer
+    // is unavailable. Leave the scratch image and its memory recovery to a real draw.
+    return !WillUseGpuBcnTranscode(device, info) &&
+           !VideoCommon::TextureAhead::UsesAsyncAstc(info, device.IsOptimalAstcSupported());
+}
+
 bool TextureCacheRuntime::CanDownloadMsaa(const VideoCommon::ImageInfo& info) const {
     const VkImageAspectFlags aspect_mask = ImageAspectMask(info.format);
     if ((aspect_mask & VK_IMAGE_ASPECT_COLOR_BIT) != 0) {
@@ -4288,7 +4300,7 @@ void TextureCacheRuntime::TickFrame() {
 }
 
 Image::Image(TextureCacheRuntime& runtime_, const ImageInfo& info_, GPUVAddr gpu_addr_,
-             VAddr cpu_addr_)
+             VAddr cpu_addr_, u64 preparation_limit)
     : VideoCommon::ImageBase(info_, gpu_addr_, cpu_addr_), scheduler{&runtime_.scheduler},
       runtime{&runtime_}, aspect_mask(ImageAspectMask(info.format)),
       barrier_aspect_mask(aspect_mask) {
@@ -4315,10 +4327,10 @@ Image::Image(TextureCacheRuntime& runtime_, const ImageInfo& info_, GPUVAddr gpu
         // that the pool declines and counts it when it is destroyed.
         return MakeImage(device, runtime_.memory_allocator, host, view_formats, format_override,
                          sparse, aliased, true, &pool_key, &recycled,
-                         ImagePool::KeepsGuestSize(guest_size_bytes));
+                         ImagePool::KeepsGuestSize(guest_size_bytes), preparation_limit);
     };
     const ImageInfo host = TrimmedHostInfo(device, info, host_level_offset);
-    if (!layered && !sparse_tiles && !unwritten) {
+    if (!preparation_limit && !layered && !sparse_tiles && !unwritten) {
         original_image = runtime_.AcquireDepthImage(host);
         if (!format_override && runtime_.TransientImageReuseEnabled()) {
             original_reuse_key = MakeTransientImageReuseKey(device, host, view_formats);
@@ -4347,7 +4359,7 @@ Image::Image(TextureCacheRuntime& runtime_, const ImageInfo& info_, GPUVAddr gpu
             original_image = make(host);
         }
     }
-    if (OutOfMemory() && CanCompactLayers(device, info, gpu_addr_)) {
+    if (!preparation_limit && OutOfMemory() && CanCompactLayers(device, info, gpu_addr_)) {
         const u32 host_levels = HostMipCount(info);
         const u32 first_level =
             CompactFirstMip(info.size.width, info.size.height, host_levels, info.resources.layers,
@@ -4428,14 +4440,23 @@ Image::Image(TextureCacheRuntime& runtime_, const ImageInfo& info_, GPUVAddr gpu
     current_image = &Image::original_image;
     const s32 host_levels =
         static_cast<s32>(HostMipCount(info)) - static_cast<s32>(host_level_offset);
-    storage_image_views.resize(host_levels);
-    if (WillUseAcceleratedAstcDecode(runtime->device, info)) {
+    const auto create_views = [&] {
+        storage_image_views.resize(host_levels);
+        if (!WillUseAcceleratedAstcDecode(runtime->device, info)) {
+            return;
+        }
         const auto& logical = device.GetLogical();
         const VkFormat storage_format = VK_FORMAT_A8B8G8R8_UNORM_PACK32;
         for (s32 level = 0; level < host_levels; ++level) {
             storage_image_views[level] =
                 MakeStorageView(logical, level, *original_image, storage_format);
         }
+    };
+    if (preparation_limit != 0) {
+        runtime_.memory_allocator.PrepareImageViews(original_image, storage_image_views,
+                                                   create_views);
+    } else {
+        create_views();
     }
 }
 

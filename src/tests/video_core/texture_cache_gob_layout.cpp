@@ -22,6 +22,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
+#include "common/alignment.h"
 #include "common/logging.h"
 #include "common/page_table.h"
 #include "common/scope_exit.h"
@@ -558,6 +559,125 @@ struct NoLayerUploadPolicy : Policy {
     };
 };
 
+struct AheadPolicy : Policy {
+    static constexpr bool HAS_DEVICE_MEMORY_INFO = true;
+    struct MemoryBlockInfo {
+        u64 block{};
+        u64 block_size{};
+        u64 size{};
+    };
+    struct Runtime : TestRuntime {
+        bool can_report_memory_usage = false;
+        u64 device_memory_usage{};
+        u64 device_memory_budget{u64{16} << 30};
+        u32 failed_images{};
+        bool defer_astc_transcode{};
+        bool native_astc{};
+        u32 failed_preparations{};
+        u32 memory_pressure_events{};
+        u64 alloc_extra_bytes{};
+        u64 last_limit{};
+        u64 spilled_bytes{};
+        u64 GetDeviceLocalMemory() const {
+            return u64{16} << 30;
+        }
+        u64 TakeSpilledBytes() {
+            return std::exchange(spilled_bytes, 0);
+        }
+        bool fail_next_image{};
+        bool unbacked_next_image{};
+
+        bool CanReportMemoryUsage() const {
+            return can_report_memory_usage;
+        }
+        u64 GetDeviceMemoryUsage() const {
+            return device_memory_usage;
+        }
+        u64 GetDeviceMemoryBudget() const {
+            return device_memory_budget;
+        }
+        u32 FailedImages() const {
+            return failed_images;
+        }
+        bool CanPrepareTexture(const VideoCommon::ImageInfo& info) const {
+            return !VideoCommon::TextureAhead::UsesAsyncAstc(info, native_astc) &&
+                   (!defer_astc_transcode || !VideoCore::Surface::IsPixelFormatASTC(info.format));
+        }
+        u32 FailedPreparations() const {
+            return failed_preparations;
+        }
+        u32 MemoryPressureEvents() const {
+            return memory_pressure_events;
+        }
+    };
+    struct Image : TestImage {
+        Image(Runtime& runtime_, const VideoCommon::ImageInfo& image_info, GPUVAddr gpu_address,
+              DAddr cpu_address, u64 preparation_limit = 0)
+            : TestImage{runtime_, image_info, gpu_address, cpu_address},
+              alloc_extra{runtime_.alloc_extra_bytes} {
+            runtime_.last_limit = preparation_limit;
+            if (!runtime_.native_astc && VideoCore::Surface::IsPixelFormatASTC(image_info.format) &&
+                Settings::values.accelerate_astc.GetValue() ==
+                    Settings::AstcDecodeMode::CpuAsynchronous) {
+                flags |= VideoCommon::ImageFlagBits::Converted |
+                         VideoCommon::ImageFlagBits::AsynchronousDecode;
+            }
+            if (preparation_limit && guest_size_bytes + alloc_extra > preparation_limit) {
+                out_of_memory = true;
+                return;
+            }
+            if (runtime_.fail_next_image) {
+                runtime_.fail_next_image = false;
+                if (preparation_limit) {
+                    ++runtime_.failed_preparations;
+                } else {
+                    ++runtime_.failed_images;
+                }
+                out_of_memory = true;
+            } else if (runtime_.unbacked_next_image) {
+                runtime_.unbacked_next_image = false;
+                flags |= VideoCommon::ImageFlagBits::Unbacked;
+            }
+        }
+        explicit Image(const VideoCommon::NullImageParams& params) : TestImage{params} {}
+        Image(Image&&) = default;
+        Image& operator=(Image&&) = default;
+        bool OutOfMemory() const {
+            return out_of_memory;
+        }
+        MemoryBlockInfo MemoryBlock() const {
+            if (alloc_extra == 0) {
+                return {};
+            }
+            const u64 base = (std::max<u64>)(guest_size_bytes, unswizzled_size_bytes);
+            return {.size = Common::AlignUp(base, 1024) + alloc_extra};
+        }
+        u64 alloc_extra{};
+        bool out_of_memory{};
+    };
+    struct ImageView : VideoCommon::ImageViewBase {
+        ImageView(Runtime&, const VideoCommon::ImageViewInfo& info, VideoCommon::ImageId id,
+                  Image& image, const Common::SlotVector<Image>&)
+            : ImageViewBase{info, image.info, id, image.gpu_addr} {}
+        ImageView(Runtime&, const VideoCommon::ImageInfo& info,
+                  const VideoCommon::ImageViewInfo& view_info, GPUVAddr addr)
+            : ImageViewBase{info, view_info, addr} {}
+        ImageView(Runtime&, const VideoCommon::ImageInfo& info,
+                  const VideoCommon::ImageViewInfo& view_info)
+            : ImageViewBase{info, view_info, 0} {}
+        ImageView(Runtime&, const VideoCommon::NullImageViewParams& params)
+            : ImageViewBase{params} {}
+        ImageView(ImageView&&) = default;
+        ImageView& operator=(ImageView&&) = default;
+    };
+    struct Framebuffer {
+        Framebuffer() = default;
+        Framebuffer(Runtime&, auto, auto, auto) {
+            FAIL("Unexpected framebuffer");
+        }
+    };
+};
+
 using Cache = VideoCommon::TextureCache<Policy>;
 
 VideoCommon::ImageInfo MakeInfo() {
@@ -621,6 +741,10 @@ struct TextureCacheTestAccess {
     template <class C>
     static void BackOffUploads(C& cache) {
         cache.host_oom_retry_frame = cache.frame_tick + 100;
+    }
+    template <class C>
+    static bool UploadsBackedOff(const C& cache) {
+        return cache.frame_tick < cache.host_oom_retry_frame;
     }
     template <class P>
     static bool UploadsByLayer(const ImageBase& image) {
@@ -803,6 +927,23 @@ struct TextureCacheTestAccess {
         cache.DeleteImage(id);
     }
     template <class C>
+    static void DeleteTrackedImage(C& cache, ImageId id) {
+        auto& image = cache.slot_images[id];
+        REQUIRE(True(image.flags & VideoCommon::ImageFlagBits::Tracked));
+        cache.UntrackImage(image, id);
+        CHECK_FALSE(True(image.flags & VideoCommon::ImageFlagBits::Tracked));
+        cache.UnregisterImage(id);
+        cache.DeleteImage(id);
+    }
+    template <class C>
+    static u64 GpuRetirementBytes(const C& cache) {
+        return cache.gpu_sentenced_bytes;
+    }
+    template <class C>
+    static u32 SpillCollects(const C& cache) {
+        return cache.spill_forced_collects;
+    }
+    template <class C>
     static auto& Image(C& cache, ImageId id) {
         return cache.slot_images[id];
     }
@@ -900,6 +1041,62 @@ struct TextureCacheTestAccess {
         return cache.ImageCanRescale(cache.slot_images[id]);
     }
     template <class C>
+    static auto& Ahead(C& cache) {
+        return cache.ahead;
+    }
+    /// One frame's step of making textures ahead, and its end.
+    template <class C>
+    static void PrepareTexturesAhead(C& cache) {
+        cache.PrepareTexturesAhead();
+    }
+    template <class C>
+    static void TickTexturesAhead(C& cache) {
+        cache.TickTexturesAhead(false);
+    }
+    template <class C>
+    static void TickTexturesAhead(C& cache, bool no_memory, u64 most_ahead) {
+        cache.TickTexturesAhead(no_memory, most_ahead);
+    }
+    template <class C>
+    static void DropPreparedImage(C& cache, ImageId id) {
+        cache.DropPreparedImage(id);
+    }
+    template <class C>
+    static u64 FrameTick(const C& cache) {
+        return cache.frame_tick;
+    }
+    template <class C>
+    static u64 TotalUsedMemory(const C& cache) {
+        return cache.total_used_memory;
+    }
+    template <class C>
+    static u64 ImageMemoryBytes(const C& cache, ImageId id) {
+        return cache.ImageMemoryBytes(cache.slot_images[id]);
+    }
+    template <class C>
+    static u64 ImageAllocationBytes(const C& cache, ImageId id) {
+        return cache.ImageAllocationBytes(cache.slot_images[id]);
+    }
+    template <class C>
+    static void RunGarbageCollector(C& cache, bool oom, bool at_critical) {
+        cache.RunGarbageCollector(oom, at_critical);
+    }
+    template <class C>
+    static void MarkStalePages(C& cache, DAddr addr, u64 size) {
+        cache.stale_pages.Mark(addr, size, [](DAddr, u64) {});
+    }
+    template <class C>
+    static void AddPendingWriteback(C& cache, DAddr addr, u64 size) {
+        auto& dl = cache.async_overlap_downloads.emplace_back();
+        dl.cpu_addr = addr;
+        dl.size = size;
+        dl.cancelled = false;
+    }
+    template <class C>
+    static void ClearPendingWritebacks(C& cache) {
+        cache.async_overlap_downloads.clear();
+    }
+    template <class C>
     static bool TargetsDirty(const C& cache) {
         return cache.RenderTargetsDirty();
     }
@@ -975,15 +1172,16 @@ namespace {
 
 using Access = VideoCommon::TextureCacheTestAccess;
 
-struct Fixture {
+template <class P = Policy>
+struct FixtureT {
     ScopedSystemTestContext context;
     Core::System system;
     Core::DeviceMemory physical;
     Tegra::MaxwellDeviceMemoryManager device{physical};
     Tegra::GPU gpu{system, false, false};
     Null::RasterizerNull rasterizer{gpu};
-    TestRuntime runtime;
-    std::unique_ptr<Cache> cache;
+    typename P::Runtime runtime;
+    std::unique_ptr<VideoCommon::TextureCache<P>> cache;
     std::unique_ptr<Kernel::KProcess> process;
     Core::Asid asid{};
     std::shared_ptr<Tegra::MemoryManager> memory;
@@ -991,7 +1189,7 @@ struct Fixture {
     u8* bytes{};
     u32 mapped_size;
 
-    explicit Fixture(u32 size = 0x40000) : mapped_size{size} {
+    explicit FixtureT(u32 size = 0x40000) : mapped_size{size} {
         system.Initialize();
         process = std::make_unique<Kernel::KProcess>(system.Kernel());
         auto& table = process->GetPageTable().GetImpl();
@@ -1013,11 +1211,11 @@ struct Fixture {
         memory->Map(0x100000, 0x10000, 0x10000, Tegra::PTEKind::PITCH, true);
         state.memory_manager = memory.get();
         state.payload.emplace(system, *memory, state);
-        cache = std::make_unique<Cache>(runtime, device);
+        cache = std::make_unique<VideoCommon::TextureCache<P>>(runtime, device);
         cache->CreateChannel(state);
         cache->BindToChannel(0);
     }
-    ~Fixture() {
+    ~FixtureT() {
         cache.reset();
         memory.reset();
         device.Unmap(0x10000, mapped_size);
@@ -1025,6 +1223,8 @@ struct Fixture {
         system.Kernel().UnregisterKernelObject(process.get());
     }
 };
+
+using Fixture = FixtureT<Policy>;
 
 struct RemapRasterizer final : NullRasterizer {
     explicit RemapRasterizer(Cache& cache_, Tegra::GPU& gpu_) : cache{cache_}, gpu{gpu_} {}
@@ -2396,6 +2596,7 @@ TEST_CASE("A pooled image's first refresh gives it zeros where nothing is upload
         image.recycled = true;
         Access::RefreshContents(cache, id);
         CheckPooledExit(f, id, RecycledCase::UploadNoMemory, false);
+        CHECK(Access::UploadsBackedOff(cache));
     }
     SECTION("A refresh that is not its first leaves it to the upload") {
         image.recycled = false;
@@ -5650,6 +5851,586 @@ TEST_CASE("TextureCache DmaImageId rejects non-packable Vulkan depth-stencil dow
             REQUIRE(Access::IsDmaDownloaded(*f.cache, id));
             CHECK(Access::CallDmaImageId(*f.cache, op, copy, buf, false) == id);
         }
+    }
+}
+
+TEST_CASE("The first draw takes a texture made ahead unless its memory was written since",
+          "[video_core][texture_cache][texture_ahead]") {
+    using namespace Tegra::Texture;
+    using VideoCommon::ImageViewInOut;
+    using VideoCommon::NULL_IMAGE_VIEW_ID;
+    constexpr u32 NumTextures = 3;
+    const u64 saved_program_id = Settings::GetCurrentProgramID();
+    SCOPE_EXIT {
+        Settings::SetCurrentProgramID(saved_program_id);
+    };
+    Settings::SetCurrentProgramID(0);
+    Fixture f;
+    f.runtime.allow_cpu_uploads = true;
+
+    std::array<TICEntry, NumTextures> tics{};
+    for (u32 index = 0; index < NumTextures; ++index) {
+        TICEntry& tic = tics[index];
+        tic.address_low = 0x102000 + index * 0x1000;
+        tic.format.Assign(TextureFormat::DXT1);
+        tic.r_type.Assign(ComponentType::UNORM);
+        tic.g_type.Assign(ComponentType::UNORM);
+        tic.b_type.Assign(ComponentType::UNORM);
+        tic.a_type.Assign(ComponentType::UNORM);
+        tic.texture_type.Assign(TextureType::Texture2D);
+        tic.header_version.Assign(TICHeaderVersion::BlockLinear);
+        tic.width_minus_one.Assign(63);
+        tic.height_minus_1.Assign(63);
+    }
+    std::memcpy(f.bytes + 0xC000, tics.data(), sizeof(tics));
+    Access::ImageTable(*f.cache).Refresh(0x10C000, NumTextures - 1);
+
+    auto& ahead = Access::Ahead(*f.cache);
+    ahead.limit = 1ULL << 30;
+    // More frames than the entries need to settle: a slow machine makes one texture in each.
+    for (u32 frame = 0; frame < VideoCommon::TextureAhead::SettleFrames + 10; ++frame) {
+        if (frame < VideoCommon::TextureAhead::SettleFrames) {
+            CHECK(ahead.images.empty());
+        }
+        Access::PrepareTexturesAhead(*f.cache);
+        Access::NextFrame(*f.cache);
+    }
+    REQUIRE(ahead.images.size() == NumTextures);
+    REQUIRE(f.runtime.uploaded.size() == NumTextures);
+    CHECK(ahead.held != 0);
+
+    const auto draw = [&](u32 index) {
+        std::array views{ImageViewInOut{.index = index, .id = NULL_IMAGE_VIEW_ID}};
+        f.cache->FillImageViews(views, false, false);
+        REQUIRE(views[0].id != NULL_IMAGE_VIEW_ID);
+        return f.cache->GetImageView(views[0].id).image_id;
+    };
+
+    SECTION("Unchanged: nothing is made or uploaded for the draw") {
+        const auto made = ahead.images[0].image_id;
+        const u32 index = ahead.images[0].index;
+        CHECK(draw(index) == made);
+        CHECK(Access::Image(*f.cache, made).ahead_index == 0);
+        CHECK(ahead.images.size() == NumTextures - 1);
+        CHECK(f.runtime.uploaded.size() == NumTextures);
+        // The others are still found by their places in the list.
+        for (size_t i = 0; i < ahead.images.size(); ++i) {
+            CHECK(Access::Image(*f.cache, ahead.images[i].image_id).ahead_index == i + 1);
+        }
+    }
+
+    SECTION("A different effective GOB order misses an otherwise identical prepared texture") {
+        const auto made = ahead.images.front().image_id;
+        const auto& image = Access::Image(*f.cache, made);
+        const auto addr = image.gpu_addr;
+        auto info = image.info;
+        REQUIRE(info.native_tiling);
+        REQUIRE(Access::Find(*f.cache, info, addr) == made);
+        info.maxwell_gob_layout = true;
+        CHECK_FALSE(Access::Find(*f.cache, info, addr));
+        bool retry = false;
+        const auto replacement = Access::FindOrInsert(*f.cache, info, addr, retry);
+        REQUIRE(replacement);
+        CHECK_FALSE(retry);
+        CHECK_FALSE(Access::Image(*f.cache, replacement).info.native_tiling);
+        CHECK(ahead.images.size() == NumTextures - 1);
+        CHECK(f.runtime.uploaded.size() == NumTextures + 1);
+    }
+
+    SECTION("Written: the draw makes it anew") {
+        f.cache->WriteMemory(0x13000, 4);
+        draw(1);
+        CHECK(ahead.images.size() == NumTextures - 1);
+        CHECK(f.runtime.uploaded.size() == NumTextures + 1);
+        CHECK(f.runtime.uploaded.back() == 0x103000);
+    }
+
+    SECTION("Another texture in its memory: it is as if it had not been made") {
+        TICEntry other = tics[2];
+        other.width_minus_one.Assign(31);
+        const auto id = Access::ImageForView(*f.cache, other);
+        REQUIRE(id);
+        CHECK(Access::Image(*f.cache, id).info.size.width == 32);
+        CHECK(Access::Image(*f.cache, id).aliased_images.empty());
+        CHECK(Access::ImagesIn(*f.cache, 0x14000, 0x1000) == 1);
+        CHECK(ahead.images.size() == NumTextures - 1);
+    }
+
+    SECTION("Switched off: they are let go") {
+        Access::TickTexturesAhead(*f.cache);
+        CHECK(ahead.images.empty());
+        CHECK(ahead.held == 0);
+        CHECK(Access::ImagesIn(*f.cache, 0x12000, 0x3000) == 0);
+        draw(0);
+        CHECK(f.runtime.uploaded.size() == NumTextures + 1);
+    }
+}
+
+TEST_CASE("Textures ahead keep total_used_memory exact when allocation bytes exceed image memory bytes",
+          "[video_core][texture_cache][texture_ahead]") {
+    using namespace Tegra::Texture;
+    using VideoCommon::ImageViewInOut;
+    using VideoCommon::NULL_IMAGE_VIEW_ID;
+    constexpr u32 NumTextures = 3;
+    const u64 saved_program_id = Settings::GetCurrentProgramID();
+    SCOPE_EXIT {
+        Settings::SetCurrentProgramID(saved_program_id);
+    };
+    Settings::SetCurrentProgramID(0);
+    FixtureT<AheadPolicy> f;
+    f.runtime.allow_cpu_uploads = true;
+    f.runtime.can_report_memory_usage = false;
+    f.runtime.alloc_extra_bytes = 6144; // ImageAllocationBytes = ImageMemoryBytes + 6144 (4x for 64x64 DXT1)
+
+    std::array<TICEntry, NumTextures> tics{};
+    for (u32 index = 0; index < NumTextures; ++index) {
+        TICEntry& tic = tics[index];
+        tic.address_low = 0x102000 + index * 0x1000;
+        tic.format.Assign(TextureFormat::DXT1);
+        tic.r_type.Assign(ComponentType::UNORM);
+        tic.g_type.Assign(ComponentType::UNORM);
+        tic.b_type.Assign(ComponentType::UNORM);
+        tic.a_type.Assign(ComponentType::UNORM);
+        tic.texture_type.Assign(TextureType::Texture2D);
+        tic.header_version.Assign(TICHeaderVersion::BlockLinear);
+        tic.width_minus_one.Assign(63);
+        tic.height_minus_1.Assign(63);
+    }
+    std::memcpy(f.bytes + 0xC000, tics.data(), sizeof(tics));
+    Access::ImageTable(*f.cache).Refresh(0x10C000, NumTextures - 1);
+
+    const u64 used_before = Access::TotalUsedMemory(*f.cache);
+    auto& ahead = Access::Ahead(*f.cache);
+    constexpr u64 allocation = 8192;
+    const auto scan = [&] {
+        for (u32 frame = 0; frame < VideoCommon::TextureAhead::SettleFrames + 10; ++frame) {
+            Access::PrepareTexturesAhead(*f.cache);
+            Access::NextFrame(*f.cache);
+        }
+    };
+
+    SECTION("Failed synchronous staging discards the preparation and pauses only ahead work") {
+        ahead.limit = 3 * allocation;
+        f.runtime.staging_throws = true;
+        REQUIRE_NOTHROW(scan());
+        CHECK(f.runtime.last_limit == 3 * allocation);
+        CHECK(f.runtime.uploaded.empty());
+        CHECK(ahead.images.empty());
+        CHECK(ahead.held == 0);
+        CHECK(ahead.counts.made == 0);
+        CHECK(ahead.allocation_limit == 0);
+        CHECK(ahead.limit == 0);
+        CHECK(ahead.paused_until > Access::FrameTick(*f.cache));
+        CHECK_FALSE(Access::UploadsBackedOff(*f.cache));
+        CHECK(Access::TotalUsedMemory(*f.cache) == used_before);
+        CHECK(Access::ImagesIn(*f.cache, 0x12000, 0x3000) == 0);
+        for (const auto& tic : tics) {
+            CHECK_FALSE(Access::HasCachedView(*f.cache, tic));
+        }
+
+        // A draw can still upload the same texture while preparation is paused.
+        f.runtime.staging_throws = false;
+        std::array views{ImageViewInOut{.index = 0, .id = NULL_IMAGE_VIEW_ID}};
+        f.cache->FillImageViews(views, false, false);
+        REQUIRE(views[0].id != NULL_IMAGE_VIEW_ID);
+        CHECK(f.runtime.last_limit == 0);
+        CHECK(f.runtime.uploaded == std::vector<GPUVAddr>{0x102000});
+    }
+
+    SECTION("CPU asynchronous ASTC skips staging only when native support is missing") {
+        const auto decode = Settings::values.accelerate_astc.GetValue();
+        SCOPE_EXIT {
+            Settings::values.accelerate_astc.SetValue(decode);
+        };
+        Settings::values.accelerate_astc.SetValue(Settings::AstcDecodeMode::CpuAsynchronous);
+        for (auto& tic : tics) {
+            tic.format.Assign(TextureFormat::ASTC_2D_4X4);
+        }
+        std::memcpy(f.bytes + 0xC000, tics.data(), sizeof(tics));
+        ahead.limit = 4 * allocation;
+        f.runtime.staging_throws = true;
+        REQUIRE_NOTHROW(scan());
+        CHECK(f.runtime.last_limit == 0);
+        CHECK(f.runtime.uploaded.empty());
+        CHECK(ahead.images.empty());
+        CHECK(ahead.held == 0);
+        CHECK(ahead.limit == 4 * allocation);
+        CHECK(ahead.paused_until == 0);
+        CHECK(Access::TotalUsedMemory(*f.cache) == used_before);
+        CHECK(Access::ImagesIn(*f.cache, 0x12000, 0x3000) == 0);
+        for (const auto& tic : tics) {
+            CHECK_FALSE(Access::HasCachedView(*f.cache, tic));
+        }
+
+        // Native ASTC bypasses the decoder. The same entries can be prepared.
+        ahead.table = {};
+        f.runtime.native_astc = true;
+        f.runtime.staging_throws = false;
+        scan();
+        CHECK(ahead.images.size() == NumTextures);
+        CHECK(f.runtime.uploaded.size() == NumTextures);
+    }
+
+    SECTION("Exhaustion within the allowance pauses preparation and drains held images") {
+        ahead.limit = allocation;
+        scan();
+        REQUIRE(ahead.images.size() == 1);
+        REQUIRE(ahead.held == allocation);
+
+        ahead.limit = 3 * allocation;
+        f.runtime.fail_next_image = true;
+        scan();
+        REQUIRE(f.runtime.failed_preparations == 1);
+        CHECK(f.runtime.last_limit == 2 * allocation);
+        CHECK(f.runtime.failed_images == 0);
+        CHECK(f.runtime.memory_pressure_events == 0);
+        CHECK(ahead.limit == 0);
+        CHECK(ahead.allocation_limit == 0);
+        CHECK(ahead.paused_until > Access::FrameTick(*f.cache));
+        CHECK(ahead.held == allocation);
+
+        Access::TickTexturesAhead(*f.cache, false, 3 * allocation);
+        CHECK(ahead.images.empty());
+        CHECK(ahead.held == 0);
+        CHECK(ahead.limit == 0);
+        CHECK(Access::TotalUsedMemory(*f.cache) == used_before);
+    }
+
+    SECTION("ASTC scratch waits for a draw while BC textures prepare") {
+        tics[0].format.Assign(TextureFormat::ASTC_2D_4X4);
+        std::memcpy(f.bytes + 0xC000, tics.data(), sizeof(tics));
+        f.runtime.defer_astc_transcode = true;
+        ahead.limit = 4 * allocation;
+        scan();
+        CHECK_FALSE(Access::HasCachedView(*f.cache, tics[0]));
+        CHECK(Access::ImagesIn(*f.cache, 0x12000, 0x1000) == 0);
+        REQUIRE(ahead.images.size() == 2);
+        CHECK(ahead.held == 2 * allocation);
+        CHECK(ahead.paused_until == 0);
+        CHECK(f.runtime.failed_preparations == 0);
+        CHECK(f.runtime.failed_images == 0);
+
+        std::array views{ImageViewInOut{.index = 0, .id = NULL_IMAGE_VIEW_ID}};
+        f.cache->FillImageViews(views, false, false);
+        REQUIRE(views[0].id != NULL_IMAGE_VIEW_ID);
+        CHECK(f.runtime.last_limit == 0);
+        CHECK(ahead.held == 2 * allocation);
+    }
+
+    SECTION("An oversized candidate leaves room for a smaller texture") {
+        tics[0].width_minus_one.Assign(127);
+        std::memcpy(f.bytes + 0xC000, tics.data(), sizeof(tics));
+        ahead.limit = allocation;
+        scan();
+        REQUIRE(ahead.images.size() == 1);
+        CHECK(ahead.images.front().index != 0);
+        CHECK(ahead.held == allocation);
+        CHECK(ahead.paused_until == 0);
+        CHECK(f.runtime.failed_preparations == 0);
+        CHECK(f.runtime.failed_images == 0);
+    }
+
+    SECTION("Allocation must fit the remaining budget, including at the exact boundary") {
+        ahead.limit = allocation - 1;
+        scan();
+        CHECK(f.runtime.last_limit == allocation - 1);
+        CHECK(ahead.limit == allocation - 1);
+        CHECK(ahead.paused_until == 0);
+        CHECK(f.runtime.failed_preparations == 0);
+        CHECK(f.runtime.failed_images == 0);
+        CHECK(ahead.allocation_limit == 0);
+        CHECK(ahead.images.empty());
+        CHECK(ahead.held == 0);
+        CHECK(Access::TotalUsedMemory(*f.cache) == used_before);
+        ahead.table = {};
+        ahead.limit = allocation;
+        scan();
+        CHECK(f.runtime.last_limit == allocation);
+        REQUIRE(ahead.images.size() == 1);
+        CHECK(ahead.held == allocation);
+        Access::TickTexturesAhead(*f.cache, false, 0);
+        REQUIRE(ahead.images.empty());
+        REQUIRE(ahead.held == 0);
+        ahead.table = {};
+        ahead.limit = allocation + 1;
+        scan();
+        REQUIRE(ahead.images.size() == 1);
+        CHECK(ahead.held == allocation);
+    }
+
+    SECTION("All three textures fit within the preparation budget") {
+        ahead.limit = 1ULL << 30;
+        scan();
+        REQUIRE(ahead.images.size() == NumTextures);
+        const auto first_id = ahead.images[0].image_id;
+        const u64 mem_bytes = Access::ImageMemoryBytes(*f.cache, first_id);
+        const u64 alloc_bytes = Access::ImageAllocationBytes(*f.cache, first_id);
+        REQUIRE(alloc_bytes == mem_bytes + 6144);
+        CHECK(ahead.held == NumTextures * alloc_bytes);
+        CHECK(Access::TotalUsedMemory(*f.cache) == used_before);
+
+        SECTION("Dropping prepared images leaves total_used_memory unchanged") {
+            Access::TickTexturesAhead(*f.cache, false, 0);
+            CHECK(ahead.images.empty());
+            CHECK(ahead.held == 0);
+            CHECK(Access::TotalUsedMemory(*f.cache) == used_before);
+        }
+
+        SECTION("After a driver refresh promotion restores the full allocation until deletion") {
+            const bool previous = Settings::values.prepare_textures.GetValue();
+            SCOPE_EXIT {
+                Settings::values.prepare_textures.SetValue(previous);
+            };
+            Settings::values.prepare_textures.SetValue(true);
+            constexpr u64 baseline = 1ULL << 20;
+            f.runtime.can_report_memory_usage = true;
+            f.runtime.device_memory_usage = baseline + ahead.held;
+            ahead.budget = f.runtime.device_memory_budget;
+            f.cache->TickFrame();
+            REQUIRE(ahead.images.size() == NumTextures);
+            REQUIRE(Access::TotalUsedMemory(*f.cache) == baseline);
+
+            const u32 index = ahead.images.front().index;
+            std::array views{ImageViewInOut{.index = index, .id = NULL_IMAGE_VIEW_ID}};
+            f.cache->FillImageViews(views, false, false);
+            REQUIRE(views[0].id != NULL_IMAGE_VIEW_ID);
+            REQUIRE(f.cache->GetImageView(views[0].id).image_id == first_id);
+            CHECK(Access::TotalUsedMemory(*f.cache) == baseline + alloc_bytes);
+            CHECK(ahead.held == (NumTextures - 1) * alloc_bytes);
+
+            Access::TickTexturesAhead(*f.cache, false, 0);
+            CHECK(Access::TotalUsedMemory(*f.cache) == baseline + alloc_bytes);
+            Access::DeleteTrackedImage(*f.cache, first_id);
+            CHECK(Access::TotalUsedMemory(*f.cache) == baseline);
+        }
+
+        SECTION("Promoting a prepared image adds ImageMemoryBytes and deleting restores exact baseline") {
+            const u32 index = ahead.images[0].index;
+            std::array views{ImageViewInOut{.index = index, .id = NULL_IMAGE_VIEW_ID}};
+            f.cache->FillImageViews(views, false, false);
+            REQUIRE(views[0].id != NULL_IMAGE_VIEW_ID);
+            const auto promoted = f.cache->GetImageView(views[0].id).image_id;
+            CHECK(promoted == first_id);
+            CHECK(ahead.held == (NumTextures - 1) * alloc_bytes);
+            CHECK(Access::TotalUsedMemory(*f.cache) == used_before + mem_bytes);
+
+            Access::TickTexturesAhead(*f.cache, false, 0);
+            CHECK(ahead.images.empty());
+            CHECK(ahead.held == 0);
+            CHECK(Access::TotalUsedMemory(*f.cache) == used_before + mem_bytes);
+
+            const auto cpu_addr = Access::Image(*f.cache, promoted).cpu_addr;
+            Access::DeleteTrackedImage(*f.cache, promoted);
+            CHECK(Access::ImagesIn(*f.cache, cpu_addr, 0x800) == 0);
+            CHECK(Access::TotalUsedMemory(*f.cache) == used_before);
+        }
+    }
+}
+
+TEST_CASE("Textures ahead yield before GC on OOM, spill, and pressure and are not evicted by GC",
+          "[video_core][texture_cache][texture_ahead]") {
+    using namespace Tegra::Texture;
+    using VideoCommon::ImageViewInOut;
+    using VideoCommon::NULL_IMAGE_VIEW_ID;
+    constexpr u32 NumTextures = 3;
+    const u64 saved_program_id = Settings::GetCurrentProgramID();
+    const bool saved_prepare = Settings::values.prepare_textures.GetValue();
+    SCOPE_EXIT {
+        Settings::SetCurrentProgramID(saved_program_id);
+        Settings::values.prepare_textures.SetValue(saved_prepare);
+    };
+    Settings::SetCurrentProgramID(0);
+    Settings::values.prepare_textures.SetValue(true);
+    FixtureT<AheadPolicy> f;
+    f.runtime.allow_cpu_uploads = true;
+    f.runtime.can_report_memory_usage = false;
+
+    std::array<TICEntry, NumTextures + 1> tics{};
+    for (u32 index = 0; index <= NumTextures; ++index) {
+        TICEntry& tic = tics[index];
+        tic.address_low = 0x102000 + index * 0x1000;
+        tic.format.Assign(TextureFormat::DXT1);
+        tic.r_type.Assign(ComponentType::UNORM);
+        tic.g_type.Assign(ComponentType::UNORM);
+        tic.b_type.Assign(ComponentType::UNORM);
+        tic.a_type.Assign(ComponentType::UNORM);
+        tic.texture_type.Assign(TextureType::Texture2D);
+        tic.header_version.Assign(TICHeaderVersion::BlockLinear);
+        tic.width_minus_one.Assign(63);
+        tic.height_minus_1.Assign(63);
+    }
+    std::memcpy(f.bytes + 0xC000, tics.data(), sizeof(tics));
+    Access::ImageTable(*f.cache).Refresh(0x10C000, NumTextures);
+
+    // Draw entry 0 first so it is an active game texture (ahead_index == 0).
+    {
+        std::array views{ImageViewInOut{.index = 0, .id = NULL_IMAGE_VIEW_ID}};
+        f.cache->FillImageViews(views, false, false);
+        REQUIRE(views[0].id != NULL_IMAGE_VIEW_ID);
+    }
+    REQUIRE(Access::ImagesIn(*f.cache, 0x12000, 0x1000) == 1);
+
+    auto& ahead = Access::Ahead(*f.cache);
+    ahead.limit = 1ULL << 30;
+    for (u32 frame = 0; frame < VideoCommon::TextureAhead::SettleFrames + 10; ++frame) {
+        Access::PrepareTexturesAhead(*f.cache);
+        Access::NextFrame(*f.cache);
+    }
+    REQUIRE(ahead.images.size() == NumTextures);
+
+    SECTION("RunGarbageCollector never evicts prepared images even when old") {
+        Access::AdvanceFrames(*f.cache, 100);
+        Access::RunGarbageCollector(*f.cache, true, false);
+        CHECK(ahead.images.size() == NumTextures);
+        CHECK(ahead.held != 0);
+    }
+
+    SECTION("TickFrame purges prepared images before aggressive OOM GC evicts active textures") {
+        // Refresh the active texture's LRU tick, then age it 20 frames (>= 10 aggressive, < 50 normal).
+        {
+            std::array views{ImageViewInOut{.index = 0, .id = NULL_IMAGE_VIEW_ID}};
+            f.cache->FillImageViews(views, false, false);
+            REQUIRE(views[0].id != NULL_IMAGE_VIEW_ID);
+        }
+        Access::AdvanceFrames(*f.cache, 20);
+        f.runtime.failed_images = 1;
+        f.cache->TickFrame();
+        CHECK(ahead.images.empty());
+        CHECK(ahead.held == 0);
+        CHECK(ahead.paused_until > Access::FrameTick(*f.cache));
+        CHECK(Access::ImagesIn(*f.cache, 0x12000, 0x1000) == 0);
+    }
+
+    SECTION("Queued retirement does not suppress a qualifying spill collection") {
+        f.runtime.can_report_memory_usage = true;
+        f.runtime.spilled_bytes = u64{128} << 20;
+        f.cache->TickFrame();
+        CHECK(ahead.held == 0);
+        CHECK(Access::GpuRetirementBytes(*f.cache) > 0);
+        CHECK(Access::SpillCollects(*f.cache) == 1);
+
+        f.runtime.completed_tick = f.runtime.current_tick;
+        f.runtime.spilled_bytes = u64{128} << 20;
+        f.cache->TickFrame();
+        CHECK(Access::GpuRetirementBytes(*f.cache) == 0);
+        CHECK(Access::SpillCollects(*f.cache) == 1);
+        CHECK(Access::ImagesIn(*f.cache, 0x12000, 0x1000) == 1);
+
+        for (u32 frame = 0; frame < 300; ++frame) {
+            f.cache->TickFrame();
+        }
+        CHECK(Access::SpillCollects(*f.cache) == 0);
+    }
+
+    SECTION("MemoryPressureEvents pauses and drains prepared images in the same frame") {
+        f.runtime.can_report_memory_usage = true;
+        f.runtime.memory_pressure_events = 1;
+        f.cache->TickFrame();
+        CHECK(ahead.images.empty());
+        CHECK(ahead.held == 0);
+        CHECK(ahead.paused_until > Access::FrameTick(*f.cache));
+    }
+
+    SECTION("ReleasePreparedImage checks fresh CpuModified without waiting for the 32-frame sweep") {
+        const auto target_id = ahead.images[0].image_id;
+        const u32 target_index = ahead.images[0].index;
+        const u64 target_hash = ahead.images[0].hash;
+        const DAddr target_cpu = Access::Image(*f.cache, target_id).cpu_addr;
+        REQUIRE_FALSE(ahead.images[0].written);
+        // Write guest memory and immediately drop without running TickTexturesAhead's 32-frame loop.
+        f.cache->WriteMemory(target_cpu, 4);
+        Access::DropPreparedImage(*f.cache, target_id);
+        const u32 now = static_cast<u32>(Access::FrameTick(*f.cache));
+        // If treated as CpuModified -> Table::Again -> State::Waiting (resets settle timer, ready even after DrawnFrames).
+        // If stale prepared.written was used -> State::LetGo (immediately ready while beside, never ready after DrawnFrames).
+        CHECK_FALSE(ahead.table.Look(target_index, target_hash, now));
+        CHECK_FALSE(ahead.table.Look(target_index, target_hash, now + VideoCommon::TextureAhead::SettleFrames - 1));
+        CHECK(ahead.table.Look(target_index, target_hash, now + VideoCommon::TextureAhead::SettleFrames));
+        CHECK(ahead.table.Look(target_index, target_hash, now + VideoCommon::TextureAhead::DrawnFrames + VideoCommon::TextureAhead::SettleFrames));
+    }
+}
+
+TEST_CASE("Textures ahead refuse GPU-written, stale, pending-writeback, and unbacked images",
+          "[video_core][texture_cache][texture_ahead]") {
+    using namespace Tegra::Texture;
+    const u64 saved_program_id = Settings::GetCurrentProgramID();
+    SCOPE_EXIT {
+        Settings::SetCurrentProgramID(saved_program_id);
+        Tegra::Nx2ClearGpuWrittenPages();
+    };
+    Settings::SetCurrentProgramID(0);
+    Tegra::Nx2ClearGpuWrittenPages();
+
+    FixtureT<AheadPolicy> f;
+    f.runtime.allow_cpu_uploads = true;
+    SCOPE_EXIT {
+        Access::ClearPendingWritebacks(*f.cache);
+    };
+
+    std::array<TICEntry, 5> tics{};
+    for (u32 index = 0; index < tics.size(); ++index) {
+        TICEntry& tic = tics[index];
+        tic.address_low = 0x102000 + index * 0x1000;
+        tic.format.Assign(TextureFormat::DXT1);
+        tic.r_type.Assign(ComponentType::UNORM);
+        tic.g_type.Assign(ComponentType::UNORM);
+        tic.b_type.Assign(ComponentType::UNORM);
+        tic.a_type.Assign(ComponentType::UNORM);
+        tic.texture_type.Assign(TextureType::Texture2D);
+        tic.header_version.Assign(TICHeaderVersion::BlockLinear);
+        tic.width_minus_one.Assign(63);
+        tic.height_minus_1.Assign(63);
+    }
+    std::memcpy(f.bytes + 0xC000, tics.data(), sizeof(tics));
+    Access::ImageTable(*f.cache).Refresh(0x10C000, static_cast<u32>(tics.size() - 1));
+
+    // Entry 0: GPU-written page. Entry 1: stale page. Entry 2: pending write-back. Entry 3: clean.
+    Tegra::Nx2MarkGpuWritten(0x12000, 0x1000);
+    Access::MarkStalePages(*f.cache, 0x13000, 0x1000);
+    Access::AddPendingWriteback(*f.cache, 0x14000, 0x1000);
+
+    auto& ahead = Access::Ahead(*f.cache);
+    ahead.limit = 1ULL << 30;
+
+    SECTION("Guarded entries are skipped while clean entries are prepared") {
+        for (u32 frame = 0; frame < VideoCommon::TextureAhead::SettleFrames + 10; ++frame) {
+            Access::PrepareTexturesAhead(*f.cache);
+            Access::NextFrame(*f.cache);
+        }
+        REQUIRE(ahead.images.size() == 2);
+        CHECK(Access::ImagesIn(*f.cache, 0x12000, 0x1000) == 0);
+        CHECK(Access::ImagesIn(*f.cache, 0x13000, 0x1000) == 0);
+        CHECK(Access::ImagesIn(*f.cache, 0x14000, 0x1000) == 0);
+        CHECK(Access::ImagesIn(*f.cache, 0x15000, 0x1000) == 1);
+        CHECK(Access::ImagesIn(*f.cache, 0x16000, 0x1000) == 1);
+    }
+
+    SECTION("Allocation failure alone pauses ahead and leaves no cached view") {
+        f.runtime.fail_next_image = true;
+        for (u32 frame = 0; frame < VideoCommon::TextureAhead::SettleFrames + 2; ++frame) {
+            Access::PrepareTexturesAhead(*f.cache);
+            Access::NextFrame(*f.cache);
+        }
+        CHECK(f.runtime.failed_preparations == 1);
+        CHECK(f.runtime.failed_images == 0);
+        CHECK(ahead.images.empty());
+        CHECK(ahead.held == 0);
+        CHECK(ahead.paused_until > Access::FrameTick(*f.cache));
+        CHECK_FALSE(Access::HasCachedView(*f.cache, tics[3]));
+    }
+
+    SECTION("Unbacked image creation pauses ahead and leaves no cached view or prepared image") {
+        f.runtime.unbacked_next_image = true;
+        for (u32 frame = 0; frame < VideoCommon::TextureAhead::SettleFrames + 2; ++frame) {
+            Access::PrepareTexturesAhead(*f.cache);
+            Access::NextFrame(*f.cache);
+        }
+        CHECK(ahead.images.empty());
+        CHECK(ahead.held == 0);
+        CHECK(ahead.limit == 0);
+        CHECK(ahead.paused_until > Access::FrameTick(*f.cache));
+        CHECK_FALSE(Access::HasCachedView(*f.cache, tics[3]));
+        CHECK(f.runtime.failed_images == 0);
     }
 }
 

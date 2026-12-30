@@ -7019,6 +7019,12 @@ template <class P>
 bool TextureCache<P>::ScaleDown(Image& image) {
     const bool rescaled = image.ScaleDown();
     if (!rescaled) {
+        if (Settings::values.resolution_info.active &&
+            True(image.flags & ImageFlagBits::Rescaled)) {
+            // No memory to scale it. It keeps its contents, but the caller goes on as if it had the
+            // guest's size, and would copy to or from a corner of it.
+            throw std::bad_alloc{};
+        }
         return false;
     }
     InvalidateScale(image);

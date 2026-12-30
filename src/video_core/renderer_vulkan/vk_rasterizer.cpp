@@ -6119,6 +6119,15 @@ bool RasterizerVulkan::OcarinaTemporalEnabled() const {
         Settings::values.ocarina_fsr.GetValue() && !Fsr3Upscaler::IsSupported(device)) {
         LOG_WARNING(Render_Vulkan, "Ocarina FSR 3.1 unsupported on this device; using native upscale");
     }
+#ifdef EGLANTINE_STREAMLINE
+    const char* const replacement = std::getenv("EDEN_NX2_DLSS_REPLACEMENT");
+    if (*oot_backend == VideoCommon::OcarinaUpscaleBackend::Fsr &&
+        Settings::values.nvidia_dlss.GetValue() && Settings::OcarinaFullSizeHandheld() &&
+        Streamline::IsDlssAvailable() && (!replacement || !*replacement)) {
+        LOG_INFO(Render_Vulkan, "Ocarina temporal: FSR 3.1 for this session, DLSS doesn't replace "
+                                "the full-size pass that the game started with in handheld");
+    }
+#endif
     if (Settings::values.resolution_info.active &&
         (Settings::values.nvidia_dlss.GetValue() || Settings::values.ocarina_fsr.GetValue())) {
         LOG_INFO(Render_Vulkan, "Ocarina temporal: off, the resolution setting is not 1x");

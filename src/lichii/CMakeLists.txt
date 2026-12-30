@@ -116,6 +116,8 @@ add_executable(lichii
     configuration/amd_fsr4_panel.h
     configuration/nvidia_dlss_panel.cpp
     configuration/nvidia_dlss_panel.h
+    configuration/nvidia_dlss_panel_linux.cpp
+    configuration/runtime_fetch.h
     configuration/configure_graphics.ui
     configuration/configure_graphics_advanced.cpp
     configuration/configure_graphics_advanced.h

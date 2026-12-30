@@ -2,10 +2,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <array>
-#include <tuple>
+#include <utility>
 
 #include <QActionGroup>
 #include <QCoreApplication>
+#include <QEvent>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QMenu>
@@ -144,9 +145,10 @@ public:
                 sync();
             });
             row->addWidget(button);
+            return button;
         };
-        add(grid, u"squares-four", tr("Grid view"));
-        add(list, u"list", tr("List view"));
+        grid_button = add(grid, u"squares-four", tr("Grid view"));
+        list_button = add(list, u"list", tr("List view"));
     }
 
     void SetMetrics(int total_h, int btn_w, int btn_h, int icon_px) {
@@ -162,6 +164,22 @@ public:
     }
 
 protected:
+    void changeEvent(QEvent* event) override {
+        if (event->type() == QEvent::LanguageChange) {
+            if (grid_button != nullptr) {
+                const QString label = tr("Grid view");
+                grid_button->setToolTip(label);
+                grid_button->setAccessibleName(label);
+            }
+            if (list_button != nullptr) {
+                const QString label = tr("List view");
+                list_button->setToolTip(label);
+                list_button->setAccessibleName(label);
+            }
+        }
+        QWidget::changeEvent(event);
+    }
+
     void paintEvent(QPaintEvent*) override {
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing);
@@ -169,6 +187,10 @@ protected:
         painter.setBrush(Color::Fill());
         painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), 12, 12);
     }
+
+private:
+    QToolButton* grid_button = nullptr;
+    QToolButton* list_button = nullptr;
 };
 
 } // namespace
@@ -196,21 +218,26 @@ LibraryHeader::LibraryHeader(QAction* grid, QAction* list, QMenu* artwork_size, 
     row->addWidget(sort);
 
     auto* menu = new Menu(this);
+    sort_menu = menu;
+    artwork_size_menu = artwork_size;
     menu->setTitle(sort->toolTip());
     connect(menu, &QMenu::aboutToShow, this,
             [this, menu] { menu->setProperty("spotlightSubtitle", sort->text()); });
     menu->setMinimumWidth(260);
     menu->AddHeading(tr("Sort by"), Menu::Heading::Label);
+    if (const auto labels = menu->findChildren<QLabel*>(); !labels.isEmpty()) {
+        sort_heading_label = labels.last();
+    }
     using enum Lichii::LibrarySort;
     const std::array options{
-        std::tuple{Recent, tr("Recently played"), tr("Recently played")},
-        std::tuple{Name, tr("Name"), tr("Name (A–Z)")},
-        std::tuple{PlayTime, tr("Play time"), tr("Play time (most first)")},
-        std::tuple{Size, tr("Size"), tr("Size (largest first)")},
+        std::pair{Recent, tr("Recently played")},
+        std::pair{Name, tr("Name (A–Z)")},
+        std::pair{PlayTime, tr("Play time (most first)")},
+        std::pair{Size, tr("Size (largest first)")},
     };
-    for (const auto& [key, sort_label, text] : options) {
+    for (const auto& [key, text] : options) {
         auto* choice = menu->addAction(text);
-        choice->setData(sort_label);
+        choice->setData(static_cast<int>(key));
         choice->setCheckable(true);
         choice->setChecked(key == Recent);
         sort_choices->addAction(choice);
@@ -278,15 +305,76 @@ void LibraryHeader::SetFormFactor(BigPictureFormFactor factor, qreal next_scale)
 }
 
 void LibraryHeader::SetCount(int games) {
+    game_count = games;
     count->setText(games == 1 ? tr("1 game") : tr("%1 games").arg(games));
 }
 
-void LibraryHeader::SetSortLabel(const QString& column_name) {
-    const auto label = column_name.isEmpty() ? tr("Recently played") : column_name;
-    sort->setText(label);
-    for (auto* choice : sort_choices->actions()) {
-        choice->setChecked(choice->data().toString() == label);
+QString LibraryHeader::SortLabel(Lichii::LibrarySort key) const {
+    using enum Lichii::LibrarySort;
+    switch (key) {
+    case Name:
+        return tr("Name");
+    case PlayTime:
+        return tr("Play time");
+    case Size:
+        return tr("Size");
+    case Recent:
+        return tr("Recently played");
     }
+    return tr("Recently played");
+}
+
+void LibraryHeader::SetSortLabel(std::optional<Lichii::LibrarySort> sort_key,
+                                 const QString& column_name) {
+    current_sort = sort_key;
+    current_column_name = column_name;
+    const auto label = sort_key ? SortLabel(*sort_key)
+                       : column_name.isEmpty() ? tr("Recently played")
+                                               : column_name;
+    sort->setText(label);
+    const bool has_key = sort_key.has_value();
+    sort_choices->setExclusive(has_key);
+    for (auto* choice : sort_choices->actions()) {
+        choice->setChecked(has_key && choice->data().toInt() == static_cast<int>(*sort_key));
+    }
+}
+
+void LibraryHeader::RetranslateUI() {
+    heading->setText(tr("Library"));
+    SetCount(game_count);
+    sort->setToolTip(tr("Sort library"));
+    if (sort_menu != nullptr) {
+        sort_menu->setTitle(sort->toolTip());
+    }
+    if (sort_heading_label != nullptr) {
+        sort_heading_label->setText(tr("Sort by"));
+    }
+    const std::array menu_texts{
+        tr("Recently played"),
+        tr("Name (A–Z)"),
+        tr("Play time (most first)"),
+        tr("Size (largest first)"),
+    };
+    const auto actions = sort_choices->actions();
+    for (int i = 0; i < actions.size() && i < static_cast<int>(menu_texts.size()); ++i) {
+        actions[i]->setText(menu_texts[static_cast<std::size_t>(i)]);
+    }
+    SetSortLabel(current_sort, current_column_name);
+    size_button->setText(tr("Artwork size"));
+    size_button->setAccessibleName(tr("Artwork size"));
+    size_button->setToolTip(tr("Change artwork size for this library view"));
+    if (artwork_size_menu != nullptr) {
+        artwork_size_menu->setProperty("spotlightSubtitle", size_button->toolTip());
+    }
+    sort->updateGeometry();
+    size_button->updateGeometry();
+}
+
+void LibraryHeader::changeEvent(QEvent* event) {
+    if (event->type() == QEvent::LanguageChange) {
+        RetranslateUI();
+    }
+    QWidget::changeEvent(event);
 }
 
 } // namespace Spotlight

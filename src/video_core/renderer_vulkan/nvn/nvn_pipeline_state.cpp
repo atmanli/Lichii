@@ -578,11 +578,16 @@ TranslationState MakeTranslationState(const GraphicsFixedState& key_state,
     out.alpha_func = alpha ? static_cast<u32>(*alpha) + 1 : 0;
     out.alpha_ref_bits = key_state.alpha_ref_bits;
     out.convert_depth_mode = key_state.depth_mode == 0 ? 1 : 0;
-    out.dual_source_blend = UsesDualSourceBlend(key_state) ? 1 : 0;
     for (u32 slot = 0; slot < MAX_COLOR_TARGETS; ++slot) {
         out.color_output_types[slot] =
             static_cast<u8>(ColorOutputType(static_cast<VkFormat>(targets.color[slot])));
     }
+    // Integer targets don't blend, so the shader has no second source to write.
+    out.dual_source_blend =
+        UsesDualSourceBlend(key_state) &&
+                out.color_output_types[0] == static_cast<u8>(VtxShader::AttributeType::Float)
+            ? 1
+            : 0;
     for (u32 location = 0; location < MAX_VERTEX_ATTRIBUTES; ++location) {
         out.vertex_types[location] = static_cast<u8>(
             VertexAttributeType(key_state, mode, must_emulate_scaled_formats, location));

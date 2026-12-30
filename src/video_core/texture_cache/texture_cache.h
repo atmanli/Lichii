@@ -34,6 +34,7 @@
 #include "video_core/gpu.h"
 #include "video_core/gpu_split.h"
 #include "common/settings.h"
+#include "core/memory.h"
 #include "common/dkb_frame_trace.h"
 #include "common/slot_vector.h"
 #include "video_core/control/channel_state.h"
@@ -3828,7 +3829,12 @@ void TextureCache<P>::SyncComputeStorageWrite(BufferType src_buffer, u64 src_off
 
 template <class P>
 bool TextureCache<P>::IsDownloadable(const ImageBase& image) const noexcept {
-    if (!image.IsSafeGpuCopy() || True(image.flags & (ImageFlagBits::Unbacked | ImageFlagBits::TrimmedLevels))) {
+    return image.IsSafeGpuCopy() && CanCopyOut(image);
+}
+
+template <class P>
+bool TextureCache<P>::CanCopyOut(const ImageBase& image) const noexcept {
+    if (True(image.flags & (ImageFlagBits::Unbacked | ImageFlagBits::TrimmedLevels))) {
         return false;
     }
     if (image.info.num_samples == 1) {
@@ -4001,8 +4007,8 @@ void TextureCache<P>::NoteRefusedHelper(std::string_view operation, const ImageB
 }
 
 template <class P>
-std::optional<VideoCore::RasterizerDownloadArea> TextureCache<P>::GetFlushArea(DAddr cpu_addr,
-                                                                               u64 size) {
+std::optional<VideoCore::RasterizerDownloadArea> TextureCache<P>::GetFlushArea(
+    DAddr cpu_addr, u64 size, VideoCore::ReadAreaLimits* limits) {
     VideoCommon::GpuSplit::RenderOwned("TextureCache::GetFlushArea");
     std::optional<VideoCore::RasterizerDownloadArea> area{};
     const DAddr page_begin = Common::AlignDown(cpu_addr, Core::DEVICE_PAGESIZE);
@@ -4054,12 +4060,39 @@ std::optional<VideoCore::RasterizerDownloadArea> TextureCache<P>::GetFlushArea(D
         area->end_address = (std::max)(area->end_address, download.cpu_addr + download.size);
     }
     if (area) {
+        // The flush covers the read's pages whole: the other images and buffer data on them too.
+        // DownloadImages leaves out what it has no memory to copy, and arms that again later.
         ForgetReadTraps(area->start_address, area->end_address - area->start_address);
-    } else {
-        // The core already disarmed [page_begin, page_end) before calling GetFlushArea:
-        // forget it when every image on the page is clean so the next GPU write rearms it.
-        ForgetReadTraps(page_begin, page_end - page_begin);
+        return area;
     }
+    // The core consumed the read's traps before asking: forget them even when no image here holds
+    // GPU writes, or the next modification here would count them armed and not arm the core.
+    ForgetReadTraps(page_begin, page_end - page_begin);
+    if (!Core::Memory::Memory::SoftwareReadTraps()) {
+        return area;
+    }
+    // Nothing is flushed, so GPU-written images beside the read (over a page, as skipped above)
+    // need theirs again. They stay forgotten here, so that the next arm of the page still ends the
+    // cores' read areas. A further write to the same image may not arm (MarkModification), and
+    // doesn't have to: its trap is set, and the area of this read stops short of it.
+    // An image that DownloadImages left out gets its trap back here before TickFrame arms it, so
+    // each read beside it can cost the next read of the image one more try.
+    ForEachImageInRegion(page_begin, page_end - page_begin, [&](ImageId, ImageBase& image) {
+        // An image that can never be copied out stays as it is whatever a read asks. One that the
+        // guest wrote to as well (CpuModified) can be once that is uploaded, which doesn't arm.
+        if (False(image.flags & ImageFlagBits::GpuModified) ||
+            False(image.flags & ImageFlagBits::Tracked) || !CanCopyOut(image)) {
+            return;
+        }
+        const DAddr begin =
+            (std::max)(page_begin, Common::AlignDown(image.cpu_addr, Core::DEVICE_PAGESIZE));
+        const DAddr end =
+            (std::min)(page_end, Common::AlignUp(image.cpu_addr_end, Core::DEVICE_PAGESIZE));
+        device_memory.KeepReadTraps(begin, end - begin);
+        if (limits != nullptr) {
+            limits->Exclude(image.cpu_addr, image.cpu_addr_end, cpu_addr, size);
+        }
+    });
     return area;
 }
 

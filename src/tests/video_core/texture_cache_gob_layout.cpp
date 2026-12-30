@@ -698,6 +698,14 @@ struct TextureCacheTestAccess {
         return cache.async_overlap_downloads.size();
     }
     template <class C>
+    static void Track(C& cache, ImageId id) {
+        cache.TrackImage(cache.slot_images[id], id);
+    }
+    template <class C>
+    static bool ReadTrapArmed(const C& cache, DAddr addr, u64 size) {
+        return cache.read_trapped_ranges.Armed(addr, size);
+    }
+    template <class C>
     static void PollWritebacks(C& cache) {
         cache.FinishAsyncOverlapDownloads(false);
     }
@@ -2786,6 +2794,136 @@ TEST_CASE("Without memory for staging, an overlapped image goes without its writ
         CHECK(Access::WaitingWritebacks(cache) == 0);
         CHECK(Access::ImagesIn(cache, 0x10000, GuestSize) == 2);
     }
+}
+
+namespace {
+
+/// The software read traps, with the core's checked through the fixture's process.
+struct ReadTrapSettings {
+    explicit ReadTrapSettings(bool enabled) {
+        Settings::values.use_reactive_flushing.SetValue(enabled);
+        Settings::values.force_reactive_flushing = false;
+        Settings::values.cpu_backend.SetValue(Settings::CpuBackend::Dynarmic);
+    }
+    ~ReadTrapSettings() {
+        Settings::values.use_reactive_flushing.SetValue(reactive);
+        Settings::values.force_reactive_flushing = force;
+        Settings::values.cpu_backend.SetValue(backend);
+    }
+    bool reactive = Settings::values.use_reactive_flushing.GetValue();
+    bool force = Settings::values.force_reactive_flushing;
+    Settings::CpuBackend backend = Settings::values.cpu_backend.GetValue();
+};
+
+/// As a guest read of the page: the core takes its trap, then asks.
+std::optional<VideoCore::RasterizerDownloadArea> TakeTrapAndAsk(Fixture& f, DAddr addr,
+                                                                VideoCore::ReadAreaLimits& limits) {
+    auto& process_memory = f.process->GetMemory();
+    process_memory.SetGpuReadsForTest(
+        &f.device, [](DAddr, u64) { return VideoCore::RasterizerDownloadArea{}; });
+    (void)process_memory.Read32(addr);
+    process_memory.SetGpuReadsForTest(nullptr, {});
+    REQUIRE_FALSE(process_memory.IsReadTrapArmed(addr, 4));
+    return f.cache->GetFlushArea(addr, 4, &limits);
+}
+
+} // Anonymous namespace
+
+TEST_CASE("A read that flushes nothing keeps the read traps of the large images on its page",
+          "[video_core][texture_cache][read_traps]") {
+    using namespace VideoCommon;
+    const ReadTrapSettings settings{true};
+    Fixture f;
+    f.runtime.allow_finish = true;
+    f.runtime.separate_downloads = true;
+    f.runtime.immediate_downloads = true;
+    auto& cache = *f.cache;
+    auto& guest = f.process->GetMemory();
+    auto info = MakeInfo();
+    // 16 KiB each, ending and starting on the page of a small one.
+    const auto below = Access::Insert(cache, info, 0x100200, 0x10200);
+    const auto above = Access::Insert(cache, info, 0x104a00, 0x14a00);
+    info.size = {8, 1, 1};
+    const auto small = Access::Insert(cache, info, 0x104400, 0x14400);
+    const auto write = [&](ImageId id) {
+        Access::WriteGpu(cache, id,
+                         std::vector<u8>(Access::Image(cache, id).unswizzled_size_bytes, 0x5a));
+    };
+    for (const auto id : {below, above, small}) {
+        Access::Track(cache, id);
+        write(id);
+    }
+    const auto unread = [&](ImageId id) {
+        return True(Access::Image(cache, id).flags & ImageFlagBits::GpuModified);
+    };
+
+    SECTION("The small image's GPU write has landed") {
+        Access::Image(cache, small).flags &= ~ImageFlagBits::GpuModified;
+        // Also when an earlier read flushed another write of theirs, and while a write of the
+        // guest's waits for its upload.
+        Access::Image(cache, above).info.forced_flushed = true;
+        Access::Image(cache, below).flags |= GENERATE(ImageFlagBits{}, ImageFlagBits::CpuModified);
+        VideoCore::ReadAreaLimits limits;
+        REQUIRE_FALSE(TakeTrapAndAsk(f, 0x14400, limits).has_value());
+        // A read of the others must still ask, so the page is armed and the core's area stops
+        // short of them.
+        CHECK(guest.IsReadTrapArmed(0x14000, 4));
+        CHECK(limits.begin == Access::Image(cache, below).cpu_addr_end);
+        CHECK(limits.end == 0x14a00);
+        // The cache doesn't count it armed: a GPU write inside the core's area must end it.
+        CHECK_FALSE(Access::ReadTrapArmed(cache, 0x14000, 4));
+        write(small);
+        CHECK(Access::ReadTrapArmed(cache, 0x14000, 4));
+    }
+    SECTION("The large images can't be copied out, so no read will") {
+        Access::Image(cache, small).flags &= ~ImageFlagBits::GpuModified;
+        Access::Image(cache, above).flags |=
+            GENERATE(ImageFlagBits::Unbacked, ImageFlagBits::TrimmedLevels);
+        // This cache can't download a multisampled one.
+        Access::Image(cache, below).info.num_samples = 4;
+        VideoCore::ReadAreaLimits limits;
+        REQUIRE_FALSE(TakeTrapAndAsk(f, 0x14400, limits).has_value());
+        CHECK_FALSE(guest.IsReadTrapArmed(0x14000, 4));
+        CHECK(limits.begin == 0);
+        CHECK(limits.end == ~DAddr{0});
+    }
+    SECTION("The read finds the small image's GPU write") {
+        VideoCore::ReadAreaLimits limits;
+        const auto area = TakeTrapAndAsk(f, 0x14400, limits);
+        REQUIRE(area.has_value());
+        CHECK_FALSE(area->preemtive);
+        CHECK_FALSE(Access::ReadTrapArmed(cache, 0x14000, 4));
+        // As the renderer does with the area: everything on the page lands, and nothing is left to
+        // arm it for.
+        cache.DownloadMemory(area->start_address, area->end_address - area->start_address);
+        for (const auto id : {below, above, small}) {
+            CHECK_FALSE(unread(id));
+        }
+        CHECK(f.bytes[0x4a00] == 0x5a);
+        CHECK(limits.begin == 0);
+        CHECK(limits.end == ~DAddr{0});
+        CHECK_FALSE(guest.IsReadTrapArmed(0x14000, 4));
+        REQUIRE_FALSE(TakeTrapAndAsk(f, 0x14400, limits).has_value());
+        CHECK_FALSE(guest.IsReadTrapArmed(0x14000, 4));
+    }
+}
+
+TEST_CASE("A read no image answers forgets its page without software read traps too",
+          "[video_core][texture_cache][read_traps]") {
+    using namespace VideoCommon;
+    const ReadTrapSettings settings{false};
+    Fixture f;
+    auto& cache = *f.cache;
+    auto info = MakeInfo();
+    // Beside the read, and nothing can arm the page for it again.
+    const auto id = Access::Insert(cache, info, 0x100800, 0x10800);
+    Access::Track(cache, id);
+    Access::WriteGpu(cache, id, {});
+    REQUIRE(Access::ReadTrapArmed(cache, 0x10000, 4));
+    VideoCore::ReadAreaLimits limits;
+    REQUIRE_FALSE(cache.GetFlushArea(0x10000, 4, &limits).has_value());
+    CHECK_FALSE(Access::ReadTrapArmed(cache, 0x10000, 4));
+    CHECK(limits.end == ~DAddr{0});
 }
 
 TEST_CASE("Without memory for a download's helper, the collector keeps what it can't write back",

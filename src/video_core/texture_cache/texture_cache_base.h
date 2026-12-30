@@ -619,7 +619,9 @@ public:
     /// Download contents of host images to guest memory in a region
     void DownloadMemory(DAddr cpu_addr, size_t size);
 
-    std::optional<VideoCore::RasterizerDownloadArea> GetFlushArea(DAddr cpu_addr, u64 size);
+    /// Without an area, `limits` applies to the one the core gets for this read elsewhere.
+    std::optional<VideoCore::RasterizerDownloadArea> GetFlushArea(
+        DAddr cpu_addr, u64 size, VideoCore::ReadAreaLimits* limits = nullptr);
 
     /// Remove images in a region
     void UnmapMemory(Tegra::GPU& gpu, DAddr cpu_addr, size_t size);
@@ -781,6 +783,8 @@ private:
 
     /// Refresh the contents (pixel data) of an image
     [[nodiscard]] bool IsDownloadable(const ImageBase& image) const noexcept;
+    /// Whether the image's contents can be copied to the guest at all, whatever was written to it
+    [[nodiscard]] bool CanCopyOut(const ImageBase& image) const noexcept;
     /// False, leaving the images alone, when only the scheduler's owner may remove them
     [[nodiscard]] bool TryUnmapMemory(DAddr cpu_addr, size_t size, bool owns_scheduler);
     /// Runs func on the thread that owns the scheduler and waits for it
@@ -1375,7 +1379,8 @@ private:
     u64 host_oom_retry_frame{};
     u64 download_oom_retry_frame{};
     /// Guest memory of images a read couldn't download. The read disarmed its traps, and they are
-    /// armed again at the frame below: at once, the read would trap forever.
+    /// armed again at the frame below: at once, the read would trap forever. A read beside one that
+    /// flushes no image sets its trap sooner (GetFlushArea).
     KeepRanges refused_read_ranges;
     u64 refused_read_retry_frame{};
     u64 refused_helpers{};

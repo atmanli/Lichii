@@ -7,6 +7,7 @@
 #include <bit>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <ranges>
 #include "common/algorithm.h"
 #include "common/alignment.h"
@@ -581,6 +582,9 @@ void MaxwellDMA::CopyBlockLinearToPitch() {
     const PitchLines dst_lines{regs.pitch_out, copied_bytes, lines};
     const size_t dst_size = dst_lines.GuestSize();
     const bool staged = dst_lines.down || copied_bytes > dst_lines.pitch;
+    if (OversizedStaging((std::max)({src_size, dst_size, dst_lines.StagingSize()}))) {
+        return;
+    }
 
     // Before the read below, which can flush a GPU-written image and clear what this checks.
     const bool src_native = NativeTilingAt(src_operand.address, src_size);
@@ -607,6 +611,15 @@ void MaxwellDMA::CopyBlockLinearToPitch() {
     if (staged) {
         dst_lines.Scatter({tmp_write_buffer.data(), dst_size}, output, copied_bytes);
     }
+}
+
+bool MaxwellDMA::OversizedStaging(u64 bytes) {
+    // The sizes come from guest registers: one past 32 bits is no real surface or buffer.
+    if (bytes <= std::numeric_limits<u32>::max()) {
+        return false;
+    }
+    LOG_ERROR(HW_GPU, "Discarding DMA copy with oversized staging ({} bytes)", bytes);
+    return true;
 }
 
 bool MaxwellDMA::NativeTilingAt(GPUVAddr address, size_t size) {
@@ -689,6 +702,9 @@ void MaxwellDMA::CopyPitchToBlockLinear() {
     const PitchLines src_lines{regs.pitch_in, size_t{x_elements} * bytes_per_pixel, lines};
     const size_t src_size = src_lines.GuestSize();
     u32 src_pitch = static_cast<u32>(src_lines.pitch);
+    if (OversizedStaging((std::max)({dst_size, src_size, src_lines.StagingSize()}))) {
+        return;
+    }
 
     const GPUVAddr src_addr = LowestLine(regs.offset_in, regs.pitch_in, lines);
     GPUVAddr dst_addr = regs.offset_out;
@@ -806,6 +822,9 @@ void MaxwellDMA::CopyBlockLinearToBlockLinear() {
 
     const u32 pitch = x_elements * bytes_per_pixel;
     const size_t mid_buffer_size = size_t{pitch} * lines;
+    if (OversizedStaging((std::max)({src_size, dst_size, mid_buffer_size}))) {
+        return;
+    }
 
     intermediate_buffer.resize_destructive(mid_buffer_size);
 

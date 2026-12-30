@@ -524,6 +524,51 @@ TEST_CASE("A DMA copy that swaps components does so in every slice and row",
     CHECK(std::ranges::equal(std::span{f.Bytes(F::Pitch), expected.size()}, expected));
 }
 
+TEST_CASE("A DMA copy of lines that needs more than 32 bits of staging is dropped",
+          "[video_core][dma][dma_limits]") {
+    DmaFixture f;
+    using F = DmaFixture;
+    // Surfaces that really have 0x10000 lines of 0x10000 bytes, so nothing clamps the copy
+    // below 4 GiB before the size checks.
+    constexpr u32 side = 0x10000;
+    MaxwellDMA dma{*f.memory};
+    dma.BindRasterizer(&f.rasterizer);
+    const auto set = [&](u32 byte_offset, u32 value) {
+        dma.CallMethod(f.system, byte_offset / 4, value, true);
+    };
+    const bool src_pitch_side = GENERATE(true, false);
+    const bool dst_pitch_side = GENERATE(true, false);
+    if (src_pitch_side && dst_pitch_side) {
+        return;
+    }
+    const s32 pitch = GENERATE(0x10000, -0x10000);
+    CAPTURE(src_pitch_side, dst_pitch_side, pitch);
+    const GPUVAddr source = src_pitch_side ? F::Pitch : F::BlockLinear;
+    const GPUVAddr destination = F::BlockLinear + 0x8000;
+    std::memset(f.Bytes(destination), 0xee, 0x1000);
+    set(0x400, static_cast<u32>(source >> 32));
+    set(0x404, static_cast<u32>(source));
+    set(0x408, static_cast<u32>(destination >> 32));
+    set(0x40c, static_cast<u32>(destination));
+    set(0x410, static_cast<u32>(pitch));
+    set(0x414, static_cast<u32>(pitch));
+    set(0x418, side);
+    set(0x41c, side);
+    for (const u32 surface : {0x70cU, 0x728U}) {
+        set(surface, 0);
+        set(surface + 0x4, side);
+        set(surface + 0x8, side);
+        set(surface + 0xc, 1);
+        set(surface + 0x10, 0);
+        set(surface + 0x14, 0);
+    }
+    const u32 launch = static_cast<u32>(MaxwellDMA::LaunchDMA::DataTransferType::NON_PIPELINED) |
+                       (src_pitch_side ? 1U << 7 : 0U) | (dst_pitch_side ? 1U << 8 : 0U) |
+                       (1U << 9);
+    dma.CallMethod(f.system, MaxwellDMA::LaunchDmaMethod, launch, true);
+    CHECK(std::ranges::count(std::span{f.Bytes(destination), 0x1000}, u8{0xee}) == 0x1000);
+}
+
 TEST_CASE("Lines from below a surface write nothing", "[video_core][dma][dma_limits]") {
     DmaFixture f;
     using F = DmaFixture;

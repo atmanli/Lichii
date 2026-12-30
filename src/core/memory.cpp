@@ -17,6 +17,8 @@
 #include <utility>
 #include <vector>
 
+#include <boost/container/static_vector.hpp>
+
 #include "common/assert.h"
 #include "common/atomic_ops.h"
 #include "common/common_types.h"
@@ -1021,6 +1023,11 @@ struct Memory::Impl {
     }
 
     void RasterizerKeepReadTraps(u64 vaddr, u64 size) {
+#ifdef HAS_NATIVE_PAGE_PROTECTION
+        if (nce_pages) {
+            return; // RasterizerArmReadTraps uses the host protection instead.
+        }
+#endif
         if (vaddr != 0 && size != 0 && SoftwareReadTrapsEnabled() && !ReadTrapsOffForProgram() &&
             AddressSpaceContains(*current_page_table, vaddr, size)) {
             SetSoftwareReadTraps(vaddr, size);
@@ -1748,25 +1755,40 @@ struct Memory::Impl {
                 LOG_INFO(HW_Memory, "Read of cached guest memory from a thread that is not a core");
             }
             Common::ScratchBuffer<u32> scratch;
+            bool disarmed = false;
             gpu_device_memory->ApplyOpOnPointer(p, scratch, [&](DAddr address) {
-                DisarmReadTraps(v_address, size);
+                if (!std::exchange(disarmed, true)) {
+                    DisarmReadTraps(v_address, size);
+                }
                 (void)GpuOnCpuRead(address, size);
             });
             return;
         }
         auto& state = core_memory_states[core];
-        auto& current_area = state.read_area;
+        auto& areas = state.read_areas;
         if (const u64 generation = read_trap_generation.load(std::memory_order_acquire);
             state.read_area_generation != generation) {
-            current_area = {};
+            areas.clear();
             state.read_area_generation = generation;
         }
+        bool covered = true;
         gpu_device_memory->ApplyOpOnPointer(p, state.scratch_buffer, [&](DAddr address) {
-            if (current_area.Covers(address, size)) [[likely]] {
-                return;
+            covered = covered && std::ranges::any_of(areas, [&](const auto& area) {
+                          return area.Covers(address, size);
+                      });
+        });
+        if (covered) [[likely]] {
+            return;
+        }
+        // Once, before asking at any device address: an answer can set a trap again
+        // (RasterizerKeepReadTraps), which the next address must not take.
+        DisarmReadTraps(v_address, size);
+        areas.clear();
+        gpu_device_memory->ApplyOpOnPointer(p, state.scratch_buffer, [&](DAddr address) {
+            const auto area = GpuOnCpuRead(address, size);
+            if (areas.size() < areas.capacity()) {
+                areas.push_back(area);
             }
-            DisarmReadTraps(v_address, size);
-            current_area = GpuOnCpuRead(address, size);
         });
     }
 
@@ -2058,7 +2080,9 @@ struct Memory::Impl {
     Common::PageTable* current_page_table = nullptr;
 
     struct alignas(64) CoreMemoryState {
-        VideoCore::RasterizerDownloadArea read_area{};
+        /// One for each device address of the last read that asked. A page with more addresses than
+        /// fit is never covered, and asks while its trap is set.
+        boost::container::static_vector<VideoCore::RasterizerDownloadArea, 4> read_areas;
         u64 read_area_generation{};
         GPUDirtyState write_area{};
         u64 write_area_generation{};

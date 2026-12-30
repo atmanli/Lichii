@@ -1,12 +1,14 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
 #include <cstring>
 #include <functional>
 #include <optional>
 #include <thread>
 #include <vector>
 #include <catch2/catch_test_macros.hpp>
+#include "common/alignment.h"
 #include "common/page_table.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
@@ -360,9 +362,10 @@ struct ReadTrapFixture {
             if (during_read) {
                 during_read();
             }
+            const DAddr start = Common::AlignDown(address, 0x2000);
             return VideoCore::RasterizerDownloadArea{
-                .start_address = DevicePage,
-                .end_address = DevicePage + 0x2000,
+                .start_address = start,
+                .end_address = start + 0x2000,
                 .preemtive = true,
                 .limits = limits,
             };
@@ -451,4 +454,102 @@ TEST_CASE("Reads beside a GPU write that no read flushed ask the GPU once", "[co
         counts.push_back(f.reads.size());
     });
     REQUIRE(counts == std::vector<size_t>{1, 2, 1});
+}
+
+TEST_CASE("A read of a page with two device addresses keeps the trap one of them set again",
+          "[core][read_traps]") {
+    constexpr DAddr OtherDevicePage = 0x18000;
+    ReadTrapFixture f;
+    f.device.Map(OtherDevicePage, GuestPage, 0x1000, f.asid);
+    // An image nobody read is in the second half of the page, and only one device address leads to
+    // it.
+    bool unread_image = true;
+    f.during_read = [&] {
+        f.limits = {};
+        if (unread_image && f.reads.back() < OtherDevicePage) {
+            f.Memory().RasterizerKeepReadTraps(GuestPage, 0x1000);
+            f.limits.Exclude(DevicePage + 0x800, DevicePage + 0xc00, DevicePage, 4);
+        }
+    };
+    /// The device addresses a read asks at.
+    const auto read = [&](u64 offset) {
+        f.reads.clear();
+        (void)f.Memory().Read32(GuestPage + offset);
+        std::ranges::sort(f.reads);
+        return f.reads;
+    };
+    const auto both = [](u64 offset) {
+        return std::vector<DAddr>{DevicePage + offset, OtherDevicePage + offset};
+    };
+    f.Memory().RasterizerArmReadTraps(GuestPage, 0x1000);
+    std::vector<DAddr> first;
+    std::vector<DAddr> beside;
+    std::vector<DAddr> image;
+    std::vector<DAddr> last;
+    bool kept = false;
+    const auto run = [&] {
+        first = read(0);
+        kept = f.Memory().IsReadTrapArmed(GuestPage, 4);
+        beside = read(4);
+        unread_image = false;
+        image = read(0x800);
+        last = read(0x804);
+    };
+    SECTION("On a core") {
+        f.OnCore(run);
+        // It has an area for each address. The image is in one of them only.
+        CHECK(beside.empty());
+    }
+    SECTION("On another thread") {
+        run();
+        // It keeps no area.
+        CHECK(beside == both(4));
+    }
+    CHECK(first == both(0));
+    CHECK(kept);
+    CHECK(image == both(0x800));
+    // Nothing set the trap again: that read took it.
+    CHECK(last.empty());
+    CHECK_FALSE(f.Memory().IsReadTrapArmed(GuestPage, 4));
+}
+
+TEST_CASE("A read of a page with more device addresses than a core keeps areas for asks at each",
+          "[core][read_traps]") {
+    ReadTrapFixture f;
+    constexpr size_t Addresses = 6;
+    for (DAddr i = 1; i < Addresses; ++i) {
+        f.device.Map(0x18000 + i * 0x4000, GuestPage, 0x1000, f.asid);
+    }
+    f.during_read = [&] { f.Memory().RasterizerKeepReadTraps(GuestPage, 0x1000); };
+    std::vector<size_t> counts;
+    f.OnCore([&] {
+        f.Memory().RasterizerArmReadTraps(GuestPage, 0x1000);
+        for (int i = 0; i < 2; ++i) {
+            f.reads.clear();
+            (void)f.Memory().Read32(GuestPage);
+            counts.push_back(f.reads.size());
+        }
+    });
+    CHECK(counts == std::vector<size_t>{Addresses, Addresses});
+}
+
+TEST_CASE("A core keeps the read area of its last read, whatever it read before",
+          "[core][read_traps]") {
+    ReadTrapFixture f;
+    f.during_read = [&] {
+        // Unread images all around: the area is the word read, and the trap stays.
+        f.Memory().RasterizerKeepReadTraps(GuestPage, 0x1000);
+        f.limits = {.begin = f.reads.back(), .end = f.reads.back() + 4};
+    };
+    std::vector<size_t> counts;
+    f.OnCore([&] {
+        f.Memory().RasterizerArmReadTraps(GuestPage, 0x1000);
+        for (u64 word = 0; word < 8; ++word) {
+            f.reads.clear();
+            (void)f.Memory().Read32(GuestPage + word * 4);
+            (void)f.Memory().Read32(GuestPage + word * 4);
+            counts.push_back(f.reads.size());
+        }
+    });
+    CHECK(counts == std::vector<size_t>(8, 1));
 }

@@ -1267,19 +1267,20 @@ static std::jthread RunHostThreadFunc(KernelCore& kernel, KProcess* process, std
     // Register the thread.
     KThread::Register(kernel, thread);
 
-    return std::jthread([running_{std::move(running)}, &kernel, thread, thread_name_{std::move(thread_name)}, func_{std::move(func)}] {
+    return std::jthread([running_{std::move(running)}, &kernel, thread,
+                         thread_name_{std::move(thread_name)}, func_{std::move(func)}]() mutable {
         // Set the thread name.
         Common::SetCurrentThreadName(thread_name_.c_str());
 
         // Set the thread as current.
         kernel.RegisterHostThread(thread);
 
-        // Run the callback.
+        // Run the callback, and destroy what it holds while the thread can still use the kernel.
         func_();
+        func_ = {};
 
-        // Close the thread.
-        // This will free the process if it is the last reference.
-        thread->Close(kernel);
+        // Have the thread closed. This will free the process if it is the last reference.
+        KWorkerTaskManager::CloseHostThread(kernel, thread, std::move(running_));
     });
 }
 

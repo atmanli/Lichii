@@ -31,6 +31,7 @@
 #include "input_common/drivers/sdl_driver.h"
 #include "input_common/helpers/dualsense_haptics.h"
 #include "input_common/helpers/rumble_mapping.h"
+#include "input_common/helpers/steam_input_gyro.h"
 #ifdef HAVE_RENHDRUM
 #include "input_common/drivers/renhdrum_api.h"
 #include "input_common/drivers/renhdrum_pad.h"
@@ -284,6 +285,10 @@ public:
         EnableMotion();
     }
 
+    ~SDLJoystick() {
+        steam_gyro.Stop();
+    }
+
     f32 GetAxisValue(int axis, s16 value) const {
         const f32 axis_value = value / 32767.0f;
         const bool reversed = axis >= 0 && axis < 64 && ((reversed_axes >> axis) & 1) != 0;
@@ -329,7 +334,7 @@ public:
     }
 
     bool HasMotion() const {
-        return has_gyro || has_accel;
+        return has_gyro || has_accel || steam_gyro.IsAttached();
     }
 
     /// A connected controller with sensors that sent no report for a while: some controllers
@@ -338,11 +343,91 @@ public:
     /// MaxMotionStallRetry while they stay silent.
     bool IsMotionStalled(std::chrono::steady_clock::time_point now) {
         std::scoped_lock lock{mutex};
-        if (!sdl_controller || !HasMotion() || now - last_motion_report < motion_stall_retry) {
+        if (!sdl_controller || !HasMotion() || steam_gyro.IsAttached() ||
+            now - last_motion_report < motion_stall_retry) {
             return false;
         }
         motion_stall_retry = (std::min)(motion_stall_retry * 2, MaxMotionStallRetry);
         return true;
+    }
+
+    bool UpdateExternalMotion(const SteamInputGyro::SteamGyroSample& sample,
+                              BasicMotion& out_motion) {
+        std::scoped_lock lock{mutex};
+        last_motion_report = std::chrono::steady_clock::now();
+        motion_stall_retry = InitialMotionStallRetry;
+        const u64 sensor_timestamp = sample.timestamp_ns;
+
+        if (last_motion_update == 0 || sensor_timestamp < last_motion_update) {
+            last_motion_update = sensor_timestamp;
+            return false;
+        }
+
+        const u64 time_difference = (sensor_timestamp - last_motion_update) / 1000;
+        last_motion_update = sensor_timestamp;
+        if (time_difference == 0) {
+            return false;
+        }
+
+        motion = SteamInputGyro::ToBasicMotion(sample, time_difference);
+        motion_error_count = 0;
+        motion_restart_threshold = InitialMotionRestartThreshold;
+        out_motion = motion;
+        return true;
+    }
+
+    /// Must be called outside joystick_map_mutex and outside SDLEventWatcher.
+    void SyncSteamInputMotion(
+        std::function<void(const PadIdentifier&, const BasicMotion&)> on_motion) {
+        SDL_Gamepad* const controller = sdl_controller.get();
+        if (controller == nullptr || has_gyro || has_accel) {
+            steam_gyro.Stop();
+            return;
+        }
+
+        const u64 steam_handle = SDL_GetGamepadSteamHandle(controller);
+        const u16 vendor_id = SDL_GetGamepadVendor(controller);
+        const u16 product_id = SDL_GetGamepadProduct(controller);
+        const SDL_GamepadType gamepad_type = SDL_GetGamepadType(controller);
+        if (!SteamInputGyro::IsSteamVirtualGamepad(steam_handle, vendor_id, product_id)) {
+            steam_gyro.Stop();
+            return;
+        }
+
+        const SteamInputGyroReader::Target target{
+            .vendor_id = vendor_id,
+            .product_id = product_id,
+            .gamepad_type = gamepad_type,
+            .allow_unmatched_fallback =
+                (vendor_id == SteamInputGyro::ValveVendorId &&
+                 product_id == SteamInputGyro::SteamVirtualGamepadProductId) ||
+                vendor_id == 0,
+        };
+        if (steam_gyro.IsActiveFor(target)) {
+            return;
+        }
+
+        {
+            std::scoped_lock lock{mutex};
+            last_motion_update = 0;
+        }
+
+        steam_gyro.Start(target, [this, cb = std::move(on_motion)](
+                                     const SteamInputGyro::SteamGyroSample& sample) {
+            MarkInput();
+            BasicMotion updated{};
+            if (UpdateExternalMotion(sample, updated)) {
+                cb(GetPadIdentifier(), updated);
+            }
+        });
+    }
+
+    void RequestStopSteamInputMotion() {
+        steam_gyro.RequestStop();
+    }
+
+    void StopSteamInputMotion() {
+        steam_gyro.Stop();
     }
 
     bool UpdateMotion(SDL_GamepadSensorEvent event) {
@@ -895,6 +980,7 @@ private:
     bool has_vibration{false};
     bool is_vibration_tested{false};
     BasicMotion motion;
+    SteamInputGyroReader steam_gyro;
 
     std::mutex haptics_mutex;
     DualSenseHaptics haptics;
@@ -1109,6 +1195,7 @@ void SDLDriver::InitJoystick(SDL_JoystickID joystick_id) {
     std::shared_ptr<SDLJoystick> joystick;
     if (joystick_it != joystick_guid_list.end()) {
         joystick = *joystick_it;
+        PreSetController(joystick->GetPadIdentifier());
         joystick->SetSDLJoystick(sdl_joystick, sdl_gamecontroller);
     } else {
         const int port = static_cast<int>(joystick_guid_list.size());
@@ -1118,6 +1205,7 @@ void SDLDriver::InitJoystick(SDL_JoystickID joystick_id) {
     }
     LabelJoystick(*joystick);
     joystick->EnableMotion();
+    steam_gyro_dirty.store(true, std::memory_order_release);
     SetBattery(joystick->GetPadIdentifier(),
                joystick->GetBatteryLevel(battery_state, battery_percent));
     LOG_INFO(Input, "{} connected on port {} (instance {}, {}), listed as \"{}\"",
@@ -1148,7 +1236,9 @@ void SDLDriver::CloseJoystick(SDL_Joystick* sdl_joystick) {
         LOG_INFO(Input, "{} on port {} disconnected (instance {})",
                  (*joystick_it)->GetControllerName(), (*joystick_it)->GetPort(),
                  SDL_GetJoystickID(sdl_joystick));
+        (*joystick_it)->RequestStopSteamInputMotion();
         (*joystick_it)->SetSDLJoystick(nullptr, nullptr);
+        steam_gyro_dirty.store(true, std::memory_order_release);
 #ifdef HAVE_RENHDRUM
         rumble_devices_changed = true;
 #endif
@@ -1163,6 +1253,9 @@ void SDLDriver::PumpEvents() {
     switch2_ble->Pump();
 #endif
     SDL_PumpEvents();
+    if (steam_gyro_dirty.exchange(false, std::memory_order_acq_rel)) {
+        SyncSteamInputMotion();
+    }
 #ifdef HAVE_RENHDRUM
     const bool enabled = Settings::values.enable_renhdrum.GetValue() &&
                          Settings::values.vibration_enabled.GetValue() && RenHDrum().Available();
@@ -1306,6 +1399,7 @@ void SDLDriver::HandleGameControllerEvent(const SDL_Event& event) {
             std::scoped_lock lock{joystick_map_mutex};
             LabelJoystick(*joystick);
         }
+        steam_gyro_dirty.store(true, std::memory_order_release);
 #ifdef HAVE_RENHDRUM
         rumble_devices_changed = true;
 #endif
@@ -1335,13 +1429,43 @@ std::string SDLDriver::GetSilenceWarning(const Common::ParamPackage& params) {
     return it->second[port]->GetSilenceWarning();
 }
 
+void SDLDriver::SyncSteamInputMotionFor(const std::shared_ptr<SDLJoystick>& joystick) {
+    if (!joystick) {
+        return;
+    }
+    joystick->SyncSteamInputMotion(
+        [this](const PadIdentifier& identifier, const BasicMotion& motion) {
+            SetMotion(identifier, 0, motion);
+        });
+}
+
+void SDLDriver::SyncSteamInputMotion() {
+    std::vector<std::shared_ptr<SDLJoystick>> snapshot;
+    {
+        std::scoped_lock lock{joystick_map_mutex};
+        for (const auto& [guid, joysticks] : joystick_map) {
+            snapshot.insert(snapshot.end(), joysticks.begin(), joysticks.end());
+        }
+    }
+    for (const auto& joystick : snapshot) {
+        SyncSteamInputMotionFor(joystick);
+    }
+}
+
 void SDLDriver::CloseJoysticks() {
 #ifdef HAVE_RENHDRUM
     rumble_devices.clear();
 #endif
     decltype(joystick_map) closing;
-    std::scoped_lock lock{joystick_map_mutex};
-    closing.swap(joystick_map);
+    {
+        std::scoped_lock lock{joystick_map_mutex};
+        closing.swap(joystick_map);
+    }
+    for (const auto& [guid, joysticks] : closing) {
+        for (const auto& joystick : joysticks) {
+            joystick->StopSteamInputMotion();
+        }
+    }
 }
 
 namespace {
@@ -1506,6 +1630,8 @@ SDLDriver::SDLDriver(std::string input_engine_) : InputEngine(std::move(input_en
         }
         SDL_free(joysticks);
     }
+    steam_gyro_dirty.store(false, std::memory_order_release);
+    SyncSteamInputMotion();
 #ifdef HAVE_SWITCH2_BLE
     switch2_ble = std::make_unique<Switch2Ble>();
 #endif
@@ -1954,6 +2080,7 @@ MotionMapping SDLDriver::GetMotionMappingForDevice(const Common::ParamPackage& p
 
     MotionMapping mapping = {};
     joystick->EnableMotion();
+    SyncSteamInputMotionFor(joystick);
 
     if (joystick->HasMotion()) {
         mapping.insert_or_assign(Settings::NativeMotion::MotionRight,
@@ -1961,6 +2088,7 @@ MotionMapping SDLDriver::GetMotionMappingForDevice(const Common::ParamPackage& p
     }
     if (params.Has("guid2")) {
         joystick2->EnableMotion();
+        SyncSteamInputMotionFor(joystick2);
         if (joystick2->HasMotion()) {
             mapping.insert_or_assign(Settings::NativeMotion::MotionLeft,
                                      BuildMotionParam(joystick2->GetPort(), joystick2->GetGUID()));

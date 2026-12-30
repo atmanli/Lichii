@@ -24,6 +24,7 @@ Joycons::Joycons(const std::string& input_engine_) : InputEngine(input_engine_) 
     LOG_INFO(Input, "Joycon driver Initialization started");
     const int init_res = SDL_hid_init();
     if (init_res == 0) {
+        hidapi_initialized = true;
         Setup();
     } else {
         LOG_ERROR(Input, "Hidapi could not be initialized. failed with error = {}", init_res);
@@ -54,7 +55,11 @@ void Joycons::Reset() {
         }
         device->Stop();
     }
-    SDL_hid_exit();
+    // SDL counts its users, and its own controller driver is one of them.
+    if (hidapi_initialized) {
+        hidapi_initialized = false;
+        SDL_hid_exit();
+    }
 }
 
 void Joycons::Setup() {

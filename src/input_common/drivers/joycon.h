@@ -114,6 +114,7 @@ private:
 
     Common::Input::NfcState TranslateDriverResult(Common::Input::DriverResult result) const;
 
+    bool hidapi_initialized{};
     std::jthread scan_thread;
 
     // Joycon types are split by type to ease supporting dualjoycon configurations

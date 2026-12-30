@@ -108,14 +108,19 @@ struct Listed {
 std::list<Listed> listed;
 std::atomic<int> finished_scans;
 std::atomic<int> close_calls;
+int init_result{};
+std::atomic<int> init_calls;
+std::atomic<int> exit_calls;
 std::atomic<int> open_at_exit;
 } // namespace
 
 int SDL_hid_init() {
-    return 0;
+    ++init_calls;
+    return init_result;
 }
 
 int SDL_hid_exit() {
+    ++exit_calls;
     open_at_exit = 0;
     for (const auto& [path, device] : devices) {
         open_at_exit += device.Open();
@@ -530,4 +535,39 @@ TEST_CASE("A controller that can't be opened is not closed", "[joycon_driver]") 
         CHECK(driver.InitializeDevice({}) == DriverResult::InvalidHandle);
     }
     CHECK(close_calls == 0);
+}
+
+TEST_CASE("The driver only gives back the hidapi that it took", "[joycon_driver]") {
+    struct Case {
+        bool enabled;
+        int init_result;
+        int init_calls;
+        int exit_calls;
+    };
+    const auto [enabled, result, inits, exits] =
+        GENERATE(Case{false, 0, 0, 0}, Case{true, -1, 1, 0}, Case{true, 0, 1, 1});
+    CAPTURE(enabled, result);
+
+    const bool joycons_enabled = Settings::values.enable_joycon_driver.GetValue();
+    const bool procons_enabled = Settings::values.enable_procon_driver.GetValue();
+    Settings::values.enable_joycon_driver.SetValue(enabled);
+    Settings::values.enable_procon_driver.SetValue(false);
+    init_result = result;
+    SCOPE_EXIT {
+        Settings::values.enable_joycon_driver.SetValue(joycons_enabled);
+        Settings::values.enable_procon_driver.SetValue(procons_enabled);
+        init_result = 0;
+    };
+
+    devices.clear();
+    listed.clear();
+    init_calls = 0;
+    exit_calls = 0;
+    {
+        InputCommon::Joycons driver{"joycon"};
+        // The settings can change while the driver exists.
+        Settings::values.enable_joycon_driver.SetValue(!enabled);
+    }
+    CHECK(init_calls == inits);
+    CHECK(exit_calls == exits);
 }

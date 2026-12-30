@@ -54,7 +54,7 @@ public:
     /// Nothing when the blit is all outside one of the surfaces. The sizes are those of the
     /// surfaces, and an extent can be larger, but not zero or mirrored.
     static std::optional<Axis> Make(s32 src_begin, s32 src_end, u32 src_size, s32 dst_begin,
-                                    s32 dst_end, u32 dst_size) {
+                                    s32 dst_end, u32 dst_size, bool bilinear) {
         if (src_size == 0 || dst_size == 0 || src_end <= 0 || dst_end <= 0 ||
             src_begin >= s64{src_size} || dst_begin >= s64{dst_size}) {
             return std::nullopt;
@@ -68,8 +68,10 @@ public:
         axis.dst_count =
             static_cast<u32>((std::min)(s64{dst_end}, s64{dst_size}) - s64{axis.dst_first});
         axis.skipped = static_cast<u64>(s64{axis.dst_first} - dst_begin);
-        axis.src_first = axis.Source(0);
-        axis.src_count = axis.Source(axis.dst_count - 1) - axis.src_first + 1;
+        const u32 last = axis.dst_count - 1;
+        axis.src_first = bilinear ? axis.Neighbours(0).low : axis.Source(0);
+        axis.src_count =
+            (bilinear ? axis.Neighbours(last).high : axis.Source(last)) - axis.src_first + 1;
         return axis;
     }
 
@@ -78,6 +80,29 @@ public:
     [[nodiscard]] u32 Source(u32 index) const {
         const auto step = static_cast<s64>((skipped + index) * src_extent / dst_extent);
         return static_cast<u32>(std::clamp(src_origin + step, s64{0}, src_last));
+    }
+    /// The two pixels that the bilinear filter mixes, and how much of the second one: those whose
+    /// centres are around the centre of the pixel written, as in the accelerated path.
+    struct Pair {
+        u32 low;
+        u32 high;
+        f32 weight;
+    };
+    [[nodiscard]] Pair Neighbours(u32 index) const {
+        // origin + (position + 1/2) * src_extent / dst_extent - 1/2, over 2 * dst_extent
+        const u64 position = (skipped + index) * src_extent;
+        const s64 whole = static_cast<s64>(position / dst_extent);
+        const s64 rest = static_cast<s64>(2 * (position % dst_extent) + src_extent) -
+                         static_cast<s64>(dst_extent);
+        const s64 unit = static_cast<s64>(2 * dst_extent);
+        // Rounded down also below zero
+        const s64 steps = rest >= 0 ? rest / unit : -1;
+        const s64 fraction = rest - steps * unit;
+        const s64 low = src_origin + whole + steps;
+        const s64 high = low + (fraction != 0 ? 1 : 0);
+        return {static_cast<u32>(std::clamp(low, s64{0}, src_last)),
+                static_cast<u32>(std::clamp(high, s64{0}, src_last)),
+                static_cast<f32>(static_cast<f64>(fraction) / static_cast<f64>(unit))};
     }
     [[nodiscard]] bool IsScaled() const {
         return src_extent != dst_extent;
@@ -129,49 +154,34 @@ void SampleNearest(std::span<const u8> input, std::span<u8> output, const Axis& 
     }
 }
 
-void Bilinear(std::span<const f32> input, std::span<f32> output, size_t src_width,
-              size_t src_height, size_t dst_width, size_t dst_height) {
-    const auto bilinear_sample = [](std::span<const f32> x0_y0, std::span<const f32> x1_y0,
-                                    std::span<const f32> x0_y1, std::span<const f32> x1_y1,
-                                    f32 weight_x, f32 weight_y) {
-        std::array<f32, ir_components> result{};
-        for (size_t i = 0; i < ir_components; i++) {
-            const f32 a = std::lerp(x0_y0[i], x1_y0[i], weight_x);
-            const f32 b = std::lerp(x0_y1[i], x1_y1[i], weight_x);
-            result[i] = std::lerp(a, b, weight_y);
-        }
-        return result;
+/// Mixes the four pixels around each one, with the input and the output as in SampleNearest.
+void SampleBilinear(std::span<const f32> input, std::span<f32> output, const Axis& x_axis,
+                    const Axis& y_axis) {
+    const size_t row = size_t{x_axis.dst_count} * ir_components;
+    const auto line = [&](u32 y) {
+        return input.data() + size_t{y - y_axis.src_first} * x_axis.src_count * ir_components;
     };
-    const f32 dx_du =
-        dst_width > 1 ? static_cast<f32>(src_width - 1) / static_cast<f32>(dst_width - 1) : 0.f;
-    const f32 dy_dv =
-        dst_height > 1 ? static_cast<f32>(src_height - 1) / static_cast<f32>(dst_height - 1) : 0.f;
-    for (u32 y = 0; y < dst_height; y++) {
-        for (u32 x = 0; x < dst_width; x++) {
-            const f32 x_low = std::floor(static_cast<f32>(x) * dx_du);
-            const f32 y_low = std::floor(static_cast<f32>(y) * dy_dv);
-            const f32 x_high = std::ceil(static_cast<f32>(x) * dx_du);
-            const f32 y_high = std::ceil(static_cast<f32>(y) * dy_dv);
-            const f32 weight_x = (static_cast<f32>(x) * dx_du) - x_low;
-            const f32 weight_y = (static_cast<f32>(y) * dy_dv) - y_low;
-
-            const auto read_src = [&](f32 in_x, f32 in_y) {
-                const size_t read_from =
-                    ((static_cast<size_t>(in_x) * src_width + static_cast<size_t>(in_y)) >> 32) *
-                    ir_components;
-                return std::span<const f32>(&input[read_from], ir_components);
-            };
-
-            auto x0_y0 = read_src(x_low, y_low);
-            auto x1_y0 = read_src(x_high, y_low);
-            auto x0_y1 = read_src(x_low, y_high);
-            auto x1_y1 = read_src(x_high, y_high);
-
-            const auto result = bilinear_sample(x0_y0, x1_y0, x0_y1, x1_y1, weight_x, weight_y);
-
-            const size_t write_to = (y * dst_width + x) * ir_components;
-
-            std::memcpy(&output[write_to], &result, sizeof(f32) * ir_components);
+    std::array<Axis::Pair, PiecePixels> columns;
+    for (u32 first = 0, count = 0; first < x_axis.dst_count; first += count) {
+        count = (std::min)(PiecePixels, x_axis.dst_count - first);
+        for (u32 x = 0; x < count; ++x) {
+            columns[x] = x_axis.Neighbours(first + x);
+        }
+        for (u32 y = 0; y < y_axis.dst_count; ++y) {
+            const Axis::Pair lines = y_axis.Neighbours(y);
+            const f32* const top = line(lines.low);
+            const f32* const bottom = line(lines.high);
+            f32* write_to = output.data() + y * row + first * ir_components;
+            for (const Axis::Pair& column : std::span{columns}.first(count)) {
+                const size_t left = size_t{column.low - x_axis.src_first} * ir_components;
+                const size_t right = size_t{column.high - x_axis.src_first} * ir_components;
+                for (size_t i = 0; i < ir_components; ++i) {
+                    *write_to++ =
+                        std::lerp(std::lerp(top[left + i], top[right + i], column.weight),
+                                  std::lerp(bottom[left + i], bottom[right + i], column.weight),
+                                  lines.weight);
+                }
+            }
         }
     }
 }
@@ -333,20 +343,22 @@ bool SoftwareBlitEngine::Blit(Fermi2D::Surface& src, Fermi2D::Surface& dst,
                   src_extent_x, src_extent_y, dst_extent_x, dst_extent_y);
         return false;
     }
+    const bool scaled = src_extent_x != dst_extent_x || src_extent_y != dst_extent_y;
+    // Without a scale, every pixel is one of the source's.
+    const bool bilinear = scaled && config.filter == Fermi2D::Filter::Bilinear;
     const std::optional<Axis> x_axis =
         Axis::Make(config.src_x0, config.src_x1, RowPixels(src, src_bytes_per_pixel), config.dst_x0,
-                   config.dst_x1, RowPixels(dst, dst_bytes_per_pixel));
-    const std::optional<Axis> y_axis = Axis::Make(config.src_y0, config.src_y1, src.height,
-                                                  config.dst_y0, config.dst_y1, dst.height);
+                   config.dst_x1, RowPixels(dst, dst_bytes_per_pixel), bilinear);
+    const std::optional<Axis> y_axis =
+        Axis::Make(config.src_y0, config.src_y1, src.height, config.dst_y0, config.dst_y1,
+                   dst.height, bilinear);
     if (!x_axis || !y_axis) {
         if (static std::atomic<u32> logged{}; logged.fetch_add(1, std::memory_order_relaxed) < 8) {
             LOG_WARNING(HW_GPU, "Skipping a software 2D blit outside its surfaces");
         }
         return false;
     }
-    const bool scaled = src_extent_x != dst_extent_x || src_extent_y != dst_extent_y;
-    const bool converts =
-        src.format != dst.format || (scaled && config.filter == Fermi2D::Filter::Bilinear);
+    const bool converts = src.format != dst.format || bilinear;
 
     // Only what is read and written, which the surfaces have: a blit can be larger.
     const u64 src_pixels = u64{x_axis->src_count} * y_axis->src_count;
@@ -394,9 +406,8 @@ bool SoftwareBlitEngine::Blit(Fermi2D::Surface& src, Fermi2D::Surface& dst,
         impl->intermediate_dst.resize_destructive(static_cast<size_t>(dst_pixels) * ir_components);
         impl->converter_factory.GetFormatConverter(src.format)
             ->ConvertTo(impl->src_buffer, impl->intermediate_src);
-        if (config.filter == Fermi2D::Filter::Bilinear) {
-            Bilinear(impl->intermediate_src, impl->intermediate_dst, x_axis->src_count,
-                     y_axis->src_count, x_axis->dst_count, y_axis->dst_count);
+        if (bilinear) {
+            SampleBilinear(impl->intermediate_src, impl->intermediate_dst, *x_axis, *y_axis);
         } else {
             const std::span<const f32> from{impl->intermediate_src};
             const std::span<f32> to{impl->intermediate_dst};

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstring>
 #include <memory>
 #include <optional>
@@ -487,4 +488,132 @@ TEST_CASE("A cut software blit reports the rows of blocks that it writes whole",
     CHECK(native.second == rows * row);
     CHECK(native.first ==
           (rows == 0 ? 0 : BlitFixture::Destination + BlitFixture::Offset + first * row));
+}
+
+namespace {
+/// Blits a pitch surface of one 32-bit float a pixel with the bilinear filter to another one.
+/// These values and quarters of them are exact in floats, unlike in an 8-bit format.
+std::vector<f32> BilinearBlit(BlitFixture& f, u32 width, const std::vector<f32>& pixels,
+                              const Rect& from, const Rect& to, u32 to_width, u32 to_height) {
+    auto source = MakeSurface(false, Format::R32_FLOAT);
+    source.width = width;
+    source.pitch = width * sizeof(f32);
+    source.height = static_cast<u32>(pixels.size()) / width;
+    auto destination = MakeSurface(false, Format::R32_FLOAT);
+    destination.width = to_width;
+    destination.pitch = to_width * sizeof(f32);
+    destination.height = to_height;
+    // What is around the source would show in the result.
+    std::vector<u8> memory(BlitFixture::MemorySize, 0x4b);
+    std::memcpy(memory.data() + BlitFixture::Offset, pixels.data(), pixels.size() * sizeof(f32));
+    f.Write(BlitFixture::Source, memory);
+    std::vector<u8> expected(BlitFixture::MemorySize, 0xee);
+    f.Write(BlitFixture::Destination, expected);
+    auto config = MakeConfig(from, to);
+    config.filter = Fermi2D::Filter::Bilinear;
+    REQUIRE(f.Blit(source, destination, config));
+    const std::vector<u8> after = f.Read(BlitFixture::Destination);
+    std::vector<f32> result(size_t{to_width} * to_height);
+    std::memcpy(result.data(), after.data() + BlitFixture::Offset, result.size() * sizeof(f32));
+    // Nothing around the destination
+    std::memcpy(expected.data() + BlitFixture::Offset, result.data(), result.size() * sizeof(f32));
+    CHECK((after == expected));
+    return result;
+}
+} // Anonymous namespace
+
+TEST_CASE("The bilinear filter of a software blit mixes the nearest pixels",
+          "[video_core][blit_edges][blit_bilinear]") {
+    BlitFixture f;
+    // All worked out by hand. The centre of pixel i of n is at (i + 1/2) * source / n - 1/2.
+    SECTION("twice as wide") {
+        // At -1/4, 1/4, 3/4, 5/4, 7/4 and 9/4
+        CHECK(BilinearBlit(f, 3, {0, 80, 200}, {0, 0, 3, 1}, {0, 0, 6, 1}, 6, 1) ==
+              std::vector<f32>{0, 20, 60, 110, 170, 200});
+    }
+    SECTION("twice as high") {
+        CHECK(BilinearBlit(f, 1, {0, 80, 200}, {0, 0, 1, 3}, {0, 0, 1, 6}, 1, 6) ==
+              std::vector<f32>{0, 20, 60, 110, 170, 200});
+    }
+    SECTION("half") {
+        // Between two pixels, on each axis
+        CHECK(BilinearBlit(f, 4, {0, 20, 100, 140, 40, 60, 180, 220}, {0, 0, 4, 2}, {0, 0, 2, 1}, 2,
+                           1) == std::vector<f32>{30, 160});
+    }
+    SECTION("three by two pixels to six by four") {
+        // Lines at -1/4, 1/4, 3/4 and 5/4
+        CHECK(BilinearBlit(f, 3, {0, 80, 208, 32, 160, 240}, {0, 0, 3, 2}, {0, 0, 6, 4}, 6, 4) ==
+              std::vector<f32>{0,  20, 60,  112, 176, 208, 8,  31, 77,  129, 187, 216,
+                               24, 53, 111, 163, 209, 232, 32, 64, 128, 180, 220, 240});
+    }
+    SECTION("rows longer than a piece of 1024 pixels") {
+        // Pixel i at i/2 - 1/4, from pixels that are four times their position
+        std::vector<f32> pixels(1100);
+        for (size_t i = 0; i < pixels.size(); ++i) {
+            pixels[i] = static_cast<f32>(4 * i);
+        }
+        std::vector<f32> expected(2200);
+        for (size_t i = 0; i < expected.size(); ++i) {
+            expected[i] = std::clamp(static_cast<f32>(2 * i) - 1.0f, 0.0f, 4396.0f);
+        }
+        const Rect from{0, 0, 1100, 1};
+        const Rect to{0, 0, 2200, 1};
+        CHECK((BilinearBlit(f, 1100, pixels, from, to, 2200, 1) == expected));
+    }
+    SECTION("cut on the left, and past the right edge of the source") {
+        // Pixels 2 to 7 of eight, from the last two of three and two outside: at 1 + 3/4 ...
+        CHECK(BilinearBlit(f, 3, {0, 80, 200}, {1, 0, 4, 1}, {-2, 0, 8, 1}, 6, 1) ==
+              std::vector<f32>{170, 200, 200, 200, 200, 200});
+    }
+    // The same three pixels along each axis, over one edge at a time
+    const bool along_y = GENERATE(false, true);
+    CAPTURE(along_y);
+    const auto along = [&](s32 from, s32 from_size, s32 to, s32 to_size) {
+        const auto rect = [&](s32 first, s32 size) {
+            return along_y ? Rect{0, first, 1, size} : Rect{first, 0, size, 1};
+        };
+        return BilinearBlit(f, along_y ? 1 : 3, {0, 80, 200}, rect(from, from_size),
+                            rect(to, to_size), along_y ? 1 : 6, along_y ? 6 : 1);
+    };
+    const f32 old = std::bit_cast<f32>(0xeeeeeeeeU);
+    SECTION("from before the source") {
+        // At -5/4, -3/4, -1/4, 1/4, 3/4 and 5/4
+        CHECK(along(-1, 3, 0, 6) == std::vector<f32>{0, 0, 0, 20, 60, 110});
+    }
+    SECTION("past the end of the source") {
+        // At 3/4, 5/4, 7/4, 9/4, 11/4 and 13/4
+        CHECK(along(1, 3, 0, 6) == std::vector<f32>{60, 110, 170, 200, 200, 200});
+    }
+    SECTION("from before the destination") {
+        CHECK(along(0, 3, -2, 6) == std::vector<f32>{60, 110, 170, 200, old, old});
+    }
+    SECTION("past the end of the destination") {
+        CHECK(along(0, 3, 3, 6) == std::vector<f32>{old, old, old, 0, 20, 60});
+    }
+    SECTION("neighbours outside the blit, inside the surface") {
+        // At 3/4, 5/4, 7/4 and 9/4, from pixels 1 and 2
+        CHECK(BilinearBlit(f, 4, {0, 80, 200, 240}, {1, 0, 2, 1}, {0, 0, 4, 1}, 4, 1) ==
+              std::vector<f32>{60, 110, 170, 210});
+    }
+}
+
+TEST_CASE("The bilinear filter of a software blit copies the pixels of one that isn't scaled",
+          "[video_core][blit_edges][blit_bilinear]") {
+    BlitFixture f;
+    const Format format = GENERATE(Format::A8B8G8R8_UNORM, Format::A8R8G8B8_UNORM);
+    const auto [from, to] = GENERATE(std::array{Rect{3, 2, 20, 9}, Rect{5, 4, 20, 9}},
+                                     std::array{Rect{-4, -4, 30, 15}, Rect{30, 12, 30, 15}});
+    const auto source = MakeSurface(true);
+    const auto destination = MakeSurface(true, format);
+    f.Write(BlitFixture::Source, Pattern(1));
+    std::array<std::vector<u8>, 2> results;
+    for (const auto filter : {Fermi2D::Filter::Point, Fermi2D::Filter::Bilinear}) {
+        f.Write(BlitFixture::Destination, Pattern(2));
+        auto config = MakeConfig(from, to);
+        config.filter = filter;
+        REQUIRE(f.Blit(source, destination, config));
+        results[filter == Fermi2D::Filter::Point ? 0 : 1] = f.Read(BlitFixture::Destination);
+    }
+    CHECK((results[0] == results[1]));
+    CHECK((results[0] != Pattern(2)));
 }

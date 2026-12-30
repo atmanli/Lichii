@@ -15,6 +15,7 @@
 #include "common/driver_shader_cache.h"
 #include "common/fs/fs_paths.h"
 #include "common/fs/path_util.h"
+#include "common/memory_detect.h"
 #include "common/net/broken_pipe.h"
 #ifdef LICHII_FRIENDS
 #include "common/scm_rev.h"
@@ -228,6 +229,7 @@ int main(int argc, char* argv[]) {
     if (PrintInformationRequested(argc, argv)) {
         return 0;
     }
+    Common::LimitHeapArenas();
 #if LICHII_ROOM
     bool launch_room = false;
     for (int i = 1; i < argc; i++) {

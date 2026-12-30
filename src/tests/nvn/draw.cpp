@@ -1264,6 +1264,85 @@ TEST_CASE("NVN draw: rendering through a block view writes the compressed textur
     CHECK(stats.ops_unsupported == 0);
 }
 
+TEST_CASE("NVN draw: a dispatch keeps its buffers after the renderer copies a block view",
+          "[nvn]") {
+    auto vulkan = std::make_unique<HeadlessVulkan>();
+    if (!vulkan->device->IsOptimalBcnSupported()) {
+        SKIP("the device has no native BC4 images to read the blocks of");
+    }
+    constexpr s32 BC4 = 0x49;
+    constexpr s32 RGBA16_UINT = 0x2C;
+    constexpr u32 THREADS = 32;
+    constexpr u64 COUNTERS_OFFSET = 512 * 1024;
+    Rig rig{*vulkan};
+    rig.context.CreateTexture(MakeTexture(20, BC4, 0));
+
+    // Each thread adds one to its own word of the storage buffer.
+    const std::array<AmpereExec::Inst, 9> shader{{
+        AmpereExec::S2R(4, 33),
+        AmpereExec::MovC0(2, 0x20),
+        AmpereExec::MovC0(3, 0x24),
+        AmpereExec::MulImm(4, 4, 4),
+        AmpereExec::Add(2, 2, 4),
+        AmpereExec::Ldg(5, 2, 0),
+        {{0x05057810, 1, 0x07ffe0ff, AmpereExec::Sched}},
+        AmpereExec::Stg(2, 0, 5),
+        AmpereExec::Exit,
+    }};
+    VC::ProgramDesc program{};
+    program.serial = 22;
+    program.stage_mask = 1u << 5;
+    std::vector<u8>& control = program.control[5];
+    control.resize(0x100);
+    const auto put = [&](size_t offset, u32 word) {
+        std::memcpy(control.data() + offset, &word, sizeof(word));
+    };
+    put(0, VC::ControlMagic);
+    put(4, VC::ControlVersion);
+    put(0x38, sizeof(shader));
+    put(0x40, sizeof(shader));
+    put(0x44, sizeof(shader));
+    control[0x4c] = 32;
+    control[0x56] = 5;
+    put(0x58, THREADS);
+    put(0x5c, 1);
+    put(0x60, 1);
+    control[0xb1] = 1;
+    control[0xb2] = 1;
+    control[0xba] = 0x30;
+    program.code[5].resize(sizeof(shader));
+    std::memcpy(program.code[5].data(), shader.data(), sizeof(shader));
+    rig.context.CreateProgram(program);
+    std::memset(rig.readback + COUNTERS_OFFSET, 0, THREADS * sizeof(u32));
+
+    constexpr std::array<u32, 4> COLOR{0x1111, 0x2222, 0x3333, 0x4444};
+    std::vector<u64> list;
+    Push(list, VC::Op::BindProgram, VC::BindProgramPayload{program.serial, program.stage_mask});
+    const VC::BufferRange counters{BUFFER_POOL_VA + COUNTERS_OFFSET, THREADS * sizeof(u32)};
+    Push(list, VC::Op::BindStorageBuffers, VC::BindBuffersPayload{5, 0, 1}, Bytes(counters));
+    Push(list, VC::Op::Dispatch, VC::DispatchPayload{1, 1, 1});
+    Push(list, VC::Op::Barrier, VC::BarrierPayload{1});
+    SetTargets(list, {BlockTarget(20, 0, RGBA16_UINT)});
+    ClearColorUint(list, COLOR);
+    // The copy reads the blocks, which the renderer's own pass has to bring over first.
+    CopyToBuffer(list, 20, BUFFER_POOL_VA);
+    // Nothing is bound again.
+    Push(list, VC::Op::Dispatch, VC::DispatchPayload{1, 1, 1});
+    rig.Run(std::move(list), {20, 22});
+
+    for (u32 thread = 0; thread < THREADS; ++thread) {
+        INFO("thread " << thread);
+        u32 count = 0;
+        std::memcpy(&count, rig.readback + COUNTERS_OFFSET + thread * sizeof(u32), sizeof(count));
+        CHECK(count == 2);
+    }
+    CHECK(Block(rig.readback, 0, 0) == std::array<u16, 4>{0x1111, 0x2222, 0x3333, 0x4444});
+    CHECK(Block(rig.readback, 0, 255) == std::array<u16, 4>{0x1111, 0x2222, 0x3333, 0x4444});
+    const auto stats = rig.context.Stats();
+    CHECK(stats.ops_failed == 0);
+    CHECK(stats.ops_unsupported == 0);
+}
+
 TEST_CASE("NVN draw: rendering through a block view of a 3D texture writes its slices' blocks",
           "[nvn]") {
     auto vulkan = std::make_unique<HeadlessVulkan>();

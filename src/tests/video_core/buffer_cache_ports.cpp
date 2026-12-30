@@ -2021,6 +2021,37 @@ TEST_CASE("Constant buffer data skips WriteMemory only on pages no other buffer 
     REQUIRE_FALSE(f.cache->ConstantDataReachesBuffers(0x25000, 4));
 }
 
+TEST_CASE("A GPU write to memory that was unmapped and mapped again arms its pages",
+          "[buffer_ports][read_traps]") {
+    const bool reactive = Settings::values.use_reactive_flushing.GetValue();
+    const auto backend = Settings::values.cpu_backend.GetValue();
+    SCOPE_EXIT {
+        Settings::values.use_reactive_flushing.SetValue(reactive);
+        Settings::values.cpu_backend.SetValue(backend);
+    };
+    Settings::values.use_reactive_flushing.SetValue(true);
+    Settings::values.cpu_backend.SetValue(Settings::CpuBackend::Dynarmic);
+    Fixture f;
+    auto& memory = f.process->GetMemory();
+    auto& table = f.process->GetPageTable().GetImpl();
+    const auto id = Access::Add(*f.cache, 0x20000, 0x10000);
+    Access::MarkWritten(*f.cache, id, 0x20000, 0x1000);
+    REQUIRE(memory.IsReadTrapArmed(0x20000, 0x1000));
+
+    // The guest frees it without reading it, first on the GPU, and maps the pages again. The
+    // WriteMemory stands for the unmap from the GPU's address space, whose UnmapMemory calls it
+    // (RasterizerVulkan): only that tells this cache. A guest that maps the pages again without it
+    // still leaves the cache counting them as armed.
+    f.cache->WriteMemory(0x20000, 0x1000, false);
+    memory.UnmapRegion(table, 0x20000, 0x1000, false);
+    memory.MapMemoryRegion(table, 0x20000, 0x1000, Core::DramMemoryMap::Base + 0x20000,
+                           Common::MemoryPermission::ReadWrite, false);
+    REQUIRE_FALSE(memory.IsReadTrapArmed(0x20000, 0x1000));
+
+    Access::MarkWritten(*f.cache, id, 0x20000, 0x1000);
+    REQUIRE(memory.IsReadTrapArmed(0x20000, 0x1000));
+}
+
 TEST_CASE("Read downloads stay GPU-modified until the reading thread writes them",
           "[buffer_ports]") {
     Fixture f;

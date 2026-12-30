@@ -2,95 +2,103 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
-#include <iterator>
 
 #include "common/assert.h"
 #include "video_core/renderer_vulkan/nvn/nvn_import_registry.h"
 
 namespace Vulkan::Nvn {
 
-ImportRegistry::Entries::const_iterator ImportRegistry::FirstAfter(uintptr_t address) const {
-    auto it = entries.upper_bound(address);
-    if (it != entries.begin() && std::prev(it)->second.end > address) {
-        --it;
-    }
-    return it;
+bool ImportRegistry::BeingFreed(uintptr_t begin, uintptr_t end) const {
+    return std::ranges::any_of(entries, [&](const Entry& entry) {
+        return entry.begin < end && entry.end > begin && entry.chunk.expired();
+    });
 }
 
 std::vector<ImportRegistry::Piece> ImportRegistry::Cut(u8* host, u64 size) {
     const auto begin = reinterpret_cast<uintptr_t>(host);
     const uintptr_t end = begin + size;
-    std::vector<Piece> pieces;
-    const auto add = [&](uintptr_t from, uintptr_t to, std::shared_ptr<ImportedChunk> live) {
-        pieces.push_back({host + (from - begin), to - from, std::move(live)});
+    struct Live {
+        uintptr_t begin;
+        uintptr_t end;
+        std::shared_ptr<ImportedChunk> chunk;
     };
+    std::vector<Live> found;
     std::unique_lock lock{mutex};
     for (;;) {
-        pieces.clear();
-        bool being_freed = false;
-        uintptr_t at = begin;
-        for (auto it = FirstAfter(begin); it != entries.end() && it->first < end; ++it) {
-            std::shared_ptr<ImportedChunk> live = it->second.chunk.lock();
-            if (!live) {
-                being_freed = true;
-                break;
+        for (const Entry& entry : entries) {
+            if (entry.begin >= end || entry.end <= begin) {
+                continue;
             }
-            const uintptr_t from = (std::max)(it->first, begin);
-            const uintptr_t to = (std::min)(it->second.end, end);
-            if (from > at) {
-                add(at, from, nullptr);
+            std::shared_ptr<ImportedChunk> chunk = entry.chunk.lock();
+            if (chunk && entry.begin <= begin && entry.end >= end) {
+                // The others found may be the last owners of theirs, which need the lock to go.
+                lock.unlock();
+                return {{host, size, std::move(chunk)}};
             }
-            add(from, to, std::move(live));
-            at = to;
+            if (chunk) {
+                found.push_back({entry.begin, entry.end, std::move(chunk)});
+            }
         }
-        if (!being_freed) {
-            if (at < end) {
-                add(at, end, nullptr);
-            }
-            return pieces;
+        if (!BeingFreed(begin, end)) {
+            break;
         }
-        // One of these may be the last owner of its import, which needs the lock to go.
         lock.unlock();
-        pieces.clear();
+        found.clear();
         lock.lock();
-        freed.wait(lock, [&] {
-            for (auto it = FirstAfter(begin); it != entries.end() && it->first < end; ++it) {
-                if (it->second.chunk.expired()) {
-                    return false;
-                }
-            }
-            return true;
-        });
+        freed.wait(lock, [&] { return !BeingFreed(begin, end); });
     }
+    lock.unlock();
+
+    std::vector<Piece> pieces;
+    for (uintptr_t at = begin; at < end;) {
+        // Of the imports that have this page, the one that goes on for longest
+        const Live* best = nullptr;
+        uintptr_t next = end;
+        for (const Live& live : found) {
+            if (live.begin > at) {
+                next = (std::min)(next, live.begin);
+            } else if (live.end > at && (best == nullptr || live.end > best->end)) {
+                best = &live;
+            }
+        }
+        const uintptr_t to = best != nullptr ? (std::min)(best->end, end) : next;
+        pieces.push_back({host + (at - begin), to - at, best != nullptr ? best->chunk : nullptr});
+        at = to;
+    }
+    return pieces;
 }
 
 std::pair<uintptr_t, uintptr_t> ImportRegistry::FreeAround(uintptr_t low, uintptr_t high,
                                                            uintptr_t keep_low,
                                                            uintptr_t keep_high) const {
     std::scoped_lock lock{mutex};
-    const auto next = FirstAfter(keep_low);
-    if (next != entries.end()) {
-        high = (std::min)(high, (std::max)(next->first, keep_high));
-    }
-    if (next != entries.begin()) {
-        low = (std::max)(low, std::prev(next)->second.end);
+    for (const Entry& entry : entries) {
+        if (entry.end <= keep_low) {
+            low = (std::max)(low, entry.end);
+        } else {
+            high = (std::min)(high, (std::max)(entry.begin, keep_high));
+        }
     }
     return {low, high};
 }
 
-void ImportRegistry::Add(const std::shared_ptr<ImportedChunk>& chunk, const u8* host, u64 size) {
+void ImportRegistry::Add(const std::shared_ptr<ImportedChunk>& chunk, const u8* host, u64 size,
+                         bool again) {
     const auto begin = reinterpret_cast<uintptr_t>(host);
     std::scoped_lock lock{mutex};
-    const auto next = FirstAfter(begin);
-    ASSERT_MSG(next == entries.end() || next->first >= begin + size,
+    ASSERT_MSG(again || std::ranges::none_of(entries,
+                                             [&](const Entry& entry) {
+                                                 return entry.begin < begin + size &&
+                                                        entry.end > begin;
+                                             }),
                "guest memory imported twice at {:#x}", begin);
-    entries.insert_or_assign(begin, Entry{begin + size, chunk});
+    entries.push_back({begin, begin + size, chunk.get(), chunk});
 }
 
-void ImportRegistry::Remove(const u8* host) {
+void ImportRegistry::Remove(const ImportedChunk* chunk) {
     {
         std::scoped_lock lock{mutex};
-        entries.erase(reinterpret_cast<uintptr_t>(host));
+        std::erase_if(entries, [&](const Entry& entry) { return entry.key == chunk; });
     }
     freed.notify_all();
 }

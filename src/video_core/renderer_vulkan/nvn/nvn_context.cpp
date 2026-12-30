@@ -229,6 +229,7 @@ Context::Impl::Impl(const Device& device_, std::mutex& submit_mutex_,
                                 "over the budget they stay device-local, host memory last");
     }
     importer.emplace(device, vma.get());
+    wait_to_overlap = importer->MayUndoWrites();
     if (device.IsBufferDeviceAddressSupported() && device.IsShaderInt64Supported()) {
         pool_usage = POOL_BUFFER_USAGE_ADDRESSABLE;
     }
@@ -828,6 +829,7 @@ Context::Impl::~Impl() {
         ASSERT_MSG(sparse_pages.use_count() == 1, "a sparse backing outlives the context");
         sparse_pages.reset();
     }
+    unfinished_waits.clear();
     import_chunks.clear();
     {
         std::scoped_lock lock{imported_ranges_mutex};
@@ -2281,9 +2283,14 @@ ContextStats Context::Stats() const {
         .pools_split_imported = s.pools_split_imported.load(relaxed),
         .split_runs = s.split_runs.load(relaxed),
         .pools_in_live_imports = s.pools_in_live_imports.load(relaxed),
+        .pools_overlap_whole = s.pools_overlap_whole.load(relaxed),
         .pools_overlap_split = s.pools_overlap_split.load(relaxed),
         .pools_overlap_mirrored = s.pools_overlap_mirrored.load(relaxed),
         .split_runs_in_live_imports = s.split_runs_in_live_imports.load(relaxed),
+        .overlap_waits = s.overlap_waits.load(relaxed),
+        .overlap_wait_timeouts = s.overlap_wait_timeouts.load(relaxed),
+        .overlap_wait_ns = s.overlap_wait_ns.load(relaxed),
+        .overlap_longest_wait_ns = s.overlap_longest_wait_ns.load(relaxed),
         .mirror_uploads = s.mirror_uploads.load(relaxed),
         .mirror_upload_runs = s.mirror_upload_runs.load(relaxed),
         .mirror_upload_bytes = s.mirror_upload_bytes.load(relaxed),
@@ -2771,9 +2778,13 @@ std::string Context::DescribeState() const {
         text += fmt::format(" pools(imported/mirrored: runs,no_import)={}/{}: {},{}",
                             c.pools_imported, c.pools_mirrored, c.pools_mirrored_discontiguous,
                             c.pools_mirrored_no_import);
-        text += fmt::format(" pools_on_live_imports(bound/split/mirrored/runs)={}/{}/{}/{}",
-                            c.pools_in_live_imports, c.pools_overlap_split,
-                            c.pools_overlap_mirrored, c.split_runs_in_live_imports);
+        text +=
+            fmt::format(" pools_on_live_imports(bound/whole/split/mirrored/runs)={}/{}/{}/{}/{}",
+                        c.pools_in_live_imports, c.pools_overlap_whole, c.pools_overlap_split,
+                        c.pools_overlap_mirrored, c.split_runs_in_live_imports);
+        text += fmt::format(" overlap_waits(n/timeouts/ms/longest_ms)={}/{}/{:.1f}/{:.1f}",
+                            c.overlap_waits, c.overlap_wait_timeouts, c.overlap_wait_ns / 1e6,
+                            c.overlap_longest_wait_ns / 1e6);
         text += fmt::format(
             " mirror(uploads/copies/MiB/clean/pages_hashed/pages_trusted)={}/{}/{}/{}/{}/{}",
             c.mirror_uploads, c.mirror_upload_runs, c.mirror_upload_bytes >> 20,
@@ -2938,6 +2949,7 @@ void Context::CollectStats(std::vector<VideoCommon::Nvn::SinkStat>& out) const {
     out.push_back(
         {"pools_split_imported: host runs that another import had", s.split_runs_in_live_imports});
     out.push_back({"pools_imported: in the import of another pool", s.pools_in_live_imports});
+    out.push_back({"pools_imported: other imports had part of it", s.pools_overlap_whole});
     out.push_back({"pools_split_imported: other imports had part of it", s.pools_overlap_split});
     out.push_back({"pools_mirrored: other imports had part of it", s.pools_overlap_mirrored});
     out.push_back({"mirror uploads (range uses that copied pages)", s.mirror_uploads});

@@ -140,14 +140,16 @@ void Context::Impl::PinImportedHost(ImportedChunk& chunk, const void* host, u64 
 
 std::shared_ptr<ImportedChunk> Context::Impl::ImportMemory(u8* host, u64 size, VkResult& result,
                                                            std::string& error,
-                                                           HostImporter::ImportTiming* timing) {
+                                                           HostImporter::ImportTiming* timing,
+                                                           bool again,
+                                                           const HostImporter::ImportHold& hold) {
     auto chunk = std::make_shared<ImportedChunk>();
     PinImportedHost(*chunk, host, size);
-    result = importer->ImportChunk(host, size, pool_usage, *chunk, error, timing);
+    result = importer->ImportChunk(host, size, pool_usage, *chunk, error, timing, hold);
     if (result != VK_SUCCESS) {
         return nullptr;
     }
-    import_registry->Add(chunk, host, size);
+    import_registry->Add(chunk, host, size, again);
     chunk->registry = import_registry;
     return chunk;
 }
@@ -445,6 +447,94 @@ std::optional<Context::Impl::ChunkWindow> Context::Impl::ImportWindow(u64 addres
     return ChunkWindow{base - static_cast<std::ptrdiff_t>(pool_begin - low), low, high - low};
 }
 
+bool Context::Impl::PartlyImported(const Pool& pool, const u8* host) const {
+    const u64 align = importer->Alignment();
+    const u64 head = reinterpret_cast<uintptr_t>(host) % align;
+    return import_registry
+               ->Cut(const_cast<u8*>(host) - head, (head + pool.size + align - 1) & ~(align - 1))
+               .size() > 1;
+}
+
+std::unique_lock<std::mutex> Context::Impl::LockIdleQueue() {
+    using Clock = std::chrono::steady_clock;
+    std::erase_if(unfinished_waits,
+                  [](const vk::Fence& fence) { return fence.GetStatus() != VK_NOT_READY; });
+    const auto begin = Clock::now();
+    const auto finish = [&](std::unique_lock<std::mutex> lock) {
+        const auto ns = static_cast<u64>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - begin).count());
+        stats.overlap_waits.fetch_add(1, std::memory_order_relaxed);
+        stats.overlap_wait_timeouts.fetch_add(!lock, std::memory_order_relaxed);
+        stats.overlap_wait_ns.fetch_add(ns, std::memory_order_relaxed);
+        if (ns > stats.overlap_longest_wait_ns.load(std::memory_order_relaxed)) {
+            stats.overlap_longest_wait_ns.store(ns, std::memory_order_relaxed);
+        }
+        return lock;
+    };
+    if (!unfinished_waits.empty()) {
+        return finish({});
+    }
+    // Once before taking the lock, so that others wait less for it, and once with it, for what they
+    // submitted in between. A fence with no batches is signalled after all the earlier ones.
+    std::unique_lock lock{submit_mutex, std::defer_lock};
+    for (const bool hold : {false, true}) {
+        vk::Fence fence = device.GetLogical().CreateFence({
+            .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+            .pNext = nullptr,
+            .flags = 0,
+        });
+        lock.lock();
+        VkResult result = queue.Submit({}, *fence);
+        if (!hold) {
+            lock.unlock();
+        }
+        if (result == VK_SUCCESS) {
+            const auto left = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                begin + overlap_wait_limit - Clock::now());
+            result = fence.Wait(static_cast<u64>((std::max)(left.count(), std::int64_t{0})));
+            if (result != VK_SUCCESS) {
+                // It has to live until it's signalled.
+                unfinished_waits.push_back(std::move(fence));
+            }
+        }
+        if (result != VK_SUCCESS) {
+            if (result == VK_ERROR_DEVICE_LOST) {
+                NoteDeviceLost("waiting for an idle GPU");
+            }
+            return finish({});
+        }
+    }
+    return finish(std::move(lock));
+}
+
+std::shared_ptr<ImportedChunk> Context::Impl::ImportOverlapping(const Pool& pool, u8* host,
+                                                                VkResult& result,
+                                                                std::string& error) {
+    const auto begin = std::chrono::steady_clock::now();
+    // The GPU may write to the pages through their other import, and only an idle one surely
+    // doesn't. Drivers that don't undo writes need no wait.
+    HostImporter::ImportHold hold;
+    if (wait_to_overlap) {
+        hold = [this] { return LockIdleQueue(); };
+    }
+    HostImporter::ImportTiming timing{};
+    std::shared_ptr<ImportedChunk> chunk =
+        ImportMemory(host, pool.size, result, error, &timing, true, hold);
+    const u64 ns = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                        std::chrono::steady_clock::now() - begin)
+                                        .count());
+    chunk_imports.fetch_add(1, std::memory_order_relaxed);
+    chunk_import_ns.fetch_add(ns, std::memory_order_relaxed);
+    chunk_import_bytes.fetch_add(pool.size, std::memory_order_relaxed);
+    LOG_INFO(Render_Vulkan,
+             "[nvn] pool {:#x} ({:#x} bytes, flags {:#x}): other imports have part of it, imported "
+             "whole: {:.2f} ms (make resident {:.2f} ms, wait for the GPU {:.2f} ms, allocate "
+             "{:.2f} ms), result {}",
+             pool.address, pool.size, pool.flags, ns / 1e6, timing.resident_ns / 1e6,
+             timing.wait_ns / 1e6, timing.alloc_ns / 1e6, static_cast<int>(result));
+    return chunk;
+}
+
 VkResult Context::Impl::ImportPoolBuffer(Pool& pool, u8* host, bool& partly_live,
                                          std::string& error) {
     const u64 address = pool.address;
@@ -457,12 +547,20 @@ VkResult Context::Impl::ImportPoolBuffer(Pool& pool, u8* host, bool& partly_live
             import_registry->Cut(host - head, (head + size + align - 1) & ~(align - 1));
         if (pieces.size() > 1) {
             partly_live = true;
-            error = "other imports have part of its memory";
-            return VK_ERROR_INITIALIZATION_FAILED;
+        } else {
+            chunk = std::move(pieces.front().live);
         }
-        chunk = std::move(pieces.front().live);
     }
-    if (chunk) {
+    if (partly_live) {
+        VkResult result{};
+        std::string reason;
+        chunk = ImportOverlapping(pool, host, result, reason);
+        if (!chunk) {
+            error = fmt::format("other imports have part of its memory, and whole: {}", reason);
+            return result;
+        }
+        stats.pools_overlap_whole.fetch_add(1, std::memory_order_relaxed);
+    } else if (chunk) {
         if (!chunk->window) {
             stats.pools_in_live_imports.fetch_add(1, std::memory_order_relaxed);
         }
@@ -633,7 +731,9 @@ void Context::Impl::BackingMain() {
             const u8* host = (pool->flags & PoolFlag::CpuNoAccess)
                                  ? nullptr
                                  : GuestPointer(pool->address, pool->size);
-            return host != nullptr && InImportedChunk(host, pool->size);
+            // One that is partly imported may have to wait for the GPU: the replay thread's part.
+            return host != nullptr && (InImportedChunk(host, pool->size) ||
+                                       (HostImportEnabled() && PartlyImported(*pool, host)));
         };
         if (skip()) {
             continue;
@@ -762,10 +862,11 @@ void Context::Impl::BackPoolLocked(Pool& pool_ref) {
                                      "[nvn] pool {:#x} ({:#x} bytes, flags {:#x}) split-imported "
                                      "as {} runs (first break at +{:#x}, {:.1f} ms): raw global "
                                      "memory reads the guest bytes, device-local buffer deferred "
-                                     "until first buffer use",
+                                     "until first buffer use{}{}",
                                      desc.guest_address, desc.size, desc.flags,
-                                     pool->split_runs.size(), first_break,
-                                     since(split_begin) / 1e6);
+                                     pool->split_runs.size(), first_break, since(split_begin) / 1e6,
+                                     partly_live ? ": " : "",
+                                     partly_live ? import_error : std::string{});
                             return;
                         }
                     } else {

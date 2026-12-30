@@ -803,9 +803,14 @@ struct Context::Impl {
         std::atomic<u64> pools_split_imported{};
         std::atomic<u64> split_runs{};
         std::atomic<u64> pools_in_live_imports{};
+        std::atomic<u64> pools_overlap_whole{};
         std::atomic<u64> pools_overlap_split{};
         std::atomic<u64> pools_overlap_mirrored{};
         std::atomic<u64> split_runs_in_live_imports{};
+        std::atomic<u64> overlap_waits{};
+        std::atomic<u64> overlap_wait_timeouts{};
+        std::atomic<u64> overlap_wait_ns{};
+        std::atomic<u64> overlap_longest_wait_ns{};
         std::atomic<u64> mirror_upload_bytes{};
         std::atomic<u64> mirror_upload_runs{};
         std::atomic<u64> mirror_uploads{};
@@ -1646,12 +1651,26 @@ struct Context::Impl {
         u64 size;
     };
     bool UploadPoolRanges(std::span<const PoolUpload> ranges, bool in_use);
-    /// partly_live: some of its pages are in other imports, so one buffer can't have them all.
+    /// Whether other imports have some of the pool's pages, but none has them all.
+    [[nodiscard]] bool PartlyImported(const Pool& pool, const u8* host) const;
+    /// Holds back every submission and returns once the GPU is idle. Empty if it takes longer than
+    /// overlap_wait_limit, and at once while the GPU is still behind the last time that it did.
+    /// Only for the replay thread.
+    [[nodiscard]] std::unique_lock<std::mutex> LockIdleQueue();
+    std::chrono::nanoseconds overlap_wait_limit{std::chrono::milliseconds{200}};
+    bool wait_to_overlap{};                  ///< Whether importing pages again waits for the GPU
+    std::vector<vk::Fence> unfinished_waits; ///< Fences of LockIdleQueue that it gave up on
+    /// Imports pages of which other imports have a part, all in one.
+    [[nodiscard]] std::shared_ptr<ImportedChunk> ImportOverlapping(const Pool& pool, u8* host,
+                                                                   VkResult& result,
+                                                                   std::string& error);
+    /// partly_live: other imports have some of its pages, and it couldn't be imported whole.
     VkResult ImportPoolBuffer(Pool& pool, u8* host, bool& partly_live, std::string& error);
-    /// Imports pages that no import has, and lists them.
+    /// Imports pages that no import has, unless it's again, and lists them.
     [[nodiscard]] std::shared_ptr<ImportedChunk> ImportMemory(
         u8* host, u64 size, VkResult& result, std::string& error,
-        HostImporter::ImportTiming* timing = nullptr);
+        HostImporter::ImportTiming* timing = nullptr, bool again = false,
+        const HostImporter::ImportHold& hold = {});
     void PinImportedHost(ImportedChunk& chunk, const void* host, u64 size);
     void CreateTextureNow(const VC::TextureDesc& desc);
     [[nodiscard]] std::shared_ptr<Texture> BuildTexture(const VC::TextureDesc& desc);

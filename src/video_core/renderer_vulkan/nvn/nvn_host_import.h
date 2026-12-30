@@ -3,7 +3,9 @@
 
 #pragma once
 
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 
 #include "common/common_types.h"
@@ -81,6 +83,10 @@ public:
 
     [[nodiscard]] bool IsAligned(const void* ptr, u64 size) const noexcept;
 
+    /// Whether an import may undo what is written to its pages meanwhile. Then nothing may write
+    /// there, neither the CPU (GuardImport) nor the GPU.
+    [[nodiscard]] bool MayUndoWrites() const noexcept;
+
     /// backing: the guest memory that ptr is in, or null when it is in none.
     VkResult Import(void* ptr, VkDeviceSize size, Common::HostMemory* backing,
                     VkBufferUsageFlags usage, ImportedBuffer& out, std::string& error) const;
@@ -99,11 +105,17 @@ public:
     struct ImportTiming {
         u64 resident_ns{};
         u64 props_ns{};
+        u64 wait_ns{};
         u64 alloc_ns{};
     };
 
+    /// Called when all but the driver's import is done. The lock is held until that is over. An
+    /// empty one leaves the memory unimported.
+    using ImportHold = std::function<std::unique_lock<std::mutex>()>;
+
     VkResult ImportChunk(u8* ptr, VkDeviceSize size, VkBufferUsageFlags usage, ImportedChunk& out,
-                         std::string& error, ImportTiming* timing = nullptr) const;
+                         std::string& error, ImportTiming* timing = nullptr,
+                         const ImportHold& hold = {}) const;
 
     VkResult CreateBufferInChunk(const ImportedChunk& chunk, VkDeviceSize offset, VkDeviceSize size,
                                  VkBufferUsageFlags usage, vk::Buffer& out,

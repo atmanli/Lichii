@@ -117,9 +117,14 @@ struct ContextStats {
     u64 pools_split_imported{};
     u64 split_runs{};
     u64 pools_in_live_imports{};
+    u64 pools_overlap_whole{};
     u64 pools_overlap_split{};
     u64 pools_overlap_mirrored{};
     u64 split_runs_in_live_imports{};
+    u64 overlap_waits{};
+    u64 overlap_wait_timeouts{};
+    u64 overlap_wait_ns{};
+    u64 overlap_longest_wait_ns{};
     u64 mirror_uploads{};
     u64 mirror_upload_runs{};
     u64 mirror_upload_bytes{};

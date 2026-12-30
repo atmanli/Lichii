@@ -104,7 +104,7 @@ ImportedChunk::~ImportedChunk() {
         pin_memory->UnpinHostRange(pin_host, pin_size);
     }
     if (registry) {
-        registry->Remove(host);
+        registry->Remove(this);
     }
 }
 
@@ -168,6 +168,10 @@ HostImporter::HostImporter(const Device& device_, VmaAllocator allocator_)
         get_properties = nullptr;
         min_alignment = 0;
     }
+}
+
+bool HostImporter::MayUndoWrites() const noexcept {
+    return NeedsGuard(device);
 }
 
 bool HostImporter::IsAligned(const void* ptr, u64 size) const noexcept {
@@ -313,8 +317,8 @@ VkResult HostImporter::Import(void* ptr, VkDeviceSize size, Common::HostMemory* 
 }
 
 VkResult HostImporter::ImportChunk(u8* ptr, VkDeviceSize size, VkBufferUsageFlags usage,
-                                   ImportedChunk& out, std::string& error,
-                                   ImportTiming* timing) const {
+                                   ImportedChunk& out, std::string& error, ImportTiming* timing,
+                                   const ImportHold& hold) const {
     using Clock = std::chrono::steady_clock;
     const auto ns_since = [](Clock::time_point begin) {
         return static_cast<u64>(
@@ -419,6 +423,18 @@ VkResult HostImporter::ImportChunk(u8* ptr, VkDeviceSize size, VkBufferUsageFlag
         .memoryTypeIndex = type_index,
     };
     VkDeviceMemory raw_memory{};
+    std::unique_lock<std::mutex> held;
+    if (hold) {
+        begin = Clock::now();
+        held = hold();
+        if (timing) {
+            timing->wait_ns = ns_since(begin);
+        }
+        if (!held) {
+            error = "the GPU wasn't idle in time";
+            return VK_TIMEOUT;
+        }
+    }
     Common::ImportGuard guard;
     if (!GuardImport(device, out.pin_memory, ptr, size, view, guard, error)) {
         return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -429,6 +445,9 @@ VkResult HostImporter::ImportChunk(u8* ptr, VkDeviceSize size, VkBufferUsageFlag
         timing->alloc_ns = ns_since(begin);
     }
     guard.reset();
+    if (held) {
+        held.unlock();
+    }
     if (result != VK_SUCCESS) {
         error = "vkAllocateMemory (chunk import) failed";
         return result;

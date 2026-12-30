@@ -43,7 +43,7 @@ void TranslatorVisitor::PIXLD(u64 insn) {
         X(pixld.dest_reg, ir.SampleId());
         break;
     default:
-        throw NotImplementedException("Mode {}", pixld.mode.Value());
+        throw NotImplementedException("PIXLD mode {}", pixld.mode.Value());
     }
 }
 

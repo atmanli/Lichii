@@ -401,6 +401,11 @@ public:
 
     void DownloadMemory(DAddr device_addr, u64 size);
 
+    /// Downloads several ranges with a single wait for the host GPU.
+    void DownloadMemory(std::span<const std::pair<DAddr, u64>> ranges) {
+        DownloadRangesMemory(ranges);
+    }
+
     /// DownloadMemory for a guest CPU read: submits the copies without waiting for the host GPU,
     /// for FinishReadDownloads to write to guest memory. Their ranges stay GPU-modified until
     /// then, and another read of them waits for these copies (GetFlushArea: in_flight).

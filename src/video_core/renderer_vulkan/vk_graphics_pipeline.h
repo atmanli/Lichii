@@ -350,6 +350,13 @@ public:
         }
         return false;
     }
+    [[nodiscard]] std::span<const Shader::Info> StageInfos() const noexcept {
+        return stage_infos;
+    }
+    [[nodiscard]] bool HasHandlePrograms() const noexcept {
+        return std::ranges::any_of(
+            stage_infos, [](const Shader::Info& info) { return !info.handle_programs.empty(); });
+    }
     [[nodiscard]] bool HasUnlendImages() const noexcept {
         return unlend_images;
     }

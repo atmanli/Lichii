@@ -2362,6 +2362,26 @@ TEST_CASE("CbufBinding inline data and bindless cbuf storage base decode correct
           }) == 0x00000077U);
 }
 
+TEST_CASE("The pages handle programs read are noted once per stage until they are taken",
+          "[video_core][texture_handles]") {
+    using VideoCommon::HandleReadPages;
+    using Page = HandleReadPages::Page;
+    const std::array<Shader::Info, 2> stages{};
+    static_cast<void>(HandleReadPages::Take());
+    HandleReadPages::Note(stages[1], 0x5004);
+    HandleReadPages::Note(stages[0], 0x5ffc);
+    HandleReadPages::Note(stages[0], 0x5000);
+    HandleReadPages::Note(stages[0], 0x3000);
+    HandleReadPages::Note(stages[0], 0);
+    const std::vector<Page> expected{
+        {&stages[0], 0x3000}, {&stages[0], 0x5000}, {&stages[1], 0x5000}};
+    CHECK(HandleReadPages::Take() == expected);
+    CHECK(HandleReadPages::Take().empty());
+    // A page read again after a take is noted again.
+    HandleReadPages::Note(stages[0], 0x3000);
+    CHECK(HandleReadPages::Take() == std::vector<Page>{{&stages[0], 0x3000}});
+}
+
 TEST_CASE("A loop's handle read as half of a pair after its use is refused as a word is",
           "[video_core][texture_handles]") {
     // The latch takes the next handle from an element of a 64-bit read at an index, and the entry

@@ -277,6 +277,7 @@ public:
         ListOwed,
         Gather,
         IndirectReset,
+        HandleTables, ///< texture handles come from a table the GPU wrote (SyncHandlePages)
         Count,
     };
     void NoteLent(UnlendReason reason) {

@@ -82,7 +82,6 @@ TEST_CASE("A failed load whose cleanup throws runs cleanup once",
         Common::g_wall_clock.SetGuestCNTFRQ(previous_frequency);
         // Lichii has to be restarted after this. The tests that follow in this process don't.
         Core::Nx2Debug::SessionUse::EndTeardown();
-        Network::RestartSocketOperations();
     };
 
     std::optional<Core::System> system{std::in_place};
@@ -106,6 +105,8 @@ TEST_CASE("A failed load whose cleanup throws runs cleanup once",
 
     // Finish the kernel shutdown the synthetic failure interrupted, so the System can be destroyed.
     CHECK(system->Kernel().Shutdown());
+    // It reads from the pipe that goes with the System.
+    Network::RestartSocketOperations();
     system.reset();
 }
 
@@ -119,7 +120,6 @@ TEST_CASE("A failed load whose exception cleanup throws keeps the first error an
         Common::g_wall_clock.SetGuestCNTFRQ(previous_frequency);
         // Lichii has to be restarted after this. The tests that follow in this process don't.
         Core::Nx2Debug::SessionUse::EndTeardown();
-        Network::RestartSocketOperations();
     };
 
     std::optional<Core::System> system{std::in_place};
@@ -150,5 +150,7 @@ TEST_CASE("A failed load whose exception cleanup throws keeps the first error an
 
     // Finish the kernel shutdown the synthetic failure interrupted, so the System can be destroyed.
     CHECK(kernel.Shutdown());
+    // It reads from the pipe that goes with the System.
+    Network::RestartSocketOperations();
     system.reset();
 }

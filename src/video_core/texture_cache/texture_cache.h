@@ -4056,6 +4056,7 @@ std::optional<VideoCore::RasterizerDownloadArea> TextureCache<P>::GetFlushArea(
     }
     if (area) {
         // The flush covers the read's pages whole: the other images and buffer data on them too.
+        // DownloadImages leaves out what it has no memory to copy, and arms that again later.
         ForgetReadTraps(area->start_address, area->end_address - area->start_address);
         return area;
     }
@@ -4069,6 +4070,8 @@ std::optional<VideoCore::RasterizerDownloadArea> TextureCache<P>::GetFlushArea(
     // need theirs again. They stay forgotten here, so that the next arm of the page still ends the
     // cores' read areas. A further write to the same image doesn't arm (MarkModification), and
     // doesn't have to: its trap is set, and the area of this read stops short of it.
+    // An image that DownloadImages left out gets its trap back here before TickFrame arms it, so
+    // each read beside it can cost the next read of the image one more try.
     ForEachImageInRegion(page_begin, page_end - page_begin, [&](ImageId, ImageBase& image) {
         if (False(image.flags & ImageFlagBits::GpuModified) ||
             False(image.flags & ImageFlagBits::Tracked)) {

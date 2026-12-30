@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Lichii contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <atomic>
 #include <cstring>
 #include <memory>
 #include <optional>
@@ -35,6 +36,7 @@
 namespace {
 
 namespace FastDraw = VideoCommon::Nx2FastDraw;
+using Tegra::Texture::MsaaMode;
 
 class HeadlessContext final : public Core::Frontend::GraphicsContext {};
 
@@ -61,6 +63,46 @@ constexpr u32 ImageHeight = 64;
 constexpr DAddr Source = Base + 0x10000;
 constexpr u32 SourceWidth = 16;
 constexpr u32 SourceHeight = 8;
+
+// The driver has no memory for the image that a multisampled one is copied out through.
+std::atomic<bool> no_msaa_scratch{};
+std::atomic<int> refusals{};
+PFN_vkGetDeviceProcAddr get_device_proc_addr{};
+PFN_vkCreateImage create_image{};
+
+VKAPI_ATTR VkResult VKAPI_CALL CreateImage(VkDevice device, const VkImageCreateInfo* info,
+                                           const VkAllocationCallbacks* callbacks, VkImage* image) {
+    constexpr VkImageUsageFlags attachment =
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    if (no_msaa_scratch && info->samples == VK_SAMPLE_COUNT_1_BIT &&
+        (info->usage & ~attachment) == VK_IMAGE_USAGE_TRANSFER_SRC_BIT) {
+        ++refusals;
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    return create_image(device, info, callbacks, image);
+}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GetDeviceProcAddr(VkDevice device, const char* name) {
+    const PFN_vkVoidFunction function = get_device_proc_addr(device, name);
+    if (std::strcmp(name, "vkCreateImage") == 0) {
+        create_image = reinterpret_cast<PFN_vkCreateImage>(function);
+        return reinterpret_cast<PFN_vkVoidFunction>(&CreateImage);
+    }
+    return function;
+}
+
+/// Its device is made again, because the memory allocator takes the device's functions then.
+struct RefusingTestDevice : VideoCore::Tests::VulkanTestDevice {
+    RefusingTestDevice() {
+        const VkPhysicalDevice physical = device->GetPhysical();
+        get_device_proc_addr = dld.vkGetDeviceProcAddr;
+        dld.vkGetDeviceProcAddr = &GetDeviceProcAddr;
+        device.emplace(**instance, Vulkan::vk::PhysicalDevice(physical, dld), VK_NULL_HANDLE, dld);
+    }
+    ~RefusingTestDevice() {
+        no_msaa_scratch = false;
+    }
+};
 
 /// Software read traps on a Switch 1 title whose reads flush the buffer data. The globals that a
 /// rasterizer or the test changes go back at the end.
@@ -164,7 +206,8 @@ struct Fixture {
     }
 
     /// The GPU fills an image: every byte of it is `value` afterwards.
-    void ClearImage(DAddr address, u32 width, u32 height, u8 value) {
+    void ClearImage(DAddr address, u32 width, u32 height, u8 value,
+                    MsaaMode samples = MsaaMode::Msaa1x1) {
         auto& maxwell_3d = channel.payload->maxwell_3d;
         auto& regs = maxwell_3d.regs;
         auto& rt = regs.rt[0];
@@ -176,6 +219,7 @@ struct Fixture {
         rt.tile_mode = {};
         rt.depth.Assign(1);
         rt.array_pitch = width * height;
+        regs.anti_alias_samples_mode = samples;
         regs.rt_control = {};
         regs.rt_control.count.Assign(1);
         regs.surface_clip.width.Assign(width);
@@ -215,6 +259,9 @@ struct Fixture {
     void WriteImage(u8 value) {
         ClearImage(Image, ImageWidth, ImageHeight, value);
     }
+    void WriteMultisampledImage(u8 value) {
+        ClearImage(Image, ImageWidth, ImageHeight, value, MsaaMode::Msaa2x2);
+    }
 
     /// Runs `body` on a thread the kernel counts as core 0, which keeps a read area.
     template <typename Func>
@@ -227,7 +274,7 @@ struct Fixture {
 
     GlobalsGuard globals;
     ScopedSystemTestContext context;
-    VideoCore::Tests::VulkanTestDevice test;
+    RefusingTestDevice test;
     Core::System system;
     Core::DeviceMemory physical;
     Tegra::MaxwellDeviceMemoryManager device_memory{physical};
@@ -326,6 +373,66 @@ TEST_CASE("Guest reads of a page with an image and buffer data see each GPU writ
         CHECK(first == 0);
         CHECK(asked == 0);
         CHECK(second == 0x22);
+    }
+    CHECK_FALSE(f->failed);
+}
+
+TEST_CASE("A multisampled image without memory to copy it out doesn't hold a guest read up",
+          "[video_core][vulkan][read_traps]") {
+    const auto f = std::make_unique<Fixture>();
+    auto& guest = f->Guest();
+    int before = -1;
+    int asked = -1;
+    int beside = -1;
+    int tries = -1;
+    int after = -1;
+    f->WriteMultisampledImage(0x22);
+    refusals = 0;
+    no_msaa_scratch = true;
+    f->OnCore([&] {
+        // The read ends with the old bytes, and the next ones don't try again.
+        before = guest.Read8(Image);
+        (void)guest.Read8(Image);
+        (void)guest.Read8(Image + 0x1000);
+        asked = f->asked;
+    });
+    CHECK(asked == 1);
+    CHECK(before == 0);
+    // The allocator asks the driver more than once in each try.
+    const int each = refusals;
+    REQUIRE(each > 0);
+
+    SECTION("A read beside it brings its trap back, for one more try") {
+        f->OnCore([&] {
+            f->WriteBuffer(0x33);
+            // This flushes the whole page, so it tries the image too.
+            beside = guest.Read8(BufferData);
+            tries = refusals / each;
+            before = guest.Read8(Image);
+            (void)guest.Read8(Image);
+        });
+        CHECK(beside == 0x33);
+        CHECK(tries == 2);
+        CHECK(before == 0);
+        CHECK(refusals == 3 * each);
+    }
+    SECTION("With memory after a read beside it, the next read sees it") {
+        f->OnCore([&] {
+            f->WriteBuffer(0x33);
+            beside = guest.Read8(BufferData);
+            no_msaa_scratch = false;
+            after = guest.Read8(Image);
+        });
+        CHECK(beside == 0x33);
+        CHECK(after == 0x22);
+    }
+    SECTION("With memory again and no other read, it is armed after a while") {
+        no_msaa_scratch = false;
+        for (int frame = 0; frame < 61; ++frame) {
+            f->rasterizer->TickFrame();
+        }
+        f->OnCore([&] { after = guest.Read8(Image); });
+        CHECK(after == 0x22);
     }
     CHECK_FALSE(f->failed);
 }

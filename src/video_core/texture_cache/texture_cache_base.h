@@ -1377,7 +1377,8 @@ private:
     u64 host_oom_retry_frame{};
     u64 download_oom_retry_frame{};
     /// Guest memory of images a read couldn't download. The read disarmed its traps, and they are
-    /// armed again at the frame below: at once, the read would trap forever.
+    /// armed again at the frame below: at once, the read would trap forever. A read beside one that
+    /// flushes no image sets its trap sooner (GetFlushArea).
     KeepRanges refused_read_ranges;
     u64 refused_read_retry_frame{};
     u64 refused_helpers{};

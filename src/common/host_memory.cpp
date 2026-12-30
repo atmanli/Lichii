@@ -581,6 +581,11 @@ public:
         return true;
     }
 
+    /// Held by whoever looks at which pages are committed and commits the others.
+    [[nodiscard]] std::shared_lock<std::shared_mutex> LockCommits() {
+        return std::shared_lock{protect_mutex};
+    }
+
     /// Commits section pages through the backing view, which makes them valid in every view.
     bool Commit(size_t offset, size_t length) {
         return VirtualAlloc(backing_base + offset, length, MEM_COMMIT, PAGE_READWRITE) != nullptr;
@@ -1969,6 +1974,9 @@ bool HostMemory::CommitBacking(size_t physical_offset, size_t length) {
     // Requests stay within backing_size; the commits cover whole pages of the section.
     const size_t limit = AlignUp(backing_size, PageAlignment);
     const size_t last = (physical_offset + length - 1) >> GranuleShift;
+    // Committing a page again makes it writable again. From the look at a granule's bit until its
+    // commit is done, nothing may protect it.
+    const std::shared_lock lock = impl->LockCommits();
     for (size_t index = physical_offset >> GranuleShift; index <= last;) {
         if ((granules[index].load(std::memory_order_acquire) & GranuleCommitted) != 0) {
             ++index;

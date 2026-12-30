@@ -1282,6 +1282,22 @@ private:
 
     void DownloadRangesMemory(std::span<const std::pair<DAddr, u64>> ranges);
 
+    /// A staging buffer for a download, or none when there is no memory for it.
+    [[nodiscard]] std::optional<Async_Buffer> TryDownloadStagingBuffer(u64 size,
+                                                                       bool deferred = false);
+
+    /// Waits for the copies recorded to a download's staging buffer, made visible to the host.
+    void FinishDownload();
+
+    /// Downloads copies there is no staging buffer for (TryDownloadStagingBuffer) through a
+    /// smaller one, waiting for the GPU at each piece: slow, but guest memory gets every byte.
+    /// `get_copy(index)` returns the buffer and the copy; its dst_offset is only used with
+    /// `held`: the bytes then go there and not to guest memory. The GPU-modified marks are left to
+    /// the caller. Throws when not even a small piece fits.
+    template <typename GetCopy>
+    void DownloadInPieces(size_t num_copies, u64 total_size_bytes, GetCopy&& get_copy,
+                          std::span<u8> held = {});
+
     /// ClearDownload, for the downloads taken at fences only.
     void ClearFenceDownloads(DAddr device_addr, u64 size);
 
@@ -1826,8 +1842,13 @@ private:
     /// fence pops. A write to a range after a download was taken removes it from that download
     /// (and every other pending one): its bytes are older than the write.
     std::deque<Common::RangeSet<DAddr>> pending_download_ranges;
+    /// The bytes of the async_buffers entries downloaded in pieces, oldest first: those entries
+    /// point here and not to a staging buffer.
+    std::deque<std::vector<u8>> held_downloads;
     PendingCpuWrites pending_cpu_writes;
     std::optional<Async_Buffer> current_buffer;
+    /// When DownloadInPieces last logged
+    std::optional<std::chrono::steady_clock::time_point> last_pieces_log;
 
     /// EDEN_NX2_READ_CHECK (1 in n read downloads): what a synchronous flush of
     /// the read would have copied, copied again in the same submission, to compare guest memory
@@ -1891,6 +1912,7 @@ private:
     struct ReadDownload {
         u64 tick{}; ///< The submission with the copies
         Async_Buffer staging{};
+        std::vector<u8> held; ///< The bytes, when downloaded in pieces: `staging` points here
         std::shared_ptr<Nx2PendingReadTick<Async_Buffer>> pending;
         /// src_offset: the device address copied; dst_offset: where it is in `staging`.
         boost::container::small_vector<BufferCopy, 16> copies;

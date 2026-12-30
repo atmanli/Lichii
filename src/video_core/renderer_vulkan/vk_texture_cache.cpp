@@ -1633,6 +1633,16 @@ StagingBufferRef TextureCacheRuntime::UploadStagingBuffer(size_t size, bool defe
     if (const auto buffer = staging_buffer_pool.TryRequest(size, MemoryUsage::Upload, deferred)) {
         return *buffer;
     }
+    // Batched ASTC decodes keep their staging maps in the open tick, which the pool's
+    // recovery (#1993) cannot reclaim. Submit them here, before the next upload, and retry.
+    // Only on this path: a submit from inside the pool could land mid-draw (#1993).
+    if (astc_decoder_pass) {
+        astc_decoder_pass->FlushPending();
+        if (const auto buffer =
+                staging_buffer_pool.TryRequest(size, MemoryUsage::Upload, deferred)) {
+            return *buffer;
+        }
+    }
     // Some callers don't recover: the log then says what ended the process.
     if (upload_failure_log.ShouldLog(size, StagingFailureLog::Clock::now())) {
         LOG_ERROR(Render_Vulkan, "No memory for a {} byte staging buffer (usage {})", size,
@@ -4165,6 +4175,9 @@ vk::Image TextureCacheRuntime::AcquireTransientImage(
 }
 
 void TextureCacheRuntime::TickFrame() {
+    if (astc_decoder_pass) {
+        astc_decoder_pass->FlushPending();
+    }
     if (ImagePoolEnabled()) {
         if (ImagePool* const pool = GetImagePool()) {
             pool->Maintain();

@@ -102,11 +102,10 @@ public:
     StatefulThreadWorker(StatefulThreadWorker&&) = delete;
 
     void QueueWork(Task work) {
-        {
-            std::unique_lock lock{queue_mutex};
-            requests.emplace(std::move(work));
-            ++work_scheduled;
-        }
+        // Notified with the lock held: once the work is done, this object can be destroyed.
+        std::scoped_lock lock{queue_mutex};
+        requests.emplace(std::move(work));
+        ++work_scheduled;
         condition.notify_one();
     }
 

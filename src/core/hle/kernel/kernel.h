@@ -124,10 +124,14 @@ public:
     /// Close all active services in use by the kernel instance.
     void CloseServices();
 
-    /// After CloseServices, waits until the services on the guest cores have returned. What
-    /// ShutdownCores cuts short never frees its locks or takes back its callbacks, which the next
-    /// game then meets. Only for guest cores that run: otherwise none of them ever returns.
+    /// After CloseServices, waits until the services on the guest cores have returned and their
+    /// threads have exited. What ShutdownCores cuts short never frees its locks or takes back its
+    /// callbacks, which the rest of the stop or the next game then meets. Only for guest cores that
+    /// run: otherwise none of them ever returns.
     void WaitForGuestServices();
+
+    /// Tells WaitForGuestServices that a thread has exited and is off its core.
+    void NoteThreadExited(const KThread* thread);
 
     /// After CloseServices, waits until the services on host threads have returned. One that still
     /// starts uses the service manager, Host1x and the kernel.

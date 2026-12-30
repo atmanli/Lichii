@@ -4013,10 +4013,8 @@ void RasterizerVulkan::PlayUnlentDispatch(UnlentDispatch& dispatch) {
         texture_cache.ForgetBufferContents(device_addr, size);
     }
     auto& slots = buffer_cache_runtime.Nx2Slots();
-    if (dispatch.list_slot && !slots.Held(*dispatch.list_slot)) {
-        split.NoteUnlentSlotUnheld();
-        return;
-    }
+    // Read now: the back can release the slot during the configure, and its arguments still hold.
+    const bool slot_held = !dispatch.list_slot || slots.Held(*dispatch.list_slot);
     texture_cache_runtime.EndDepthFeedback();
     ComputePipeline* const pipeline = dispatch.pipeline;
     const bool direct = !dispatch.indirect && !dispatch.list_slot;
@@ -4037,8 +4035,21 @@ void RasterizerVulkan::PlayUnlentDispatch(UnlentDispatch& dispatch) {
                                                buffer_cache.DeviceMemory(),
                                                defer_bind ? &deferred_bind : nullptr);
     }
+    // Reads already wait for it: played without the dispatch too, or they'd find stale bytes. Only
+    // after the configure, which plays the uploads and buffer copies its bytes may come from.
+    const auto play_early_download = [&] {
+        if (dispatch.early_download) {
+            buffer_cache.PlayUnlentReadDownload(*dispatch.early_download);
+        }
+    };
     if (!configured) {
         split.NoteUnlentDispatchFailed();
+        play_early_download();
+        return;
+    }
+    if (!slot_held) {
+        split.NoteUnlentSlotUnheld();
+        play_early_download();
         return;
     }
     scheduler.RequestOutsideRenderPassOperationContext();
@@ -4052,6 +4063,7 @@ void RasterizerVulkan::PlayUnlentDispatch(UnlentDispatch& dispatch) {
                 Tegra::Nx2ListIndirect::Stats::Get().slot_dispatches);
         } else if (buffer == VK_NULL_HANDLE) [[unlikely]] {
             // An unmapped argument address on a nullDescriptor device (Fritchii 763871b779).
+            play_early_download();
             return;
         }
         const bool prepared_storage = PrepareComputeStorageWrites(dispatch.written_storage_buffers);
@@ -4075,9 +4087,7 @@ void RasterizerVulkan::PlayUnlentDispatch(UnlentDispatch& dispatch) {
         if (dispatch.publish_collision_index) {
             texture_cache.PublishComputeCollisionImage(*dispatch.publish_collision_index);
         }
-        if (dispatch.early_download) {
-            buffer_cache.PlayUnlentReadDownload(*dispatch.early_download);
-        }
+        play_early_download();
         if (!dispatch.list_copies.empty()) {
             if (buffer_cache.Nx2PlayUnlentListCopies<VkBuffer>(dispatch.list_copies,
                                                                scheduler.CurrentTick()) &&
@@ -4122,9 +4132,7 @@ void RasterizerVulkan::PlayUnlentDispatch(UnlentDispatch& dispatch) {
     if (dispatch.publish_collision_index) {
         texture_cache.PublishComputeCollisionImage(*dispatch.publish_collision_index);
     }
-    if (dispatch.early_download) {
-        buffer_cache.PlayUnlentReadDownload(*dispatch.early_download);
-    }
+    play_early_download();
     if (!dispatch.list_copies.empty()) {
         if (buffer_cache.Nx2PlayUnlentListCopies<VkBuffer>(dispatch.list_copies,
                                                            scheduler.CurrentTick()) &&

@@ -431,6 +431,7 @@ IR::Program FinalizeProgram(IR::AbstractSyntaxList&& syntax_list, Environment& e
 
     Optimization::ConstantPropagationPass(env, program);
     Optimization::ValueNumberingPass(program);
+    Optimization::CheckConstantBufferBindings(program);
 
     Optimization::PositionPass(env, program);
     Optimization::BlitConstantsPass(env, program);
@@ -440,6 +441,7 @@ IR::Program FinalizeProgram(IR::AbstractSyntaxList&& syntax_list, Environment& e
     Optimization::GeometryCompactionPass(program, normalized_host_info);
     Optimization::TexturePass(env, program, normalized_host_info);
     Optimization::ValueNumberingPass(program);
+    Optimization::CheckConstantBufferBindings(program);
 
     if (Settings::values.resolution_info.active && !host_info.skip_rescaling_pass) {
         Optimization::RescalingPass(program);

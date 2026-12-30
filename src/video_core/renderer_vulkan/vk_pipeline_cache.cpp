@@ -3943,9 +3943,9 @@ void PipelineCache::EvictUnusedPipelines() {
     const u64 cutoff = frame_count - EvictAfterFrames;
     std::vector<GraphicsPipelineCacheKey> evict;
     if (const size_t kept = KeptPipelines(); kept != 0) {
-        const size_t built = static_cast<size_t>(
-            std::ranges::count_if(graphics_cache, [](const auto& entry) {
-                return entry.second != nullptr && entry.second->IsBuilt();
+        const size_t built =
+            static_cast<size_t>(std::ranges::count_if(graphics_cache, [](const auto& entry) {
+                return entry.second != nullptr && CountsAsBuilt(*entry.second);
             }));
         if (built <= kept) {
             return;
@@ -3953,8 +3953,8 @@ void PipelineCache::EvictUnusedPipelines() {
         std::vector<GraphicsPipelineCacheKey> keys;
         std::vector<u64> last_uses;
         for (const auto& [key, pipeline] : graphics_cache) {
-            if (pipeline != nullptr && pipeline.get() != current_pipeline && pipeline->IsBuilt() &&
-                pipeline->LastUse() < cutoff) {
+            if (pipeline != nullptr && pipeline.get() != current_pipeline &&
+                CountsAsBuilt(*pipeline) && pipeline->LastUse() < cutoff) {
                 keys.push_back(key);
                 last_uses.push_back(pipeline->WasUsed() ? pipeline->LastUse() : 0);
             }
@@ -3966,7 +3966,7 @@ void PipelineCache::EvictUnusedPipelines() {
         size_t kept_prebuilt = 0;
         for (const auto& [key, pipeline] : graphics_cache) {
             if (pipeline == nullptr || pipeline.get() == current_pipeline ||
-                !pipeline->IsBuilt() || pipeline->LastUse() >= cutoff) {
+                !CountsAsBuilt(*pipeline) || pipeline->LastUse() >= cutoff) {
                 continue;
             }
             if (!pipeline->WasUsed() && kept_prebuilt < MaxUnusedPrebuiltPipelines) {
@@ -3987,9 +3987,12 @@ void PipelineCache::EvictUnusedPipelines() {
         }
         evicted_hashes.insert(it->first.Hash());
         evicted_pointer_slots.Remember(it->first.Hash(), it->second->MappedPointers());
-        KeptGraphicsStages kept = it->second->TakeKeptStages();
-        const u64 bytes = kept.Bytes();
-        kept_stages.Add(it->first, std::move(kept), bytes);
+        // Without all of them it's translated again.
+        if (it->second->KeptEveryStage()) {
+            KeptGraphicsStages kept = it->second->TakeKeptStages();
+            const u64 bytes = kept.Bytes();
+            kept_stages.Add(it->first, std::move(kept), bytes);
+        }
         evicted_pipelines.emplace_back(tick, std::move(it->second));
         graphics_cache.erase(it);
     }

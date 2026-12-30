@@ -1198,7 +1198,21 @@ private:
     // blocks read as zero and nothing draws.
     bool KeepsConstantsInGpuOnlyRegions() const {
         const auto* const process = system.ApplicationProcess();
-        return process != nullptr && process->GetProgramId() == 0x0400D1D02399A000ULL;
+        return process != nullptr &&
+               (process->GetProgramId() == 0x0400D1D02399A000ULL ||
+                // Street Fighter 6: with its regions backed as they are written, its bloom
+                // threshold reads zero in some runs, and matches turn black.
+                process->GetProgramId() == StreetFighter6ProgramId);
+    }
+
+    static constexpr u64 StreetFighter6ProgramId = 0x040078001CCF6000ULL;
+
+    // Street Fighter 6: every 216 map into a GPU-only region is applied, however the region is
+    // backed and whichever other region shows the same memory. Left out, its button icons and
+    // portraits read zero.
+    bool ForcesTileMaps() const {
+        const auto* const process = system.ApplicationProcess();
+        return process != nullptr && process->GetProgramId() == StreetFighter6ProgramId;
     }
 
     // Metroid Prime 4: Beyond NS2 creates its 3D SH irradiance volume pools via 214 without
@@ -1532,13 +1546,14 @@ private:
         }
         ++m_tile_maps;
         const bool is_lazy_gpu_only = m_sparse_regions.contains(region);
-        if (is_lazy_gpu_only &&
+        const bool force = ForcesTileMaps();
+        if (is_lazy_gpu_only && !force &&
             (!MapsTilesInGpuOnlyRegions() || request.cacheable == 0 ||
              request.kind != request.fallback_kind || size > Tegra::Nx2SparseTileSize)) {
             ++m_tile_kept;
             return;
         }
-        if (!is_lazy_gpu_only && m_shared_regions.contains(region)) {
+        if (!is_lazy_gpu_only && !force && m_shared_regions.contains(region)) {
             m_shared_memory[{request.memory_handle, request.offset}] = region;
             ++m_tile_kept;
             return;
@@ -1549,7 +1564,7 @@ private:
                         gpu_address, size, request.memory_handle, request.offset);
             return;
         }
-        if (!is_lazy_gpu_only) {
+        if (!is_lazy_gpu_only && !force) {
             if (const auto other =
                     RegionSharing(request.memory_handle, request.offset, size, region)) {
                 ++m_tile_kept;

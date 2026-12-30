@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <queue>
 #include <unordered_map>
 #include <unordered_set>
@@ -693,6 +694,39 @@ bool ReachesOutsideLoads(const IR::Value& value, const IR::Inst* target, const I
     return false;
 }
 
+// Whether the value is computed from a word loaded from memory (a texture id of a material table,
+// checked against its range), however the loaded word is then selected or moved.
+bool ComputedFromLoadedWord(const IR::Value& value, const IR::Block* block) {
+    const IR::Value start{ResolveConditionalPhi(value, block)};
+    if (start.IsImmediate()) {
+        return false;
+    }
+    std::unordered_set<const IR::Inst*> visited{start.InstRecursive()};
+    std::queue<const IR::Inst*> queue;
+    queue.push(start.InstRecursive());
+    while (!queue.empty()) {
+        const IR::Inst* const inst{queue.front()};
+        queue.pop();
+        if (IsMemoryLoad(inst->GetOpcode())) {
+            return true;
+        }
+        if (IsCbufLoad(inst->GetOpcode()) || IsTextureInstruction(*inst) || IsFloatValue(*inst)) {
+            continue;
+        }
+        for (size_t arg = inst->NumArgs(); arg--;) {
+            const IR::Value arg_value{ResolveConditionalPhi(inst->Arg(arg), block)};
+            if (arg_value.IsImmediate()) {
+                continue;
+            }
+            const IR::Inst* const arg_inst{arg_value.InstRecursive()};
+            if (visited.insert(arg_inst).second) {
+                queue.push(arg_inst);
+            }
+        }
+    }
+    return false;
+}
+
 bool ReadsCbufAtDynamicOffset(const IR::Value& value) {
     const IR::Value resolved{value.Resolve()};
     if (resolved.IsImmediate()) {
@@ -728,6 +762,13 @@ std::optional<ConstBufferAddr> Track(const IR::Value& value, Environment& env, c
         // table[dynamic] | word: the word alone is not the handle.
         if (inst->GetOpcode() == IR::Opcode::BitwiseOr32 &&
             (ReadsCbufAtDynamicOffset(inst->Arg(0)) || ReadsCbufAtDynamicOffset(inst->Arg(1)))) {
+            return std::nullopt;
+        }
+        // material_table[id] | sampler: likewise. The search would pass the loaded texture id by
+        // and take the sampler's constant buffer word for the whole handle.
+        if (inst->GetOpcode() == IR::Opcode::BitwiseOr32 &&
+            (ComputedFromLoadedWord(inst->Arg(0), block) ||
+             ComputedFromLoadedWord(inst->Arg(1), block))) {
             return std::nullopt;
         }
         if (IsMemoryLoad(inst->GetOpcode()) || IsCbufLoad(inst->GetOpcode())) {
@@ -784,6 +825,13 @@ thread_local bool g_handle_index_allowed{};
 thread_local IR::Value g_handle_index{};
 thread_local int g_handle_load_depth{};
 thread_local int g_handle_scaled{};
+
+// A material picked by instance: the shader adds the instance number to a draw-wide base (a vertex
+// shader reads InstanceId, a fragment shader gets it as a float from the vertex shader). With
+// g_handle_first_instance, InstanceId is taken as zero, its value in the first instance, and so is
+// an input converted to an integer where it is added to such a base. An input that is a table index
+// of its own (a material number, say) is not: zero would be another material.
+thread_local bool g_handle_first_instance{};
 
 bool BuildHandleNode(const IR::Value& value, std::vector<u32>& code, int& budget,
                      const IR::Block* block);
@@ -867,6 +915,140 @@ bool BuildHandleProgram(const IR::Value& value, std::vector<u32>& code, int& bud
     return result;
 }
 
+// The bits of a value IsInstanceNumber accepts the operations of, with its attribute at zero.
+u32 ValueInFirstInstance(const IR::Value& value, std::unordered_map<const IR::Inst*, u32>& known) {
+    if (value.IsImmediate()) {
+        switch (value.Type()) {
+        case IR::Type::U1:
+            return value.U1() ? 1U : 0U;
+        case IR::Type::F32:
+            return std::bit_cast<u32>(value.F32());
+        default:
+            return value.U32();
+        }
+    }
+    const IR::Inst* const inst{value.InstRecursive()};
+    if (const auto it{known.find(inst)}; it != known.end()) {
+        return it->second;
+    }
+    const auto bits{[&](size_t arg) { return ValueInFirstInstance(inst->Arg(arg), known); }};
+    const auto number{[&](size_t arg) { return std::bit_cast<f32>(bits(arg)); }};
+    const u32 result{[&]() -> u32 {
+        switch (inst->GetOpcode()) {
+        case IR::Opcode::ConvertU32F32: {
+            const f32 input{number(0)};
+            return input >= 4294967296.0f ? ~0U : input > 0.0f ? static_cast<u32>(input) : 0U;
+        }
+        case IR::Opcode::Identity:
+        case IR::Opcode::ConditionRef:
+        case IR::Opcode::BitCastU32F32:
+        case IR::Opcode::BitCastF32U32:
+            return bits(0);
+        case IR::Opcode::BitwiseAnd32:
+        case IR::Opcode::LogicalAnd:
+            return bits(0) & bits(1);
+        case IR::Opcode::BitwiseOr32:
+        case IR::Opcode::LogicalOr:
+            return bits(0) | bits(1);
+        case IR::Opcode::SelectU32:
+        case IR::Opcode::SelectF32:
+            return bits(0) != 0 ? bits(1) : bits(2);
+        case IR::Opcode::LogicalNot:
+            return bits(0) ^ 1U;
+        case IR::Opcode::FPIsNan32:
+            return std::isnan(number(0)) ? 1U : 0U;
+        case IR::Opcode::FPTrunc32:
+            return std::bit_cast<u32>(std::trunc(number(0)));
+        case IR::Opcode::FPMin32:
+            return std::bit_cast<u32>(std::fmin(number(0), number(1)));
+        case IR::Opcode::FPMax32:
+            return std::bit_cast<u32>(std::fmax(number(0), number(1)));
+        case IR::Opcode::FPClamp32:
+            return std::bit_cast<u32>(std::fmin(std::fmax(number(0), number(1)), number(2)));
+        case IR::Opcode::FPOrdGreaterThanEqual32:
+            return number(0) >= number(1) ? 1U : 0U;
+        default: // The attribute
+            return 0;
+        }
+    }()};
+    known.emplace(inst, result);
+    return result;
+}
+
+// Whether the value is InstanceId or, with `from_input`, one generic input converted to an integer
+// (with the range and NaN checks of a saturating conversion), and nothing else that would make it
+// other than zero in the first instance.
+bool IsInstanceNumber(const IR::Value& value, bool from_input) {
+    if (value.IsImmediate() || value.Type() != IR::Type::U32) {
+        return false;
+    }
+    constexpr size_t MaxNodes{64};
+    std::unordered_set<const IR::Inst*> visited{value.InstRecursive()};
+    std::queue<const IR::Inst*> queue;
+    queue.push(value.InstRecursive());
+    std::optional<IR::Attribute> source;
+    bool converted{};
+    while (!queue.empty()) {
+        const IR::Inst* const inst{queue.front()};
+        queue.pop();
+        switch (inst->GetOpcode()) {
+        case IR::Opcode::GetAttribute:
+        case IR::Opcode::GetAttributeU32: {
+            const IR::Attribute attribute{inst->Arg(0).Attribute()};
+            const bool is_generic{inst->GetOpcode() == IR::Opcode::GetAttribute &&
+                                  IR::IsGeneric(attribute)};
+            if ((!is_generic && attribute != IR::Attribute::InstanceId) ||
+                (source && *source != attribute)) {
+                return false;
+            }
+            source = attribute;
+            continue;
+        }
+        case IR::Opcode::ConvertU32F32:
+            converted = true;
+            break;
+        case IR::Opcode::Identity:
+        case IR::Opcode::ConditionRef:
+        case IR::Opcode::BitCastU32F32:
+        case IR::Opcode::BitCastF32U32:
+        case IR::Opcode::BitwiseAnd32:
+        case IR::Opcode::BitwiseOr32:
+        case IR::Opcode::SelectU32:
+        case IR::Opcode::SelectF32:
+        case IR::Opcode::LogicalAnd:
+        case IR::Opcode::LogicalOr:
+        case IR::Opcode::LogicalNot:
+        case IR::Opcode::FPIsNan32:
+        case IR::Opcode::FPTrunc32:
+        case IR::Opcode::FPMin32:
+        case IR::Opcode::FPMax32:
+        case IR::Opcode::FPClamp32:
+        case IR::Opcode::FPOrdGreaterThanEqual32:
+            break;
+        default:
+            return false;
+        }
+        for (size_t arg = 0; arg < inst->NumArgs(); ++arg) {
+            const IR::Value arg_value{inst->Arg(arg)};
+            if (arg_value.IsEmpty() || arg_value.IsImmediate()) {
+                continue;
+            }
+            if (visited.insert(arg_value.InstRecursive()).second) {
+                if (visited.size() > MaxNodes) {
+                    return false;
+                }
+                queue.push(arg_value.InstRecursive());
+            }
+        }
+    }
+    if (!source || (from_input ? *source == IR::Attribute::InstanceId || !converted
+                               : *source != IR::Attribute::InstanceId)) {
+        return false;
+    }
+    std::unordered_map<const IR::Inst*, u32> known;
+    return ValueInFirstInstance(value, known) == 0;
+}
+
 bool BuildHandleNode(const IR::Value& value, std::vector<u32>& code, int& budget,
                      const IR::Block* block) {
     if (--budget < 0) {
@@ -877,6 +1059,11 @@ bool BuildHandleNode(const IR::Value& value, std::vector<u32>& code, int& budget
     if (value.IsImmediate()) {
         emit(Op::Immediate);
         code.push_back(value.Type() == IR::Type::U1 ? (value.U1() ? 1U : 0U) : value.U32());
+        return true;
+    }
+    if (g_handle_first_instance && g_handle_load_depth > 0 && IsInstanceNumber(value, false)) {
+        emit(Op::Immediate);
+        code.push_back(0);
         return true;
     }
     const IR::Inst* const inst{value.InstRecursive()};
@@ -1032,7 +1219,20 @@ bool BuildHandleNode(const IR::Value& value, std::vector<u32>& code, int& budget
         }
         return false;
     }
-    case IR::Opcode::IAdd32: return binary(Op::Add);
+    case IR::Opcode::IAdd32:
+        if (g_handle_first_instance && g_handle_load_depth > 0) {
+            for (const size_t base : {size_t{0}, size_t{1}}) {
+                if (inst->Arg(base).IsImmediate() || !IsInstanceNumber(inst->Arg(1 - base), true)) {
+                    continue;
+                }
+                // The base alone has to be the draw's.
+                g_handle_first_instance = false;
+                const bool built{build(base)};
+                g_handle_first_instance = true;
+                return built;
+            }
+        }
+        return binary(Op::Add);
     case IR::Opcode::ISub32: return binary(Op::Sub);
     case IR::Opcode::IMul32:
     case IR::Opcode::ShiftLeftLogical32: {
@@ -1743,6 +1943,17 @@ std::optional<TextureInst> MakeInst(Environment& env, IR::Block* block, IR::Inst
                 g_handle_index_allowed = false;
                 index = built ? g_handle_index : IR::Value{};
                 g_handle_index = IR::Value{};
+            }
+            if (!built && g_handle_programs && sampled && env.IsNativeProgram()) {
+                // Read from a table at an index the instance number offsets, through further
+                // loads: the first instance's texture, which is the draw's with one instance.
+                code.clear();
+                budget = 4096;
+                g_handle_first_instance = true;
+                g_handle_too_deep = false;
+                built = BuildHandleProgram(inst.Arg(0), code, budget, block) && !g_handle_too_deep;
+                too_deep = too_deep || g_handle_too_deep;
+                g_handle_first_instance = false;
             }
             if (const size_t need{built ? HandleProgramStackNeed(code) : 0};
                 need > MAX_HANDLE_PROGRAM_STACK) {

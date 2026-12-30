@@ -34,6 +34,7 @@ public:
     /// Whether the texture of each handle is an integer one. When empty, expected_handle is the
     /// only handle and integer_texture tells it.
     std::map<u32, bool> integer_textures;
+    bool native_program{};
 
     u64 ReadInstruction(u32) override { throw std::logic_error("Unexpected instruction read"); }
     u32 ReadCbufValue(u32 index, u32 offset) override {
@@ -58,6 +59,7 @@ public:
         ++format_reads;
         return integer_texture;
     }
+    bool IsNativeProgram() const override { return native_program; }
     u32 ReadViewportTransformState() override { return 1; }
     u32 TextureBoundBuffer() const override { return 0; }
     u32 LocalMemorySize() const override { return 0; }
@@ -680,6 +682,64 @@ TEST_CASE("A handle read from a table at a per-invocation index is a descriptor 
         REQUIRE(selection->GetOpcode() == Opcode::UMin32);
         CHECK(selection->Arg(0).Resolve() == table.light.Resolve());
         CHECK(selection->Arg(1).U32() == 63);
+    }
+}
+
+TEST_CASE("A table index that adds an instance number to the draw's base takes the first instance",
+          "[video_core][texture_handles]") {
+    HandleProgram shader;
+    shader.env.native_program = true;
+    shader.handle_table_arrays = false;
+    const Value input{shader.Emit(Opcode::ConvertU32F32,
+                                  {shader.Emit(Opcode::GetAttribute,
+                                               {Value{IR::Attribute::Generic0X}, Value{0U}})})};
+    const auto read_table = [&](Value index) {
+        const Value offset{shader.Emit(Opcode::ShiftLeftLogical32, {index, Value{2U}})};
+        return shader.Emit(Opcode::LoadStorage32, {Value{0U}, offset});
+    };
+    SECTION("added to a word the draw reads") {
+        const bool input_first = GENERATE(false, true);
+        const Value base{shader.Storage(4)};
+        auto& sample{shader.Sample(
+            read_table(input_first ? shader.Add(input, base) : shader.Add(base, input)))};
+        shader.Run();
+        const u32 index{shader.Descriptor(sample).handle_program};
+        REQUIRE(index < shader.program.info.handle_programs.size());
+        const auto handle{Shader::EvaluateHandleProgram(
+            shader.program.info.handle_programs[index],
+            [](u32, u32) -> u32 { throw std::logic_error("Unexpected evaluator cbuf read"); },
+            [](u32, u32 offset) -> u32 { return offset == 4 ? 0x40 : 0x1000 + offset; })};
+        CHECK(handle == 0x1000 + 0x40 * 4);
+    }
+    SECTION("alone, or added to a constant, it can be a material number") {
+        const Value index{GENERATE(false, true) ? input : shader.Add(input, Value{3U})};
+        shader.Sample(read_table(index));
+        CHECK_THROWS_AS(shader.Run(), Shader::NotImplementedException);
+        CHECK(shader.program.info.handle_programs.empty());
+    }
+}
+
+TEST_CASE("A table index made of the instance number is computed for the first instance",
+          "[video_core][texture_handles]") {
+    HandleProgram shader;
+    shader.env.native_program = true;
+    shader.handle_table_arrays = false;
+    const Value instance{
+        shader.Emit(Opcode::GetAttributeU32, {Value{IR::Attribute::InstanceId}, Value{0U}})};
+    const auto sample_entry = [&](Value index) -> IR::Inst& {
+        const Value offset{shader.Emit(Opcode::ShiftLeftLogical32, {index, Value{2U}})};
+        return shader.Sample(shader.Emit(Opcode::LoadStorage32, {Value{0U}, offset}));
+    };
+    SECTION("masked") {
+        auto& sample{sample_entry(shader.Emit(Opcode::BitwiseAnd32, {instance, Value{0xffU}}))};
+        shader.Run();
+        CHECK(shader.Evaluate(sample) == 0x1234);
+    }
+    SECTION("with a bit set") {
+        // The first instance reads the second entry.
+        auto& sample{sample_entry(shader.Emit(Opcode::BitwiseOr32, {instance, Value{1U}}))};
+        shader.Run();
+        CHECK(shader.Evaluate(sample) == 0x50);
     }
 }
 

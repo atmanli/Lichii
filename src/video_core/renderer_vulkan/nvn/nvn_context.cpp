@@ -19,6 +19,7 @@
 #include "common/diag_request.h"
 #include "common/frame_stats.h"
 #include "common/game_presets.h"
+#include "common/host_memory.h"
 #include "common/assert.h"
 #include "common/logging.h"
 #include "common/scope_exit.h"
@@ -2719,6 +2720,11 @@ std::string Context::DescribeState() const {
                         impl->chunk_import_bytes.load() >> 20, impl->pools_in_chunks.load(),
                         impl->pool_import_fallbacks.load(), impl->pools_backed_background.load(),
                         impl->stats.raw_global_rebuilds.load());
+    const auto guards = Common::HostMemory::GetImportGuardStats();
+    text += fmt::format(" import_guards(n/refused/longest_ms/writes_waited/longest_ms/checked)="
+                        "{}/{}/{:.1f}/{}/{:.1f}/{}",
+                        guards.guards, guards.refused, guards.longest_hold_ns / 1e6, guards.waits,
+                        guards.longest_wait_ns / 1e6, guards.checked_writes);
     {
         u64 private_bytes = 0;
 #ifdef _WIN32

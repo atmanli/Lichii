@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <bit>
 #include <chrono>
+#include <string_view>
 
 #ifdef __linux__
 #include <sys/mman.h>
@@ -35,6 +36,56 @@ constexpr const char* UNCOMMITTED_ERROR =
            backing.UncommittedBytes(offset, size) == 0;
 }
 
+/// Whether the driver may undo what other threads write to the memory while it imports it. Only
+/// NVIDIA's is known to. The others import without a guard if need be.
+[[nodiscard]] bool NeedsGuard([[maybe_unused]] const Device& device) {
+#ifdef _WIN32
+    return device.GetDriverID() == VK_DRIVER_ID_NVIDIA_PROPRIETARY;
+#else
+    return false;
+#endif
+}
+
+/// Whether no import of the memory can be guarded, now or later, and the driver needs it.
+[[nodiscard]] bool NeverGuarded(const Device& device, const Common::HostMemory* backing,
+                                std::string& error) {
+    if (backing == nullptr || !NeedsGuard(device)) {
+        return false;
+    }
+    const std::string_view obstacle = backing->ImportGuardObstacle();
+    if (obstacle.empty()) {
+        return false;
+    }
+    error = fmt::format("the guest memory can't be protected during an import: {}", obstacle);
+    return true;
+}
+
+/// Keeps other threads from writing to the guest memory while the driver imports it. Empty for
+/// other memory, and off Windows. False, with the error, if there has to be one and there isn't.
+[[nodiscard]] bool GuardImport([[maybe_unused]] const Device& device,
+                               [[maybe_unused]] Common::HostMemory* backing,
+                               [[maybe_unused]] const void* ptr, [[maybe_unused]] VkDeviceSize size,
+                               [[maybe_unused]] const Common::ImportView& view,
+                               [[maybe_unused]] Common::ImportGuard& guard,
+                               [[maybe_unused]] std::string& error) {
+#ifdef _WIN32
+    if (backing != nullptr) {
+        // Without a view the driver would get the read-only pages. NVIDIA's fails that import, and
+        // every later one.
+        std::string_view reason = "there is no view of it for the driver";
+        if (view) {
+            guard = backing->GuardImport(ptr, size, &reason);
+        }
+        if (!guard && NeedsGuard(device)) {
+            error = fmt::format(
+                "the guest memory can't be protected during the import, not tried: {}", reason);
+            return false;
+        }
+    }
+#endif
+    return true;
+}
+
 constexpr VkDeviceSize PageSize = 4096;
 
 void ReadPages(const u8* ptr, VkDeviceSize size) {
@@ -60,7 +111,7 @@ ImportedChunk::~ImportedChunk() {
 void HostImporter::MakeResident(const u8* ptr, VkDeviceSize size,
                                 const Common::HostMemory* backing) {
 #ifdef _WIN32
-    // The backing's own view is never protected, so its committed pages can just be read. For other
+    // The backing's own view can always be read, so its committed pages just are. For other
     // pages the kernel does the read: it fails on one without memory or access, and leaves a guard
     // page armed. VirtualQuery would tell them apart too, but it walks the whole region of equal
     // pages to size it.
@@ -126,7 +177,7 @@ bool HostImporter::IsAligned(const void* ptr, u64 size) const noexcept {
     return reinterpret_cast<uintptr_t>(ptr) % min_alignment == 0 && size % min_alignment == 0;
 }
 
-VkResult HostImporter::Import(void* ptr, VkDeviceSize size, const Common::HostMemory* backing,
+VkResult HostImporter::Import(void* ptr, VkDeviceSize size, Common::HostMemory* backing,
                               VkBufferUsageFlags usage, ImportedBuffer& out,
                               std::string& error) const {
     if (!Available()) {
@@ -138,6 +189,10 @@ VkResult HostImporter::Import(void* ptr, VkDeviceSize size, const Common::HostMe
                             min_alignment);
         return VK_ERROR_INITIALIZATION_FAILED;
     }
+    // With this result the context asks for no more imports.
+    if (NeverGuarded(device, backing, error)) {
+        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    }
     // A failed import may not stay there: NVIDIA's driver on Windows then failed the later ones,
     // and allocations of host memory.
     if (backing && !IsCommitted(*backing, ptr, size)) {
@@ -147,6 +202,7 @@ VkResult HostImporter::Import(void* ptr, VkDeviceSize size, const Common::HostMe
     const auto& dld = device.GetDispatchLoader();
     const VkDevice logical = *device.GetLogical();
     Common::ImportView view = MapResident(static_cast<const u8*>(ptr), size, backing);
+    const void* const guarded = ptr;
     if (view) {
         ptr = view.get();
     }
@@ -233,7 +289,12 @@ VkResult HostImporter::Import(void* ptr, VkDeviceSize size, const Common::HostMe
         .memoryTypeIndex = type_index,
     };
     VkDeviceMemory raw_memory{};
+    Common::ImportGuard guard;
+    if (!GuardImport(device, backing, guarded, size, view, guard, error)) {
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
     result = dld.vkAllocateMemory(logical, &allocate_info, nullptr, &raw_memory);
+    guard.reset();
     if (result != VK_SUCCESS) {
         error = "vkAllocateMemory (import) failed";
         return result;
@@ -267,6 +328,9 @@ VkResult HostImporter::ImportChunk(u8* ptr, VkDeviceSize size, VkBufferUsageFlag
         error = fmt::format("chunk {:p} / size {:#x} not aligned to {:#x}", static_cast<const void*>(ptr), size,
                             min_alignment);
         return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (NeverGuarded(device, out.pin_memory, error)) {
+        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
     }
     if (out.pin_memory && !IsCommitted(*out.pin_memory, ptr, size)) {
         error = UNCOMMITTED_ERROR;
@@ -355,11 +419,16 @@ VkResult HostImporter::ImportChunk(u8* ptr, VkDeviceSize size, VkBufferUsageFlag
         .memoryTypeIndex = type_index,
     };
     VkDeviceMemory raw_memory{};
+    Common::ImportGuard guard;
+    if (!GuardImport(device, out.pin_memory, ptr, size, view, guard, error)) {
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
     begin = Clock::now();
     result = dld.vkAllocateMemory(logical, &allocate_info, nullptr, &raw_memory);
     if (timing) {
         timing->alloc_ns = ns_since(begin);
     }
+    guard.reset();
     if (result != VK_SUCCESS) {
         error = "vkAllocateMemory (chunk import) failed";
         return result;

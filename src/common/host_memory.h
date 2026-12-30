@@ -9,6 +9,7 @@
 #include <memory>
 #include <optional>
 #include <stop_token>
+#include <string_view>
 #include <utility>
 #include "common/common_funcs.h"
 #include "common/common_types.h"
@@ -29,6 +30,13 @@ struct ImportViewDeleter {
     void operator()(u8* view) const noexcept;
 };
 using ImportView = std::unique_ptr<u8, ImportViewDeleter>;
+
+class HostMemory;
+/// Ends what HostMemory::GuardImport began.
+struct ImportGuardDeleter {
+    void operator()(HostMemory* memory) const noexcept;
+};
+using ImportGuard = std::unique_ptr<HostMemory, ImportGuardDeleter>;
 #endif
 
 /**
@@ -82,6 +90,29 @@ public:
     /// range in this one. The view may outlive this object. Empty elsewhere, and when it can't be
     /// mapped.
     [[nodiscard]] ImportView MapImportView(const void* host, size_t length) const;
+
+    /// Windows: while it lasts, no thread changes the backing's [host, host + length): the pages
+    /// are read-only, except in the views that MapImportView gives, and whoever writes to them
+    /// waits. For the import of those pages, in which some drivers write back what they read of
+    /// each page a moment before. The thread that has it must not write there, map, unmap or
+    /// protect guest memory, nor wait for a thread that may. Empty when the range isn't all
+    /// committed or can't be protected, with the reason, and always elsewhere.
+    [[nodiscard]] ImportGuard GuardImport(const void* host, size_t length,
+                                          std::string_view* reason = nullptr);
+
+    /// Why GuardImport can never protect this memory, or empty.
+    [[nodiscard]] std::string_view ImportGuardObstacle() const noexcept;
+
+    struct ImportGuardStats {
+        u64 guards{};
+        u64 refused{}; ///< Asked for and not given
+        u64 longest_hold_ns{};
+        u64 waits{}; ///< Writes that had to wait
+        u64 longest_wait_ns{};
+        u64 checked_writes{}; ///< Other failed writes to the arena, looked at for a past guard
+    };
+    /// Of the whole process.
+    [[nodiscard]] static ImportGuardStats GetImportGuardStats() noexcept;
 #endif
 
     /// Memory written once and read again rarely: its pages leave the working set (backing and,
@@ -177,6 +208,13 @@ private:
 #endif
 
     friend class HostMemoryTestAccess;
+#ifdef LICHII_ENABLE_VTX_HLE
+    friend struct ImportGuardDeleter;
+    /// Windows: guards leave the pages writable, as before there were any.
+    static void SetImportGuardOffForTest(bool off);
+    /// Windows: CommitBacking calls `pause` between its look at a granule and its commit.
+    static void SetCommitPauseForTest(void (*pause)());
+#endif
     struct AllocationTestControl {
         size_t backing_size;
         size_t virtual_size;

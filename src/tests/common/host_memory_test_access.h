@@ -71,6 +71,19 @@ public:
         HostMemory::SetRemoveRangeEnteredForTest(entered);
     }
 
+#ifdef LICHII_ENABLE_VTX_HLE
+    /// Windows: import guards leave the pages writable.
+    static void SetImportGuardOff(bool off) {
+        HostMemory::SetImportGuardOffForTest(off);
+    }
+
+    /// Windows: CommitBacking calls `pause` once it has seen that a granule has no memory, before
+    /// it commits it (nullptr: none).
+    static void SetCommitPause(void (*pause)()) {
+        HostMemory::SetCommitPauseForTest(pause);
+    }
+#endif
+
     /// Makes every CommitBacking of the memory fail, as when Windows is out of commit.
     static void FailCommits(HostMemory& memory, bool fail) {
         memory.commits_left_for_test = fail ? 0 : HostMemory::NoCommitLimit;

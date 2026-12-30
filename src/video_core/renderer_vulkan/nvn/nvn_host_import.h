@@ -82,7 +82,7 @@ public:
     [[nodiscard]] bool IsAligned(const void* ptr, u64 size) const noexcept;
 
     /// backing: the guest memory that ptr is in, or null when it is in none.
-    VkResult Import(void* ptr, VkDeviceSize size, const Common::HostMemory* backing,
+    VkResult Import(void* ptr, VkDeviceSize size, Common::HostMemory* backing,
                     VkBufferUsageFlags usage, ImportedBuffer& out, std::string& error) const;
 
     [[nodiscard]] bool ProbeSharedMapping(VkBufferUsageFlags usage, std::string& error,

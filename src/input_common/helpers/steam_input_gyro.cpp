@@ -769,8 +769,29 @@ bool TryReadEvdev(const SteamInputGyroReader::Target& target, ControllerProtocol
     u32 msc_timestamp_us = 0;
     SteamGyroParserState ts_state{};
     bool saw_event = false;
+    bool stalled = false;
     const auto opened_at = std::chrono::steady_clock::now();
+    auto last_valid_sample_at = opened_at;
     constexpr auto FirstEventTimeout = std::chrono::milliseconds{500};
+    constexpr auto StallFallbackTimeout = std::chrono::milliseconds{1000};
+    const auto check_stall_fallback = [&] {
+        if (!allow_fallback_to_hidraw) {
+            return false;
+        }
+        const auto timeout = saw_event ? StallFallbackTimeout : FirstEventTimeout;
+        if (std::chrono::steady_clock::now() - last_valid_sample_at < timeout) {
+            return false;
+        }
+        if (saw_event) {
+            LOG_INFO(Input, "Steam Input evdev {} stalled for 1000 ms, falling back to hidraw",
+                     chosen_path);
+        } else {
+            LOG_INFO(Input, "Steam Input evdev {} silent after 500 ms, falling back to hidraw",
+                     chosen_path);
+        }
+        stalled = true;
+        return true;
+    };
     attached.store(true, std::memory_order_release);
 
     std::array<struct input_event, 64> events{};
@@ -784,10 +805,7 @@ bool TryReadEvdev(const SteamInputGyroReader::Target& target, ControllerProtocol
             break;
         }
         if (pr == 0) {
-            if (!saw_event && allow_fallback_to_hidraw &&
-                std::chrono::steady_clock::now() - opened_at >= FirstEventTimeout) {
-                LOG_INFO(Input, "Steam Input evdev {} silent after 500 ms, falling back to hidraw",
-                         chosen_path);
+            if (check_stall_fallback()) {
                 break;
             }
             continue;
@@ -849,6 +867,7 @@ bool TryReadEvdev(const SteamInputGyroReader::Target& target, ControllerProtocol
                 if (const auto sample = ConvertEvdevImuSample(dev_vid, dev_pid, raw_accel,
                                                               accel_res, raw_gyro, gyro_res,
                                                               ts_ns)) {
+                    last_valid_sample_at = std::chrono::steady_clock::now();
                     if (!saw_event) {
                         saw_event = true;
                         LOG_INFO(Input,
@@ -861,17 +880,14 @@ bool TryReadEvdev(const SteamInputGyroReader::Target& target, ControllerProtocol
                 }
             }
         }
-        if (!saw_event && allow_fallback_to_hidraw &&
-            std::chrono::steady_clock::now() - opened_at >= FirstEventTimeout) {
-            LOG_INFO(Input, "Steam Input evdev {} silent after 500 ms, falling back to hidraw",
-                     chosen_path);
+        if (check_stall_fallback()) {
             break;
         }
     }
 
     attached.store(false, std::memory_order_release);
     CloseFd(fd);
-    return saw_event;
+    return saw_event && !stalled;
 }
 
 bool TryReadHidraw(const SteamInputGyroReader::Target& target, ControllerProtocol target_protocol,
@@ -914,10 +930,11 @@ bool TryReadHidraw(const SteamInputGyroReader::Target& target, ControllerProtoco
             sony_cal = ParseDualSenseCalibration(cal_buf);
         }
     } else if (active_protocol == ControllerProtocol::DualShock4) {
+        const bool is_dongle = dev_pid == 0x0BA0;
         std::array<u8, 64> cal_buf{};
         cal_buf[0] = is_bluetooth ? 0x05 : 0x02;
         if (ioctl(fd, HIDIOCGFEATURE(cal_buf.size()), cal_buf.data()) >= 35) {
-            sony_cal = ParseDualShock4Calibration(cal_buf, is_bluetooth);
+            sony_cal = ParseDualShock4Calibration(cal_buf, is_bluetooth, is_bluetooth || is_dongle);
         }
     }
 
@@ -1114,10 +1131,45 @@ std::vector<Win32HidEntry> CollectWin32HidCandidates(const SteamInputGyroReader:
         }
         const std::wstring wpath{detail->DevicePath};
         const std::string utf8_path = WideToUtf8(wpath);
+        std::string lower_path = utf8_path;
+        std::transform(lower_path.begin(), lower_path.end(), lower_path.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        bool accessible = true;
         HANDLE candidate = CreateFileW(wpath.c_str(), GENERIC_READ,
                                        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
                                        FILE_FLAG_OVERLAPPED, nullptr);
         if (candidate == INVALID_HANDLE_VALUE) {
+            accessible = false;
+            // Metadata-only open still allows querying attributes and serial for ambiguity checks.
+            candidate = CreateFileW(wpath.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                    OPEN_EXISTING, 0, nullptr);
+        }
+        if (candidate == INVALID_HANDLE_VALUE) {
+            u16 path_vid = 0;
+            u16 path_pid = 0;
+            ControllerProtocol matched_protocol = target_protocol;
+            if (ParseWinHidPathIds(lower_path, path_vid, path_pid) &&
+                MatchesTargetIdsWin(path_vid, path_pid, target, target_protocol,
+                                    matched_protocol) &&
+                (matched_protocol != ControllerProtocol::SteamDeck ||
+                 IsSteamDeckVendorHidPath(wpath))) {
+                // Keep inaccessible matching controllers in the candidate list so ambiguity
+                // rejection prevents assigning another same-model controller's motion.
+                entries.push_back(Win32HidEntry{
+                    .candidate =
+                        CandidateDevice{
+                            .path = utf8_path,
+                            .physical_key = StripWinHidCollectionSuffix(lower_path),
+                            .unique_id = {},
+                            .protocol = matched_protocol,
+                            .claimed = IsPathClaimed("winhid:" + utf8_path),
+                            .accessible = false,
+                        },
+                    .wpath = wpath,
+                    .vid = path_vid,
+                    .pid = path_pid,
+                });
+            }
             continue;
         }
         HIDD_ATTRIBUTES attrs{};
@@ -1145,11 +1197,6 @@ std::vector<Win32HidEntry> CollectWin32HidCandidates(const SteamInputGyroReader:
                         serial_buf.back() = L'\0';
                         unique_id = WideToUtf8(std::wstring{serial_buf.data()});
                     }
-                    std::string lower_path = utf8_path;
-                    std::transform(lower_path.begin(), lower_path.end(), lower_path.begin(),
-                                   [](unsigned char c) {
-                                       return static_cast<char>(std::tolower(c));
-                                   });
                     const std::string norm_uid = NormalizeDeviceIdentifier(unique_id);
                     std::string physical_key =
                         !norm_uid.empty() ? norm_uid : StripWinHidCollectionSuffix(lower_path);
@@ -1161,7 +1208,7 @@ std::vector<Win32HidEntry> CollectWin32HidCandidates(const SteamInputGyroReader:
                                 .unique_id = std::move(unique_id),
                                 .protocol = matched_protocol,
                                 .claimed = IsPathClaimed("winhid:" + utf8_path),
-                                .accessible = true,
+                                .accessible = accessible,
                             },
                         .wpath = wpath,
                         .vid = attrs.VendorID,
@@ -1245,10 +1292,11 @@ bool TryReadWin32Hid(const SteamInputGyroReader::Target& target, ControllerProto
             sony_cal = ParseDualSenseCalibration(cal_buf);
         }
     } else if (active_protocol == ControllerProtocol::DualShock4) {
+        const bool is_dongle = dev_pid == 0x0BA0;
         std::array<u8, 64> cal_buf{};
         cal_buf[0] = is_bluetooth ? 0x05 : 0x02;
         if (HidD_GetFeature(handle, cal_buf.data(), static_cast<ULONG>(cal_buf.size()))) {
-            sony_cal = ParseDualShock4Calibration(cal_buf, is_bluetooth);
+            sony_cal = ParseDualShock4Calibration(cal_buf, is_bluetooth, is_bluetooth || is_dongle);
         }
     }
 
@@ -1523,10 +1571,11 @@ bool TryReadSdlHid(const SteamInputGyroReader::Target& target, ControllerProtoco
             sony_cal = ParseDualSenseCalibration(cal_buf);
         }
     } else if (active_protocol == ControllerProtocol::DualShock4) {
+        const bool is_dongle = dev_pid == 0x0BA0;
         std::array<u8, 64> cal_buf{};
         cal_buf[0] = is_bluetooth ? 0x05 : 0x02;
         if (SDL_hid_get_feature_report(device, cal_buf.data(), cal_buf.size()) >= 35) {
-            sony_cal = ParseDualShock4Calibration(cal_buf, is_bluetooth);
+            sony_cal = ParseDualShock4Calibration(cal_buf, is_bluetooth, is_bluetooth || is_dongle);
         }
     }
 
@@ -1703,25 +1752,28 @@ SonyImuCalibration ParseDualSenseCalibration(std::span<const u8> report) {
         ReadS16LE(report, 31), ReadS16LE(report, 33));
 }
 
-SonyImuCalibration ParseDualShock4Calibration(std::span<const u8> report, bool is_bluetooth) {
+SonyImuCalibration ParseDualShock4Calibration(std::span<const u8> report, bool is_bluetooth,
+                                              bool use_grouped_layout) {
     const u8 expected_id = is_bluetooth ? 0x05 : 0x02;
     if (report.size() < 35 || report[0] != expected_id) {
         return DefaultSonyImuCalibration();
     }
-    if (is_bluetooth) {
+    if (use_grouped_layout) {
+        // Bluetooth report 0x05 and the 0x0BA0 wireless dongle (report 0x02) group all plus values
+        // before all minus values.
         return ApplySonyCalibration(
             ReadS16LE(report, 1), ReadS16LE(report, 3), ReadS16LE(report, 5),
-            ReadS16LE(report, 7), ReadS16LE(report, 9), ReadS16LE(report, 11),
-            ReadS16LE(report, 13), ReadS16LE(report, 15), ReadS16LE(report, 17),
+            ReadS16LE(report, 7), ReadS16LE(report, 13), ReadS16LE(report, 9),
+            ReadS16LE(report, 15), ReadS16LE(report, 11), ReadS16LE(report, 17),
             ReadS16LE(report, 19), ReadS16LE(report, 21), ReadS16LE(report, 23),
             ReadS16LE(report, 25), ReadS16LE(report, 27), ReadS16LE(report, 29),
             ReadS16LE(report, 31), ReadS16LE(report, 33));
     }
-    // USB feature report 0x02 groups all plus values before all minus values.
+    // Direct USB feature report 0x02 interleaves each axis's plus and minus endpoints.
     return ApplySonyCalibration(
         ReadS16LE(report, 1), ReadS16LE(report, 3), ReadS16LE(report, 5),
-        ReadS16LE(report, 7), ReadS16LE(report, 13), ReadS16LE(report, 9),
-        ReadS16LE(report, 15), ReadS16LE(report, 11), ReadS16LE(report, 17),
+        ReadS16LE(report, 7), ReadS16LE(report, 9), ReadS16LE(report, 11),
+        ReadS16LE(report, 13), ReadS16LE(report, 15), ReadS16LE(report, 17),
         ReadS16LE(report, 19), ReadS16LE(report, 21), ReadS16LE(report, 23),
         ReadS16LE(report, 25), ReadS16LE(report, 27), ReadS16LE(report, 29),
         ReadS16LE(report, 31), ReadS16LE(report, 33));
@@ -2003,6 +2055,48 @@ bool MatchesPhysicalInstance(u64 steam_handle, std::string_view target_serial,
         }
     }
     return false;
+}
+
+bool ParseWinHidPathIds(std::string_view lower_path, u16& out_vid, u16& out_pid) {
+    const auto parse_token = [&](std::string_view prefix1, std::string_view prefix2,
+                                 u16& out) -> bool {
+        std::size_t pos = lower_path.find(prefix1);
+        std::size_t value_start = pos != std::string_view::npos ? pos + prefix1.size() : 0;
+        if (pos == std::string_view::npos) {
+            pos = lower_path.find(prefix2);
+            if (pos == std::string_view::npos) {
+                return false;
+            }
+            value_start = pos + prefix2.size();
+        }
+        std::size_t end = value_start;
+        while (end < lower_path.size() &&
+               std::isxdigit(static_cast<unsigned char>(lower_path[end])) != 0) {
+            ++end;
+        }
+        if (end == value_start) {
+            return false;
+        }
+        const std::size_t start = end - std::min<std::size_t>(end - value_start, 4);
+        u16 parsed = 0;
+        for (std::size_t i = start; i < end; ++i) {
+            const char ch = static_cast<char>(std::tolower(static_cast<unsigned char>(lower_path[i])));
+            const u16 digit =
+                static_cast<u16>(ch >= '0' && ch <= '9' ? ch - '0' : (ch - 'a') + 10);
+            parsed = static_cast<u16>((parsed << 4) | digit);
+        }
+        out = parsed;
+        return true;
+    };
+
+    u16 vid = 0;
+    u16 pid = 0;
+    if (!parse_token("vid_", "vid&", vid) || !parse_token("pid_", "pid&", pid)) {
+        return false;
+    }
+    out_vid = vid;
+    out_pid = pid;
+    return true;
 }
 
 std::optional<std::size_t> SelectPhysicalCandidate(const SteamInputGyroReader::Target& target,

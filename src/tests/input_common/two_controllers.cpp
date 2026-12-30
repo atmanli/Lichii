@@ -806,3 +806,84 @@ TEST_CASE("AutoAssign preserves manual motion clear across intervening two-pad s
     CHECK(Common::ParamPackage{setup.players[0].motions[0]}.Get("engine", "") == "sdl");
     CHECK(Common::ParamPackage{setup.players[0].motions[1]}.Get("engine", "") == "sdl");
 }
+
+TEST_CASE("AutoAssign repairs nonempty stale motion after reconciliation while keeping clears",
+          "[input_common]") {
+    Setup setup;
+    setup.players[1].connected = false;
+    VirtualPad first{setup.input, "Motion Test Pad 1", XboxOneS, SDL_JOYSTICK_TYPE_GAMEPAD, true};
+    setup.Give(NpadIdType::Player1, first);
+    const std::string connected_guid = first.Device().Get("guid", "");
+    setup.AutoAssign();
+    REQUIRE(Common::ParamPackage{setup.players[0].motions[0]}.Get("guid", "") == connected_guid);
+
+    // Manually clear slot 0, then trigger an intervening two-pad scan.
+    setup.players[0].motions[0].clear();
+    setup.AutoAssign();
+    {
+        VirtualPad second{setup.input, "Motion Test Pad 2", XboxOneSNewFirmware,
+                          SDL_JOYSTICK_TYPE_GAMEPAD, true};
+        setup.AutoAssign();
+    }
+
+    // Load a nonempty stale controller-engine binding into slot 1 while keeping slot 0 cleared.
+    const Common::ParamPackage stale_motion{
+        {"engine", "sdl"},
+        {"motion", "0"},
+        {"guid", "050000007e0500000920000000006803"},
+        {"port", "0"},
+    };
+    setup.players[0].motions[1] = stale_motion.Serialize();
+    setup.AutoAssign();
+
+    CHECK(Common::ParamPackage{setup.players[0].motions[0]}.Get("engine", "").empty());
+    CHECK(Common::ParamPackage{setup.players[0].motions[1]}.Get("engine", "") == "sdl");
+    CHECK(Common::ParamPackage{setup.players[0].motions[1]}.Get("guid", "") == connected_guid);
+
+    // Explicit non-controller source remains untouched.
+    const Common::ParamPackage udp_motion{{"engine", "cemuhookudp"}, {"port", "26760"}};
+    setup.players[0].motions[1] = udp_motion.Serialize();
+    setup.AutoAssign();
+    CHECK(Common::ParamPackage{setup.players[0].motions[1]}.Get("engine", "") == "cemuhookudp");
+}
+
+TEST_CASE("Temporary replacement motion backfill keeps saved settings untouched",
+          "[input_common]") {
+    Setup setup;
+    auto first = std::make_unique<VirtualPad>(setup.input, 1);
+    setup.Give(NpadIdType::Player1, *first);
+    setup.players[1].connected = false;
+    const auto saved_p1 = setup.Saved(NpadIdType::Player1);
+    auto* const controller = setup.system.HIDCore().GetEmulatedController(NpadIdType::Player1);
+
+    first.reset();
+    VirtualPad second{setup.input, "Motion Replacement Pad", XboxOneSNewFirmware,
+                      SDL_JOYSTICK_TYPE_GAMEPAD, true};
+    setup.AutoAssign();
+    REQUIRE(controller->HasTemporaryInputParams());
+    setup.CheckSavedUnchanged(NpadIdType::Player1, saved_p1);
+
+    // Simulate the replacement initially lacking motion, then gaining it on a later scan.
+    Core::HID::ButtonParams live_buttons{};
+    Core::HID::StickParams live_sticks{};
+    for (std::size_t i = 0; i < live_buttons.size(); ++i) {
+        live_buttons[i] = controller->GetButtonParam(i);
+    }
+    for (std::size_t i = 0; i < live_sticks.size(); ++i) {
+        live_sticks[i] = controller->GetStickParam(i);
+    }
+    controller->SetTemporaryInputParams(live_buttons, live_sticks, {});
+    REQUIRE(controller->GetMotionParam(0).Get("engine", "").empty());
+
+    setup.AutoAssign();
+    CHECK(controller->HasTemporaryInputParams());
+    CHECK(controller->GetMotionParam(0).Get("guid", "") == second.Device().Get("guid", ""));
+    CHECK(controller->GetMotionParam(1).Get("guid", "") == second.Device().Get("guid", ""));
+    setup.CheckSavedUnchanged(NpadIdType::Player1, saved_p1);
+
+    // Reconnecting the saved pad restores its original state cleanly.
+    first = std::make_unique<VirtualPad>(setup.input, 1);
+    setup.AutoAssign();
+    CHECK_FALSE(controller->HasTemporaryInputParams());
+    setup.CheckSavedUnchanged(NpadIdType::Player1, saved_p1);
+}

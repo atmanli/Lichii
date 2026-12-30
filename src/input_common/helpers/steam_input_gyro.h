@@ -81,9 +81,12 @@ ControllerProtocol ClassifyController(u16 vendor_id, u16 product_id, SDL_Gamepad
 /// Invalid or zero-denominator axes keep their default scale and bias.
 SonyImuCalibration ParseDualSenseCalibration(std::span<const u8> report);
 
-/// Parses Sony DualShock 4 feature report 0x02 (USB) or 0x05 (Bluetooth) IMU calibration data.
+/// Parses Sony DualShock 4 feature report 0x02 (USB / dongle) or 0x05 (Bluetooth) IMU calibration
+/// data. Direct USB 0x02 reports interleave plus/minus pairs, while Bluetooth 0x05 and the 0x0BA0
+/// USB wireless dongle (which also uses report ID 0x02) group all plus values before minus values.
 /// Invalid or zero-denominator axes keep their default scale and bias.
-SonyImuCalibration ParseDualShock4Calibration(std::span<const u8> report, bool is_bluetooth);
+SonyImuCalibration ParseDualShock4Calibration(std::span<const u8> report, bool is_bluetooth,
+                                              bool use_grouped_layout);
 
 /// Parses a raw HID input report for the given controller protocol.
 /// Writes up to 3 chronological samples into out_samples and returns the sample count.
@@ -128,6 +131,10 @@ std::string NormalizeDeviceIdentifier(std::string_view raw);
 /// (including byte-reversed 48-bit Bluetooth MAC encodings).
 bool MatchesPhysicalInstance(u64 steam_handle, std::string_view target_serial,
                              std::string_view device_unique_id);
+
+/// Extracts VID and PID from a lowercase Windows HID device interface path (USB `vid_`/`pid_` or
+/// Bluetooth `vid&`/`pid&` forms).
+bool ParseWinHidPathIds(std::string_view lower_path, u16& out_vid, u16& out_pid);
 
 } // namespace InputCommon::SteamInputGyro
 

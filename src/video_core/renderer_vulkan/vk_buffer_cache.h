@@ -357,6 +357,9 @@ public:
     /// Largest range a storage buffer binding may have
     u64 GetMaxStorageBufferRange() const;
 
+    /// Largest size a transform feedback binding may have
+    u64 GetMaxTransformFeedbackBufferSize() const;
+
     [[nodiscard]] StagingBufferRef UploadStagingBuffer(size_t size);
 
     [[nodiscard]] StagingBufferRef DownloadStagingBuffer(size_t size, bool deferred = false);

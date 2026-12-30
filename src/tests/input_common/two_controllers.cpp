@@ -82,6 +82,17 @@ public:
         input.PumpEvents();
     }
 
+    bool IsGyroEnabled() const {
+        SDL_Gamepad* const pad = SDL_GetGamepadFromID(id);
+        return pad != nullptr && SDL_GamepadSensorEnabled(pad, SDL_SENSOR_GYRO);
+    }
+
+    void DisableGyro() {
+        SDL_Gamepad* const pad = SDL_GetGamepadFromID(id);
+        REQUIRE(pad != nullptr);
+        REQUIRE(SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_GYRO, false));
+    }
+
 private:
     InputCommon::InputSubsystem& input;
     SDL_JoystickID id{};
@@ -126,7 +137,7 @@ struct Setup {
     }
 
     void AutoAssign() {
-        AutoAssignController(system.HIDCore(), input, auto_assign_key);
+        AutoAssignController(system.HIDCore(), input, auto_assign_state);
     }
 
     std::vector<std::string> Labels() const {
@@ -157,7 +168,7 @@ struct Setup {
     const bool previous_joycon_driver = Settings::values.enable_joycon_driver.GetValue();
     InputCommon::InputSubsystem input;
     Core::System system;
-    std::string auto_assign_key;
+    AutoAssignState auto_assign_state;
 };
 
 } // namespace
@@ -326,4 +337,55 @@ TEST_CASE("AutoAssign replaces stale disconnected sdl motion bindings", "[input_
         CHECK(param.Get("engine", "") == "sdl");
         CHECK(param.Get("guid", "") == connected_guid);
     }
+}
+
+TEST_CASE("AutoAssign periodic scans do not restart disabled motion sensors", "[input_common]") {
+    Setup setup;
+    setup.players[1].connected = false;
+    VirtualPad pad{setup.input, "Motion Test Pad", XboxOneS, SDL_JOYSTICK_TYPE_GAMEPAD, true};
+    setup.Give(NpadIdType::Player1, pad);
+    setup.AutoAssign();
+
+    pad.DisableGyro();
+    REQUIRE_FALSE(pad.IsGyroEnabled());
+
+    // Even when a mapping change forces re-evaluation, periodic scans must not call EnableMotion.
+    setup.players[0].motions.fill({});
+    setup.AutoAssign();
+    CHECK_FALSE(pad.IsGyroEnabled());
+}
+
+TEST_CASE("AutoAssign preserves manual motion clear across intervening two-pad scan",
+          "[input_common]") {
+    Setup setup;
+    setup.players[1].connected = false;
+    auto first = std::make_unique<VirtualPad>(setup.input, "Motion Test Pad 1", XboxOneS,
+                                              SDL_JOYSTICK_TYPE_GAMEPAD, true);
+    setup.Give(NpadIdType::Player1, *first);
+    setup.AutoAssign();
+    REQUIRE(Common::ParamPackage{setup.players[0].motions[0]}.Get("engine", "") == "sdl");
+
+    // Manual clear sticks.
+    setup.players[0].motions.fill({});
+    setup.AutoAssign();
+    CHECK(Common::ParamPackage{setup.players[0].motions[0]}.Get("engine", "").empty());
+
+    // A second pad temporarily connects (clearing last_key) and disconnects.
+    {
+        VirtualPad second{setup.input, "Motion Test Pad 2", XboxOneSNewFirmware,
+                          SDL_JOYSTICK_TYPE_GAMEPAD, true};
+        setup.AutoAssign();
+    }
+    setup.AutoAssign();
+    CHECK(Common::ParamPackage{setup.players[0].motions[0]}.Get("engine", "").empty());
+    CHECK(Common::ParamPackage{setup.players[0].motions[1]}.Get("engine", "").empty());
+
+    // Reconnecting the original pad itself clears suppression and restores motion.
+    first.reset();
+    setup.AutoAssign();
+    first = std::make_unique<VirtualPad>(setup.input, "Motion Test Pad 1", XboxOneS,
+                                         SDL_JOYSTICK_TYPE_GAMEPAD, true);
+    setup.AutoAssign();
+    CHECK(Common::ParamPackage{setup.players[0].motions[0]}.Get("engine", "") == "sdl");
+    CHECK(Common::ParamPackage{setup.players[0].motions[1]}.Get("engine", "") == "sdl");
 }

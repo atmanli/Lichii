@@ -13,8 +13,13 @@ namespace InputCommon {
 class InputSubsystem;
 }
 
+/// Persistent state for AutoAssignController across periodic scans.
+struct AutoAssignState {
+    std::string last_key;
+    std::string motion_reconciled_device;
+};
+
 /// Binds Player 1 to the only connected controller when its own mapping points at another one
 /// and no other connected player uses that controller.
-/// `last_key` holds the controller and mapping of the previous call, so nothing is repeated.
 void AutoAssignController(Core::HID::HIDCore& hid_core,
-                          InputCommon::InputSubsystem& input_subsystem, std::string& last_key);
+                          InputCommon::InputSubsystem& input_subsystem, AutoAssignState& state);

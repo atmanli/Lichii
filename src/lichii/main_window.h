@@ -40,6 +40,7 @@
 #include "lichii/game/common.h"
 #include "lichii/hotkeys.h"
 #include "lichii/user_data_migration.h"
+#include "lichii/util/controller_auto_assign.h"
 
 #ifdef Q_OS_WIN
 #include "lichii/spotlight/top_bar.h"
@@ -634,7 +635,7 @@ private:
     std::unique_ptr<PlayTime::PlayTimeManager> play_time_manager;
     std::shared_ptr<InputCommon::InputSubsystem> input_subsystem;
     std::chrono::steady_clock::time_point last_controller_autodetect{};
-    std::string controller_autodetect_key;
+    AutoAssignState controller_autodetect_state;
 
 #ifdef ENABLE_UPDATE_CHECKER
     QFuture<UpdateChecker::CheckResult> update_future;

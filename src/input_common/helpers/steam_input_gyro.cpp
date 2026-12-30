@@ -3,11 +3,13 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <numbers>
+#include <sstream>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -59,6 +61,8 @@ constexpr f32 SwitchGyroScale = (936.0f / 15335.0f) * DegToRad;
 
 constexpr u64 MaxHardwareTimestampDeltaNs = 1'000'000'000ULL;
 constexpr u64 SwitchSampleIntervalNs = 5'000'000ULL;
+constexpr u64 SwitchMaxReportGapNs = 50'000'000ULL;
+constexpr u64 MinSwitchSampleStepNs = 1'000ULL;
 constexpr std::size_t ValveZeroImuWakeThreshold = 10;
 constexpr auto ValveImuWakeInterval = std::chrono::seconds{2};
 constexpr std::size_t SwitchZeroImuWakeThreshold = 10;
@@ -411,8 +415,100 @@ bool MatchesEvdevTarget(u16 dev_vid, u16 dev_pid, const SteamInputGyroReader::Ta
     return target.allow_unmatched_fallback && dev_vid != 0;
 }
 
-bool HasMatchingEvdevImu(const SteamInputGyroReader::Target& target,
-                         ControllerProtocol target_protocol) {
+bool HasSysfsAccelerometerProp(const std::string& prop_line) {
+    std::istringstream iss{prop_line};
+    std::vector<unsigned long> words;
+    unsigned long value = 0;
+    while (iss >> std::hex >> value) {
+        words.push_back(value);
+    }
+    if (words.empty()) {
+        return false;
+    }
+    std::reverse(words.begin(), words.end());
+    return TestBit(INPUT_PROP_ACCELEROMETER, words);
+}
+
+bool ParseHexU16(const std::string& text, u16& out) {
+    if (text.empty()) {
+        return false;
+    }
+    char* end = nullptr;
+    const unsigned long val = std::strtoul(text.c_str(), &end, 16);
+    if (end == text.c_str() || val > 0xFFFFUL) {
+        return false;
+    }
+    out = static_cast<u16>(val);
+    return true;
+}
+
+bool ParseHidIdLine(const std::string& line, u32& bustype, u16& vid, u16& pid) {
+    constexpr std::string_view Prefix = "HID_ID=";
+    if (!line.starts_with(Prefix)) {
+        return false;
+    }
+    const std::string_view value = std::string_view{line}.substr(Prefix.size());
+    const std::size_t sep1 = value.find(':');
+    if (sep1 == std::string_view::npos) {
+        return false;
+    }
+    const std::size_t sep2 = value.find(':', sep1 + 1);
+    if (sep2 == std::string_view::npos) {
+        return false;
+    }
+    const std::string bus_str{value.substr(0, sep1)};
+    const std::string vid_str{value.substr(sep1 + 1, sep2 - sep1 - 1)};
+    const std::string pid_str{value.substr(sep2 + 1)};
+    char* end = nullptr;
+    const unsigned long bus_val = std::strtoul(bus_str.c_str(), &end, 16);
+    if (end == bus_str.c_str()) {
+        return false;
+    }
+    const unsigned long vid_val = std::strtoul(vid_str.c_str(), &end, 16);
+    if (end == vid_str.c_str()) {
+        return false;
+    }
+    const unsigned long pid_val = std::strtoul(pid_str.c_str(), &end, 16);
+    if (end == pid_str.c_str()) {
+        return false;
+    }
+    bustype = static_cast<u32>(bus_val);
+    vid = static_cast<u16>(vid_val & 0xFFFFUL);
+    pid = static_cast<u16>(pid_val & 0xFFFFUL);
+    return true;
+}
+
+void ReadHidrawUevent(const std::filesystem::path& uevent_path, bool& has_id, u32& bustype, u16& vid,
+                      u16& pid, std::string& uniq) {
+    std::ifstream file{uevent_path};
+    std::string line;
+    while (file && std::getline(file, line)) {
+        if (!has_id && ParseHidIdLine(line, bustype, vid, pid)) {
+            has_id = true;
+        } else if (uniq.empty() && line.starts_with("HID_UNIQ=")) {
+            uniq = line.substr(std::strlen("HID_UNIQ="));
+        }
+    }
+}
+
+std::string ReadEvdevStringIoctl(int fd, unsigned long request) {
+    std::array<char, 256> buf{};
+    if (ioctl(fd, request, buf.data()) < 0) {
+        return {};
+    }
+    buf.back() = '\0';
+    return std::string{buf.data()};
+}
+
+struct LinuxEvdevEntry {
+    CandidateDevice candidate;
+    u16 vid{};
+    u16 pid{};
+};
+
+std::vector<LinuxEvdevEntry> CollectEvdevCandidates(const SteamInputGyroReader::Target& target,
+                                                    ControllerProtocol target_protocol) {
+    std::vector<LinuxEvdevEntry> entries;
     std::error_code ec;
     for (std::filesystem::directory_iterator it{"/dev/input", ec}, end; !ec && it != end;
          it.increment(ec)) {
@@ -422,28 +518,91 @@ bool HasMatchingEvdevImu(const SteamInputGyroReader::Target& target,
             continue;
         }
         const std::string dev_path = entry.path().string();
-        if (IsPathClaimed("evdev:" + dev_path)) {
-            continue;
-        }
+        const std::filesystem::path sys_device =
+            std::filesystem::path{"/sys/class/input"} / name / "device";
+        std::error_code phys_ec;
+        const std::filesystem::path canon_parent =
+            std::filesystem::canonical(sys_device / "device", phys_ec);
+        std::string physical_key = !phys_ec ? canon_parent.string() : std::string{};
+
         const int fd = open(dev_path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-        if (fd < 0) {
+        if (fd >= 0) {
+            struct input_id id{};
+            if (HasEvdevImuCapabilities(fd) && ioctl(fd, EVIOCGID, &id) == 0 &&
+                MatchesEvdevTarget(id.vendor, id.product, target, target_protocol)) {
+                std::string uniq = ReadEvdevStringIoctl(fd, EVIOCGUNIQ(256));
+                if (uniq.empty()) {
+                    uniq = ReadSysfsLine(sys_device / "uniq");
+                }
+                if (physical_key.empty()) {
+                    physical_key = ReadEvdevStringIoctl(fd, EVIOCGPHYS(256));
+                }
+                if (physical_key.empty()) {
+                    physical_key = dev_path;
+                }
+                entries.push_back(LinuxEvdevEntry{
+                    .candidate =
+                        CandidateDevice{
+                            .path = dev_path,
+                            .physical_key = std::move(physical_key),
+                            .unique_id = std::move(uniq),
+                            .protocol = target_protocol,
+                            .claimed = IsPathClaimed("evdev:" + dev_path),
+                            .accessible = true,
+                        },
+                    .vid = id.vendor,
+                    .pid = id.product,
+                });
+            }
+            close(fd);
             continue;
         }
-        bool matched = false;
-        struct input_id id{};
-        if (HasEvdevImuCapabilities(fd) && ioctl(fd, EVIOCGID, &id) == 0) {
-            matched = MatchesEvdevTarget(id.vendor, id.product, target, target_protocol);
+
+        if (errno != EACCES && errno != EPERM) {
+            continue;
         }
-        close(fd);
-        if (matched) {
-            return true;
+        // Keep unreadable matching IMU nodes in the list so duplicate same-model devices still
+        // trigger ambiguity rejection.
+        if (!HasSysfsAccelerometerProp(ReadSysfsLine(sys_device / "properties"))) {
+            continue;
         }
+        u16 vid = 0;
+        u16 pid = 0;
+        if (!ParseHexU16(ReadSysfsLine(sys_device / "id" / "vendor"), vid) ||
+            !ParseHexU16(ReadSysfsLine(sys_device / "id" / "product"), pid) ||
+            !MatchesEvdevTarget(vid, pid, target, target_protocol)) {
+            continue;
+        }
+        if (physical_key.empty()) {
+            physical_key = dev_path;
+        }
+        entries.push_back(LinuxEvdevEntry{
+            .candidate =
+                CandidateDevice{
+                    .path = dev_path,
+                    .physical_key = std::move(physical_key),
+                    .unique_id = ReadSysfsLine(sys_device / "uniq"),
+                    .protocol = target_protocol,
+                    .claimed = IsPathClaimed("evdev:" + dev_path),
+                    .accessible = false,
+                },
+            .vid = vid,
+            .pid = pid,
+        });
     }
-    return false;
+    return entries;
 }
 
-bool HasMatchingHidraw(const SteamInputGyroReader::Target& target,
-                       ControllerProtocol target_protocol) {
+struct LinuxHidrawEntry {
+    CandidateDevice candidate;
+    u16 vid{};
+    u16 pid{};
+    u32 bustype{};
+};
+
+std::vector<LinuxHidrawEntry> CollectHidrawCandidates(const SteamInputGyroReader::Target& target,
+                                                      ControllerProtocol target_protocol) {
+    std::vector<LinuxHidrawEntry> entries;
     std::error_code ec;
     for (std::filesystem::directory_iterator it{"/sys/class/hidraw", ec}, end; !ec && it != end;
          it.increment(ec)) {
@@ -453,34 +612,96 @@ bool HasMatchingHidraw(const SteamInputGyroReader::Target& target,
             continue;
         }
         const std::string dev_path = "/dev/" + name;
-        if (IsPathClaimed("hidraw:" + dev_path)) {
-            continue;
-        }
-        const int fd = open(dev_path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-        if (fd < 0) {
-            continue;
-        }
-        bool matched = false;
-        struct hidraw_devinfo info{};
-        if (ioctl(fd, HIDIOCGRAWINFO, &info) == 0) {
-            const u16 vid = static_cast<u16>(info.vendor);
-            const u16 pid = static_cast<u16>(info.product);
-            ControllerProtocol matched_protocol = target_protocol;
-            if (MatchesTargetIds(vid, pid, target, target_protocol, matched_protocol)) {
-                const bool skip_valve_lizard =
-                    vid == ValveVendorId && IsHidrawKeyboardOrMouse(fd);
-                const bool wrong_deck_iface =
-                    matched_protocol == ControllerProtocol::SteamDeck &&
-                    !IsSteamDeckVendorInterface(entry.path() / "device");
-                matched = !skip_valve_lizard && !wrong_deck_iface;
+        const std::filesystem::path sys_device = entry.path() / "device";
+        bool has_id = false;
+        u32 bustype = 0;
+        u16 vid = 0;
+        u16 pid = 0;
+        std::string uniq;
+        ReadHidrawUevent(sys_device / "uevent", has_id, bustype, vid, pid, uniq);
+
+        const bool readable = access(dev_path.c_str(), R_OK) == 0;
+        bool is_lizard = false;
+        if ((!has_id || uniq.empty() || vid == ValveVendorId) && readable) {
+            const int fd = open(dev_path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+            if (fd >= 0) {
+                if (!has_id) {
+                    struct hidraw_devinfo info{};
+                    if (ioctl(fd, HIDIOCGRAWINFO, &info) == 0) {
+                        bustype = static_cast<u32>(info.bustype);
+                        vid = static_cast<u16>(info.vendor);
+                        pid = static_cast<u16>(info.product);
+                        has_id = true;
+                    }
+                }
+                if (uniq.empty()) {
+                    uniq = ReadEvdevStringIoctl(fd, HIDIOCGRAWUNIQ(256));
+                }
+                if (vid == ValveVendorId) {
+                    is_lizard = IsHidrawKeyboardOrMouse(fd);
+                }
+                close(fd);
             }
         }
-        close(fd);
-        if (matched) {
-            return true;
+        if (!has_id) {
+            continue;
         }
+
+        ControllerProtocol matched_protocol = target_protocol;
+        if (!MatchesTargetIds(vid, pid, target, target_protocol, matched_protocol)) {
+            continue;
+        }
+        if (is_lizard) {
+            continue;
+        }
+        if (matched_protocol == ControllerProtocol::SteamDeck &&
+            !IsSteamDeckVendorInterface(sys_device)) {
+            continue;
+        }
+
+        std::error_code phys_ec;
+        const std::filesystem::path canon_dev = std::filesystem::canonical(sys_device, phys_ec);
+        std::string physical_key = !phys_ec ? canon_dev.string() : dev_path;
+
+        entries.push_back(LinuxHidrawEntry{
+            .candidate =
+                CandidateDevice{
+                    .path = dev_path,
+                    .physical_key = std::move(physical_key),
+                    .unique_id = std::move(uniq),
+                    .protocol = matched_protocol,
+                    .claimed = IsPathClaimed("hidraw:" + dev_path),
+                    .accessible = readable,
+                },
+            .vid = vid,
+            .pid = pid,
+            .bustype = bustype,
+        });
     }
-    return false;
+    return entries;
+}
+
+template <typename Entry>
+std::optional<std::size_t> SelectEntryCandidate(const SteamInputGyroReader::Target& target,
+                                                const std::vector<Entry>& entries) {
+    std::vector<CandidateDevice> candidates;
+    candidates.reserve(entries.size());
+    for (const auto& entry : entries) {
+        candidates.push_back(entry.candidate);
+    }
+    return SelectPhysicalCandidate(target, candidates);
+}
+
+bool HasMatchingEvdevImu(const SteamInputGyroReader::Target& target,
+                         ControllerProtocol target_protocol) {
+    const auto entries = CollectEvdevCandidates(target, target_protocol);
+    return SelectEntryCandidate(target, entries).has_value();
+}
+
+bool HasMatchingHidraw(const SteamInputGyroReader::Target& target,
+                       ControllerProtocol target_protocol) {
+    const auto entries = CollectHidrawCandidates(target, target_protocol);
+    return SelectEntryCandidate(target, entries).has_value();
 }
 
 bool HasAvailableImuDevice(const SteamInputGyroReader::Target& target,
@@ -497,59 +718,33 @@ bool TryReadEvdev(const SteamInputGyroReader::Target& target, ControllerProtocol
                   bool allow_fallback_to_hidraw, const std::atomic<bool>& stop_requested,
                   std::atomic<bool>& attached,
                   const SteamInputGyroReader::SampleCallback& callback) {
-    std::error_code ec;
-    int fd = -1;
-    ClaimedPathGuard claim;
-    u16 dev_vid = 0;
-    u16 dev_pid = 0;
-    std::string chosen_path;
-
-    for (std::filesystem::directory_iterator it{"/dev/input", ec}, end; !ec && it != end;
-         it.increment(ec)) {
-        const auto& entry = *it;
-        const std::string name = entry.path().filename().string();
-        if (!name.starts_with("event")) {
-            continue;
-        }
-        const std::string dev_path = entry.path().string();
-        const std::string claim_key = "evdev:" + dev_path;
-        if (!claim.TryClaim(claim_key)) {
-            continue;
-        }
-
-        const int candidate = open(dev_path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-        if (candidate < 0) {
-            claim.Release();
-            continue;
-        }
-
-        if (!HasEvdevImuCapabilities(candidate)) {
-            close(candidate);
-            claim.Release();
-            continue;
-        }
-
-        struct input_id id{};
-        if (ioctl(candidate, EVIOCGID, &id) < 0 ||
-            !MatchesEvdevTarget(id.vendor, id.product, target, target_protocol)) {
-            close(candidate);
-            claim.Release();
-            continue;
-        }
-
-        int clock_id = CLOCK_MONOTONIC;
-        (void)ioctl(candidate, EVIOCSCLOCKID, &clock_id);
-
-        fd = candidate;
-        dev_vid = id.vendor;
-        dev_pid = id.product;
-        chosen_path = dev_path;
-        break;
+    const auto entries = CollectEvdevCandidates(target, target_protocol);
+    const auto selected = SelectEntryCandidate(target, entries);
+    if (!selected) {
+        return false;
     }
 
+    const auto& chosen = entries[*selected];
+    ClaimedPathGuard claim;
+    if (!claim.TryClaim("evdev:" + chosen.candidate.path)) {
+        return false;
+    }
+
+    int fd = open(chosen.candidate.path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) {
         return false;
     }
+    if (!HasEvdevImuCapabilities(fd)) {
+        CloseFd(fd);
+        return false;
+    }
+
+    int clock_id = CLOCK_MONOTONIC;
+    (void)ioctl(fd, EVIOCSCLOCKID, &clock_id);
+
+    const u16 dev_vid = chosen.vid;
+    const u16 dev_pid = chosen.pid;
+    const std::string chosen_path = chosen.candidate.path;
 
     std::array<s32, 3> accel_res{};
     std::array<s32, 3> gyro_res{};
@@ -682,82 +877,33 @@ bool TryReadEvdev(const SteamInputGyroReader::Target& target, ControllerProtocol
 bool TryReadHidraw(const SteamInputGyroReader::Target& target, ControllerProtocol target_protocol,
                    const std::atomic<bool>& stop_requested, std::atomic<bool>& attached,
                    const SteamInputGyroReader::SampleCallback& callback) {
-    std::error_code ec;
-    int fd = -1;
-    bool writable = false;
-    ClaimedPathGuard claim;
-    ControllerProtocol active_protocol = target_protocol;
-    u16 dev_vid = 0;
-    u16 dev_pid = 0;
-    u32 dev_bustype = 0;
-    std::string chosen_path;
-
-    for (std::filesystem::directory_iterator it{"/sys/class/hidraw", ec}, end; !ec && it != end;
-         it.increment(ec)) {
-        const auto& entry = *it;
-        const std::string name = entry.path().filename().string();
-        if (!name.starts_with("hidraw")) {
-            continue;
-        }
-        const std::string dev_path = "/dev/" + name;
-        const std::string claim_key = "hidraw:" + dev_path;
-        if (!claim.TryClaim(claim_key)) {
-            continue;
-        }
-
-        bool is_rw = true;
-        int candidate = open(dev_path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
-        if (candidate < 0) {
-            is_rw = false;
-            candidate = open(dev_path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-        }
-        if (candidate < 0) {
-            claim.Release();
-            continue;
-        }
-
-        struct hidraw_devinfo info{};
-        if (ioctl(candidate, HIDIOCGRAWINFO, &info) < 0) {
-            close(candidate);
-            claim.Release();
-            continue;
-        }
-
-        const u16 vid = static_cast<u16>(info.vendor);
-        const u16 pid = static_cast<u16>(info.product);
-        ControllerProtocol matched_protocol = target_protocol;
-        if (!MatchesTargetIds(vid, pid, target, target_protocol, matched_protocol)) {
-            close(candidate);
-            claim.Release();
-            continue;
-        }
-
-        if (vid == ValveVendorId && IsHidrawKeyboardOrMouse(candidate)) {
-            close(candidate);
-            claim.Release();
-            continue;
-        }
-
-        if (matched_protocol == ControllerProtocol::SteamDeck &&
-            !IsSteamDeckVendorInterface(entry.path() / "device")) {
-            close(candidate);
-            claim.Release();
-            continue;
-        }
-
-        fd = candidate;
-        writable = is_rw;
-        active_protocol = matched_protocol;
-        dev_vid = vid;
-        dev_pid = pid;
-        dev_bustype = static_cast<u32>(info.bustype);
-        chosen_path = dev_path;
-        break;
+    const auto entries = CollectHidrawCandidates(target, target_protocol);
+    const auto selected = SelectEntryCandidate(target, entries);
+    if (!selected) {
+        return false;
     }
 
+    const auto& chosen = entries[*selected];
+    ClaimedPathGuard claim;
+    if (!claim.TryClaim("hidraw:" + chosen.candidate.path)) {
+        return false;
+    }
+
+    bool writable = true;
+    int fd = open(chosen.candidate.path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        writable = false;
+        fd = open(chosen.candidate.path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    }
     if (fd < 0) {
         return false;
     }
+
+    const ControllerProtocol active_protocol = chosen.candidate.protocol;
+    const u16 dev_vid = chosen.vid;
+    const u16 dev_pid = chosen.pid;
+    const u32 dev_bustype = chosen.bustype;
+    const std::string chosen_path = chosen.candidate.path;
 
     SonyImuCalibration sony_cal = DefaultSonyImuCalibration();
     const bool is_bluetooth = dev_bustype == BUS_BLUETOOTH;
@@ -916,23 +1062,44 @@ std::string WideToUtf8(const std::wstring& wide) {
     return out;
 }
 
-bool HasAvailableImuDevice(const SteamInputGyroReader::Target& target,
-                           ControllerProtocol target_protocol) {
+std::string StripWinHidCollectionSuffix(std::string lower_path) {
+    const std::size_t col_pos = lower_path.find("&col");
+    if (col_pos != std::string::npos) {
+        std::size_t end = col_pos + 4;
+        while (end < lower_path.size() &&
+               std::isxdigit(static_cast<unsigned char>(lower_path[end])) != 0) {
+            ++end;
+        }
+        lower_path.erase(col_pos, end - col_pos);
+    }
+    return lower_path;
+}
+
+struct Win32HidEntry {
+    CandidateDevice candidate;
+    std::wstring wpath;
+    u16 vid{};
+    u16 pid{};
+    u16 input_report_len{64};
+    u16 output_report_len{49};
+};
+
+std::vector<Win32HidEntry> CollectWin32HidCandidates(const SteamInputGyroReader::Target& target,
+                                                     ControllerProtocol target_protocol) {
+    std::vector<Win32HidEntry> entries;
     GUID hid_guid{};
     HidD_GetHidGuid(&hid_guid);
 
     HDEVINFO dev_info =
         SetupDiGetClassDevsW(&hid_guid, nullptr, nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
     if (dev_info == INVALID_HANDLE_VALUE) {
-        return false;
+        return entries;
     }
 
-    bool found = false;
     SP_DEVICE_INTERFACE_DATA iface_data{};
     iface_data.cbSize = sizeof(iface_data);
     for (DWORD index = 0;
-         !found && SetupDiEnumDeviceInterfaces(dev_info, nullptr, &hid_guid, index, &iface_data);
-         ++index) {
+         SetupDiEnumDeviceInterfaces(dev_info, nullptr, &hid_guid, index, &iface_data); ++index) {
         DWORD needed = 0;
         SetupDiGetDeviceInterfaceDetailW(dev_info, &iface_data, nullptr, 0, &needed, nullptr);
         if (needed == 0) {
@@ -946,9 +1113,7 @@ bool HasAvailableImuDevice(const SteamInputGyroReader::Target& target,
             continue;
         }
         const std::wstring wpath{detail->DevicePath};
-        if (IsPathClaimed("winhid:" + WideToUtf8(wpath))) {
-            continue;
-        }
+        const std::string utf8_path = WideToUtf8(wpath);
         HANDLE candidate = CreateFileW(wpath.c_str(), GENERIC_READ,
                                        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
                                        FILE_FLAG_OVERLAPPED, nullptr);
@@ -971,123 +1136,104 @@ bool HasAvailableImuDevice(const SteamInputGyroReader::Target& target,
                     attrs.VendorID != ValveVendorId || caps.UsagePage >= 0xFF00 ||
                     (matched_protocol == ControllerProtocol::SteamDeck &&
                      IsSteamDeckVendorHidPath(wpath));
-                found = valve_ok;
+                if (valve_ok) {
+                    std::array<wchar_t, 128> serial_buf{};
+                    std::string unique_id;
+                    if (HidD_GetSerialNumberString(
+                            candidate, serial_buf.data(),
+                            static_cast<ULONG>(serial_buf.size() * sizeof(wchar_t)))) {
+                        serial_buf.back() = L'\0';
+                        unique_id = WideToUtf8(std::wstring{serial_buf.data()});
+                    }
+                    std::string lower_path = utf8_path;
+                    std::transform(lower_path.begin(), lower_path.end(), lower_path.begin(),
+                                   [](unsigned char c) {
+                                       return static_cast<char>(std::tolower(c));
+                                   });
+                    const std::string norm_uid = NormalizeDeviceIdentifier(unique_id);
+                    std::string physical_key =
+                        !norm_uid.empty() ? norm_uid : StripWinHidCollectionSuffix(lower_path);
+                    entries.push_back(Win32HidEntry{
+                        .candidate =
+                            CandidateDevice{
+                                .path = utf8_path,
+                                .physical_key = std::move(physical_key),
+                                .unique_id = std::move(unique_id),
+                                .protocol = matched_protocol,
+                                .claimed = IsPathClaimed("winhid:" + utf8_path),
+                                .accessible = true,
+                            },
+                        .wpath = wpath,
+                        .vid = attrs.VendorID,
+                        .pid = attrs.ProductID,
+                        .input_report_len =
+                            caps.InputReportByteLength > 0 ? caps.InputReportByteLength : 64,
+                        .output_report_len =
+                            caps.OutputReportByteLength > 0 ? caps.OutputReportByteLength : 49,
+                    });
+                }
             }
         }
         CloseHandle(candidate);
     }
 
     SetupDiDestroyDeviceInfoList(dev_info);
-    return found;
+    return entries;
+}
+
+template <typename Entry>
+std::optional<std::size_t> SelectEntryCandidate(const SteamInputGyroReader::Target& target,
+                                                const std::vector<Entry>& entries) {
+    std::vector<CandidateDevice> candidates;
+    candidates.reserve(entries.size());
+    for (const auto& entry : entries) {
+        candidates.push_back(entry.candidate);
+    }
+    return SelectPhysicalCandidate(target, candidates);
+}
+
+bool HasAvailableImuDevice(const SteamInputGyroReader::Target& target,
+                           ControllerProtocol target_protocol) {
+    const auto entries = CollectWin32HidCandidates(target, target_protocol);
+    return SelectEntryCandidate(target, entries).has_value();
 }
 
 bool TryReadWin32Hid(const SteamInputGyroReader::Target& target, ControllerProtocol target_protocol,
                      HANDLE stop_evt, const std::atomic<bool>& stop_requested,
                      std::atomic<bool>& attached,
                      const SteamInputGyroReader::SampleCallback& callback) {
-    GUID hid_guid{};
-    HidD_GetHidGuid(&hid_guid);
-
-    HDEVINFO dev_info =
-        SetupDiGetClassDevsW(&hid_guid, nullptr, nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
-    if (dev_info == INVALID_HANDLE_VALUE) {
+    const auto entries = CollectWin32HidCandidates(target, target_protocol);
+    const auto selected = SelectEntryCandidate(target, entries);
+    if (!selected) {
         return false;
     }
 
-    HANDLE handle = INVALID_HANDLE_VALUE;
-    bool writable = false;
-    ControllerProtocol active_protocol = target_protocol;
-    u16 dev_vid = 0;
-    u16 dev_pid = 0;
-    u16 input_report_len = 64;
-    u16 output_report_len = 49;
+    const auto& chosen = entries[*selected];
     ClaimedPathGuard claim;
-    std::string chosen_path;
-
-    SP_DEVICE_INTERFACE_DATA iface_data{};
-    iface_data.cbSize = sizeof(iface_data);
-    for (DWORD index = 0;
-         SetupDiEnumDeviceInterfaces(dev_info, nullptr, &hid_guid, index, &iface_data); ++index) {
-        DWORD needed = 0;
-        SetupDiGetDeviceInterfaceDetailW(dev_info, &iface_data, nullptr, 0, &needed, nullptr);
-        if (needed == 0) {
-            continue;
-        }
-        std::vector<u8> detail_buf(needed);
-        auto* detail = reinterpret_cast<SP_DEVICE_INTERFACE_DETAIL_DATA_W*>(detail_buf.data());
-        detail->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
-        if (!SetupDiGetDeviceInterfaceDetailW(dev_info, &iface_data, detail, needed, nullptr,
-                                              nullptr)) {
-            continue;
-        }
-
-        const std::wstring wpath{detail->DevicePath};
-        const std::string utf8_path = WideToUtf8(wpath);
-        const std::string claim_key = "winhid:" + utf8_path;
-        if (!claim.TryClaim(claim_key)) {
-            continue;
-        }
-
-        bool is_rw = true;
-        HANDLE candidate = CreateFileW(wpath.c_str(), GENERIC_READ | GENERIC_WRITE,
-                                       FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
-                                       FILE_FLAG_OVERLAPPED, nullptr);
-        if (candidate == INVALID_HANDLE_VALUE) {
-            is_rw = false;
-            candidate = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                    nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
-        }
-        if (candidate == INVALID_HANDLE_VALUE) {
-            claim.Release();
-            continue;
-        }
-
-        HIDD_ATTRIBUTES attrs{};
-        attrs.Size = sizeof(attrs);
-        if (!HidD_GetAttributes(candidate, &attrs)) {
-            CloseHandle(candidate);
-            claim.Release();
-            continue;
-        }
-
-        ControllerProtocol matched_protocol = target_protocol;
-        if (!MatchesTargetIdsWin(attrs.VendorID, attrs.ProductID, target, target_protocol,
-                                 matched_protocol)) {
-            CloseHandle(candidate);
-            claim.Release();
-            continue;
-        }
-
-        PHIDP_PREPARSED_DATA preparsed = nullptr;
-        HIDP_CAPS caps{};
-        if (HidD_GetPreparsedData(candidate, &preparsed)) {
-            HidP_GetCaps(preparsed, &caps);
-            HidD_FreePreparsedData(preparsed);
-        }
-
-        if (attrs.VendorID == ValveVendorId && caps.UsagePage < 0xFF00 &&
-            !(matched_protocol == ControllerProtocol::SteamDeck &&
-              IsSteamDeckVendorHidPath(wpath))) {
-            CloseHandle(candidate);
-            claim.Release();
-            continue;
-        }
-
-        handle = candidate;
-        writable = is_rw;
-        active_protocol = matched_protocol;
-        dev_vid = attrs.VendorID;
-        dev_pid = attrs.ProductID;
-        input_report_len = caps.InputReportByteLength > 0 ? caps.InputReportByteLength : 64;
-        output_report_len = caps.OutputReportByteLength > 0 ? caps.OutputReportByteLength : 49;
-        chosen_path = utf8_path;
-        break;
+    if (!claim.TryClaim("winhid:" + chosen.candidate.path)) {
+        return false;
     }
 
-    SetupDiDestroyDeviceInfoList(dev_info);
+    bool writable = true;
+    HANDLE handle = CreateFileW(chosen.wpath.c_str(), GENERIC_READ | GENERIC_WRITE,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                                FILE_FLAG_OVERLAPPED, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+        writable = false;
+        handle = CreateFileW(chosen.wpath.c_str(), GENERIC_READ,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                             FILE_FLAG_OVERLAPPED, nullptr);
+    }
     if (handle == INVALID_HANDLE_VALUE) {
         return false;
     }
+
+    const ControllerProtocol active_protocol = chosen.candidate.protocol;
+    const u16 dev_vid = chosen.vid;
+    const u16 dev_pid = chosen.pid;
+    const u16 input_report_len = chosen.input_report_len;
+    const u16 output_report_len = chosen.output_report_len;
+    const std::string chosen_path = chosen.candidate.path;
 
     const bool is_bluetooth =
         active_protocol == ControllerProtocol::DualShock4 && input_report_len >= 78;
@@ -1156,17 +1302,21 @@ bool TryReadWin32Hid(const SteamInputGyroReader::Target& target, ControllerProto
             const DWORD res = WaitForMultipleObjects(wait_count, wait_handles, FALSE,
                                                      static_cast<DWORD>(PollTimeoutMs));
             if (res == WAIT_OBJECT_0 + 1) {
-                CancelIo(handle);
+                CancelIoEx(handle, &overlapped);
+                DWORD unused = 0;
+                GetOverlappedResult(handle, &overlapped, &unused, TRUE);
                 break;
             }
             if (res == WAIT_TIMEOUT) {
-                CancelIo(handle);
+                CancelIoEx(handle, &overlapped);
                 DWORD unused = 0;
                 GetOverlappedResult(handle, &overlapped, &unused, TRUE);
                 continue;
             }
             if (res != WAIT_OBJECT_0) {
-                CancelIo(handle);
+                CancelIoEx(handle, &overlapped);
+                DWORD unused = 0;
+                GetOverlappedResult(handle, &overlapped, &unused, TRUE);
                 break;
             }
             if (!GetOverlappedResult(handle, &overlapped, &bytes_read, FALSE)) {
@@ -1247,44 +1397,30 @@ bool TryReadWin32Hid(const SteamInputGyroReader::Target& target, ControllerProto
 
 #elif defined(__APPLE__)
 
-bool HasAvailableImuDevice(const SteamInputGyroReader::Target& target,
-                           ControllerProtocol target_protocol) {
-    u16 enum_vid = target.vendor_id;
-    u16 enum_pid = target.product_id;
-    if (enum_vid == ValveVendorId && enum_pid == SteamVirtualGamepadProductId) {
-        enum_vid = 0;
-        enum_pid = 0;
+std::string WcharToUtf8(const wchar_t* wide) {
+    if (wide == nullptr || *wide == L'\0') {
+        return {};
     }
-    SDL_hid_device_info* list = SDL_hid_enumerate(enum_vid, enum_pid);
-    bool found = false;
-    for (auto* cur = list; !found && cur != nullptr; cur = cur->next) {
-        if (cur->path == nullptr || *cur->path == '\0' ||
-            IsPathClaimed(std::string{"mac:"} + cur->path)) {
-            continue;
-        }
-        ControllerProtocol matched = target_protocol;
-        if (enum_vid == 0 && enum_pid == 0) {
-            if (!target.allow_unmatched_fallback) {
-                continue;
-            }
-            matched = ClassifyController(cur->vendor_id, cur->product_id, SDL_GAMEPAD_TYPE_UNKNOWN);
-            if (matched == ControllerProtocol::None) {
-                continue;
-            }
-        }
-        if (cur->vendor_id == ValveVendorId && cur->usage_page < 0xFF00 &&
-            !(matched == ControllerProtocol::SteamDeck && cur->interface_number == 2)) {
-            continue;
-        }
-        found = true;
+    char* utf8 = SDL_iconv_wchar_utf8(wide);
+    if (utf8 == nullptr) {
+        return {};
     }
-    SDL_hid_free_enumeration(list);
-    return found;
+    std::string out{utf8};
+    SDL_free(utf8);
+    return out;
 }
 
-bool TryReadSdlHid(const SteamInputGyroReader::Target& target, ControllerProtocol target_protocol,
-                   const std::atomic<bool>& stop_requested, std::atomic<bool>& attached,
-                   const SteamInputGyroReader::SampleCallback& callback) {
+struct MacHidEntry {
+    CandidateDevice candidate;
+    u16 vid{};
+    u16 pid{};
+    u16 interface_number{};
+    SDL_hid_bus_type bus_type{SDL_HID_API_BUS_UNKNOWN};
+};
+
+std::vector<MacHidEntry> CollectMacHidCandidates(const SteamInputGyroReader::Target& target,
+                                                 ControllerProtocol target_protocol) {
+    std::vector<MacHidEntry> entries;
     u16 enum_vid = target.vendor_id;
     u16 enum_pid = target.product_id;
     if (enum_vid == ValveVendorId && enum_pid == SteamVirtualGamepadProductId) {
@@ -1293,14 +1429,6 @@ bool TryReadSdlHid(const SteamInputGyroReader::Target& target, ControllerProtoco
     }
 
     SDL_hid_device_info* list = SDL_hid_enumerate(enum_vid, enum_pid);
-    SDL_hid_device* device = nullptr;
-    ControllerProtocol active_protocol = target_protocol;
-    u16 dev_vid = 0;
-    u16 dev_pid = 0;
-    u16 interface_number = 0;
-    SDL_hid_bus_type bus_type = SDL_HID_API_BUS_UNKNOWN;
-    ClaimedPathGuard claim;
-
     for (auto* cur = list; cur != nullptr; cur = cur->next) {
         if (cur->path == nullptr || *cur->path == '\0') {
             continue;
@@ -1319,27 +1447,72 @@ bool TryReadSdlHid(const SteamInputGyroReader::Target& target, ControllerProtoco
             !(matched == ControllerProtocol::SteamDeck && cur->interface_number == 2)) {
             continue;
         }
-        const std::string claim_key = std::string{"mac:"} + cur->path;
-        if (!claim.TryClaim(claim_key)) {
-            continue;
-        }
-        device = SDL_hid_open_path(cur->path);
-        if (device == nullptr) {
-            claim.Release();
-            continue;
-        }
-        active_protocol = matched;
-        dev_vid = cur->vendor_id;
-        dev_pid = cur->product_id;
-        interface_number = static_cast<u16>(cur->interface_number);
-        bus_type = cur->bus_type;
-        break;
+        std::string dev_path{cur->path};
+        std::string unique_id = WcharToUtf8(cur->serial_number);
+        const std::string norm_uid = NormalizeDeviceIdentifier(unique_id);
+        std::string physical_key = !norm_uid.empty() ? norm_uid : dev_path;
+        entries.push_back(MacHidEntry{
+            .candidate =
+                CandidateDevice{
+                    .path = dev_path,
+                    .physical_key = std::move(physical_key),
+                    .unique_id = std::move(unique_id),
+                    .protocol = matched,
+                    .claimed = IsPathClaimed("mac:" + dev_path),
+                    .accessible = true,
+                },
+            .vid = cur->vendor_id,
+            .pid = cur->product_id,
+            .interface_number = static_cast<u16>(cur->interface_number),
+            .bus_type = cur->bus_type,
+        });
     }
     SDL_hid_free_enumeration(list);
+    return entries;
+}
 
+template <typename Entry>
+std::optional<std::size_t> SelectEntryCandidate(const SteamInputGyroReader::Target& target,
+                                                const std::vector<Entry>& entries) {
+    std::vector<CandidateDevice> candidates;
+    candidates.reserve(entries.size());
+    for (const auto& entry : entries) {
+        candidates.push_back(entry.candidate);
+    }
+    return SelectPhysicalCandidate(target, candidates);
+}
+
+bool HasAvailableImuDevice(const SteamInputGyroReader::Target& target,
+                           ControllerProtocol target_protocol) {
+    const auto entries = CollectMacHidCandidates(target, target_protocol);
+    return SelectEntryCandidate(target, entries).has_value();
+}
+
+bool TryReadSdlHid(const SteamInputGyroReader::Target& target, ControllerProtocol target_protocol,
+                   const std::atomic<bool>& stop_requested, std::atomic<bool>& attached,
+                   const SteamInputGyroReader::SampleCallback& callback) {
+    const auto entries = CollectMacHidCandidates(target, target_protocol);
+    const auto selected = SelectEntryCandidate(target, entries);
+    if (!selected) {
+        return false;
+    }
+
+    const auto& chosen = entries[*selected];
+    ClaimedPathGuard claim;
+    if (!claim.TryClaim("mac:" + chosen.candidate.path)) {
+        return false;
+    }
+
+    SDL_hid_device* device = SDL_hid_open_path(chosen.candidate.path.c_str());
     if (device == nullptr) {
         return false;
     }
+
+    const ControllerProtocol active_protocol = chosen.candidate.protocol;
+    const u16 dev_vid = chosen.vid;
+    const u16 dev_pid = chosen.pid;
+    const u16 interface_number = chosen.interface_number;
+    const SDL_hid_bus_type bus_type = chosen.bus_type;
 
     const bool is_bluetooth = bus_type == SDL_HID_API_BUS_BLUETOOTH;
     SonyImuCalibration sony_cal = DefaultSonyImuCalibration();
@@ -1478,7 +1651,7 @@ ControllerProtocol ClassifyController(u16 vendor_id, u16 product_id, SDL_Gamepad
         if (product_id == 0x1205) {
             return ControllerProtocol::SteamDeck;
         }
-        if (product_id == 0x1102 || product_id == 0x1142 || product_id == 0x1106) {
+        if (product_id == 0x1102 || product_id == 0x1142) {
             return ControllerProtocol::SteamController;
         }
         if (product_id == 0x1302 || product_id == 0x1303 || product_id == 0x1304 ||
@@ -1639,15 +1812,36 @@ std::size_t ParseHidReport(ControllerProtocol protocol, std::span<const u8> repo
         }
         state.consecutive_zero_imu_reports = 0;
 
-        u64 first_ts = 0;
+        std::array<u64, 3> sample_timestamps{};
         if (state.timestamp_ns == 0) {
-            first_ts = host_timestamp_ns >= 2 * SwitchSampleIntervalNs
-                           ? host_timestamp_ns - 2 * SwitchSampleIntervalNs
-                           : 0;
-        } else if (host_timestamp_ns > state.timestamp_ns + 2 * SwitchSampleIntervalNs) {
-            first_ts = host_timestamp_ns - 2 * SwitchSampleIntervalNs;
+            const u64 first_ts = host_timestamp_ns >= 2 * SwitchSampleIntervalNs
+                                     ? host_timestamp_ns - 2 * SwitchSampleIntervalNs
+                                     : 0;
+            sample_timestamps = {first_ts, first_ts + SwitchSampleIntervalNs,
+                                 first_ts + 2 * SwitchSampleIntervalNs};
         } else {
-            first_ts = state.timestamp_ns + SwitchSampleIntervalNs;
+            const u64 prev_ts = state.timestamp_ns;
+            if (host_timestamp_ns > prev_ts) {
+                const u64 gap_ns = host_timestamp_ns - prev_ts;
+                if (gap_ns > SwitchMaxReportGapNs) {
+                    const u64 first_ts = host_timestamp_ns >= 2 * SwitchSampleIntervalNs
+                                             ? host_timestamp_ns - 2 * SwitchSampleIntervalNs
+                                             : 0;
+                    sample_timestamps = {first_ts, first_ts + SwitchSampleIntervalNs,
+                                         host_timestamp_ns};
+                } else if (gap_ns >= 3 * MinSwitchSampleStepNs) {
+                    sample_timestamps = {prev_ts + gap_ns / 3, prev_ts + (gap_ns * 2) / 3,
+                                         host_timestamp_ns};
+                } else {
+                    sample_timestamps = {prev_ts + MinSwitchSampleStepNs,
+                                         prev_ts + 2 * MinSwitchSampleStepNs,
+                                         prev_ts + 3 * MinSwitchSampleStepNs};
+                }
+            } else {
+                sample_timestamps = {prev_ts + MinSwitchSampleStepNs,
+                                     prev_ts + 2 * MinSwitchSampleStepNs,
+                                     prev_ts + 3 * MinSwitchSampleStepNs};
+            }
         }
 
         const bool is_right = protocol == ControllerProtocol::SwitchJoyConRight;
@@ -1660,7 +1854,7 @@ std::size_t ParseHidReport(ControllerProtocol protocol, std::span<const u8> repo
             const f32 gx = static_cast<f32>(ReadS16LE(report, off + 6)) * SwitchGyroScale;
             const f32 gy = static_cast<f32>(ReadS16LE(report, off + 8)) * SwitchGyroScale;
             const f32 gz = static_cast<f32>(ReadS16LE(report, off + 10)) * SwitchGyroScale;
-            const u64 sample_ts = first_ts + i * SwitchSampleIntervalNs;
+            const u64 sample_ts = sample_timestamps[i];
             if (is_right) {
                 out_samples[i] = SteamGyroSample{
                     .accel = {ay, -az, -ax},
@@ -1675,7 +1869,7 @@ std::size_t ParseHidReport(ControllerProtocol protocol, std::span<const u8> repo
                 };
             }
         }
-        state.timestamp_ns = first_ts + 2 * SwitchSampleIntervalNs;
+        state.timestamp_ns = sample_timestamps[2];
         return 3;
     }
     case ControllerProtocol::None:
@@ -1718,7 +1912,8 @@ bool IsGenericDesktopKeyboardOrMouseDescriptor(std::span<const u8> desc) {
            (desc[3] == 0x02 || desc[3] == 0x06);
 }
 
-std::optional<SteamGyroSample> ConvertEvdevImuSample(u16 vendor_id, u16 product_id,
+std::optional<SteamGyroSample> ConvertEvdevImuSample(u16 vendor_id,
+                                                     [[maybe_unused]] u16 product_id,
                                                      const std::array<s32, 3>& raw_accel,
                                                      const std::array<s32, 3>& accel_res,
                                                      const std::array<s32, 3>& raw_gyro,
@@ -1739,13 +1934,8 @@ std::optional<SteamGyroSample> ConvertEvdevImuSample(u16 vendor_id, u16 product_
     }
 
     if (vendor_id == NintendoVendorId) {
-        if (product_id == 0x2007) {
-            return SteamGyroSample{
-                .accel = {accel[1], -accel[2], -accel[0]},
-                .gyro = {gyro[1], -gyro[2], -gyro[0]},
-                .timestamp_ns = timestamp_ns,
-            };
-        }
+        // Linux hid-nintendo already negates Y and Z on the right Joy-Con (0x2007) before emitting
+        // evdev events, so all Nintendo devices share this transform.
         return SteamGyroSample{
             .accel = {-accel[1], accel[2], -accel[0]},
             .gyro = {-gyro[1], gyro[2], -gyro[0]},
@@ -1758,6 +1948,108 @@ std::optional<SteamGyroSample> ConvertEvdevImuSample(u16 vendor_id, u16 product_
         .gyro = gyro,
         .timestamp_ns = timestamp_ns,
     };
+}
+
+std::string NormalizeDeviceIdentifier(std::string_view raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (const char ch : raw) {
+        const unsigned char u = static_cast<unsigned char>(ch);
+        if (ch == ':' || ch == '-' || ch == '_' || std::isspace(u) != 0) {
+            continue;
+        }
+        if (std::isalnum(u) != 0) {
+            out.push_back(static_cast<char>(std::tolower(u)));
+        }
+    }
+    return out;
+}
+
+bool MatchesPhysicalInstance(u64 steam_handle, std::string_view target_serial,
+                             std::string_view device_unique_id) {
+    const std::string norm_uid = NormalizeDeviceIdentifier(device_unique_id);
+    if (norm_uid.empty()) {
+        return false;
+    }
+    const std::string norm_serial = NormalizeDeviceIdentifier(target_serial);
+    if (!norm_serial.empty() && norm_serial == norm_uid) {
+        return true;
+    }
+    if (steam_handle != 0 && !norm_uid.empty() && norm_uid.size() <= 16) {
+        u64 parsed = 0;
+        bool all_hex = true;
+        for (const char ch : norm_uid) {
+            if (std::isxdigit(static_cast<unsigned char>(ch)) == 0) {
+                all_hex = false;
+                break;
+            }
+            const u64 digit =
+                static_cast<u64>(ch >= '0' && ch <= '9' ? ch - '0' : (ch - 'a') + 10);
+            parsed = (parsed << 4) | digit;
+        }
+        if (all_hex) {
+            if (parsed == steam_handle) {
+                return true;
+            }
+            if (norm_uid.size() == 12) {
+                u64 reversed = 0;
+                for (int i = 0; i < 6; ++i) {
+                    reversed = (reversed << 8) | ((parsed >> (i * 8)) & 0xFFULL);
+                }
+                if (reversed == steam_handle) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+std::optional<std::size_t> SelectPhysicalCandidate(const SteamInputGyroReader::Target& target,
+                                                   std::span<const CandidateDevice> candidates) {
+    if (candidates.empty()) {
+        return std::nullopt;
+    }
+
+    const auto physical_key_of = [](const CandidateDevice& candidate) -> std::string_view {
+        return candidate.physical_key.empty() ? candidate.path : candidate.physical_key;
+    };
+
+    std::unordered_set<std::string_view> matched_keys;
+    std::vector<std::size_t> matched_indices;
+    for (std::size_t i = 0; i < candidates.size(); ++i) {
+        if (MatchesPhysicalInstance(target.steam_handle, target.serial, candidates[i].unique_id)) {
+            matched_keys.insert(physical_key_of(candidates[i]));
+            matched_indices.push_back(i);
+        }
+    }
+
+    if (matched_keys.size() == 1) {
+        for (const std::size_t i : matched_indices) {
+            if (candidates[i].accessible && !candidates[i].claimed) {
+                return i;
+            }
+        }
+        return std::nullopt;
+    }
+    if (matched_keys.size() > 1) {
+        return std::nullopt;
+    }
+
+    std::unordered_set<std::string_view> all_keys;
+    for (const auto& candidate : candidates) {
+        all_keys.insert(physical_key_of(candidate));
+    }
+    if (all_keys.size() != 1) {
+        return std::nullopt;
+    }
+
+    for (std::size_t i = 0; i < candidates.size(); ++i) {
+        if (candidates[i].accessible && !candidates[i].claimed) {
+            return i;
+        }
+    }
+    return std::nullopt;
 }
 
 } // namespace InputCommon::SteamInputGyro

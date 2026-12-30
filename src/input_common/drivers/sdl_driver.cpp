@@ -309,14 +309,18 @@ public:
             SDL_SetGamepadSensorEnabled(controller, SDL_SENSOR_ACCEL, false);
             SDL_SetGamepadSensorEnabled(controller, SDL_SENSOR_GYRO, false);
         }
-        has_accel = SDL_GamepadHasSensor(controller, SDL_SENSOR_ACCEL);
-        has_gyro = SDL_GamepadHasSensor(controller, SDL_SENSOR_GYRO);
-        if (has_accel) {
+        has_accel.store(SDL_GamepadHasSensor(controller, SDL_SENSOR_ACCEL),
+                        std::memory_order_release);
+        has_gyro.store(SDL_GamepadHasSensor(controller, SDL_SENSOR_GYRO),
+                       std::memory_order_release);
+        const bool accel_supported = has_accel.load(std::memory_order_acquire);
+        const bool gyro_supported = has_gyro.load(std::memory_order_acquire);
+        if (accel_supported) {
             if (!SDL_SetGamepadSensorEnabled(controller, SDL_SENSOR_ACCEL, true)) {
                 LOG_WARNING(Input, "Failed to enable accelerometer sensor: {}", SDL_GetError());
             }
         }
-        if (has_gyro) {
+        if (gyro_supported) {
             if (!SDL_SetGamepadSensorEnabled(controller, SDL_SENSOR_GYRO, true)) {
                 LOG_WARNING(Input, "Failed to enable gyroscope sensor: {}", SDL_GetError());
             }
@@ -324,17 +328,19 @@ public:
 
         // EnableMotion is also called to recover a stalled sensor, so only log when the reported
         // capabilities actually change instead of on every restart.
-        if (!motion_capabilities_logged || logged_accel != has_accel || logged_gyro != has_gyro) {
-            LOG_INFO(Input, "Controller motion capabilities: accel={} gyro={}", has_accel,
-                     has_gyro);
+        if (!motion_capabilities_logged || logged_accel != accel_supported ||
+            logged_gyro != gyro_supported) {
+            LOG_INFO(Input, "Controller motion capabilities: accel={} gyro={}", accel_supported,
+                     gyro_supported);
             motion_capabilities_logged = true;
-            logged_accel = has_accel;
-            logged_gyro = has_gyro;
+            logged_accel = accel_supported;
+            logged_gyro = gyro_supported;
         }
     }
 
     bool HasMotion() const {
-        return has_gyro || has_accel || steam_gyro.IsAttached();
+        return has_gyro.load(std::memory_order_acquire) ||
+               has_accel.load(std::memory_order_acquire) || steam_gyro.IsAttached();
     }
 
     /// A connected controller with sensors that sent no report for a while: some controllers
@@ -380,7 +386,8 @@ public:
     void SyncSteamInputMotion(
         std::function<void(const PadIdentifier&, const BasicMotion&)> on_motion) {
         SDL_Gamepad* const controller = sdl_controller.get();
-        if (controller == nullptr || has_gyro || has_accel) {
+        if (controller == nullptr || has_gyro.load(std::memory_order_acquire) ||
+            has_accel.load(std::memory_order_acquire)) {
             steam_gyro.Stop();
             return;
         }
@@ -394,6 +401,7 @@ public:
             return;
         }
 
+        const char* const raw_serial = SDL_GetGamepadSerial(controller);
         const SteamInputGyroReader::Target target{
             .vendor_id = vendor_id,
             .product_id = product_id,
@@ -402,6 +410,8 @@ public:
                 (vendor_id == SteamInputGyro::ValveVendorId &&
                  product_id == SteamInputGyro::SteamVirtualGamepadProductId) ||
                 vendor_id == 0,
+            .steam_handle = steam_handle,
+            .serial = raw_serial != nullptr ? raw_serial : "",
         };
         if (steam_gyro.IsActiveFor(target)) {
             return;
@@ -763,6 +773,10 @@ public:
         }
         sdl_joystick.reset(joystick);
         sdl_controller.reset(controller);
+        if (controller == nullptr) {
+            has_accel.store(false, std::memory_order_release);
+            has_gyro.store(false, std::memory_order_release);
+        }
         reversed_axes = GetReversedStickAxes(GetBindings(controller));
     }
 
@@ -975,8 +989,8 @@ private:
     bool motion_capabilities_logged{false};
     bool logged_accel{false};
     bool logged_gyro{false};
-    bool has_gyro{false};
-    bool has_accel{false};
+    std::atomic<bool> has_gyro{false};
+    std::atomic<bool> has_accel{false};
     bool has_vibration{false};
     bool is_vibration_tested{false};
     BasicMotion motion;
@@ -1197,6 +1211,7 @@ void SDLDriver::InitJoystick(SDL_JoystickID joystick_id) {
         joystick = *joystick_it;
         PreSetController(joystick->GetPadIdentifier());
         joystick->SetSDLJoystick(sdl_joystick, sdl_gamecontroller);
+        joystick->EnableMotion();
     } else {
         const int port = static_cast<int>(joystick_guid_list.size());
         joystick = std::make_shared<SDLJoystick>(guid, port, sdl_joystick, sdl_gamecontroller);
@@ -1204,7 +1219,6 @@ void SDLDriver::InitJoystick(SDL_JoystickID joystick_id) {
         joystick_guid_list.emplace_back(joystick);
     }
     LabelJoystick(*joystick);
-    joystick->EnableMotion();
     steam_gyro_dirty.store(true, std::memory_order_release);
     SetBattery(joystick->GetPadIdentifier(),
                joystick->GetBatteryLevel(battery_state, battery_percent));
@@ -2079,16 +2093,11 @@ MotionMapping SDLDriver::GetMotionMappingForDevice(const Common::ParamPackage& p
     }
 
     MotionMapping mapping = {};
-    joystick->EnableMotion();
-    SyncSteamInputMotionFor(joystick);
-
     if (joystick->HasMotion()) {
         mapping.insert_or_assign(Settings::NativeMotion::MotionRight,
                                  BuildMotionParam(joystick->GetPort(), joystick->GetGUID()));
     }
     if (params.Has("guid2")) {
-        joystick2->EnableMotion();
-        SyncSteamInputMotionFor(joystick2);
         if (joystick2->HasMotion()) {
             mapping.insert_or_assign(Settings::NativeMotion::MotionLeft,
                                      BuildMotionParam(joystick2->GetPort(), joystick2->GetGUID()));

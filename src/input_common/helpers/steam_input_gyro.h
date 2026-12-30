@@ -10,6 +10,8 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <string>
+#include <string_view>
 #include <thread>
 
 #include <SDL3/SDL_gamepad.h>
@@ -109,6 +111,24 @@ std::optional<SteamGyroSample> ConvertEvdevImuSample(u16 vendor_id, u16 product_
                                                      const std::array<s32, 3>& gyro_res,
                                                      u64 timestamp_ns);
 
+/// Candidate physical IMU device used for instance correlation and ambiguity rejection.
+struct CandidateDevice {
+    std::string path;
+    std::string physical_key;
+    std::string unique_id;
+    ControllerProtocol protocol{ControllerProtocol::None};
+    bool claimed{};
+    bool accessible{true};
+};
+
+/// Lowercases ASCII alphanumerics and strips ':', '-', '_', and whitespace.
+std::string NormalizeDeviceIdentifier(std::string_view raw);
+
+/// Returns true when a physical device's unique ID matches the target's serial or Steam handle
+/// (including byte-reversed 48-bit Bluetooth MAC encodings).
+bool MatchesPhysicalInstance(u64 steam_handle, std::string_view target_serial,
+                             std::string_view device_unique_id);
+
 } // namespace InputCommon::SteamInputGyro
 
 namespace InputCommon {
@@ -121,8 +141,10 @@ public:
         u16 product_id{};
         SDL_GamepadType gamepad_type{SDL_GAMEPAD_TYPE_UNKNOWN};
         bool allow_unmatched_fallback{};
+        u64 steam_handle{};
+        std::string serial;
 
-        friend constexpr bool operator==(const Target&, const Target&) = default;
+        friend bool operator==(const Target&, const Target&) = default;
     };
 
     using SampleCallback = std::function<void(const SteamInputGyro::SteamGyroSample&)>;
@@ -176,5 +198,14 @@ private:
 
     std::thread worker;
 };
+
+namespace SteamInputGyro {
+
+/// Selects a single unambiguous physical candidate for target.
+/// Returns std::nullopt when no candidate is usable or when multiple physical devices are ambiguous.
+std::optional<std::size_t> SelectPhysicalCandidate(const SteamInputGyroReader::Target& target,
+                                                   std::span<const CandidateDevice> candidates);
+
+} // namespace SteamInputGyro
 
 } // namespace InputCommon

@@ -14,7 +14,7 @@
 #include "lichii/util/controller_auto_assign.h"
 
 void AutoAssignController(Core::HID::HIDCore& hid_core,
-                          InputCommon::InputSubsystem& input_subsystem, std::string& last_key) {
+                          InputCommon::InputSubsystem& input_subsystem, AutoAssignState& state) {
     auto& players = Settings::values.players.GetValue();
     if (players.empty()) {
         return;
@@ -55,6 +55,11 @@ void AutoAssignController(Core::HID::HIDCore& hid_core,
         }
     }
 
+    const auto device_identity = [](const Common::ParamPackage& d) {
+        return d.Get("engine", "") + "|" + d.Get("guid", "") + "|" +
+               std::to_string(d.Get("port", -1));
+    };
+
     // Leave the choice to the user when more than one controller is connected.
     std::vector<Common::ParamPackage> controllers;
     for (const auto& device : input_subsystem.GetInputDevices()) {
@@ -63,8 +68,16 @@ void AutoAssignController(Core::HID::HIDCore& hid_core,
             controllers.push_back(device);
         }
     }
+    if (!state.motion_reconciled_device.empty()) {
+        const bool still_connected = std::ranges::any_of(controllers, [&](const auto& d) {
+            return device_identity(d) == state.motion_reconciled_device;
+        });
+        if (!still_connected) {
+            state.motion_reconciled_device.clear();
+        }
+    }
     if (controllers.size() != 1) {
-        last_key.clear();
+        state.last_key.clear();
         return;
     }
     const auto& device = controllers.front();
@@ -72,6 +85,7 @@ void AutoAssignController(Core::HID::HIDCore& hid_core,
     const auto device_engine = device.Get("engine", "");
     const auto device_guid = device.Get("guid", "");
     const auto device_port = device.Get("port", -1);
+    const std::string current_device_id = device_identity(device);
 
     const auto is_on_device = [&](const std::string& input) {
         const Common::ParamPackage param{input};
@@ -91,7 +105,7 @@ void AutoAssignController(Core::HID::HIDCore& hid_core,
         if (std::ranges::any_of(other.buttons, is_on_device) ||
             std::ranges::any_of(other.analogs, is_on_device) ||
             std::ranges::any_of(other.motions, is_on_device)) {
-            last_key.clear();
+            state.last_key.clear();
             return;
         }
     }
@@ -102,9 +116,7 @@ void AutoAssignController(Core::HID::HIDCore& hid_core,
     // Re-evaluate when the pad, its motion capability, or the saved mapping changes: a per-game
     // profile can load stale bindings while the same pad stays connected, and this scan runs every
     // second.
-    const std::string device_id_key = device_engine + "|" + device_guid + "|" +
-                                      std::to_string(device_port) + "|" +
-                                      (device_has_motion ? "1|" : "0|");
+    const std::string device_id_key = current_device_id + (device_has_motion ? "|1|" : "|0|");
     const auto build_mapping_key = [&] {
         std::string key = device_id_key;
         for (const auto& button : player.buttons) {
@@ -118,18 +130,16 @@ void AutoAssignController(Core::HID::HIDCore& hid_core,
         }
         return key;
     };
-    const bool was_same_device_with_motion =
-        device_has_motion && last_key.starts_with(device_id_key);
     std::string mapping_key = build_mapping_key();
-    if (mapping_key == last_key) {
+    if (mapping_key == state.last_key) {
         return;
     }
-    last_key = std::move(mapping_key);
+    state.last_key = std::move(mapping_key);
 
     // Already bound to the pad that is connected: nothing to do, unless the pad just gained
     // motion and at least one motion slot is unset or points to a stale controller.
     if (std::ranges::any_of(player.buttons, is_on_device)) {
-        if (!device_has_motion || was_same_device_with_motion) {
+        if (!device_has_motion || state.motion_reconciled_device == current_device_id) {
             return;
         }
         auto* controller = hid_core.GetEmulatedController(active_id);
@@ -150,10 +160,11 @@ void AutoAssignController(Core::HID::HIDCore& hid_core,
             controller->SetMotionParam(slot, param);
             updated = true;
         }
+        state.motion_reconciled_device = current_device_id;
         if (!updated) {
             return;
         }
-        last_key = build_mapping_key();
+        state.last_key = build_mapping_key();
         LOG_INFO(Frontend, "Auto-assigned motion for {} to {} (engine={} guid={} port={})",
                  player_name, display, device_engine, device_guid, device_port);
         return;
@@ -200,6 +211,12 @@ void AutoAssignController(Core::HID::HIDCore& hid_core,
         controller->SetMotionParam(slot, param);
     }
 
+    if (device_has_motion) {
+        state.motion_reconciled_device = current_device_id;
+    } else {
+        state.motion_reconciled_device.clear();
+    }
+    state.last_key = build_mapping_key();
     LOG_INFO(Frontend, "Auto-assigned {} to {} (engine={} guid={} port={})", player_name, display,
              device_engine, device_guid, device_port);
 }

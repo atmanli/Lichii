@@ -4425,7 +4425,7 @@ Image::~Image() {
         }
     }
     if (pool_allowed && pool_key.valid && original_image && !original_image.IsUnbacked() &&
-        ImagePoolEnabled()) {
+        !InHostMemory(original_image) && ImagePoolEnabled()) {
         // Put does not throw (an image it cannot keep is destroyed). The pool exists: the key is
         // valid only if it did when this image was made, and it is kept for good once made.
         const u64 size = original_image.GetMemoryBlock().size;
@@ -4435,15 +4435,53 @@ Image::~Image() {
     }
 }
 
+bool Image::InHostMemory(const vk::Image& image) const noexcept {
+    return !runtime->device.IsIntegrated() && image && !image.IsUnbacked() &&
+           !image.IsDeviceLocal();
+}
+
+Image Image::MoveToDeviceMemory() {
+    Image moved{*runtime, info, gpu_addr, cpu_addr};
+    moved.allocation_tick = allocation_tick;
+    if (!moved.original_image.IsDeviceLocal() || moved.host_level_offset != host_level_offset) {
+        return moved;
+    }
+    const auto copy_contents = [&](const ImageInfo& host_info) {
+        runtime->CopyImage(moved, *this,
+                           VideoCommon::MakeShrinkImageCopies(host_info, host_info, {}));
+    };
+    const bool rescaled = ScaleDown(true);
+    runtime->TransitionImageLayout(moved);
+    copy_contents(info);
+    if (rescaled) {
+        ScaleUp(true);
+        if (!moved.ScaleUp() || !moved.scaled_image.IsDeviceLocal()) {
+            return moved;
+        }
+        const auto& resolution = runtime->resolution;
+        ImageInfo scaled_info = info;
+        scaled_info.size.width = resolution.ScaleUp(info.size.width);
+        if (info.type == ImageType::e2D) {
+            scaled_info.size.height = resolution.ScaleUp(info.size.height);
+        }
+        copy_contents(scaled_info);
+    }
+    has_scaled = rescaled;
+    // This image keeps its place in the cache: only the host images change hands.
+    std::swap(static_cast<ImageBase&>(*this), static_cast<ImageBase&>(moved));
+    std::swap(*this, moved);
+    return moved;
+}
+
 void Image::RecycleDepthImage(VideoCommon::DepthImageReusePool<vk::Image>& pool) {
     const auto key = DepthImageKey(info);
     if (!key || host_level_offset != 0 ||
         True(flags & (VideoCommon::ImageFlagBits::Remapped | VideoCommon::ImageFlagBits::Sparse))) {
         return;
     }
-    if (!original_image || original_image.IsUnbacked() || sparse_layers.allocator != nullptr ||
-        scaled_image || compute_unswizzle_buffer || scale_framebuffer || normal_framebuffer ||
-        scale_view || normal_view) {
+    if (!original_image || original_image.IsUnbacked() || InHostMemory(original_image) ||
+        sparse_layers.allocator != nullptr || scaled_image || compute_unswizzle_buffer ||
+        scale_framebuffer || normal_framebuffer || scale_view || normal_view) {
         return;
     }
     const auto has_view = [](const vk::ImageView& view) { return static_cast<bool>(view); };
@@ -4467,10 +4505,10 @@ void Image::RecycleTransientImages(VideoCommon::TransientImageReusePool<vk::Imag
         sparse_layers.allocator != nullptr || compute_unswizzle_buffer) {
         return;
     }
-    const bool can_original =
-        original_image && !original_image.IsUnbacked() && original_reuse_key.IsValid();
-    const bool can_scaled =
-        scaled_image && !scaled_image.IsUnbacked() && scaled_reuse_key.IsValid();
+    const bool can_original = original_image && !original_image.IsUnbacked() &&
+                              original_reuse_key.IsValid() && !InHostMemory(original_image);
+    const bool can_scaled = scaled_image && !scaled_image.IsUnbacked() &&
+                            scaled_reuse_key.IsValid() && !InHostMemory(scaled_image);
     if (!can_original && !can_scaled) {
         return;
     }

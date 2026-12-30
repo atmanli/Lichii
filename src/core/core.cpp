@@ -635,6 +635,9 @@ struct System::Impl {
         Settings::SetNvnFallbackReason({});
 #endif
         Settings::SetAstcRecompressionOverride(std::nullopt);
+        // PatchNSO sets these, but doesn't run for a game without patches.
+        Settings::SetAppliedOcarinaRenderScale(std::nullopt);
+        Settings::SetOcarinaFullSizeHandheld(false);
         Network::LocalRedirect::Configure();
 
         if (const auto ram = Common::GetHostRam();

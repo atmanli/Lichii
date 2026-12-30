@@ -953,6 +953,7 @@ jobs:
           mkdir -p AppDir/usr/bin AppDir/usr/share/licenses
           if [ "$arch" = x86_64 ]; then
             cp -r build/release/bin/licenses/vtx-hle AppDir/usr/share/licenses/
+            cp -r build/release/bin/licenses/streamline AppDir/usr/share/licenses/
           fi
           if [ -f build/release/bin/librenhdrum.so ]; then
             cp build/release/bin/librenhdrum.so AppDir/usr/bin/
@@ -1025,6 +1026,13 @@ jobs:
               "$GITHUB_WORKSPACE/$LDAI_OUTPUT" --appimage-extract "usr/lib/$fsr4" > /dev/null)
             cmp "$extract/squashfs-root/usr/lib/$fsr4" "lichii/usr/lib/$fsr4"
             nm -D --defined-only "lichii/usr/lib/$fsr4" | grep -w ffxCreateContext
+            # And the notice of the Streamline headers, which NVIDIA DLSS is compiled with.
+            notice=usr/share/licenses/streamline/license.txt
+            (cd "$extract" &&
+              "$GITHUB_WORKSPACE/$LDAI_OUTPUT" --appimage-extract "$notice" > /dev/null)
+            cmp "$extract/squashfs-root/$notice" build/release/bin/licenses/streamline/license.txt
+            tar -xzOf "lichii-${GITHUB_SHA}-${{ matrix.platform }}.tar.gz" "lichii/$notice" |
+              cmp - build/release/bin/licenses/streamline/license.txt
           fi
 
       - name: Package Windows binary
@@ -1034,7 +1042,7 @@ jobs:
           if (-not (Test-Path build/release/bin/licenses/vtx-hle/NOTICE -PathType Leaf)) {
             throw 'The VTX-HLE notice is missing'
           }
-          foreach ($file in 'lichii.exe', 'eden-cli.exe', 'flyhigh.dll', 'licenses/flyhigh/LICENSE', 'licenses/flyhigh/NOTICE', 'fonts/OFL.txt', 'fonts/noto_sans_jp.ttf', 'fonts/noto_sans_kr.ttf', 'fonts/noto_sans_sc.ttf', 'fonts/noto_sans_tc.ttf') {
+          foreach ($file in 'lichii.exe', 'eden-cli.exe', 'flyhigh.dll', 'licenses/flyhigh/LICENSE', 'licenses/flyhigh/NOTICE', 'licenses/streamline/license.txt', 'fonts/OFL.txt', 'fonts/noto_sans_jp.ttf', 'fonts/noto_sans_kr.ttf', 'fonts/noto_sans_sc.ttf', 'fonts/noto_sans_tc.ttf') {
             if (-not (Test-Path "build/release/bin/$file" -PathType Leaf)) {
               throw "build/release/bin/$file was not produced"
             }

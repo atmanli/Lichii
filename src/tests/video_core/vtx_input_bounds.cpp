@@ -1,10 +1,11 @@
 // SPDX-FileCopyrightText: Copyright 2026 Lichii Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Direct NVN's side of constant_buffer_binding_bound.cpp: a constant buffer past the last one
-// refuses the shader.
+// Direct NVN's side of constant_buffer_binding_bound.cpp and legacy_varyings.cpp: a constant buffer
+// past the last one refuses the shader, and a legacy varying is left out when no generic is free.
 
 #include <array>
+#include <cstddef>
 #include <optional>
 #include <vector>
 
@@ -16,12 +17,16 @@
 #include "shader_recompiler/vtx/frontend/ampere/control_flow.h"
 #include "shader_recompiler/vtx/frontend/ampere/translate_program.h"
 #include "shader_recompiler/vtx/frontend/ir/ir_emitter.h"
+#include "shader_recompiler/vtx/frontend/maxwell/translate_program.h"
 #include "shader_recompiler/vtx/host_translate_info.h"
+#include "shader_recompiler/vtx/ir_opt/passes.h"
+#include "shader_recompiler/vtx/runtime_info.h"
 
 namespace {
 
 namespace IR = VtxShader::IR;
 using Instruction = VtxShader::Ampere::Instruction;
+using IR::Attribute;
 
 constexpr u32 LastConstantBuffer = VtxShader::Info::MAX_CBUFS - 1;
 constexpr u32 Sched = 0x000fe200;
@@ -136,6 +141,42 @@ std::optional<VtxShader::Info> Translate(const std::vector<Instruction>& code,
     }
 }
 
+std::vector<Attribute> LegacyVaryings() {
+    std::vector<Attribute> varyings;
+    for (std::size_t i = 0; i < 4; ++i) {
+        varyings.push_back(Attribute::ColorFrontDiffuseR + i * 4);
+    }
+    varyings.push_back(Attribute::FogCoordinate);
+    for (std::size_t i = 0; i < IR::NUM_FIXEDFNCTEXTURE; ++i) {
+        varyings.push_back(Attribute::FixedFncTexture0S + i * 4);
+    }
+    return varyings;
+}
+
+/// A program of one block, as the passes leave it for ConvertLegacyToGeneric
+struct OneBlock {
+    explicit OneBlock(VtxShader::Stage stage) {
+        program.stage = stage;
+        program.blocks = {&block};
+        program.post_order_blocks = {&block};
+    }
+
+    std::size_t LegacyAccesses() const {
+        std::size_t count = 0;
+        for (const IR::Inst& inst : block.Instructions()) {
+            const auto opcode = inst.GetOpcode();
+            count += (opcode == IR::Opcode::SetAttribute || opcode == IR::Opcode::GetAttribute) &&
+                     IR::IsLegacyAttribute(inst.Arg(0).Attribute());
+        }
+        return count;
+    }
+
+    VtxShader::ObjectPool<IR::Inst> inst_pool{1024};
+    IR::Block block{inst_pool};
+    IR::IREmitter ir{block};
+    IR::Program program;
+};
+
 } // Anonymous namespace
 
 TEST_CASE("Direct NVN refuses a shader that computes a constant buffer past the last one",
@@ -188,4 +229,94 @@ TEST_CASE("Direct NVN refuses a constant buffer past the last one that a blit's 
     CHECK_FALSE(Translate(code, VtxShader::Stage::Fragment).has_value());
     // Without them the bank isn't known.
     CHECK(Translate(code, VtxShader::Stage::Compute).has_value());
+}
+
+TEST_CASE("Direct NVN gives legacy varyings generics while there are any, and leaves out the rest",
+          "[vtx][shader][input_bounds]") {
+    const std::vector<Attribute> varyings = LegacyVaryings();
+    const std::size_t fit = IR::NUM_GENERICS - varyings.size();
+    for (const std::size_t generics : {fit, fit + 1, IR::NUM_GENERICS}) {
+        CAPTURE(generics);
+        OneBlock vertex{VtxShader::Stage::VertexB};
+        const auto store = [&](Attribute attribute) {
+            vertex.ir.SetAttribute(attribute, vertex.ir.Imm32(0.5f), vertex.ir.Imm32(0));
+            vertex.program.info.stores.Set(attribute);
+        };
+        for (std::size_t i = 0; i < generics; ++i) {
+            store(Attribute::Generic0X + i * 4);
+        }
+        for (const Attribute varying : varyings) {
+            store(varying);
+        }
+        VtxShader::RuntimeInfo first{};
+        first.previous_stage_stores.mask.set();
+        VtxShader::Maxwell::ConvertLegacyToGeneric(vertex.program, first);
+        const auto& mapping = vertex.program.info.legacy_stores_mapping;
+        std::size_t next = generics;
+        for (const Attribute varying : varyings) {
+            const auto it = mapping.find(varying);
+            CHECK((it != mapping.end()) == (next < IR::NUM_GENERICS));
+            if (it != mapping.end()) {
+                CHECK(it->second == Attribute::Generic0X + next * 4);
+            }
+            ++next;
+        }
+        CHECK(vertex.LegacyAccesses() == 0);
+
+        // The next stage reads the last one from its generic, or as a varying that nothing stores.
+        OneBlock fragment{VtxShader::Stage::Fragment};
+        for (u32 i = 0; i < 4; ++i) {
+            fragment.ir.SetFragColor(0, i, fragment.ir.GetAttribute(varyings.back() + i));
+            fragment.program.info.loads.Set(varyings.back() + i);
+        }
+        VtxShader::RuntimeInfo second{};
+        second.previous_stage_stores = vertex.program.info.stores;
+        second.previous_stage_legacy_stores_mapping = mapping;
+        VtxShader::Maxwell::ConvertLegacyToGeneric(fragment.program, second);
+        CHECK(fragment.LegacyAccesses() == 0);
+        std::vector<float> constants;
+        std::vector<Attribute> read;
+        for (const IR::Inst& inst : fragment.block.Instructions()) {
+            if (inst.GetOpcode() == IR::Opcode::GetAttribute) {
+                read.push_back(inst.Arg(0).Attribute());
+            } else if (inst.GetOpcode() == IR::Opcode::SetFragColor && inst.Arg(2).IsImmediate()) {
+                constants.push_back(inst.Arg(2).F32());
+            }
+        }
+        if (generics == fit) {
+            const Attribute given = mapping.at(varyings.back());
+            CHECK(read == std::vector{given, given + 1, given + 2, given + 3});
+            CHECK(constants.empty());
+        } else {
+            CHECK(read.empty());
+            CHECK(constants == std::vector{0.0f, 0.0f, 0.0f, 1.0f});
+        }
+    }
+}
+
+TEST_CASE("Direct NVN gives a generic to a legacy varying that the previous stage didn't leave out",
+          "[vtx][shader][input_bounds]") {
+    OneBlock stage{VtxShader::Stage::VertexB};
+    stage.ir.SetAttribute(Attribute::Generic0X,
+                          stage.ir.GetAttribute(Attribute::ColorFrontDiffuseR), stage.ir.Imm32(0));
+    stage.program.info.loads.Set(Attribute::ColorFrontDiffuseR);
+    VtxShader::RuntimeInfo runtime_info{};
+    SECTION("In the first stage, which has no previous one") {
+        runtime_info.previous_stage_stores.mask.set();
+    }
+    SECTION("When the previous stage stores it without a generic, and has one free") {
+        // As a passthrough geometry stage
+        runtime_info.previous_stage_stores.Set(Attribute::ColorFrontDiffuseR);
+        for (std::size_t i = 0; i + 1 < IR::NUM_GENERICS; ++i) {
+            runtime_info.previous_stage_stores.Set(Attribute::Generic0X + i * 4);
+        }
+    }
+    VtxShader::Maxwell::ConvertLegacyToGeneric(stage.program, runtime_info);
+    std::vector<Attribute> read;
+    for (const IR::Inst& inst : stage.block.Instructions()) {
+        if (inst.GetOpcode() == IR::Opcode::GetAttribute) {
+            read.push_back(inst.Arg(0).Attribute());
+        }
+    }
+    CHECK(read == std::vector{Attribute::Generic0X});
 }

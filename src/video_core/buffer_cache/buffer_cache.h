@@ -639,13 +639,26 @@ void BufferCache<P>::DownloadRangesMemory(std::span<const std::pair<DAddr, u64>>
                 }
             }
         };
+        std::optional<Async_Buffer> staging;
+        if (!staged.empty()) {
+            staging = TryDownloadStagingBuffer(total_size_bytes);
+            if (!staging) {
+                DownloadInPieces(staged.size(), total_size_bytes, [&](size_t index) {
+                    return std::pair<Buffer&, const BufferCopy&>{
+                        slot_buffers[staged[index].buffer_id], staged[index].copy};
+                });
+                staged.clear();
+                if (mapped.empty()) {
+                    return;
+                }
+            }
+        }
         if (staged.empty()) {
             if constexpr (has_mapped) {
                 runtime.FinishForHostRead();
             }
             land(nullptr);
         } else {
-            auto staging = runtime.DownloadStagingBuffer(total_size_bytes);
             std::ranges::stable_sort(staged, {}, &Download::buffer_id);
             boost::container::small_vector<BufferCopy, 16> buffer_copies;
             for (size_t i = 0; i < staged.size();) {
@@ -654,18 +667,14 @@ void BufferCache<P>::DownloadRangesMemory(std::span<const std::pair<DAddr, u64>>
                 buffer_copies.clear();
                 while (i < staged.size() && staged[i].buffer_id == buffer_id) {
                     Download& download = staged[i++];
-                    download.copy.dst_offset += staging.offset;
+                    download.copy.dst_offset += staging->offset;
                     buffer.MarkUsage(download.copy.src_offset, download.copy.size);
                     buffer_copies.push_back(download.copy);
                 }
-                runtime.CopyBuffer(staging.buffer, buffer, buffer_copies, true);
+                runtime.CopyBuffer(staging->buffer, buffer, buffer_copies, true);
             }
-            if constexpr (has_mapped) {
-                runtime.FinishForHostRead();
-            } else {
-                runtime.Finish();
-            }
-            land(&staging);
+            FinishDownload();
+            land(&*staging);
         }
     }
 }
@@ -942,10 +951,25 @@ void BufferCache<P>::RecordReadDownload(std::span<const std::pair<DAddr, u64>> r
             return;
         }
         if (!copies.empty()) {
-            auto staging = runtime.DownloadStagingBuffer(total_size_bytes, true);
+            const std::optional<Async_Buffer> staging =
+                TryDownloadStagingBuffer(total_size_bytes, true);
+            if (staging) {
+                download.staging = *staging;
+            } else {
+                // Still written to guest memory in its turn, by the thread that waits for `tick`.
+                download.held.resize(total_size_bytes);
+                DownloadInPieces(
+                    copies.size(), total_size_bytes,
+                    [&](size_t index) {
+                        return std::pair<Buffer&, const BufferCopy&>{
+                            slot_buffers[copies[index].buffer_id], copies[index].copy};
+                    },
+                    download.held);
+                download.staging.mapped_span = download.held;
+            }
             for (Copy& entry : copies) {
                 Buffer& buffer = slot_buffers[entry.buffer_id];
-                entry.copy.dst_offset += staging.offset;
+                entry.copy.dst_offset += download.staging.offset;
                 buffer.MarkUsage(entry.copy.src_offset, entry.copy.size);
                 download.copies.push_back(BufferCopy{
                     .src_offset = buffer.CpuAddr() + entry.copy.src_offset,
@@ -955,7 +979,7 @@ void BufferCache<P>::RecordReadDownload(std::span<const std::pair<DAddr, u64>> r
             }
             std::ranges::stable_sort(copies, {}, &Copy::buffer_id);
             boost::container::small_vector<BufferCopy, 16> buffer_copies;
-            for (size_t i = 0; i < copies.size();) {
+            for (size_t i = 0; staging && i < copies.size();) {
                 const BufferId buffer_id = copies[i].buffer_id;
                 Buffer& buffer = slot_buffers[buffer_id];
                 buffer_copies.clear();
@@ -964,14 +988,21 @@ void BufferCache<P>::RecordReadDownload(std::span<const std::pair<DAddr, u64>> r
                 }
                 // Mapped buffers too: the GPU thread's later work may write them before the copy
                 // is read.
-                runtime.CopyBuffer(staging.buffer, buffer, buffer_copies, true);
+                runtime.CopyBuffer(staging->buffer, buffer, buffer_copies, true);
             }
-            download.staging = staging;
         }
+        std::optional<Async_Buffer> check_staging;
         if (check && !check_copies.empty()) {
+            check_staging = TryDownloadStagingBuffer(check_size, true);
+            if (!check_staging && check_only) {
+                return;
+            }
+        }
+        // Without memory for its copy, the read goes unchecked.
+        if (check_staging) {
             // The same bytes again, from the same point of the GPU's work: what a synchronous
             // flush would have written.
-            check->staging = runtime.DownloadStagingBuffer(check_size, true);
+            check->staging = *check_staging;
             for (Copy& entry : check_copies) {
                 Buffer& buffer = slot_buffers[entry.buffer_id];
                 entry.copy.dst_offset += check->staging.offset;
@@ -1744,8 +1775,9 @@ void BufferCache<P>::WriteReadDownloads(u64 tick, VideoCore::AsyncReadback::Land
         if (download.speculative_clean_ranges) {
             download.speculative_clean_ranges->ForEach(clean_tracker);
         }
-        // Freed by the GPU thread (TickFrame). A read check alone has none.
-        if (!download.copies.empty()) {
+        // Freed by the GPU thread (TickFrame). A read check alone has none, nor has a download done
+        // in pieces.
+        if (!download.copies.empty() && download.held.empty()) {
             async_buffers_death_ring.push_back(download.staging);
         }
         if (download.early) {
@@ -2973,7 +3005,38 @@ void BufferCache<P>::CommitAsyncFlushesHigh() {
     }
     Nx2Profile::Add(Nx2Profile::Counter::DownloadBytes, total_size_bytes);
     Nx2Profile::Add(Nx2Profile::Counter::DownloadCopies, downloads.size());
-    auto download_staging = runtime.DownloadStagingBuffer(total_size_bytes, true);
+    const std::optional<Async_Buffer> staging = TryDownloadStagingBuffer(total_size_bytes, true);
+    if (!staging) {
+        // Held in ordinary memory until the fence pops, as in a staging buffer. In guest memory
+        // now, the texture downloads of this fence and of those before it would land over them.
+        std::vector<u8> bytes(total_size_bytes);
+        DownloadInPieces(
+            downloads.size(), total_size_bytes,
+            [&](size_t index) {
+                const auto& [copy, buffer_id] = downloads[index];
+                return std::pair<Buffer&, const BufferCopy&>{slot_buffers[buffer_id], copy};
+            },
+            bytes);
+        boost::container::small_vector<BufferCopy, 4> held_copies;
+        Common::RangeSet<DAddr> held_ranges;
+        for (const auto& [copy, buffer_id] : downloads) {
+            const DAddr device_addr = slot_buffers[buffer_id].CpuAddr() + copy.src_offset;
+            held_ranges.Add(device_addr, copy.size);
+            held_copies.push_back({
+                .src_offset = device_addr,
+                .dst_offset = copy.dst_offset,
+                .size = copy.size,
+            });
+        }
+        Async_Buffer held{};
+        held.mapped_span = bytes;
+        pending_downloads.emplace_back(std::move(held_copies));
+        pending_download_ranges.emplace_back(std::move(held_ranges));
+        held_downloads.emplace_back(std::move(bytes));
+        async_buffers.emplace_back(held);
+        return;
+    }
+    const Async_Buffer& download_staging = *staging;
     boost::container::small_vector<BufferCopy, 4> normalized_copies;
     Common::RangeSet<DAddr> download_ranges;
     runtime.PreCopyBarrier();
@@ -3102,7 +3165,11 @@ void BufferCache<P>::PopAsyncBuffers() {
             gpu_modified_ranges.Subtract(start, end - start);
         });
     }
-    async_buffers_death_ring.emplace_back(*async_buffer);
+    if (!held_downloads.empty() && held_downloads.front().data() == base) {
+        held_downloads.pop_front();
+    } else {
+        async_buffers_death_ring.emplace_back(*async_buffer);
+    }
     async_buffers.pop_front();
     pending_downloads.pop_front();
     pending_download_ranges.pop_front();
@@ -6300,6 +6367,109 @@ void BufferCache<P>::DownloadBufferMemory(Buffer& buffer) {
 }
 
 template <class P>
+auto BufferCache<P>::TryDownloadStagingBuffer(u64 size, bool deferred)
+    -> std::optional<Async_Buffer> {
+    if constexpr (requires { runtime.TryDownloadStagingBuffer(size, deferred); }) {
+        return runtime.TryDownloadStagingBuffer(size, deferred);
+    } else {
+        return runtime.DownloadStagingBuffer(size, deferred);
+    }
+}
+
+template <class P>
+void BufferCache<P>::FinishDownload() {
+    if constexpr (requires { runtime.FinishForHostRead(); }) {
+        runtime.FinishForHostRead();
+    } else {
+        runtime.Finish();
+    }
+}
+
+template <class P>
+template <typename GetCopy>
+void BufferCache<P>::DownloadInPieces(size_t num_copies, u64 total_size_bytes, GetCopy&& get_copy,
+                                      std::span<u8> held) {
+    constexpr u64 MinPieceBytes = 64_KiB;
+    std::optional<Async_Buffer> staging;
+    u64 piece_bytes = std::bit_ceil(total_size_bytes);
+    // Deferred: it stays this download's own past the waits below.
+    while (!staging && piece_bytes > MinPieceBytes) {
+        piece_bytes /= 2;
+        staging = TryDownloadStagingBuffer(piece_bytes, true);
+    }
+    if (!staging) {
+        // Not even the smallest piece fits: throws.
+        piece_bytes = total_size_bytes;
+        staging = runtime.DownloadStagingBuffer(total_size_bytes, true);
+    }
+    SCOPE_EXIT {
+        runtime.FreeDeferredStagingBuffer(*staging);
+    };
+    if (const auto now = std::chrono::steady_clock::now();
+        !last_pieces_log || now - *last_pieces_log >= std::chrono::seconds{10}) {
+        last_pieces_log = now;
+        LOG_WARNING(HW_GPU, "No memory for a {} byte buffer download, done in pieces of {} bytes",
+                    total_size_bytes, piece_bytes);
+    }
+    struct Part {
+        DAddr device_addr;
+        u64 offset;
+        u64 size;
+        u64 held_offset;
+    };
+    boost::container::small_vector<Part, 16> parts;
+    u64 used = 0;
+    const auto land = [&] {
+        FinishDownload();
+        used = 0;
+        if (!held.empty()) {
+            for (const Part& part : parts) {
+                std::memcpy(held.data() + part.held_offset,
+                            staging->mapped_span.data() + part.offset, part.size);
+            }
+            parts.clear();
+            return;
+        }
+        DAddr landing_begin = ~DAddr{0};
+        DAddr landing_end = 0;
+        for (const Part& part : parts) {
+            landing_begin = (std::min)(landing_begin, part.device_addr);
+            landing_end = (std::max)(landing_end, part.device_addr + part.size);
+        }
+        const VideoCore::DownloadLanding landing{landing_begin, landing_end};
+        const Common::RangeSet<DAddr> cpu_written = PendingCpuWriteRanges();
+        for (const Part& part : parts) {
+            WriteDownloadedMemory(cpu_written, part.device_addr,
+                                  staging->mapped_span.data() + part.offset, part.size);
+        }
+        parts.clear();
+    };
+    for (size_t index = 0; index < num_copies; ++index) {
+        const std::pair<Buffer&, const BufferCopy&> source = get_copy(index);
+        Buffer& buffer = source.first;
+        for (u64 done = 0; done < source.second.size;) {
+            if (used >= piece_bytes) {
+                land();
+            }
+            const BufferCopy copy{
+                .src_offset = source.second.src_offset + done,
+                .dst_offset = staging->offset + used,
+                .size = (std::min)(source.second.size - done, piece_bytes - used),
+            };
+            buffer.MarkUsage(copy.src_offset, copy.size);
+            runtime.CopyBuffer(staging->buffer, buffer, std::span{&copy, 1}, true);
+            parts.push_back({buffer.CpuAddr() + copy.src_offset, used, copy.size,
+                             source.second.dst_offset + done});
+            used = Common::AlignUp(used + copy.size, 64);
+            done += copy.size;
+        }
+    }
+    if (!parts.empty()) {
+        land();
+    }
+}
+
+template <class P>
 void BufferCache<P>::DownloadBuffersMemory(std::span<const BufferId> buffer_ids) {
     struct Download {
         BufferId buffer_id;
@@ -6329,14 +6499,22 @@ void BufferCache<P>::DownloadBuffersMemory(std::span<const BufferId> buffer_ids)
         return;
     }
     const StutterTrace::SiteScope site{StutterTrace::Site::BufferDownload};
-    auto download_staging = runtime.DownloadStagingBuffer(total_size_bytes);
+    const std::optional<Async_Buffer> staging = TryDownloadStagingBuffer(total_size_bytes);
+    if (!staging) {
+        DownloadInPieces(downloads.size(), total_size_bytes, [&](size_t index) {
+            return std::pair<Buffer&, const BufferCopy&>{slot_buffers[downloads[index].buffer_id],
+                                                         downloads[index].copy};
+        });
+        return;
+    }
+    const Async_Buffer& download_staging = *staging;
     for (Download& download : downloads) {
         download.copy.dst_offset += download_staging.offset;
         Buffer& buffer = slot_buffers[download.buffer_id];
         buffer.MarkUsage(download.copy.src_offset, download.copy.size);
         runtime.CopyBuffer(download_staging.buffer, buffer, std::span{&download.copy, 1}, true);
     }
-    runtime.Finish();
+    FinishDownload();
     const u8* const mapped_memory = download_staging.mapped_span.data();
     DAddr landing_begin = ~DAddr{0};
     DAddr landing_end = 0;
@@ -6409,7 +6587,14 @@ void BufferCache<P>::DownloadBufferMemory(Buffer& buffer, DAddr device_addr, u64
         }
     }
     if constexpr (USE_MEMORY_MAPS) {
-        auto download_staging = runtime.DownloadStagingBuffer(total_size_bytes);
+        const std::optional<Async_Buffer> staging = TryDownloadStagingBuffer(total_size_bytes);
+        if (!staging) {
+            DownloadInPieces(copies.size(), total_size_bytes, [&](size_t index) {
+                return std::pair<Buffer&, const BufferCopy&>{buffer, copies[index]};
+            });
+            return;
+        }
+        const Async_Buffer& download_staging = *staging;
         const u8* const mapped_memory = download_staging.mapped_span.data();
         const std::span<BufferCopy> copies_span(copies.data(), copies.data() + copies.size());
         for (BufferCopy& copy : copies) {
@@ -6418,7 +6603,7 @@ void BufferCache<P>::DownloadBufferMemory(Buffer& buffer, DAddr device_addr, u64
             buffer.MarkUsage(copy.src_offset, copy.size);
         }
         runtime.CopyBuffer(download_staging.buffer, buffer, copies_span, true);
-        runtime.Finish();
+        FinishDownload();
         const VideoCore::DownloadLanding landing{landing_begin, landing_end};
         const Common::RangeSet<DAddr> cpu_written = PendingCpuWriteRanges();
         for (const BufferCopy& copy : copies) {

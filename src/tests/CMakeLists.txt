@@ -932,6 +932,7 @@ add_executable(shader_translation_tests
     ../video_core/shader_stage_translation.cpp
     ../video_core/stage_cache.cpp)
 target_sources(shader_translation_tests PRIVATE video_core/unreachable_software_hmma.cpp)
+target_sources(shader_translation_tests PRIVATE video_core/legacy_varyings.cpp)
 target_sources(shader_translation_tests PRIVATE video_core/unreached_code.cpp)
 target_link_libraries(shader_translation_tests PRIVATE common shader_recompiler
     Catch2::Catch2WithMain Threads::Threads)
@@ -944,7 +945,8 @@ target_sources(shader_translation_tests PRIVATE video_core/isberd_unhandled_fiel
 add_test(NAME shader_translation_tests COMMAND shader_translation_tests)
 
 if (TARGET vtx_shader_recompiler)
-    add_executable(vtx_shader_tests video_core/vtx_shader.cpp)
+    add_executable(vtx_shader_tests video_core/vtx_input_bounds.cpp
+                                    video_core/vtx_shader.cpp)
     target_link_libraries(vtx_shader_tests PRIVATE vtx_shader_recompiler Catch2::Catch2WithMain)
     add_test(NAME vtx_shader_tests COMMAND vtx_shader_tests)
 endif()

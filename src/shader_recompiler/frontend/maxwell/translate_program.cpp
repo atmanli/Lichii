@@ -778,9 +778,15 @@ void ConvertLegacyToGeneric(IR::Program& program, const Shader::RuntimeInfo& run
         // Any generic given to it here would read another varying. (The first stage has no previous
         // one, and finds the whole mask set.)
         const auto& previous_stores = runtime_info.previous_stage_stores;
+        // It can also have given a generic to one that no instruction stores, such as fog that its
+        // header says it writes. That generic isn't in the mask, but it's taken.
+        VaryingState taken = previous_stores;
+        for (const auto& [legacy, generic] : runtime_info.previous_stage_legacy_stores_mapping) {
+            taken.Set(generic);
+        }
         bool previous_is_full = !previous_stores.mask.all();
         for (size_t index = 0; index < IR::NUM_GENERICS; ++index) {
-            previous_is_full = previous_is_full && previous_stores.Generic(index);
+            previous_is_full = previous_is_full && taken.Generic(index);
         }
         const auto mappings = GenerateLegacyToGenericMappings(
             loads, unused_input_generics, runtime_info.previous_stage_legacy_stores_mapping,

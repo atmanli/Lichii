@@ -13,6 +13,7 @@
 #include <fstream>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
@@ -157,14 +158,17 @@ std::vector<Attribute> LegacyVaryings() {
     return varyings;
 }
 
-/// A vertex shader that stores the first `generics` generics and every legacy varying
-std::vector<u64> StoreVaryings(std::size_t generics) {
+/// A vertex shader that stores the first `generics` generics and every legacy varying, or all but
+/// fog
+std::vector<u64> StoreVaryings(std::size_t generics, bool fog) {
     std::vector<u64> code;
     for (std::size_t i = 0; i < generics; ++i) {
         code.push_back(StoreAttribute(Attribute::Generic0X + i * 4, RZ));
     }
     for (const Attribute varying : LegacyVaryings()) {
-        code.push_back(StoreAttribute(varying, RZ));
+        if (fog || varying != Attribute::FogCoordinate) {
+            code.push_back(StoreAttribute(varying, RZ));
+        }
     }
     code.push_back(Exit);
     return code;
@@ -190,9 +194,15 @@ TEST_CASE("Legacy varyings get generics while there are any, and the rest are le
           "[shader][legacy_varyings]") {
     const std::vector<Attribute> varyings = LegacyVaryings();
     const std::size_t fit = Shader::IR::NUM_GENERICS - varyings.size();
-    for (const std::size_t generics : {fit, fit + 1, Shader::IR::NUM_GENERICS}) {
-        CAPTURE(generics);
-        Translation vertex{Stage::VertexB, StoreVaryings(generics)};
+    // Without a store of fog, the header can still say that there's one, for indexed stores. Then
+    // fog has a generic that no store sets.
+    for (const auto& [generics, fog] : {std::pair{fit, true},
+                                        {fit + 1, true},
+                                        {fit + 1, false},
+                                        {Shader::IR::NUM_GENERICS, true}}) {
+        CAPTURE(generics, fog);
+        Translation vertex{Stage::VertexB, StoreVaryings(generics, fog)};
+        vertex.program.info.stores.Set(Attribute::FogCoordinate);
         REQUIRE(vertex.program.info.stores.Legacy());
         Shader::RuntimeInfo first{};
         first.previous_stage_stores.mask.set();
@@ -208,7 +218,8 @@ TEST_CASE("Legacy varyings get generics while there are any, and the rest are le
             ++next;
         }
         CHECK(LegacyAccesses(vertex.program) == 0);
-        EmitSpirv(fmt::format("vertex_{}", generics).c_str(), vertex.program, first);
+        EmitSpirv(fmt::format("vertex_{}{}", generics, fog ? "" : "_no_fog").c_str(),
+                  vertex.program, first);
 
         // The next stage reads what was given a generic from it, and the rest as a varying that
         // nothing stores.
@@ -247,7 +258,8 @@ TEST_CASE("Legacy varyings get generics while there are any, and the rest are le
             CHECK(read.empty());
             CHECK(constants == std::vector{0.0f, 0.0f, 0.0f, 1.0f});
         }
-        EmitSpirv(fmt::format("next_{}", generics).c_str(), next_stage.program, second);
+        EmitSpirv(fmt::format("next_{}{}", generics, fog ? "" : "_no_fog").c_str(),
+                  next_stage.program, second);
     }
 }
 

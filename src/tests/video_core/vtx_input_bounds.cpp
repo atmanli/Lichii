@@ -7,6 +7,7 @@
 #include <array>
 #include <cstddef>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
@@ -235,8 +236,11 @@ TEST_CASE("Direct NVN gives legacy varyings generics while there are any, and le
           "[vtx][shader][input_bounds]") {
     const std::vector<Attribute> varyings = LegacyVaryings();
     const std::size_t fit = IR::NUM_GENERICS - varyings.size();
-    for (const std::size_t generics : {fit, fit + 1, IR::NUM_GENERICS}) {
-        CAPTURE(generics);
+    // Without a store of fog, the header can still say that there's one, for indexed stores. Then
+    // fog has a generic that no store sets.
+    for (const auto& [generics, fog] :
+         {std::pair{fit, true}, {fit + 1, true}, {fit + 1, false}, {IR::NUM_GENERICS, true}}) {
+        CAPTURE(generics, fog);
         OneBlock vertex{VtxShader::Stage::VertexB};
         const auto store = [&](Attribute attribute) {
             vertex.ir.SetAttribute(attribute, vertex.ir.Imm32(0.5f), vertex.ir.Imm32(0));
@@ -246,8 +250,11 @@ TEST_CASE("Direct NVN gives legacy varyings generics while there are any, and le
             store(Attribute::Generic0X + i * 4);
         }
         for (const Attribute varying : varyings) {
-            store(varying);
+            if (fog || varying != Attribute::FogCoordinate) {
+                store(varying);
+            }
         }
+        vertex.program.info.stores.Set(Attribute::FogCoordinate);
         VtxShader::RuntimeInfo first{};
         first.previous_stage_stores.mask.set();
         VtxShader::Maxwell::ConvertLegacyToGeneric(vertex.program, first);

@@ -712,6 +712,12 @@ struct TextureCacheTestAccess {
         cache.frame_tick += 1000;
         cache.RunGarbageCollector(true, false);
     }
+    /// The same, as if images had spilled to host memory.
+    template <class C>
+    static void CollectSpilled(C& cache) {
+        cache.frame_tick += 1000;
+        cache.RunGarbageCollector(false, true);
+    }
     template <class C>
     static void AdvanceFrames(C& cache, u64 frames) {
         cache.frame_tick += frames;
@@ -2711,6 +2717,35 @@ TEST_CASE("The collector writes its victims back after one GPU wait",
             CHECK(Access::ImagesIn(cache, 0x10000 + i * GuestSize, GuestSize) == 1);
         }
     }
+}
+
+TEST_CASE("The collector keeps guest writes to a non-contiguous image's later piece",
+          "[video_core][texture_cache][collector_writeback]") {
+    Fixture f;
+    auto& cache = *f.cache;
+    f.runtime.allow_finish = true;
+    f.runtime.separate_downloads = true;
+    f.runtime.allow_cpu_uploads = true;
+    // A GPU-written 16 KiB image over two separate pieces of guest memory.
+    constexpr GPUVAddr gpu_addr = 0x200000;
+    constexpr DAddr later_piece = 0x30000;
+    constexpr size_t PieceSize = 0x2000;
+    f.memory->Map(gpu_addr, 0x10000, PieceSize, Tegra::PTEKind::PITCH, false);
+    f.memory->Map(gpu_addr + PieceSize, later_piece, PieceSize, Tegra::PTEKind::PITCH, false);
+    bool retry = false;
+    const auto id = Access::FindOrInsert(cache, MakeInfo(), gpu_addr, retry);
+    REQUIRE(id);
+    Access::WriteGpu(cache, id, std::vector<u8>(2 * PieceSize, 0x5a));
+    u8* const guest = f.bytes + (later_piece - 0x10000);
+    std::memset(guest, 0xb7, PieceSize);
+    cache.WriteMemory(later_piece, PieceSize);
+
+    Access::CollectSpilled(cache);
+    CHECK(f.runtime.finishes == 0);
+    CHECK(std::all_of(guest, guest + PieceSize, [](u8 byte) { return byte == 0xb7; }));
+
+    Access::CollectOutOfMemory(cache);
+    CHECK(Access::ImagesIn(cache, 0x10000, PieceSize) == 0);
 }
 
 TEST_CASE("Without memory for staging, the collector keeps what it can't write back",

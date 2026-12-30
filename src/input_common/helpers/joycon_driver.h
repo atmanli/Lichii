@@ -91,6 +91,9 @@ private:
     /// Main thread, actively request new data from the handle
     void InputThread(std::stop_token stop_token);
 
+    /// Closes the controller if it is open. The mutex must be held, and nobody can be reading
+    void CloseDevice();
+
     /// Called every time a valid package arrives
     void OnNewData(std::span<u8> buffer);
 

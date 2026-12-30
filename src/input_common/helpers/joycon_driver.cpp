@@ -29,6 +29,17 @@ JoyconDriver::~JoyconDriver() {
 void JoyconDriver::Stop() {
     is_connected = false;
     input_thread = {};
+
+    // If the input thread never ran, the controller is still open.
+    std::scoped_lock lock{mutex};
+    CloseDevice();
+}
+
+void JoyconDriver::CloseDevice() {
+    if (hidapi_handle->handle) {
+        SDL_hid_close(hidapi_handle->handle);
+        hidapi_handle->handle = nullptr;
+    }
 }
 
 Common::Input::DriverResult JoyconDriver::RequestDeviceAccess(SDL_hid_device_info* device_info) {
@@ -152,8 +163,7 @@ void JoyconDriver::InputThread(std::stop_token stop_token) {
         int status = 0;
 
         if (!IsInputThreadValid()) {
-            input_thread.request_stop();
-            continue;
+            break;
         }
 
         // By disabling the input thread we can ensure custom commands will succeed as no package is
@@ -183,6 +193,9 @@ void JoyconDriver::InputThread(std::stop_token stop_token) {
         std::this_thread::yield();
     }
 
+    // Close it before this driver can be given another controller.
+    std::scoped_lock lock{mutex};
+    CloseDevice();
     is_connected = false;
     LOG_INFO(Input, "Joycon Adapter input thread stopped");
 }

@@ -42,6 +42,13 @@ struct SDL_hid_device {
     bool answer_subcommands{true};
     u8 color{};
     std::atomic<int> opened{};
+    std::atomic<int> closed{};
+    std::atomic<int> used_while_closed{};
+    bool can_be_opened{true};
+
+    int Open() const {
+        return opened - closed;
+    }
 };
 
 namespace {
@@ -100,6 +107,8 @@ struct Listed {
 };
 std::list<Listed> listed;
 std::atomic<int> finished_scans;
+std::atomic<int> close_calls;
+std::atomic<int> open_at_exit;
 } // namespace
 
 int SDL_hid_init() {
@@ -107,6 +116,10 @@ int SDL_hid_init() {
 }
 
 int SDL_hid_exit() {
+    open_at_exit = 0;
+    for (const auto& [path, device] : devices) {
+        open_at_exit += device.Open();
+    }
     return 0;
 }
 
@@ -120,8 +133,20 @@ void SDL_hid_free_enumeration(SDL_hid_device_info*) {
 
 SDL_hid_device* SDL_hid_open_path(const char* path) {
     auto& device = devices.at(path);
+    if (!device.can_be_opened) {
+        return nullptr;
+    }
     ++device.opened;
     return &device;
+}
+
+int SDL_hid_close(SDL_hid_device* device) {
+    ++close_calls;
+    if (!device) {
+        return -1;
+    }
+    ++device->closed;
+    return 0;
 }
 
 // The first one with that serial number, or the first one if it is null.
@@ -140,6 +165,12 @@ int SDL_hid_set_nonblocking(SDL_hid_device*, int) {
 }
 
 int SDL_hid_write(SDL_hid_device* device, const unsigned char* data, size_t length) {
+    if (!device) {
+        return -1;
+    }
+    if (device->Open() != 1) {
+        ++device->used_while_closed;
+    }
     SubCommandPacket packet{};
     std::memcpy(&packet, data, std::min(length, sizeof(packet)));
     if (device->answer_subcommands && packet.output_report == OutputReport::RUMBLE_AND_SUBCMD) {
@@ -161,6 +192,12 @@ int SDL_hid_write(SDL_hid_device* device, const unsigned char* data, size_t leng
 }
 
 int SDL_hid_read_timeout(SDL_hid_device* device, unsigned char* data, size_t length, int) {
+    if (!device) {
+        return -1;
+    }
+    if (device->Open() != 1) {
+        ++device->used_while_closed;
+    }
     if (!device->plugged_in) {
         return -1;
     }
@@ -417,4 +454,80 @@ TEST_CASE("A controller with no serial number can be opened", "[joycon_driver]")
     JoyconDriver driver{0};
     CHECK(driver.RequestDeviceAccess(&info) == DriverResult::Success);
     CHECK(devices.at(path).opened == 1);
+}
+
+TEST_CASE("A controller that reconnects is open only once", "[joycon_driver]") {
+    devices.clear();
+    std::array<Received, 10> connections;
+    auto& device = PlugIn("closed-pad", 0x11);
+    JoyconDriver driver{0};
+    for (int i = 0; i < static_cast<int>(connections.size()); ++i) {
+        CAPTURE(i);
+        PlugIn("closed-pad", 0x11);
+        Connect(driver, LeftJoycon, "closed-pad", connections[i]);
+        REQUIRE(WaitFor([&] { return connections[i].reports > 0; }));
+        CHECK(device.Open() == 1);
+
+        device.plugged_in = false;
+        REQUIRE(WaitFor([&] { return !driver.IsConnected(); }));
+        CHECK(device.Open() == 0);
+        CHECK(device.closed == i + 1);
+    }
+
+    // What still asks for the last controller doesn't reach it.
+    CHECK(driver.SetLedConfig(1) == DriverResult::ErrorWritingData);
+    CHECK(device.used_while_closed == 0);
+}
+
+TEST_CASE("Stopping the driver closes its controller once", "[joycon_driver]") {
+    devices.clear();
+    const bool initialized = GENERATE(true, false);
+    CAPTURE(initialized);
+    auto& device = PlugIn("stopped-pad", 0x22);
+    Received received;
+    {
+        JoyconDriver driver{0};
+        if (initialized) {
+            Connect(driver, LeftJoycon, "stopped-pad", received);
+            REQUIRE(WaitFor([&] { return received.reports > 0; }));
+        } else {
+            std::string path{"stopped-pad"};
+            SDL_hid_device_info info{};
+            info.vendor_id = 0x057e;
+            info.product_id = LeftJoycon;
+            info.path = path.data();
+            REQUIRE(driver.RequestDeviceAccess(&info) == DriverResult::Success);
+        }
+        CHECK(device.Open() == 1);
+        driver.Stop();
+        CHECK(device.closed == 1);
+    }
+    CHECK(device.closed == 1);
+    CHECK(device.used_while_closed == 0);
+}
+
+TEST_CASE("Controllers are closed before hidapi is", "[joycon_driver]") {
+    open_at_exit = -1;
+    REQUIRE(Scan(LeftJoycon, {{"a", L"1"}, {"b", L"2"}}) == Opened{{"a", 1}, {"b", 1}});
+    CHECK(open_at_exit == 0);
+    CHECK(devices.at("a").closed == 1);
+    CHECK(devices.at("b").closed == 1);
+}
+
+TEST_CASE("A controller that can't be opened is not closed", "[joycon_driver]") {
+    devices.clear();
+    close_calls = 0;
+    auto& device = PlugIn("busy-pad", 0x33);
+    device.can_be_opened = false;
+    std::string path{"busy-pad"};
+    SDL_hid_device_info info{};
+    info.vendor_id = 0x057e;
+    info.product_id = LeftJoycon;
+    info.path = path.data();
+    {
+        JoyconDriver driver{0};
+        CHECK(driver.RequestDeviceAccess(&info) == DriverResult::HandleInUse);
+        CHECK(driver.InitializeDevice({}) == DriverResult::InvalidHandle);
+    }
+    CHECK(close_calls == 0);
 }

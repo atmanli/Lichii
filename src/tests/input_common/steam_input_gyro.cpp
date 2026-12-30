@@ -61,8 +61,10 @@ TEST_CASE("Steam Input virtual gamepad detection and classification", "[input_co
           ControllerProtocol::SteamController);
     CHECK(ClassifyController(ValveVendorId, 0x1142, SDL_GAMEPAD_TYPE_UNKNOWN) ==
           ControllerProtocol::SteamController);
+    // BLE Steam Controller (0x1106) uses fragmented 0x03 GATT reports and is not classified until
+    // reassembly is supported.
     CHECK(ClassifyController(ValveVendorId, 0x1106, SDL_GAMEPAD_TYPE_UNKNOWN) ==
-          ControllerProtocol::SteamController);
+          ControllerProtocol::None);
     CHECK(ClassifyController(ValveVendorId, 0x1302, SDL_GAMEPAD_TYPE_UNKNOWN) ==
           ControllerProtocol::SteamControllerTriton);
     CHECK(ClassifyController(ValveVendorId, 0x1303, SDL_GAMEPAD_TYPE_UNKNOWN) ==
@@ -467,13 +469,159 @@ TEST_CASE("Linux evdev IMU conversion handles PlayStation and Nintendo axes", "[
     CHECK(pro->accel[1] == Approx(-1.0f * GravityConstant));
     CHECK(pro->accel[2] == Approx(-1.0f * GravityConstant));
 
+    // Linux hid-nintendo already negates Y and Z on right Joy-Con (0x2007), so evdev matches the
+    // common normalized Nintendo transform.
     const auto right = ConvertEvdevImuSample(NintendoVendorId, 0x2007, {4096, 8192, -4096},
                                              {4096, 4096, 4096}, {16, 32, -16}, {16, 16, 16},
                                              7000);
     REQUIRE(right.has_value());
-    CHECK(right->accel[0] == Approx(2.0f * GravityConstant));
-    CHECK(right->accel[1] == Approx(1.0f * GravityConstant));
+    CHECK(right->accel[0] == Approx(-2.0f * GravityConstant));
+    CHECK(right->accel[1] == Approx(-1.0f * GravityConstant));
     CHECK(right->accel[2] == Approx(-1.0f * GravityConstant));
+}
+
+TEST_CASE("Switch 0x30 timestamps follow report spacing without running ahead",
+          "[input_common]") {
+    const SonyImuCalibration unused{};
+    std::array<u8, 49> report{};
+    report[0] = 0x30;
+    WriteS16LE(report, 13, 4096);
+
+    SteamGyroParserState state{};
+    std::array<SteamGyroSample, 3> out{};
+
+    // First report starts 10 ms before host arrival with 5 ms spacing.
+    REQUIRE(ParseHidReport(ControllerProtocol::SwitchPro, report, 20'000'000, unused, state, out) ==
+            3);
+    CHECK(out[0].timestamp_ns == 10'000'000);
+    CHECK(out[1].timestamp_ns == 15'000'000);
+    CHECK(out[2].timestamp_ns == 20'000'000);
+
+    // 8 ms report stream tracks host time 1:1 instead of advancing by 15 ms per report.
+    u64 host_ts = 20'000'000;
+    for (int i = 0; i < 5; ++i) {
+        const u64 prev_ts = state.timestamp_ns;
+        host_ts += 8'000'000;
+        REQUIRE(ParseHidReport(ControllerProtocol::SwitchPro, report, host_ts, unused, state,
+                               out) == 3);
+        CHECK(out[0].timestamp_ns > prev_ts);
+        CHECK(out[1].timestamp_ns > out[0].timestamp_ns);
+        CHECK(out[2].timestamp_ns == host_ts);
+    }
+
+    // 15 ms Bluetooth report spacing yields 5 ms per sample.
+    host_ts += 15'000'000;
+    REQUIRE(ParseHidReport(ControllerProtocol::SwitchPro, report, host_ts, unused, state, out) ==
+            3);
+    CHECK(out[0].timestamp_ns == host_ts - 10'000'000);
+    CHECK(out[1].timestamp_ns == host_ts - 5'000'000);
+    CHECK(out[2].timestamp_ns == host_ts);
+
+    // > 50 ms stall resyncs relative to the new host timestamp.
+    host_ts += 80'000'000;
+    REQUIRE(ParseHidReport(ControllerProtocol::SwitchPro, report, host_ts, unused, state, out) ==
+            3);
+    CHECK(out[0].timestamp_ns == host_ts - 10'000'000);
+    CHECK(out[1].timestamp_ns == host_ts - 5'000'000);
+    CHECK(out[2].timestamp_ns == host_ts);
+
+    // Zero or backward overlapping host timestamps stay strictly monotonic.
+    const u64 before_overlap = state.timestamp_ns;
+    REQUIRE(ParseHidReport(ControllerProtocol::SwitchPro, report, before_overlap, unused, state,
+                           out) == 3);
+    CHECK(out[0].timestamp_ns > before_overlap);
+    CHECK(out[1].timestamp_ns > out[0].timestamp_ns);
+    CHECK(out[2].timestamp_ns > out[1].timestamp_ns);
+
+    const u64 after_zero = state.timestamp_ns;
+    REQUIRE(ParseHidReport(ControllerProtocol::SwitchPro, report, before_overlap - 1000, unused,
+                           state, out) == 3);
+    CHECK(out[0].timestamp_ns > after_zero);
+    CHECK(out[1].timestamp_ns > out[0].timestamp_ns);
+    CHECK(out[2].timestamp_ns > out[1].timestamp_ns);
+}
+
+TEST_CASE("Physical controller instance matching and ambiguity rejection", "[input_common]") {
+    CHECK(NormalizeDeviceIdentifier("E4:17:D8:DF:60:91") == "e417d8df6091");
+    CHECK(NormalizeDeviceIdentifier(" ab-cd_ef 01 ") == "abcdef01");
+
+    // Exact 48-bit Bluetooth MAC match and byte-reversed MAC match.
+    CHECK(MatchesPhysicalInstance(0x0000e417d8df6091ULL, "", "e4:17:d8:df:60:91"));
+    CHECK(MatchesPhysicalInstance(0x00009160dfd817e4ULL, "", "e4:17:d8:df:60:91"));
+    CHECK_FALSE(MatchesPhysicalInstance(0x0000e417d8df6092ULL, "", "e4:17:d8:df:60:91"));
+    CHECK_FALSE(MatchesPhysicalInstance(0x0000e417d8df6091ULL, "", ""));
+
+    // Serial match ignores separators and casing.
+    CHECK(MatchesPhysicalInstance(0, "AB-CD-1234", "ab:cd:12:34"));
+
+    // Two same-model controllers with distinct MACs select the exact instance.
+    const std::array<CandidateDevice, 2> two_macs{{
+        {.path = "/dev/hidraw0",
+         .physical_key = "dev0",
+         .unique_id = "e4:17:d8:df:60:91",
+         .protocol = ControllerProtocol::SwitchPro,
+         .claimed = false,
+         .accessible = true},
+        {.path = "/dev/hidraw1",
+         .physical_key = "dev1",
+         .unique_id = "aa:bb:cc:dd:ee:ff",
+         .protocol = ControllerProtocol::SwitchPro,
+         .claimed = false,
+         .accessible = true},
+    }};
+    InputCommon::SteamInputGyroReader::Target target{
+        .vendor_id = NintendoVendorId,
+        .product_id = 0x2009,
+        .steam_handle = 0x0000aabbccddeeffULL,
+    };
+    CHECK(SelectPhysicalCandidate(target, two_macs) == std::optional<std::size_t>{1});
+
+    // Inaccessible matched instance must NOT fall back to the other physical controller.
+    std::array<CandidateDevice, 2> matched_inaccessible = two_macs;
+    matched_inaccessible[1].accessible = false;
+    CHECK_FALSE(SelectPhysicalCandidate(target, matched_inaccessible).has_value());
+
+    // Two same-model controllers with no correlation must be rejected as ambiguous.
+    const std::array<CandidateDevice, 2> ambiguous{{
+        {.path = "/dev/hidraw0",
+         .physical_key = "dev0",
+         .unique_id = "",
+         .protocol = ControllerProtocol::SwitchPro,
+         .claimed = false,
+         .accessible = true},
+        {.path = "/dev/hidraw1",
+         .physical_key = "dev1",
+         .unique_id = "",
+         .protocol = ControllerProtocol::SwitchPro,
+         .claimed = false,
+         .accessible = true},
+    }};
+    InputCommon::SteamInputGyroReader::Target uncorrelated{
+        .vendor_id = NintendoVendorId,
+        .product_id = 0x2009,
+    };
+    CHECK_FALSE(SelectPhysicalCandidate(uncorrelated, ambiguous).has_value());
+
+    // Single physical device with no correlation is accepted.
+    const std::array<CandidateDevice, 1> single{ambiguous[0]};
+    CHECK(SelectPhysicalCandidate(uncorrelated, single) == std::optional<std::size_t>{0});
+
+    // Multiple interfaces on the same physical device are not falsely ambiguous.
+    const std::array<CandidateDevice, 2> multi_iface{{
+        {.path = "iface0",
+         .physical_key = "same_pad",
+         .unique_id = "",
+         .protocol = ControllerProtocol::SwitchPro,
+         .claimed = true,
+         .accessible = true},
+        {.path = "iface1",
+         .physical_key = "same_pad",
+         .unique_id = "",
+         .protocol = ControllerProtocol::SwitchPro,
+         .claimed = false,
+         .accessible = true},
+    }};
+    CHECK(SelectPhysicalCandidate(uncorrelated, multi_iface) == std::optional<std::size_t>{1});
 }
 
 TEST_CASE("Valve lizard-mode HID descriptor filter detects keyboard and mouse", "[input_common]") {

@@ -96,6 +96,16 @@ public:
         return unique_identifier;
     }
 
+    /// The guest closed the address space. Commands its channels already have still run through it,
+    /// but it takes no new ones and the texture cache writes nothing back through it later: what it
+    /// maps may have been given to others.
+    void MarkClosed() noexcept {
+        closed.store(true, std::memory_order_release);
+    }
+    [[nodiscard]] bool IsClosed() const noexcept {
+        return closed.load(std::memory_order_acquire);
+    }
+
     /// Binds a renderer to the memory manager.
     void BindRasterizer(VideoCore::RasterizerInterface* rasterizer);
 
@@ -412,6 +422,7 @@ private:
     std::vector<u64> big_page_continuous;
     boost::container::small_vector<std::pair<DAddr, std::size_t>, 32> page_stash2{};
 
+    std::atomic<bool> closed{};
     bool native_tiling{};
     bool maxwell_gob_order{};
     /// What this address space maps, for a GPU trace that starts later (gpu_trace/recorder.h).

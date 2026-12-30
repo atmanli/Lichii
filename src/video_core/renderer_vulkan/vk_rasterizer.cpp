@@ -6921,7 +6921,7 @@ void RasterizerVulkan::TickFrameBackFull() {
             {
                 std::scoped_lock lock{config_mutex};
                 for (const auto& [id, space] : address_spaces) {
-                    if (space.gpu_memory != gpu_memory) {
+                    if (space.gpu_memory != gpu_memory && !space.gpu_memory->IsClosed()) {
                         spaces.push_back(space.gpu_memory);
                     }
                 }

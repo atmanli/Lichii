@@ -57,6 +57,10 @@ public:
     void OnOpen(NvCore::SessionId session_id, DeviceFD fd) override;
     void OnClose(DeviceFD fd) override;
 
+    [[nodiscard]] const void* GetTag() const noexcept override {
+        return &device_tag<nvhost_gpu>;
+    }
+
     Kernel::KEvent* QueryEvent(u32 event_id) override;
 
 private:

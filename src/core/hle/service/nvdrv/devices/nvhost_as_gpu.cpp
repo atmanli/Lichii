@@ -848,7 +848,11 @@ NvResult nvhost_as_gpu::UnmapBuffer(IoctlUnmapBuffer& params) {
 NvResult nvhost_as_gpu::BindChannel(IoctlBindChannel& params) {
     LOG_DEBUG(Service_NVDRV, "called, fd={:X}", params.fd);
 
-    auto gpu_channel_device = module.GetDevice<nvhost_gpu>(params.fd);
+    const auto gpu_channel_device = module.GetDevice<nvhost_gpu>(params.fd);
+    if (!gpu_channel_device) {
+        LOG_ERROR(Service_NVDRV, "fd {} is no GPU channel", static_cast<s32>(params.fd));
+        return NvResult::BadValue;
+    }
     gpu_channel_device->channel_state->memory_manager = gmmu.get();
     LOG_INFO(Service_NVDRV, "Channel fd {} bound to GPU address space {}", static_cast<s32>(params.fd),
              gmmu ? static_cast<s64>(gmmu->GetID()) : s64{-1});

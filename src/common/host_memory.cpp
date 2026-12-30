@@ -437,6 +437,11 @@ void HostMemory::SetRemoveRangeEnteredForTest(void (*entered)()) {
     g_remove_range_entered.store(entered, std::memory_order_release);
 }
 
+#ifdef LICHII_ENABLE_VTX_HLE
+/// Windows' allocation granularity.
+constexpr size_t ImportViewAlignment = 0x10000;
+#endif
+
 class HostMemory::Impl {
 public:
     explicit Impl(size_t backing_size_, size_t virtual_size_)
@@ -710,6 +715,16 @@ public:
 
     u8* backing_base{};
     u8* virtual_base{};
+
+#ifdef LICHII_ENABLE_VTX_HLE
+    u8* MapImportView(size_t offset, size_t length) const {
+        // Views start at multiples of the allocation granularity.
+        const size_t slack = offset % ImportViewAlignment;
+        void* const view = pfn_MapViewOfFile3(backing_handle, process, nullptr, offset - slack,
+                                              length + slack, 0, PAGE_READWRITE, nullptr, 0);
+        return view ? static_cast<u8*>(view) + slack : nullptr;
+    }
+#endif
 
 private:
     /// Release all resources in the object
@@ -1820,6 +1835,23 @@ void HostMemory::UnpinHostRange(const void* host, size_t length) {
             granules[i].fetch_and(static_cast<u8>(~GranulePinned), std::memory_order_release);
         }
     }
+#endif
+}
+
+ImportView HostMemory::MapImportView(const void* host, size_t length) const {
+#ifdef _WIN32
+    const auto offset =
+        reinterpret_cast<uintptr_t>(host) - reinterpret_cast<uintptr_t>(backing_base);
+    if (impl && length != 0 && offset < backing_size && length <= backing_size - offset) {
+        return ImportView{impl->MapImportView(offset, length)};
+    }
+#endif
+    return {};
+}
+
+void ImportViewDeleter::operator()(u8* view) const noexcept {
+#ifdef _WIN32
+    UnmapViewOfFile(view - reinterpret_cast<uintptr_t>(view) % ImportViewAlignment);
 #endif
 }
 #endif

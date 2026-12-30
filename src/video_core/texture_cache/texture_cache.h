@@ -987,7 +987,8 @@ template <class P>
 std::shared_ptr<Tegra::MemoryManager> TextureCache<P>::AddressSpaceMemory(size_t as_id) {
     std::scoped_lock lock{config_mutex};
     const auto it = address_spaces.find(as_id);
-    return it != address_spaces.end() ? it->second.owner.lock() : nullptr;
+    auto memory = it != address_spaces.end() ? it->second.owner.lock() : nullptr;
+    return memory && !memory->IsClosed() ? memory : nullptr;
 }
 
 template <class P>
@@ -1689,7 +1690,7 @@ std::shared_ptr<Tegra::MemoryManager> TextureCache<P>::WriteBackMemory(const Ima
         std::scoped_lock lock{config_mutex};
         for (const auto& [id, ref] : address_spaces) {
             std::shared_ptr<Tegra::MemoryManager> memory = ref.owner.lock();
-            if (!memory) {
+            if (!memory || memory->IsClosed()) {
                 continue;
             }
             if (id == image.address_space) {
@@ -4826,19 +4827,21 @@ void TextureCache<P>::PopAsyncFlushes() {
                 const BufferDownload& buffer_info = slot_buffer_downloads[download_info.object_id];
                 std::span<u8> download_span = download_buffer.mapped_span.subspan(
                     download_buffer.offset + buffer_info.data_offset);
-                if (buffer_info.row_pitch != 0) {
+                const auto memory = AddressSpaceMemory(buffer_info.address_space);
+                if (!memory) {
+                    // Closed: not written, as an image of a closed address space (WriteBackMemory)
+                } else if (buffer_info.row_pitch != 0) {
                     for (u32 row = 0; row < buffer_info.rows; ++row) {
                         const size_t offset = static_cast<size_t>(row) * buffer_info.row_pitch;
-                        gpu_memory->WriteBlockUnsafe(buffer_info.address + offset,
-                                                     download_span.data() + offset,
-                                                     buffer_info.row_bytes);
-                        ClearStaleGpu(*gpu_memory, buffer_info.address + offset,
-                                      buffer_info.row_bytes);
+                        memory->WriteBlockUnsafe(buffer_info.address + offset,
+                                                 download_span.data() + offset,
+                                                 buffer_info.row_bytes);
+                        ClearStaleGpu(*memory, buffer_info.address + offset, buffer_info.row_bytes);
                     }
                 } else {
-                    gpu_memory->WriteBlockUnsafe(buffer_info.address, download_span.data(),
-                                                 buffer_info.size);
-                    ClearStaleGpu(*gpu_memory, buffer_info.address, buffer_info.size);
+                    memory->WriteBlockUnsafe(buffer_info.address, download_span.data(),
+                                             buffer_info.size);
+                    ClearStaleGpu(*memory, buffer_info.address, buffer_info.size);
                 }
                 slot_buffer_downloads.erase(download_info.object_id);
             }
@@ -5139,6 +5142,7 @@ void TextureCache<P>::DownloadImageIntoBuffer(typename TextureCache<P>::Image* i
                                               std::optional<bool> stencil_low_override) {
     if constexpr (IMPLEMENTS_ASYNC_DOWNLOADS) {
         BufferDownload new_buffer_download{address, size};
+        new_buffer_download.address_space = current_address_space;
         if (copies.size() == 1) {
             const auto& copy = copies.front();
             const u32 block_width = VideoCore::Surface::DefaultBlockWidth(image->info.format);

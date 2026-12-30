@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <deque>
 #include <functional>
 #include <limits>
@@ -114,10 +115,11 @@ struct ComputePools {
     bool linked_tsc{};
 };
 
-/// A texture handle word a draw read, and where.
+/// A texture handle a draw read, and where.
 struct TextureHandleRead {
     GPUVAddr address{};
-    u32 raw{};
+    u32 raw{};       ///< The handle: the word at the address with handle_or
+    u32 handle_or{}; ///< What the shader ORs into the word (Shader::TextureDescriptor::handle_or)
 };
 
 /// What a draw's sampled textures were resolved from, kept by the pipeline that drew them. The
@@ -132,11 +134,19 @@ struct SampledTextureMemo {
         const u8* tsc_host{};
         TICEntry tic{};
         TSCEntry tsc{};
-        u32 raw{};        ///< The handle word
+        u32 raw{};        ///< The handle: the word with handle_or
+        u32 handle_or{};  ///< What the shader ORs into the word
         u32 view_index{}; ///< The texture header index the handle gives
         u32 tic_index{};  ///< The clamped TIC table index bound_ids[] holds
         ImageViewId view{};
         SamplerId sampler{};
+
+        /// Whether the word in memory still gives the handle.
+        [[nodiscard]] bool HandleHolds() const {
+            u32 word;
+            std::memcpy(&word, handle_host, sizeof(word));
+            return (word | handle_or) == raw;
+        }
     };
     std::vector<Entry> entries;
     const void* memory{};      ///< The address space the pointers belong to
@@ -676,6 +686,15 @@ public:
                                      const Tegra::DMA::ImageCopy& copy_info,
                                      const Tegra::DMA::BufferOperand& buffer_operand,
                                      bool is_upload);
+
+    /// Copies a rectangle of one level from an image the GPU wrote to another image of its format.
+    /// `buffers_wrote(addr, size)` tells whether the buffer cache holds GPU-written bytes,
+    /// `replace_buffers(addr, size)` drops them. Returns false if it copied nothing.
+    [[nodiscard]] bool DmaCopyImage(const Tegra::DMA::ImageCopy& copy_info,
+                                    const Tegra::DMA::ImageOperand& src_operand,
+                                    const Tegra::DMA::ImageOperand& dst_operand,
+                                    const std::function<bool(DAddr, size_t)>& buffers_wrote,
+                                    const std::function<void(DAddr, size_t)>& replace_buffers);
 
     [[nodiscard]] std::pair<Image*, BufferImageCopy> DmaBufferImageCopy(
         const Tegra::DMA::ImageCopy& copy_info, const Tegra::DMA::BufferOperand& buffer_operand,

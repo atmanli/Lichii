@@ -71,8 +71,35 @@ TEST_CASE("Video readiness follows input capacity and decoder running state", "[
         ready.Signal(kernel);
         CHECK_FALSE(event->GetReadableEvent().IsSignaled(kernel));
 
+        // Until the client feeds it, the periodic tick signals only every IdleTicksPerSignal
+        // ticks, so a client waiting with a timeout shorter than that sees the wait time out.
+        event->Clear(kernel);
+        ready.room.store(true);
+        for (u32 tick = 1; tick < Service::Nx2VideoReadyState::IdleTicksPerSignal; ++tick) {
+            ready.Tick(kernel);
+            CHECK_FALSE(event->GetReadableEvent().IsSignaled(kernel));
+        }
+        ready.Tick(kernel);
+        CHECK(event->GetReadableEvent().IsSignaled(kernel));
+        event->Clear(kernel);
+        ready.fed.store(true);
+        ready.Tick(kernel);
+        CHECK(event->GetReadableEvent().IsSignaled(kernel));
+        event->Clear(kernel);
+        ready.Tick(kernel);
+        CHECK(event->GetReadableEvent().IsSignaled(kernel));
+        event->Clear(kernel);
+        ready.fed.store(false);
+        ready.Tick(kernel);
+        CHECK_FALSE(event->GetReadableEvent().IsSignaled(kernel));
+
         ready.SetRunning(kernel, false);
         ready.Signal(kernel);
+        CHECK_FALSE(event->GetReadableEvent().IsSignaled(kernel));
+        ready.Tick(kernel);
+        ready.Tick(kernel);
+        ready.Tick(kernel);
+        ready.Tick(kernel);
         CHECK_FALSE(event->GetReadableEvent().IsSignaled(kernel));
         ready.event = nullptr;
         context.CloseEvent(event);

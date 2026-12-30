@@ -1198,7 +1198,21 @@ private:
     // blocks read as zero and nothing draws.
     bool KeepsConstantsInGpuOnlyRegions() const {
         const auto* const process = system.ApplicationProcess();
-        return process != nullptr && process->GetProgramId() == 0x0400D1D02399A000ULL;
+        return process != nullptr &&
+               (process->GetProgramId() == 0x0400D1D02399A000ULL ||
+                // Street Fighter 6: with its regions backed as they are written, its bloom
+                // threshold reads zero in some runs, and matches turn black.
+                process->GetProgramId() == StreetFighter6ProgramId);
+    }
+
+    static constexpr u64 StreetFighter6ProgramId = 0x040078001CCF6000ULL;
+
+    // Street Fighter 6: every 216 map into a GPU-only region is applied, however the region is
+    // backed and whichever other region shows the same memory. Left out, its button icons and
+    // portraits read zero.
+    bool ForcesTileMaps() const {
+        const auto* const process = system.ApplicationProcess();
+        return process != nullptr && process->GetProgramId() == StreetFighter6ProgramId;
     }
 
     // Metroid Prime 4: Beyond NS2 creates its 3D SH irradiance volume pools via 214 without
@@ -1532,13 +1546,14 @@ private:
         }
         ++m_tile_maps;
         const bool is_lazy_gpu_only = m_sparse_regions.contains(region);
-        if (is_lazy_gpu_only &&
+        const bool force = ForcesTileMaps();
+        if (is_lazy_gpu_only && !force &&
             (!MapsTilesInGpuOnlyRegions() || request.cacheable == 0 ||
              request.kind != request.fallback_kind || size > Tegra::Nx2SparseTileSize)) {
             ++m_tile_kept;
             return;
         }
-        if (!is_lazy_gpu_only && m_shared_regions.contains(region)) {
+        if (!is_lazy_gpu_only && !force && m_shared_regions.contains(region)) {
             m_shared_memory[{request.memory_handle, request.offset}] = region;
             ++m_tile_kept;
             return;
@@ -1549,7 +1564,7 @@ private:
                         gpu_address, size, request.memory_handle, request.offset);
             return;
         }
-        if (!is_lazy_gpu_only) {
+        if (!is_lazy_gpu_only && !force) {
             if (const auto other =
                     RegionSharing(request.memory_handle, request.offset, size, region)) {
                 ++m_tile_kept;
@@ -4013,6 +4028,7 @@ private:
             m_clock.Reset();
             m_stream_start.reset();
             m_last_decoded_pts.reset();
+            m_ready->fed.store(false, std::memory_order_relaxed);
         }
         if (!m_worker.joinable()) {
             m_worker = std::thread{[this] { DecodeLoop(); }};
@@ -4025,7 +4041,8 @@ private:
         if (m_event == nullptr) {
             m_event = m_context.CreateEvent(fmt::format("{}:Ready", GetServiceName()));
             // The client attaches it auto-clearing, so one signal is consumed by the first wait:
-            // while the input queue has room, re-signal every 4 ms; a spurious wake only makes it
+            // while the input queue has room, re-signal every 4 ms (every 16 ms until the client
+            // first submits input, see Nx2VideoReadyState::Tick); a spurious wake only makes it
             // check again.
             {
                 std::scoped_lock lk{m_ready->mutex};
@@ -4035,7 +4052,7 @@ private:
                 "nx2:vdec ready",
                 [ready = m_ready, &kernel = system.Kernel()](
                     s64, std::chrono::nanoseconds) -> std::optional<std::chrono::nanoseconds> {
-                    ready->Signal(kernel);
+                    ready->Tick(kernel);
                     return std::nullopt;
                 });
             constexpr std::chrono::nanoseconds ReadyInterval{std::chrono::milliseconds{4}};
@@ -4204,6 +4221,7 @@ private:
             m_stream_ended = false;
             m_end_queued |= end;
             m_ready->room.store(!m_end_queued && m_inputs.HasRoom(), std::memory_order_relaxed);
+            m_ready->fed.store(true, std::memory_order_relaxed);
             if (Nx2VideoTraceEnabled()) {
                 LOG_INFO(Service,
                          "nx2:vdec trace submit syncpoint={} input={} bytes={} pts={} eos={} queued={}",
@@ -4241,6 +4259,7 @@ private:
             m_stream_start.reset();
             m_last_decoded_pts.reset();
             m_ready->room.store(true, std::memory_order_relaxed);
+            m_ready->fed.store(false, std::memory_order_relaxed);
             // Only Stop: Bananza flushes (8) after its movies end and treats every completed
             // fence as a frame to acquire.
             if (ctx.GetCommand() == 207) {

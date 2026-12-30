@@ -658,6 +658,13 @@ public:
 
     bool BindMultiRangeStorageBuffer(u64 key, bool is_written);
 
+    /// One buffer aliasing the pushed sources, or null when they can't be aliased: it never copies.
+    [[nodiscard]] VkBuffer AliasMultiRange(u64 key);
+
+    /// Binds `size` bytes from `offset` in an alias of the pushed sources. Returns false, binding
+    /// nothing, when they can't be aliased.
+    bool BindAliasedStorageBuffer(u64 key, u32 offset, u32 size);
+
     /// Binds `size` bytes from `offset` in the joined sources as a texel buffer.
     bool BindMultiRangeTextureBuffer(u64 key, u32 offset, u32 size,
                                      VideoCore::Surface::PixelFormat format, bool is_image);
@@ -709,6 +716,9 @@ private:
 
     /// Joins the pushed sources, copying them if they can't be aliased.
     [[nodiscard]] MultiRangeRef JoinMultiRange(u64 key);
+
+    /// JoinMultiRange, or an empty reference when it would have to copy.
+    [[nodiscard]] MultiRangeRef JoinAlias(u64 key);
 
     void BindBuffer(const Buffer& buffer, u32 offset, u32 size) {
         const VkBuffer handle = buffer.Handle();

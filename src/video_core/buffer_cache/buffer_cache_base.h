@@ -181,6 +181,9 @@ struct Binding {
     u32 segment_first{};
     u16 segment_count{};
     bool known_single_range{};
+    /// Set when the guest declares the range longer than its first device range: the bytes from
+    /// gpu_addr to its end, in several device ranges. device_addr and size cover the first only.
+    u32 joined_size{};
 };
 
 struct MultiRangeSegment {
@@ -357,6 +360,39 @@ public:
     void ResolveMultiRangeStorage(Binding& binding, bool is_written,
                                   std::vector<MultiRangeSegment>& pool);
 
+    /// `size` when [gpu_addr, +size) is mapped to its end in several device ranges that one host
+    /// buffer can alias, the first of them `first_range` bytes long. Otherwise 0.
+    [[nodiscard]] u32 JoinedSize(GPUVAddr gpu_addr, u64 first_range, u64 size) const;
+
+    /// What an alias of several buffers maps at a time
+    [[nodiscard]] u64 JoinBlockSize() const {
+        if constexpr (requires { runtime.MultiRangeBlockSize(); }) {
+            return runtime.MultiRangeBlockSize();
+        } else {
+            return Core::DEVICE_PAGESIZE;
+        }
+    }
+
+    /// Where a joined binding starts in its alias
+    [[nodiscard]] u32 JoinedLead(const Binding& binding) const {
+        return static_cast<u32>(binding.gpu_addr & (JoinBlockSize() - 1));
+    }
+
+    /// Finds the host buffers of the whole blocks a joined binding covers (Binding::joined_size).
+    void ResolveJoinedRange(Binding& binding, std::vector<MultiRangeSegment>& pool);
+
+    /// Synchronizes a joined binding's buffers and pushes them to the runtime. Returns the alias
+    /// key, or nothing when a buffer is gone.
+    [[nodiscard]] std::optional<u64> PushJoinedRange(const Binding& binding,
+                                                     std::span<const MultiRangeSegment> pool);
+
+    /// Marks the first `written` bytes of a joined binding GPU-written, once its alias is bound.
+    void MarkJoinedRange(const Binding& binding, std::span<const MultiRangeSegment> pool,
+                         u64 written);
+
+    /// Resolves the vertex streams and index buffer that span several device ranges.
+    void ResolveJoinedGeometry(bool is_indexed);
+
     void RefreshMultiRangeSegments(std::vector<MultiRangeSegment>& pool);
 
     void UnmapGPUMemory(size_t as_id, GPUVAddr gpu_addr, size_t size);
@@ -400,6 +436,11 @@ public:
     bool OnCPUWrite(DAddr device_addr, u64 size);
 
     void DownloadMemory(DAddr device_addr, u64 size);
+
+    /// Downloads several ranges with a single wait for the host GPU.
+    void DownloadMemory(std::span<const std::pair<DAddr, u64>> ranges) {
+        DownloadRangesMemory(ranges);
+    }
 
     /// DownloadMemory for a guest CPU read: submits the copies without waiting for the host GPU,
     /// for FinishReadDownloads to write to guest memory. Their ranges stay GPU-modified until
@@ -2002,6 +2043,10 @@ private:
     std::vector<MultiRangeSegment> graphics_segments;
     std::vector<MultiRangeSegment> graphics_texture_segments;
     std::vector<MultiRangeSegment> compute_segments;
+    /// Of the joined vertex streams (0-31) and index buffer (32), each from element 0.
+    std::array<std::vector<MultiRangeSegment>, NUM_VERTEX_BUFFERS + 1> geometry_segments;
+    /// The vertex buffer slots with a joined_size
+    u32 joined_vertex_mask = 0;
     u64 frame_tick = 0;
     /// Buffers created since the last TickFrame; ResolveOverlaps does not cut these
     std::vector<BufferId> frame_created_buffers;

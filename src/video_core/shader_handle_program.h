@@ -6,12 +6,14 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <compare>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -29,6 +31,71 @@ struct CbufBinding {
     GPUVAddr address{};
     u32 size{};
     const u8* inline_data{};
+};
+
+/// The pages handle programs read storage words from, by the stage that read them. Handles are
+/// computed on the CPU from guest memory, but a game can have the GPU write its handle tables:
+/// guest memory is then old. The rasterizer downloads the pages before a draw of a pipeline that
+/// read them (SyncHandlePages), and at the end of a frame for the other readers
+/// (UpdateHandlePages).
+class HandleReadPages {
+public:
+    struct Page {
+        const Shader::Info* stage;
+        GPUVAddr address;
+        auto operator<=>(const Page&) const = default;
+    };
+
+    static void Note(const Shader::Info& info, GPUVAddr address) {
+        if (address == 0) {
+            return;
+        }
+        struct Noted {
+            Page page{};
+            u64 take{~u64{}};
+        };
+        // Most reads repeat a page: they stop here, without the lock.
+        thread_local std::array<Noted, 256> noted{};
+        const Page page{&info, address >> PageBits << PageBits};
+        const u64 take = takes.load(std::memory_order_relaxed);
+        Noted& last = noted[Hash{}(page) % noted.size()];
+        if (last.take == take && last.page == page) {
+            return;
+        }
+        std::scoped_lock lock{mutex};
+        last = {page, takes.load(std::memory_order_relaxed)};
+        if (pages.size() < MaxPages) {
+            pages.insert(page);
+        }
+    }
+
+    /// The pages noted since the last call, sorted.
+    static std::vector<Page> Take() {
+        std::vector<Page> taken;
+        {
+            std::scoped_lock lock{mutex};
+            taken.assign(pages.begin(), pages.end());
+            pages.clear();
+            takes.fetch_add(1, std::memory_order_relaxed);
+        }
+        std::ranges::sort(taken);
+        return taken;
+    }
+
+    static constexpr u32 PageBits = 12;
+
+private:
+    struct Hash {
+        size_t operator()(const Page& page) const noexcept {
+            const u64 key =
+                (page.address >> PageBits) ^ (reinterpret_cast<uintptr_t>(page.stage) >> 4);
+            return static_cast<size_t>((key * 0x9e3779b97f4a7c15ULL) >> 32);
+        }
+    };
+    static constexpr size_t MaxPages = 8192;
+    static inline std::mutex mutex;
+    static inline std::unordered_set<Page, Hash> pages;
+    static inline std::atomic<u64> takes{}; ///< Take calls: a page is noted again after each
 };
 
 template <typename CbufAddress>
@@ -112,6 +179,7 @@ u32 EvaluateTextureHandle(const Shader::Info& info, u32 program, Memory& gpu_mem
                [&](u32 binding, u32 offset) -> u32 {
                    const GPUVAddr base{StorageBufferBase(info, binding, gpu_memory, cbuf_address,
                                                          storage_alignment)};
+                   HandleReadPages::Note(info, base != 0 ? base + offset : 0);
                    return base != 0 ? gpu_memory.template Read<u32>(base + offset) : 0U;
                },
                element)
@@ -160,6 +228,7 @@ void EvaluateTextureHandles(const Shader::Info& info, u32 program, Memory& gpu_m
                 StorageBufferBase(info, binding, gpu_memory, cbuf_address, storage_alignment);
             known_bases |= u64{1} << binding;
         }
+        HandleReadPages::Note(info, bases[binding] != 0 ? bases[binding] + offset : 0);
         return bases[binding] != 0 ? gpu_memory.template Read<u32>(bases[binding] + offset) : 0U;
     };
     for (u32 element = 0; element < count; ++element) {
@@ -181,6 +250,7 @@ u32 EvaluateTextureHandleCached(const Shader::Info& info, u32 program, CbufAddre
                },
                [&](u32 binding, u32 offset) -> u32 {
                    const GPUVAddr base{storage_base(binding)};
+                   HandleReadPages::Note(info, base != 0 ? base + offset : 0);
                    return base != 0 ? read_u32(base + offset) : 0U;
                },
                element)
@@ -221,6 +291,7 @@ void EvaluateTextureHandlesCached(const Shader::Info& info, u32 program, CbufAdd
             bases[binding] = storage_base(binding);
             known_bases |= u64{1} << binding;
         }
+        HandleReadPages::Note(info, bases[binding] != 0 ? bases[binding] + offset : 0);
         return bases[binding] != 0 ? read_u32(bases[binding] + offset) : 0U;
     };
     for (u32 element = 0; element < count; ++element) {
@@ -278,6 +349,19 @@ private:
     inline static std::mutex mutex;
     inline static std::unordered_map<u64, std::vector<u32>> seen;
 };
+
+/// The handle of texture descriptor `desc` whose constant buffer words or program give `raw`:
+/// with the sampler index the shader ORs in. Where the header index names the sampler, `raw` is the
+/// index alone.
+template <typename Descriptor>
+[[nodiscard]] constexpr u32 WithHandleConstant(const Descriptor& desc, u32 raw,
+                                               bool via_header_index) {
+    if constexpr (requires { desc.handle_or; }) {
+        return via_header_index ? raw : raw | desc.handle_or;
+    } else {
+        return raw;
+    }
+}
 
 /// Whether texture descriptor `desc`'s handle word (element `index`) is where a storage buffer of
 /// the same program keeps its address. The translation falls back to such a word when the shader

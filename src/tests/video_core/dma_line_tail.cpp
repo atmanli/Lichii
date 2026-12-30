@@ -374,11 +374,19 @@ TEST_CASE("A DMA copy with a negative pitch takes its lines downwards",
         set(0x414, static_cast<u32>(-pitch));
         set(0x418, F::LineBytes);
         set(0x41c, F::Lines);
-        set(0x300, (1U << 8) | (1U << 9));
+        const u32 transfer =
+            static_cast<u32>(MaxwellDMA::LaunchDMA::DataTransferType::NON_PIPELINED);
+        set(0x300, (1U << 8) | (1U << 9) | transfer);
         const auto writes =
             MaxwellDMA::WritesOfLaunch(std::span<const u32, MaxwellDMA::RegisterCount>{registers});
         CHECK(writes.destination.address == lowest);
         CHECK(writes.destination.size == size);
+        // A launch that only releases a semaphore copies nothing.
+        set(0x300, (1U << 8) | (1U << 9) | (1U << 3));
+        const auto semaphore_only =
+            MaxwellDMA::WritesOfLaunch(std::span<const u32, MaxwellDMA::RegisterCount>{registers});
+        CHECK(semaphore_only.destination.size == 0);
+        CHECK(semaphore_only.semaphore.size == sizeof(u32));
     }
 }
 

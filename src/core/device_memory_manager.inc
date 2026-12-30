@@ -182,7 +182,10 @@ inline void ReportUnmappedRead(DAddr first_unmapped, DAddr address, size_t size,
 template <typename DTraits>
 struct DeviceMemoryManagerAllocator {
     static constexpr size_t device_virtual_bits = DTraits::device_virtual_bits;
-    static constexpr DAddr first_address = 1ULL << Memory::LICHII_PAGEBITS;
+    // Not 0, which means no address. nvmap allocates in 64 KiB pages: starting at one keeps device
+    // addresses aligned as the guest's GPU addresses are, which aliasing split buffers needs
+    // (RADV binds sparse buffers in 64 KiB blocks).
+    static constexpr DAddr first_address = 1ULL << 16;
     static constexpr DAddr max_device_area = 1ULL << device_virtual_bits;
 
     DeviceMemoryManagerAllocator() : main_allocator(first_address) {}

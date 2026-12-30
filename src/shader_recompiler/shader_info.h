@@ -253,6 +253,10 @@ struct TextureDescriptor {
     /// Whether the constant buffer word above reaches the handle only as the address of a load:
     /// a pointer, never a texture handle, which binds no texture (see HandleIsStoragePointer)
     bool handle_is_pointer_word{};
+    /// Constant the shader ORs into the constant buffer word: its sampler index (bits 20 and up).
+    /// A game can keep only texture indices in its buffers and name the samplers in the shader.
+    /// Zero for a handle program, which computes the whole handle.
+    u32 handle_or{};
 
     auto operator<=>(const TextureDescriptor&) const = default;
 };

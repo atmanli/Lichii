@@ -1407,6 +1407,42 @@ bool BufferCacheRuntime::BindMultiRangeStorageBuffer(u64 key, bool is_written) {
     return true;
 }
 
+MultiRangeRef BufferCacheRuntime::JoinAlias(u64 key) {
+    static std::atomic_flag reported_alias{};
+    static std::atomic_flag reported_failure{};
+    MultiRangeRef ref{};
+    if (multi_range_buffers.CanBindSparse(multi_range_sources)) {
+        ref = JoinMultiRange(key);
+    }
+    if (ref.handle == VK_NULL_HANDLE || !ref.sparse) {
+        if (!reported_failure.test_and_set(std::memory_order_relaxed)) {
+            LOG_WARNING(Render_Vulkan,
+                        "Split buffer of {} pieces ({:#x} bytes) can't be aliased in {:#x} byte "
+                        "blocks: only its first piece is bound",
+                        multi_range_sources.size(), multi_range_total, MultiRangeBlockSize());
+        }
+        return {};
+    }
+    if (!reported_alias.test_and_set(std::memory_order_relaxed)) {
+        LOG_INFO(Render_Vulkan, "Split buffer of {} pieces ({:#x} bytes) aliased as one",
+                 multi_range_sources.size(), multi_range_total);
+    }
+    return ref;
+}
+
+VkBuffer BufferCacheRuntime::AliasMultiRange(u64 key) {
+    return JoinAlias(key).handle;
+}
+
+bool BufferCacheRuntime::BindAliasedStorageBuffer(u64 key, u32 offset, u32 size) {
+    const MultiRangeRef ref = JoinAlias(key);
+    if (ref.handle == VK_NULL_HANDLE) {
+        return false;
+    }
+    guest_descriptor_queue->AddBuffer(ref.handle, ref.address, offset, size);
+    return true;
+}
+
 bool BufferCacheRuntime::BindMultiRangeTextureBuffer(u64 key, u32 offset, u32 size,
                                                      VideoCore::Surface::PixelFormat format,
                                                      bool is_image) {

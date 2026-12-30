@@ -350,6 +350,13 @@ public:
         }
         return false;
     }
+    [[nodiscard]] std::span<const Shader::Info> StageInfos() const noexcept {
+        return stage_infos;
+    }
+    [[nodiscard]] bool HasHandlePrograms() const noexcept {
+        return std::ranges::any_of(
+            stage_infos, [](const Shader::Info& info) { return !info.handle_programs.empty(); });
+    }
     [[nodiscard]] bool HasUnlendImages() const noexcept {
         return unlend_images;
     }
@@ -711,6 +718,7 @@ private:
         u64 root_tables_serial{};
         boost::container::small_vector<BackCacheCbuf, 8> cbufs;
         boost::container::small_vector<u32, 24> handles;
+        bool via_header{}; ///< Whether the handles were read with ViaHeaderBinding
         bool valid{};
     };
     BackCache back_cache{};

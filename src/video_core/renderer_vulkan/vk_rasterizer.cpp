@@ -94,7 +94,6 @@
 #include "video_core/renderer_vulkan/vk_texture_cache.h"
 #include "video_core/renderer_vulkan/vk_update_descriptor.h"
 #include "video_core/shader_cache.h"
-#include "video_core/shader_handle_program.h"
 #include "video_core/texture_cache/attachmentless_render_area.h"
 #include "video_core/texture_cache/clear_targets.h"
 #include "video_core/texture_cache/texture_cache_base.h"
@@ -1472,6 +1471,8 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
     std::unique_lock buffer_lock{buffer_cache.mutex, std::defer_lock};
     std::unique_lock texture_lock{texture_cache.mutex, std::defer_lock};
     std::lock(buffer_lock, texture_lock);
+    // Before anything of the draw is resolved: it can submit.
+    SyncHandlePages(*pipeline);
     // What the next draw's TakeReusableDraw compares with, read once the caches are locked: a
     // break from here on, this draw's own resolve included, ends the delta chain.
     const u64 draw_serial = FastDraw::Serial();
@@ -2268,6 +2269,14 @@ bool RasterizerVulkan::TryUnlendDraw(bool is_indexed, u32 instance_count) {
     };
     if (buffer_cache_runtime.Nx2Slots().HasOwed() && constant_buffers_owe()) {
         return lend(Reason::ListOwed);
+    }
+    // The back computes the handles itself: tables the GPU wrote are downloaded in a lend first.
+    const bool handles_stale = pipeline->HasHandlePrograms() && [&] {
+        std::scoped_lock lock{buffer_cache.mutex};
+        return HandlePagesStale(*pipeline);
+    }();
+    if (handles_stale) {
+        return lend(Reason::HandleTables);
     }
     // Ocarina of Time's No Sharpening bypass: the back's next dispatches read the tracked target.
     if (program_id == 0x0400486024DEC000ULL && VideoCommon::OotNetwork::BypassEnabled(program_id)) {
@@ -6760,11 +6769,142 @@ void RasterizerVulkan::OnBackFrameBoundary() {
     oot_back_actor_captured = false;
 }
 
+bool RasterizerVulkan::HandlePagesStale(const GraphicsPipeline& pipeline) {
+    if (handle_pages.empty() || gpu_memory == nullptr ||
+        handle_syncs_in_frame >= MaxHandleSyncsPerFrame ||
+        (buffer_cache.GpuDirtySerial() == handle_pages_clean_serial &&
+         gpu_memory->GetID() == handle_pages_memory_id &&
+         gpu_memory->MapSerial() == handle_pages_map_serial)) {
+        return false;
+    }
+    constexpr u64 page_size = u64{1} << VideoCommon::HandleReadPages::PageBits;
+    for (const Shader::Info& info : pipeline.StageInfos()) {
+        if (info.handle_programs.empty()) {
+            continue;
+        }
+        const auto stage = [](const HandlePage& entry) { return entry.page.stage; };
+        for (const HandlePage& entry : std::ranges::equal_range(handle_pages, &info, {}, stage)) {
+            const auto device_addr = gpu_memory->GpuToCpuAddress(entry.page.address, page_size);
+            if (device_addr && buffer_cache.IsRegionGpuModified(*device_addr, page_size)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+std::vector<std::pair<DAddr, u64>> RasterizerVulkan::StaleHandleRanges(u64 first_frame) {
+    constexpr u64 page_size = u64{1} << VideoCommon::HandleReadPages::PageBits;
+    std::vector<DAddr> pages;
+    for (const HandlePage& entry : handle_pages) {
+        if (entry.last_frame < first_frame) {
+            continue;
+        }
+        if (const auto address = gpu_memory->GpuToCpuAddress(entry.page.address, page_size)) {
+            pages.push_back(*address);
+        }
+    }
+    std::ranges::sort(pages);
+    const auto repeated = std::ranges::unique(pages);
+    pages.erase(repeated.begin(), repeated.end());
+    std::vector<std::pair<DAddr, u64>> ranges;
+    for (const DAddr address : pages) {
+        if (!buffer_cache.IsRegionGpuModified(address, page_size)) {
+            continue;
+        }
+        if (!ranges.empty() && ranges.back().first + ranges.back().second == address) {
+            ranges.back().second += page_size;
+        } else {
+            ranges.emplace_back(address, page_size);
+        }
+    }
+    return ranges;
+}
+
+void RasterizerVulkan::SyncHandlePages(const GraphicsPipeline& pipeline) {
+    if (!HandlePagesStale(pipeline)) {
+        return;
+    }
+    const auto begin = std::chrono::steady_clock::now();
+    // Before the pages are translated: one mapped elsewhere meanwhile is looked at again.
+    handle_pages_memory_id = gpu_memory->GetID();
+    handle_pages_map_serial = gpu_memory->MapSerial();
+    // Together: each download on its own waits for the host GPU to go idle.
+    buffer_cache.DownloadMemory(StaleHandleRanges(0));
+    // Not looked at again before the GPU writes more or the guest maps memory, even if part of them
+    // had nothing to download.
+    handle_pages_clean_serial = buffer_cache.GpuDirtySerial();
+    handle_sync_us += static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                           std::chrono::steady_clock::now() - begin)
+                                           .count());
+    ++handle_syncs;
+    if (++handle_syncs_in_frame == MaxHandleSyncsPerFrame) {
+        ++handle_capped_frames;
+    }
+}
+
+void RasterizerVulkan::UpdateHandlePages() {
+    const std::vector<VideoCommon::HandleReadPages::Page> pages =
+        VideoCommon::HandleReadPages::Take();
+    std::vector<std::pair<DAddr, u64>> ranges;
+    {
+        std::scoped_lock lock{buffer_cache.mutex};
+        handle_syncs_in_frame = 0;
+        if ((pages.empty() && handle_pages.empty()) || gpu_memory == nullptr) {
+            return;
+        }
+        // Tables can alternate between frames, and cached handles aren't read again.
+        constexpr u64 kept_frames = 60;
+        ++handle_page_frame;
+        std::vector<HandlePage> merged;
+        merged.reserve(handle_pages.size() + pages.size());
+        auto old = handle_pages.begin();
+        for (const auto& page : pages) {
+            for (; old != handle_pages.end() && old->page < page; ++old) {
+                merged.push_back(*old);
+            }
+            if (old != handle_pages.end() && old->page == page) {
+                ++old;
+            }
+            merged.push_back({page, handle_page_frame});
+        }
+        merged.insert(merged.end(), old, handle_pages.end());
+        std::erase_if(merged, [this](const HandlePage& entry) {
+            return entry.last_frame + kept_frames < handle_page_frame;
+        });
+        handle_pages = std::move(merged);
+        handle_pages_clean_serial = 0;
+        ranges = StaleHandleRanges(handle_page_frame);
+        ++handle_sync_frames;
+        handle_frame_downloads += ranges.empty() ? 0 : 1;
+        const auto now = std::chrono::steady_clock::now();
+        if (now - handle_last_log >= std::chrono::seconds{10}) {
+            handle_last_log = now;
+            LOG_DEBUG(HW_GPU,
+                      "Handle tables: {} pages kept; over {} frames {} refreshes before draws, {} "
+                      "us each, {} at the end of a frame, {} frames at the limit",
+                      handle_pages.size(), handle_sync_frames, handle_syncs,
+                      handle_sync_us / (std::max<u64>)(handle_syncs, 1), handle_frame_downloads,
+                      handle_capped_frames);
+            handle_syncs = handle_sync_us = handle_sync_frames = 0;
+            handle_frame_downloads = handle_capped_frames = 0;
+        }
+    }
+    if (ranges.empty()) {
+        return;
+    }
+    VideoCommon::GpuSplit::Get().LendRender([this, &ranges] {
+        std::scoped_lock lock{buffer_cache.mutex};
+        buffer_cache.DownloadMemory(ranges);
+    });
+}
+
 void RasterizerVulkan::TickFrameBackFull() {
     OnBackFrameBoundary();
     VideoCommon::GpuSplit::CheckParked(VideoCommon::GpuSplit::Unparked::FrameTick);
     buffer_cache_runtime.Nx2Slots().LandDone(
         std::bind_front(&RasterizerVulkan::Nx2LandOwedWord, this));
+    UpdateHandlePages();
     if (VideoCore::Nx2Debug::HasRequests()) {
         if (auto capture = VideoCore::Nx2Debug::TakeCapture()) {
             frame_dump.Arm(std::move(*capture));
@@ -6808,6 +6948,7 @@ void RasterizerVulkan::TickFrameBackLight() {
     OnBackFrameBoundary();
     buffer_cache_runtime.Nx2Slots().LandDone(
         std::bind_front(&RasterizerVulkan::Nx2LandOwedWord, this));
+    UpdateHandlePages();
     bool need_full = VideoCore::Nx2Debug::HasRequests();
     if (!need_full) {
         std::scoped_lock lock{buffer_cache.mutex};
@@ -7412,6 +7553,17 @@ bool AccelerateDMA::BufferToImage(const Tegra::DMA::ImageCopy& copy_info,
                                   const Tegra::DMA::BufferOperand& buffer_operand,
                                   const Tegra::DMA::ImageOperand& image_operand) {
     return DmaBufferImageCopy<true>(copy_info, buffer_operand, image_operand);
+}
+
+bool AccelerateDMA::ImageToImage(const Tegra::DMA::ImageCopy& copy_info,
+                                 const Tegra::DMA::ImageOperand& src,
+                                 const Tegra::DMA::ImageOperand& dst) {
+    RENDER_LEND_RESULT(ImageToImage(copy_info, src, dst))
+    std::scoped_lock lock{buffer_cache.mutex, texture_cache.mutex};
+    return texture_cache.DmaCopyImage(
+        copy_info, src, dst,
+        [this](DAddr addr, size_t size) { return buffer_cache.IsRegionGpuModified(addr, size); },
+        [this](DAddr addr, size_t size) { buffer_cache.WriteMemory(addr, size, true, true); });
 }
 
 bool AccelerateDMA::UsesMaxwellGobLayout(GPUVAddr address, size_t size) {

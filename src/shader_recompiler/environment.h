@@ -70,6 +70,8 @@ struct ConstBufferAddr {
     u32 count;
     bool has_secondary;
     u32 handle_program{~0U}; ///< index in Info::handle_programs for a handle computed per draw
+    u32 handle_or{};         ///< sampler bits the shader ORs in (TextureDescriptor::handle_or)
+    bool masked_word{};      ///< handle_program only masks or limits a constant buffer word
 };
 
 /// The most code a program read from guest memory may have, in bytes. The shader cache searches

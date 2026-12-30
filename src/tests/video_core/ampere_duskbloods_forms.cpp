@@ -174,7 +174,11 @@ TEST_CASE("Ampere IMAD.WIDE with a uniform addend that never runs reserves no re
     const auto trailing = LowerToMaxwell(std::array{fetch, Exit, multiply, Exit});
     INFO(trailing.error);
     REQUIRE(trailing);
-    REQUIRE_FALSE(LowerToMaxwell(std::array{fetch, multiply, Exit}));
+    // One that runs does, and the fetch then shadows R220.
+    const auto shadowed = LowerToMaxwell(std::array{fetch, multiply, Exit});
+    INFO(shadowed.error);
+    REQUIRE(shadowed);
+    CHECK(shadowed.instructions.size() > lowered.instructions.size());
 }
 
 TEST_CASE("Ampere IMAD.WIDE with a uniform addend shadows its high registers",

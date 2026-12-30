@@ -88,6 +88,7 @@ struct HandleArrayKey {
     u32 shift_left;
     u32 secondary_shift_left;
     bool has_secondary;
+    u32 handle_or;
     bool operator==(const HandleArrayKey&) const = default;
 };
 struct HandleArrayKeyHash {
@@ -95,6 +96,7 @@ struct HandleArrayKeyHash {
         u64 h = key.base * 0x9E3779B97F4A7C15ULL;
         h ^= (u64{key.count} << 32 | key.size_shift << 16 | key.shift_left << 8 |
               key.secondary_shift_left << 1 | u64{key.has_secondary}) + 0x632BE59BD9B4E019ULL;
+        h ^= u64{key.handle_or} * 0xD6E8FEB86659FD93ULL;
         return static_cast<size_t>(h ^ (h >> 29));
     }
 };
@@ -1406,7 +1408,10 @@ void GraphicsPipeline::ConfigureBack(bool is_indexed, BackHalf& half,
         }
     }
     bool cache_hit = false;
+    const bool handles_via_header{maxwell3d->regs.sampler_binding ==
+                                  Maxwell::SamplerBinding::ViaHeaderBinding};
     if (num_image_elements != 0 && back_cache.valid && back_cache.engine == maxwell3d &&
+        back_cache.via_header == handles_via_header &&
         back_cache.memory == gpu_memory && back_cache.channel_id == channel_id &&
         back_cache.host_serial == host_serial && back_cache.map_serial == map_serial &&
         back_cache.deletions == deletions && back_cache.ext_cpu_serial == ext_cpu_serial &&
@@ -1652,9 +1657,12 @@ void GraphicsPipeline::ConfigureBack(bool is_indexed, BackHalf& half,
                 return read_u32(cbufs[cbuf_index].address + offset);
             }};
             const auto read_raw{[&](const auto& desc, u32 index) -> u32 {
+                const auto with_constant{[&](u32 raw) {
+                    return VideoCommon::WithHandleConstant(desc, raw, handles_via_header);
+                }};
                 if (desc.handle_program != ~0U) {
-                    return VideoCommon::EvaluateTextureHandleCached(
-                        info, desc.handle_program, cbuf_address, read_u32, storage_base, index);
+                    return with_constant(VideoCommon::EvaluateTextureHandleCached(
+                        info, desc.handle_program, cbuf_address, read_u32, storage_base, index));
                 }
                 ASSERT(cbufs[desc.cbuf_index].enabled ||
                        (desc.cbuf_index == 17 && maxwell3d->root_tables.loaded));
@@ -1663,19 +1671,23 @@ void GraphicsPipeline::ConfigureBack(bool is_indexed, BackHalf& half,
                     if (desc.has_secondary) {
                         ASSERT(cbufs[desc.secondary_cbuf_index].enabled ||
                                (desc.secondary_cbuf_index == 17 && maxwell3d->root_tables.loaded));
-                        return (read_cbuf_word(desc.cbuf_index, offset) << desc.shift_left) |
-                               (read_cbuf_word(desc.secondary_cbuf_index, desc.secondary_cbuf_offset)
-                                << desc.secondary_shift_left);
+                        return with_constant(
+                            (read_cbuf_word(desc.cbuf_index, offset) << desc.shift_left) |
+                            (read_cbuf_word(desc.secondary_cbuf_index, desc.secondary_cbuf_offset)
+                             << desc.secondary_shift_left));
                     }
                 }
-                return read_cbuf_word(desc.cbuf_index, offset);
+                return with_constant(read_cbuf_word(desc.cbuf_index, offset));
             }};
             u32 ptr_idx = stage_texture_ptr_base[stage];
             for (const auto& desc : info.texture_descriptors) {
                 if (desc.count > 1 && desc.handle_program != ~0U) {
                     VideoCommon::EvaluateTextureHandlesCached(
                         info, desc.handle_program, cbuf_address, read_u32, storage_base, desc.count,
-                        [&](u32, u32 raw) { *handle_out++ = raw; });
+                        [&](u32, u32 raw) {
+                            *handle_out++ =
+                                VideoCommon::WithHandleConstant(desc, raw, handles_via_header);
+                        });
                     ptr_idx += desc.count;
                     continue;
                 }
@@ -1748,6 +1760,7 @@ void GraphicsPipeline::ConfigureBack(bool is_indexed, BackHalf& half,
                         num_image_elements * sizeof(u32));
         }
         back_cache.engine = maxwell3d;
+        back_cache.via_header = handles_via_header;
         back_cache.memory = gpu_memory;
         back_cache.channel_id = channel_id;
         back_cache.host_serial = host_serial;
@@ -1847,6 +1860,8 @@ bool GraphicsPipeline::ConfigureRender(BackHalf& half,
         const u8* const inline_base = buffer_cache.runtime.RenderInlineBase();
         local_handles.resize(num_image_elements, boost::container::default_init);
         u32* handle_out = local_handles.data();
+        const bool handles_via_header{view.regs.sampler_binding ==
+                                      Maxwell::SamplerBinding::ViaHeaderBinding};
         const auto read_u32{[&](GPUVAddr addr) -> u32 {
             for (u8 si = 0; si < half.inline_cbuf_count; ++si) {
                 const auto& s = half.inline_cbuf_slices[si];
@@ -1920,9 +1935,12 @@ bool GraphicsPipeline::ConfigureRender(BackHalf& half,
                 return base & storage_align_mask;
             }};
             const auto read_raw{[&](const auto& desc, u32 index) -> u32 {
+                const auto with_constant{[&](u32 raw) {
+                    return VideoCommon::WithHandleConstant(desc, raw, handles_via_header);
+                }};
                 if (desc.handle_program != ~0U) {
-                    return VideoCommon::EvaluateTextureHandleCached(
-                        info, desc.handle_program, cbuf_address, read_u32, storage_base, index);
+                    return with_constant(VideoCommon::EvaluateTextureHandleCached(
+                        info, desc.handle_program, cbuf_address, read_u32, storage_base, index));
                 }
                 ASSERT(cbufs[desc.cbuf_index].enabled);
                 const GPUVAddr addr{cbufs[desc.cbuf_index].address + desc.cbuf_offset +
@@ -1932,18 +1950,22 @@ bool GraphicsPipeline::ConfigureRender(BackHalf& half,
                         ASSERT(cbufs[desc.secondary_cbuf_index].enabled);
                         const GPUVAddr separate_addr{cbufs[desc.secondary_cbuf_index].address +
                                                      desc.secondary_cbuf_offset};
-                        return (read_u32(addr) << desc.shift_left) |
-                               (read_u32(separate_addr) << desc.secondary_shift_left);
+                        return with_constant(
+                            (read_u32(addr) << desc.shift_left) |
+                            (read_u32(separate_addr) << desc.secondary_shift_left));
                     }
                 }
-                return read_u32(addr);
+                return with_constant(read_u32(addr));
             }};
             u32 ptr_idx = stage_texture_ptr_base[stage];
             for (const auto& desc : info.texture_descriptors) {
                 if (desc.count > 1 && desc.handle_program != ~0U) {
                     VideoCommon::EvaluateTextureHandlesCached(
                         info, desc.handle_program, cbuf_address, read_u32, storage_base, desc.count,
-                        [&](u32, u32 raw) { *handle_out++ = raw; });
+                        [&](u32, u32 raw) {
+                            *handle_out++ =
+                                VideoCommon::WithHandleConstant(desc, raw, handles_via_header);
+                        });
                     ptr_idx += desc.count;
                     continue;
                 }
@@ -2499,7 +2521,8 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
                     info, desc.handle_program, *gpu_memory, cbuf_address,
                     device.GetStorageBufferAlignment(), index)};
                 note_computed(desc, index, value);
-                return TexturePair(value, via_header_index);
+                return TexturePair(VideoCommon::WithHandleConstant(desc, value, via_header_index),
+                                   via_header_index);
             }
             ASSERT(cbufs[desc.cbuf_index].enabled ||
                    (desc.cbuf_index == 17 && maxwell3d->root_tables.loaded));
@@ -2514,11 +2537,14 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
                     const u32 lhs_raw{read_cbuf_word(desc.cbuf_index, offset) << desc.shift_left};
                     const u32 rhs_raw{read_cbuf_word(desc.secondary_cbuf_index, second_offset)
                                       << desc.secondary_shift_left};
-                    const u32 raw{lhs_raw | rhs_raw};
+                    const u32 raw{VideoCommon::WithHandleConstant(desc, lhs_raw | rhs_raw,
+                                                                  via_header_index)};
                     return TexturePair(raw, via_header_index);
                 }
             }
-            return TexturePair(read_cbuf_word(desc.cbuf_index, offset), via_header_index);
+            const u32 word{read_cbuf_word(desc.cbuf_index, offset)};
+            return TexturePair(VideoCommon::WithHandleConstant(desc, word, via_header_index),
+                               via_header_index);
         }};
         // A large array of handles read from a constant buffer: resolved from the per-thread
         // cache while its bytes, sampler word and sampler table are unchanged (HandleArrayEntry).
@@ -2554,6 +2580,7 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
                 .shift_left = desc.has_secondary ? desc.shift_left : 0,
                 .secondary_shift_left = desc.has_secondary ? desc.secondary_shift_left : 0,
                 .has_secondary = desc.has_secondary,
+                .handle_or = desc.handle_or,
             };
             const u32 secondary =
                 desc.has_secondary
@@ -2597,7 +2624,9 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
                                     ? (word << desc.shift_left) |
                                           (secondary << desc.secondary_shift_left)
                                     : word;
-                const auto handle{TexturePair(raw, via_header_index)};
+                const auto handle{TexturePair(
+                    VideoCommon::WithHandleConstant(desc, raw, via_header_index),
+                    via_header_index)};
                 sampler_indices[index] = handle.second;
                 entry.samplers[index] = texture_cache.GetSamplerId(handle.second, false);
                 views.push_back({handle.first});
@@ -2653,7 +2682,9 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
                         info, desc.handle_program, *gpu_memory, cbuf_address,
                         device.GetStorageBufferAlignment(), desc.count, [&](u32 element, u32 raw) {
                             note_computed(desc, element, raw);
-                            const auto handle{TexturePair(raw, via_header_index)};
+                            const auto handle{TexturePair(
+                                VideoCommon::WithHandleConstant(desc, raw, via_header_index),
+                                via_header_index)};
                             views.push_back({handle.first});
                             if (handle.second != last_sampler_index) {
                                 last_sampler = texture_cache.GetSamplerId(handle.second, false);
@@ -2693,7 +2724,8 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
                     if (use_memo) {
                         handle_reads.push_back(
                             {handle_addresses[handle_reads.size()],
-                             via_header_index ? handle.first : handle.first | (handle.second << 20)});
+                             via_header_index ? handle.first : handle.first | (handle.second << 20),
+                             via_header_index ? 0 : desc.handle_or});
                     }
                 }
                 ++texture;

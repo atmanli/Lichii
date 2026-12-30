@@ -798,7 +798,9 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
             break;
         }
         case 0x230: case 0x430: case 0x630: { // HADD2
-            if (insn.Bits(76, 1) || insn.Bits(79, 1) || insn.Bits(81, 10) || insn.Bits(91, 1))
+            // Bit 91 on the constant buffer form is a bindless buffer, which half_source loads.
+            if (insn.Bits(76, 1) || insn.Bits(79, 1) || insn.Bits(81, 10) ||
+                (opcode != 0x630 && insn.Bits(91, 1)))
                 return fail(index, "native half add mode");
             const auto a = half_source(0);
             const auto b = half_source(opcode == 0x230 ? 1 : 2);
@@ -1357,7 +1359,7 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
             const u32 alignment = width < 4 ? 1U << (width / 2) : 4U;
             const u32 target = uniform_register(uniform_dest);
             if (opcode == 0xab9 && insn.Bits(91, 1)) {
-                if (target == ~0U || target == 255 || (width != 4 && width != 5) ||
+                if (target == ~0U || target == 255 || width > 5 ||
                     (width == 5 &&
                      ((uniform_dest & 1) || uniform_register(uniform_dest + 1) != target + 1)) ||
                     insn.Bits(32, 6) || insn.Bits(62, 2) ||
@@ -3744,7 +3746,9 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
             // Bit 91 is part of the uniform-register form's encoding.
             if (operation > 9 || operation == 6 || operation == 7 ||
                 (operation == 9 && insn.Bits(73, 1)) ||
-                insn.Bits(80, 12) != (opcode == 0xd08 ? 0x800U : 0U))
+                // Bit 91 on the constant buffer form is a bindless buffer, which operand(1) loads.
+                (insn.Bits(80, 12) & ~(opcode == 0xb08 ? 0x800U : 0U)) !=
+                    (opcode == 0xd08 ? 0x800U : 0U))
                 return fail(index, "native MUFU mode");
             // SM70+ MUFU.COS/SIN take the angle in turns (compilers multiply by 1/2pi first);
             // Eden's Maxwell MUFU takes radians (its RRO is a plain move), so scale by 2pi.

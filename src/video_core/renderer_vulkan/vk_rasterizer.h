@@ -40,6 +40,7 @@
 #include "video_core/renderer_vulkan/vk_staging_buffer_pool.h"
 #include "video_core/renderer_vulkan/vk_texture_cache.h"
 #include "video_core/renderer_vulkan/vk_update_descriptor.h"
+#include "video_core/shader_handle_program.h"
 #include "video_core/vertex_input_cache.h"
 #include "video_core/vulkan_common/vulkan_memory_allocator.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
@@ -91,6 +92,9 @@ public:
 
     bool BufferToImage(const Tegra::DMA::ImageCopy& copy_info, const Tegra::DMA::BufferOperand& src,
                        const Tegra::DMA::ImageOperand& dst) override;
+
+    bool ImageToImage(const Tegra::DMA::ImageCopy& copy_info, const Tegra::DMA::ImageOperand& src,
+                      const Tegra::DMA::ImageOperand& dst) override;
 
     bool UsesMaxwellGobLayout(GPUVAddr address, size_t size) override;
 
@@ -701,6 +705,37 @@ private:
                           VideoCommon::CommandArena* collect_arena = nullptr);
     void TickFrameRender();
     void TickFrameBackFull();
+    /// Remembers the pages handle programs read this frame (HandleReadPages) and downloads those
+    /// the host GPU wrote since, on GPURender.
+    void UpdateHandlePages();
+    /// Whether the host GPU wrote a page that the handle programs of `pipeline` read since it was
+    /// last downloaded. Called with buffer_cache.mutex held.
+    bool HandlePagesStale(const GraphicsPipeline& pipeline);
+    /// Downloads the stale pages of all pipelines when one of `pipeline` is, so the draw's handles
+    /// come from the tables its shaders will read. Called with the caches locked, before the draw
+    /// is resolved.
+    void SyncHandlePages(const GraphicsPipeline& pipeline);
+    /// The device ranges of the handle pages read since `first_frame` that the host GPU wrote.
+    std::vector<std::pair<DAddr, u64>> StaleHandleRanges(u64 first_frame);
+    struct HandlePage {
+        VideoCommon::HandleReadPages::Page page;
+        u64 last_frame; ///< handle_page_frame when a handle program last read it
+    };
+    /// Each sync waits for the host GPU: after this many in a frame, handles come from the tables
+    /// as they were last downloaded.
+    static constexpr u32 MaxHandleSyncsPerFrame = 8;
+    std::vector<HandlePage> handle_pages; ///< sorted by page
+    u64 handle_page_frame{};
+    u64 handle_pages_clean_serial{}; ///< buffer_cache.GpuDirtySerial() when none was stale
+    size_t handle_pages_memory_id{}; ///< gpu_memory->GetID() then: channels can differ in memory
+    u64 handle_pages_map_serial{};   ///< gpu_memory->MapSerial() then
+    u32 handle_syncs_in_frame{};
+    u64 handle_syncs{}; ///< Since the last log line, as below
+    u64 handle_sync_us{};
+    u64 handle_sync_frames{};
+    u64 handle_frame_downloads{};
+    u64 handle_capped_frames{};
+    std::chrono::steady_clock::time_point handle_last_log{};
     void TickFrameBackLight();
     void TraceInlineToMemory(GPUVAddr address, size_t copy_size, std::span<const u8> memory,
                              std::optional<DAddr> cpu_addr);

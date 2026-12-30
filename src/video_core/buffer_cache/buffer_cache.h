@@ -2759,7 +2759,8 @@ void BufferCache<P>::BindComputeStorageBuffer(size_t ssbo_index, u32 cbuf_index,
     // How much of the binding the dispatch marks GPU-written. A native pointer has no size, so the
     // binding is up to 8 MiB past it, and marking all of it defers the CPU's later writes to those
     // pages until the next fence and has fences copy the over-marked range back.
-    u64 mark = binding.size;
+    const u64 bound = binding.joined_size != 0 ? binding.joined_size : binding.size;
+    u64 mark = bound;
     bool exact_mark = !native_pointer;
     if (native_pointer && is_written && binding.size != 0) {
         switch (Settings::values.native_compute_write_mark.GetValue()) {
@@ -2773,7 +2774,7 @@ void BufferCache<P>::BindComputeStorageBuffer(size_t ssbo_index, u32 cbuf_index,
                 const GPUVAddr pointer =
                     saved_addr ? *saved_addr : gpu_memory->Read<u64>(ssbo_addr);
                 const u64 pad = pointer >= binding.gpu_addr ? pointer - binding.gpu_addr : 0;
-                mark = std::min<u64>(binding.size, pad + *extent);
+                mark = std::min<u64>(bound, pad + *extent);
                 exact_mark = true;
             }
             break;
@@ -2813,19 +2814,23 @@ void BufferCache<P>::ForEachWrittenComputeStorageBuffer(Func&& func) const {
                     })) {
                     u64 remaining = mark;
                     GPUVAddr seg_gpu_addr = binding.gpu_addr;
+                    // A joined range's first segment starts at the binding's block.
+                    u32 lead = binding.joined_size != 0 ? JoinedLead(binding) : 0;
                     for (const MultiRangeSegment& segment : segments) {
                         if (remaining == 0) {
                             break;
                         }
-                        const u32 seg_mark =
-                            static_cast<u32>(std::min<u64>(segment.size, remaining));
+                        const u32 seg_size = segment.size - lead;
+                        const DAddr seg_device_addr = segment.device_addr + lead;
+                        lead = 0;
+                        const u32 seg_mark = static_cast<u32>(std::min<u64>(seg_size, remaining));
                         if (seg_mark != 0) {
                             const Buffer& seg_buffer = slot_buffers[segment.buffer_id];
-                            func(seg_buffer, seg_buffer.Offset(segment.device_addr),
-                                 segment.device_addr, seg_gpu_addr, seg_mark, exact);
+                            func(seg_buffer, seg_buffer.Offset(seg_device_addr), seg_device_addr,
+                                 seg_gpu_addr, seg_mark, exact);
                             remaining -= seg_mark;
                         }
-                        seg_gpu_addr += segment.size;
+                        seg_gpu_addr += seg_size;
                     }
                     continue;
                 }
@@ -2833,7 +2838,7 @@ void BufferCache<P>::ForEachWrittenComputeStorageBuffer(Func&& func) const {
         }
         const Buffer& buffer = slot_buffers[binding.buffer_id];
         func(buffer, buffer.Offset(binding.device_addr), binding.device_addr, binding.gpu_addr,
-             mark, exact);
+             (std::min)(mark, binding.size), exact);
     }
 }
 
@@ -3112,6 +3117,10 @@ bool BufferCache<P>::ComputeWritesHoldGpuData() {
                           channel_state->written_compute_storage_buffers,
                       [&](u32 index) {
                           const Binding& binding = channel_state->compute_storage_buffers[index];
+                          if (binding.joined_size != 0) {
+                              holds = false;
+                              return;
+                          }
                           // As much as BindHostComputeStorageBuffers marks written
                           const bool native =
                               ((channel_state->native_compute_storage_buffers >> index) & 1) != 0;
@@ -3174,6 +3183,20 @@ void BufferCache<P>::BindHostIndexBuffer() {
     const auto& draw_state = maxwell3d->draw_manager.draw_state;
     const u32 restart = Tegra::Engines::CustomRestartIndex(
         maxwell3d->regs.primitive_restart, draw_state.topology, draw_state.index_buffer.format);
+    if constexpr (requires { runtime.AliasMultiRange(u64{}); }) {
+        const Binding& joined = channel_state->index_buffer;
+        if (joined.joined_size != 0 && draw_state.inline_index_draw_indexes.empty()) {
+            if (const auto key = PushJoinedRange(joined, geometry_segments[NUM_VERTEX_BUFFERS])) {
+                if (const auto handle = runtime.AliasMultiRange(*key)) {
+                    runtime.BindIndexBuffer(
+                        draw_state.topology, draw_state.index_buffer.format,
+                        draw_state.index_buffer.first, draw_state.index_buffer.count, handle,
+                        JoinedLead(joined), joined.joined_size, restart);
+                    return;
+                }
+            }
+        }
+    }
     if constexpr (requires { runtime.BindHostUint8IndexBuffer(std::span<const u8>{}); }) {
         if (draw_state.index_buffer.format == Maxwell::IndexFormat::UnsignedByte &&
             restart == ~0U &&
@@ -3251,10 +3274,16 @@ const Binding& BufferCache<P>::VertexBufferSlot(u32 index) const {
 template <class P>
 void BufferCache<P>::UpdateVertexBufferSlot(u32 index, const Binding& binding) {
     Binding& slot = VertexBufferSlot(index);
-    if (slot.device_addr != binding.device_addr || slot.size != binding.size) {
+    if (slot.device_addr != binding.device_addr || slot.size != binding.size ||
+        slot.joined_size != binding.joined_size) {
         ++vertex_buffers_serial;
     }
     slot = binding;
+    if (binding.joined_size != 0) {
+        joined_vertex_mask |= 1u << index;
+    } else {
+        joined_vertex_mask &= ~(1u << index);
+    }
     if (binding.buffer_id != NULL_BUFFER_ID && binding.size != 0) {
         enabled_vertex_buffers_mask |= (1u << index);
     } else {
@@ -3330,7 +3359,9 @@ void BufferCache<P>::BindHostVertexBuffers() {
                 buffer.MarkUsage(buffer.Offset(binding.device_addr), binding.size);
             }
         };
+        // The check covers one device range per stream: bind joined ones each time.
         if ((dirty_vb_mask & enabled_mask) == 0 && !Nx2HasOwed() &&
+            (joined_vertex_mask & enabled_mask) == 0 &&
             vertex_bind_fast_check.valid &&
             vertex_bind_fast_check.engine == maxwell3d &&
             vertex_bind_fast_check.channel_id == current_channel_id &&
@@ -3382,6 +3413,22 @@ void BufferCache<P>::BindHostVertexBuffers() {
             const u32 index = std::countr_zero(enabled_mask);
             enabled_mask &= (enabled_mask - 1);
             const Binding& binding = VertexBufferSlot(index);
+            if constexpr (requires { runtime.AliasMultiRange(u64{}); }) {
+                if (binding.joined_size != 0) {
+                    flush_bindings();
+                    const auto key = PushJoinedRange(binding, geometry_segments[index]);
+                    const auto handle = key ? runtime.AliasMultiRange(*key) : nullptr;
+                    if (handle) {
+                        flags[Dirty::VertexBuffer0 + index] = false;
+                        runtime.BindVertexBuffer(
+                            index, handle, JoinedLead(binding), binding.joined_size,
+                            maxwell3d->regs.vertex_streams[index].stride);
+                        continue;
+                    }
+                    // An earlier draw may have left the alias bound: bind the first range again.
+                    flags[Dirty::VertexBuffer0 + index] = true;
+                }
+            }
             Buffer& buffer = slot_buffers[binding.buffer_id];
             TouchBufferOnce(vertex_touches[index], buffer, binding.buffer_id);
             SynchronizeGeometryBuffer(index, binding.buffer_id, binding.device_addr, binding.size);
@@ -3431,6 +3478,10 @@ void BufferCache<P>::BindHostVertexBuffers() {
             Buffer& buffer = slot_buffers[binding.buffer_id];
             TouchBuffer(buffer, binding.buffer_id);
             SynchronizeBuffer(buffer, binding.device_addr, binding.size);
+            if (binding.joined_size != 0) {
+                // Its first range is bound again, and the alias over it below.
+                flags[Dirty::VertexBuffer0 + index] = true;
+            }
             if (!flags[Dirty::VertexBuffer0 + index]) {
                 buffer.MarkUsage(buffer.Offset(binding.device_addr), binding.size);
                 continue;
@@ -3460,6 +3511,19 @@ void BufferCache<P>::BindHostVertexBuffers() {
                 host_bindings.strides.push_back(stride);
             }
             runtime.BindVertexBuffers(host_bindings);
+        }
+        if constexpr (requires { runtime.AliasMultiRange(u64{}); }) {
+            for (u32 mask = joined_vertex_mask & enabled_vertex_buffers_mask; mask != 0;
+                 mask &= mask - 1) {
+                const u32 index = static_cast<u32>(std::countr_zero(mask));
+                const Binding& binding = VertexBufferSlot(index);
+                const auto key = PushJoinedRange(binding, geometry_segments[index]);
+                if (const auto handle = key ? runtime.AliasMultiRange(*key) : nullptr) {
+                    runtime.BindVertexBuffer(index, handle, JoinedLead(binding),
+                                             binding.joined_size,
+                                             maxwell3d->regs.vertex_streams[index].stride);
+                }
+            }
         }
     }
 }
@@ -4025,6 +4089,10 @@ void BufferCache<P>::ResolveMultiRangeStorage(Binding& binding, bool is_written,
     binding.segment_first = 0;
     binding.segment_count = 0;
     if constexpr (requires { runtime.BindMultiRangeStorageBuffer(u64{}, bool{}); }) {
+        if (binding.joined_size != 0) {
+            ResolveJoinedRange(binding, pool);
+            return;
+        }
         if (binding.known_single_range && !Nx2Perf::Verify()) [[likely]] {
             return;
         }
@@ -4089,12 +4157,169 @@ void BufferCache<P>::ResolveMultiRangeStorage(Binding& binding, bool is_written,
 }
 
 template <class P>
+u32 BufferCache<P>::JoinedSize(GPUVAddr gpu_addr, u64 first_range, u64 size) const {
+    if constexpr (requires { runtime.AliasMultiRange(u64{}); }) {
+        constexpr u64 max_joined = 256_MiB;
+        constexpr u32 max_ranges = 1024;
+        if (first_range == 0 || first_range >= size || size > max_joined ||
+            !runtime.PrefersSparseSources()) {
+            return 0;
+        }
+        // An alias maps whole blocks, and host buffers start at a CACHING_PAGESIZE boundary: each
+        // range has to lie in its block as it does in the guest's address space.
+        const u64 block = runtime.MultiRangeBlockSize();
+        const auto aligned = [&](GPUVAddr address) {
+            const std::optional<DAddr> device_addr = gpu_memory->GpuToCpuAddress(address);
+            return device_addr && *device_addr != 0 && (*device_addr - address) % block == 0;
+        };
+        if (block > CACHING_PAGESIZE || !aligned(gpu_addr)) {
+            return 0;
+        }
+        u64 reached = first_range;
+        for (u32 ranges = 1; reached < size && ranges < max_ranges; ++ranges) {
+            const u64 next = gpu_memory->MaxContinuousRange(gpu_addr + reached, size - reached);
+            const GPUVAddr start = gpu_addr + reached;
+            if (next == 0 || start % block != 0 || !aligned(start)) {
+                return 0;
+            }
+            reached += next;
+        }
+        return reached >= size ? static_cast<u32>(size) : 0;
+    } else {
+        return 0;
+    }
+}
+
+template <class P>
+void BufferCache<P>::ResolveJoinedRange(Binding& binding, std::vector<MultiRangeSegment>& pool) {
+    binding.segment_first = 0;
+    binding.segment_count = 0;
+    const size_t first = pool.size();
+    const u64 block = JoinBlockSize();
+    GPUVAddr address = Common::AlignDown(binding.gpu_addr, block);
+    const GPUVAddr end = Common::AlignUp(binding.gpu_addr + binding.joined_size, block);
+    while (address < end) {
+        const u64 size = gpu_memory->MaxContinuousRange(address, end - address);
+        const std::optional<DAddr> device_addr = gpu_memory->GpuToCpuAddress(address);
+        if (size == 0 || size % block != 0 || !device_addr || *device_addr == 0 ||
+            *device_addr % block != 0) {
+            pool.resize(first);
+            return;
+        }
+        const BufferId buffer_id = FindBuffer(*device_addr, static_cast<u32>(size), true);
+        if (!buffer_id || buffer_id == NULL_BUFFER_ID) {
+            pool.resize(first);
+            return;
+        }
+        pool.push_back(MultiRangeSegment{
+            .buffer_id = buffer_id,
+            .device_addr = *device_addr,
+            .size = static_cast<u32>(size),
+        });
+        address += size;
+    }
+    binding.segment_first = static_cast<u32>(first);
+    binding.segment_count = static_cast<u16>(pool.size() - first);
+}
+
+template <class P>
+std::optional<u64> BufferCache<P>::PushJoinedRange(const Binding& binding,
+                                                   std::span<const MultiRangeSegment> pool) {
+    if constexpr (requires { runtime.AliasMultiRange(u64{}); }) {
+        if (binding.segment_count < 2 || binding.segment_first > pool.size() ||
+            binding.segment_count > pool.size() - binding.segment_first) {
+            return std::nullopt;
+        }
+        const auto segments = pool.subspan(binding.segment_first, binding.segment_count);
+        if (!MultiRangeSegmentsLive(segments,
+                                    [this](BufferId id) { return slot_buffers.contains(id); })) {
+            return std::nullopt;
+        }
+        runtime.ResetMultiRange();
+        u64 total = 0;
+        for (const MultiRangeSegment& segment : segments) {
+            Buffer& buffer = slot_buffers[segment.buffer_id];
+            TouchBuffer(buffer, segment.buffer_id);
+            SynchronizeBuffer(buffer, segment.device_addr, segment.size);
+            const u32 offset = buffer.Offset(segment.device_addr);
+            buffer.MarkUsage(offset, segment.size);
+            total += segment.size;
+            runtime.PushMultiRangeSource(buffer, offset, segment.size);
+        }
+        // Bindings of the same blocks share an alias: making one waits for the GPU queue. An
+        // address bound with several sizes keeps one for each.
+        return ((static_cast<u64>(gpu_memory->GetID()) << 48) ^
+                (Common::AlignDown(binding.gpu_addr, JoinBlockSize()) >> Core::DEVICE_PAGEBITS)) ^
+               (total * 0x9E3779B97F4A7C15ULL);
+    } else {
+        return std::nullopt;
+    }
+}
+
+template <class P>
+void BufferCache<P>::MarkJoinedRange(const Binding& binding,
+                                     std::span<const MultiRangeSegment> pool, u64 written) {
+    u32 lead = JoinedLead(binding);
+    for (const MultiRangeSegment& segment :
+         pool.subspan(binding.segment_first, binding.segment_count)) {
+        const u32 mark = static_cast<u32>(std::min<u64>(segment.size - lead, written));
+        if (mark == 0) {
+            break;
+        }
+        MarkWrittenBuffer(segment.buffer_id, segment.device_addr + lead, mark);
+        written -= mark;
+        lead = 0;
+    }
+}
+
+template <class P>
+void BufferCache<P>::ResolveJoinedGeometry(bool is_indexed) {
+    if constexpr (requires { runtime.AliasMultiRange(u64{}); }) {
+        const auto resolve = [this](Binding& binding, std::vector<MultiRangeSegment>& pool) {
+            pool.clear();
+            ResolveJoinedRange(binding, pool);
+        };
+        const u32 streams = joined_vertex_mask & enabled_vertex_buffers_mask;
+        const bool index =
+            is_indexed && channel_state->index_buffer.joined_size != 0;
+        for (u32 mask = streams; mask != 0; mask &= mask - 1) {
+            const u32 slot = static_cast<u32>(std::countr_zero(mask));
+            resolve(VertexBufferSlot(slot), geometry_segments[slot]);
+        }
+        if (index) {
+            resolve(channel_state->index_buffer, geometry_segments[NUM_VERTEX_BUFFERS]);
+        }
+        // Finding one's buffers can join away another's.
+        for (u32 mask = streams; mask != 0; mask &= mask - 1) {
+            RefreshMultiRangeSegments(geometry_segments[std::countr_zero(mask)]);
+        }
+        if (index) {
+            RefreshMultiRangeSegments(geometry_segments[NUM_VERTEX_BUFFERS]);
+        }
+    }
+}
+
+template <class P>
 bool BufferCache<P>::BindMultiRangeStorage(const Binding& binding, bool is_written,
                                            std::span<const MultiRangeSegment> pool,
                                            u64 write_mark_limit) {
     if constexpr (requires { runtime.BindMultiRangeStorageBuffer(u64{}, bool{}); }) {
         if (binding.segment_count < 2) {
             return false;
+        }
+        if constexpr (requires { runtime.BindAliasedStorageBuffer(u64{}, u32{}, u32{}); }) {
+            if (binding.joined_size != 0) {
+                const auto key = PushJoinedRange(binding, pool);
+                if (!key || !runtime.BindAliasedStorageBuffer(*key, JoinedLead(binding),
+                                                              binding.joined_size)) {
+                    return false;
+                }
+                if (is_written) {
+                    MarkJoinedRange(binding, pool,
+                                    std::min<u64>(binding.joined_size, write_mark_limit));
+                }
+                return true;
+            }
         }
         if (binding.segment_first > pool.size() ||
             binding.segment_count > pool.size() - binding.segment_first) {
@@ -4385,7 +4610,7 @@ template <class P>
 void BufferCache<P>::BindHostComputeStorageBuffers() {
     u32 binding_index = 0;
     ForEachEnabledBit(channel_state->enabled_compute_storage_buffers, [&](u32 index) {
-        const Binding& binding = channel_state->compute_storage_buffers[index];
+        Binding& binding = channel_state->compute_storage_buffers[index];
         const bool is_written =
             ((channel_state->written_compute_storage_buffers >> index) & 1) != 0;
         // A native program's binding is min(layout, 8 MiB) because its pointer has no size, and
@@ -4398,6 +4623,11 @@ void BufferCache<P>::BindHostComputeStorageBuffers() {
             native ? u64{channel_state->compute_storage_write_marks[index]} : ~u64{0};
         if (BindMultiRangeStorage(binding, is_written, compute_segments, write_mark_limit)) {
             return;
+        }
+        if (binding.joined_size != 0) {
+            // Only the first range is bound: ForEachWrittenComputeStorageBuffer reports no more.
+            binding.joined_size = 0;
+            binding.segment_count = 0;
         }
         Buffer& buffer = slot_buffers[binding.buffer_id];
         const u32 size = binding.size;
@@ -4489,6 +4719,7 @@ void BufferCache<P>::DoUpdateGraphicsBuffers(bool is_indexed, bool skip_storage_
             UpdateIndexBuffer();
         }
         UpdateVertexBuffers();
+        ResolveJoinedGeometry(is_indexed);
         UpdateTransformFeedbackBuffers();
         const auto& ubo_en = channel_state->enabled_uniform_buffer_masks;
         const auto& ubo_un = channel_state->unresolved_uniform_buffers;
@@ -4521,6 +4752,16 @@ void BufferCache<P>::DoUpdateGraphicsBuffers(bool is_indexed, bool skip_storage_
             RefreshMultiRangeSegments(graphics_segments);
         }
         RefreshMultiRangeSegments(graphics_texture_segments);
+        if constexpr (requires { runtime.AliasMultiRange(u64{}); }) {
+            // The storage and texture buffers above can join away a stream's.
+            for (u32 mask = joined_vertex_mask & enabled_vertex_buffers_mask; mask != 0;
+                 mask &= mask - 1) {
+                RefreshMultiRangeSegments(geometry_segments[std::countr_zero(mask)]);
+            }
+            if (is_indexed && channel_state->index_buffer.joined_size != 0) {
+                RefreshMultiRangeSegments(geometry_segments[NUM_VERTEX_BUFFERS]);
+            }
+        }
     });
 }
 
@@ -4598,7 +4839,14 @@ void BufferCache<P>::UpdateIndexBuffer() {
         device_addr_val = *device_addr;
         memo = {gpu_memory, map_serial, gpu_page, device_addr_val & ~DAddr{0xfff}};
     }
+    const u64 first_range = gpu_memory->MaxContinuousRange(gpu_addr_begin, size);
+    const u32 joined_size = JoinedSize(gpu_addr_begin, first_range, size);
+    if (joined_size != 0) {
+        size = static_cast<u32>(first_range);
+    }
     auto& current_index = channel_state->index_buffer;
+    current_index.gpu_addr = gpu_addr_begin;
+    current_index.joined_size = joined_size;
     if (current_index.buffer_id && current_index.buffer_id != NULL_BUFFER_ID) {
         if (current_index.device_addr == device_addr_val && current_index.size == size) {
             return;
@@ -4612,8 +4860,10 @@ void BufferCache<P>::UpdateIndexBuffer() {
     }
     current_index = Binding{
         .device_addr = device_addr_val,
+        .gpu_addr = gpu_addr_begin,
         .size = size,
         .buffer_id = FindBuffer(device_addr_val, size, false),
+        .joined_size = joined_size,
     };
 }
 
@@ -4695,7 +4945,14 @@ void BufferCache<P>::UpdateVertexBuffer(u32 index) {
     if (!gpu_memory->IsWithinGPUAddressRange(gpu_addr_end) || size >= 64_MiB) {
         size = static_cast<u32>(gpu_memory->MaxContinuousRange(gpu_addr_begin, size));
     }
+    const u64 first_range = gpu_memory->MaxContinuousRange(gpu_addr_begin, size);
+    const u32 joined_size = JoinedSize(gpu_addr_begin, first_range, size);
+    if (joined_size != 0) {
+        size = static_cast<u32>(first_range);
+    }
     auto& current_vb = channel_state->vertex_buffers[index];
+    current_vb.gpu_addr = gpu_addr_begin;
+    current_vb.joined_size = joined_size;
     if (current_vb.buffer_id && current_vb.buffer_id != NULL_BUFFER_ID) {
         if (current_vb.device_addr == device_addr_val && current_vb.size == size) [[likely]] {
             UpdateVertexBufferSlot(index, current_vb);
@@ -4712,8 +4969,10 @@ void BufferCache<P>::UpdateVertexBuffer(u32 index) {
     const BufferId buffer_id = FindBuffer(device_addr_val, size, false);
     const Binding binding{
         .device_addr = device_addr_val,
+        .gpu_addr = gpu_addr_begin,
         .size = size,
         .buffer_id = buffer_id,
+        .joined_size = joined_size,
     };
     current_vb = binding;
     UpdateVertexBufferSlot(index, binding);
@@ -6390,14 +6649,15 @@ Binding BufferCache<P>::StorageBufferBinding(GPUVAddr ssbo_addr, u32 cbuf_index,
         }
     }
     const Binding binding = [&]() -> Binding {
+        u32 joined_size = 0;
+        const u64 reach = (std::min)(runtime.GetMaxStorageBufferRange(), u64{1_GiB});
+        const u32 limit = static_cast<u32>(reach - (std::min)(reach, u64{64_KiB}));
         u32 size = [&]() {
             const u32 memory_layout_size = static_cast<u32>((std::min)(
                 u64{gpu_memory->GetMemoryLayoutSize(gpu_addr)}, u64{(std::numeric_limits<u32>::max)()}));
             const u32 packed_size = static_cast<u32>(next_qword);
             const bool next_qword_is_size = static_cast<u32>(next_qword >> 32) == 0 &&
                                             packed_size != 0 && packed_size <= memory_layout_size;
-            const u64 reach = (std::min)(runtime.GetMaxStorageBufferRange(), u64{1_GiB});
-            const u32 limit = static_cast<u32>(reach - (std::min)(reach, u64{64_KiB}));
             // A pointer read from a table in memory is the base of an object pool, read anywhere in
             // it: bound to the end of its mapping, as far as a storage buffer may reach (at most
             // 1 GiB). Ocarina of Time's grass instances lie 12-18 MiB past theirs (an 8 MiB cap
@@ -6439,6 +6699,16 @@ Binding BufferCache<P>::StorageBufferBinding(GPUVAddr ssbo_addr, u32 cbuf_index,
             // a written one isn't split into separate ranges without sparse sources.
             const u32 wanted = size;
             size = static_cast<u32>(gpu_memory->MaxContinuousRange(gpu_addr, size));
+            // Street Fighter 6 maps its mesh pools in pieces and skins them in compute: with its
+            // 26-40 MiB source and 7-14 MiB output cut at the first piece, the fighters' bodies read
+            // zero weights and were never written. Where the size word after the pointer says that
+            // the buffer goes on past the piece, alias the pieces, as far as a storage buffer may
+            // reach.
+            const u64 whole = (std::min)(next_qword, u64{limit});
+            if (native_pointer && !table_pointer && (compute || (sized && !is_written)) &&
+                (next_qword >> 32) == 0 && whole > size) {
+                joined_size = JoinedSize(gpu_addr, size, whole);
+            }
             if (native_pointer && (compute || sized)) {
                 struct Counts {
                     std::atomic<u64> computed, past_cap, at_gap, logged;
@@ -6502,7 +6772,7 @@ Binding BufferCache<P>::StorageBufferBinding(GPUVAddr ssbo_addr, u32 cbuf_index,
         // alignment keeps the start in the same 4 KiB page, the page-rounded binding is
         // guaranteed to stay within that single contiguous device range.
         const bool known_single =
-            (native_pointer || table_pointer) &&
+            joined_size == 0 && (native_pointer || table_pointer) &&
             (gpu_addr >> Core::DEVICE_PAGEBITS) == (aligned_gpu_addr >> Core::DEVICE_PAGEBITS);
         return Binding{
             .device_addr = *aligned_device_addr,
@@ -6510,6 +6780,9 @@ Binding BufferCache<P>::StorageBufferBinding(GPUVAddr ssbo_addr, u32 cbuf_index,
             .size = binding_size,
             .buffer_id = BufferId{},
             .known_single_range = known_single,
+            .joined_size = joined_size != 0
+                               ? static_cast<u32>(gpu_addr - aligned_gpu_addr) + joined_size
+                               : 0,
         };
     }();
     std::rotate(set.begin(), set.end() - 1, set.end());

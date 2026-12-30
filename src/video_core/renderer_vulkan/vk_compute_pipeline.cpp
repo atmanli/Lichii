@@ -587,9 +587,9 @@ ComputePipeline::ConfigureResult ComputePipeline::Configure(
     const auto read_handle{[&](const auto& desc, u32 index) {
         if (desc.handle_program != ~0U) {
             // Read by the shader from a storage buffer: computed for this dispatch.
-            return TexturePair(VideoCommon::EvaluateTextureHandleCached(
-                                   info, desc.handle_program, cbuf_address, read_u32,
-                                   storage_base, index),
+            const u32 raw{VideoCommon::EvaluateTextureHandleCached(
+                info, desc.handle_program, cbuf_address, read_u32, storage_base, index)};
+            return TexturePair(VideoCommon::WithHandleConstant(desc, raw, via_header_index),
                                via_header_index);
         }
         ASSERT(((qmd.const_buffer_enable_mask >> desc.cbuf_index) & 1) != 0);
@@ -605,10 +605,14 @@ ComputePipeline::ConfigureResult ComputePipeline::Configure(
                                              secondary_offset};
                 const u32 lhs_raw{read_u32(addr) << desc.shift_left};
                 const u32 rhs_raw{read_u32(separate_addr) << desc.secondary_shift_left};
-                return TexturePair(lhs_raw | rhs_raw, via_header_index);
+                return TexturePair(VideoCommon::WithHandleConstant(desc, lhs_raw | rhs_raw,
+                                                                   via_header_index),
+                                   via_header_index);
             }
         }
-        return TexturePair(read_u32(addr), via_header_index);
+        return TexturePair(
+            VideoCommon::WithHandleConstant(desc, read_u32(addr), via_header_index),
+            via_header_index);
     }};
     const auto add_image{[&](const auto& desc, bool blacklist) {
         for (u32 index = 0; index < desc.count; ++index) {
@@ -637,7 +641,9 @@ ComputePipeline::ConfigureResult ComputePipeline::Configure(
             VideoCommon::EvaluateTextureHandlesCached(
                 info, desc.handle_program, cbuf_address, read_u32, storage_base, desc.count,
                 [&](u32, u32 raw) {
-                    const auto handle{TexturePair(raw, via_header_index)};
+                    const auto handle{TexturePair(
+                        VideoCommon::WithHandleConstant(desc, raw, via_header_index),
+                        via_header_index)};
                     views.push_back({handle.first});
                     if (handle.second != last_sampler_index) {
                         sampler = texture_cache.GetSamplerId(handle.second, true);
@@ -917,8 +923,9 @@ void ComputePipeline::ConfigureBack(Tegra::Engines::KeplerCompute& kepler_comput
     }};
     const auto read_raw{[&](const auto& desc, u32 index) -> u32 {
         if (desc.handle_program != ~0U) {
-            return VideoCommon::EvaluateTextureHandleCached(info, desc.handle_program, cbuf_address,
-                                                            read_u32, storage_base, index);
+            const u32 raw{VideoCommon::EvaluateTextureHandleCached(
+                info, desc.handle_program, cbuf_address, read_u32, storage_base, index)};
+            return VideoCommon::WithHandleConstant(desc, raw, qmd.linked_tsc != 0);
         }
         ASSERT(((qmd.const_buffer_enable_mask >> desc.cbuf_index) & 1) != 0);
         const u32 offset{desc.cbuf_offset + (index << desc.size_shift)};
@@ -928,17 +935,23 @@ void ComputePipeline::ConfigureBack(Tegra::Engines::KeplerCompute& kepler_comput
                 ASSERT(((qmd.const_buffer_enable_mask >> desc.secondary_cbuf_index) & 1) != 0);
                 const GPUVAddr separate_addr{cbufs[desc.secondary_cbuf_index].Address() +
                                              desc.secondary_cbuf_offset};
-                return (read_u32(addr) << desc.shift_left) |
-                       (read_u32(separate_addr) << desc.secondary_shift_left);
+                return VideoCommon::WithHandleConstant(
+                    desc,
+                    (read_u32(addr) << desc.shift_left) |
+                        (read_u32(separate_addr) << desc.secondary_shift_left),
+                    qmd.linked_tsc != 0);
             }
         }
-        return read_u32(addr);
+        return VideoCommon::WithHandleConstant(desc, read_u32(addr), qmd.linked_tsc != 0);
     }};
     for (const auto& desc : info.texture_descriptors) {
         if (desc.count > 1 && desc.handle_program != ~0U) {
             VideoCommon::EvaluateTextureHandlesCached(
                 info, desc.handle_program, cbuf_address, read_u32, storage_base, desc.count,
-                [&](u32, u32 raw) { half.handles.push_back(raw); });
+                [&](u32, u32 raw) {
+                    half.handles.push_back(
+                        VideoCommon::WithHandleConstant(desc, raw, qmd.linked_tsc != 0));
+                });
             continue;
         }
         for (u32 index = 0; index < desc.count; ++index) {

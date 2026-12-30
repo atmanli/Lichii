@@ -263,6 +263,54 @@ struct MultiRangePolicy : Policy {
 
 using MultiRangeCache = VideoCommon::BufferCache<MultiRangePolicy>;
 
+/// Aliases split buffers in 64 KiB blocks, on a device with a given storage buffer limit.
+struct AliasRuntime : MultiRangeRuntime {
+    bool PrefersSparseSources() const noexcept {
+        return true;
+    }
+    u64 MultiRangeBlockSize() const noexcept {
+        return 0x10000;
+    }
+    int AliasMultiRange(u64) {
+        return 0;
+    }
+    void ResetMultiRange() {
+        pieces.clear();
+    }
+    void PushMultiRangeSource(Buffer&, u32, u32 size) {
+        pieces.push_back(size);
+    }
+    void InvalidateMultiRange(u64) {}
+    bool BindAliasedStorageBuffer(u64 key, u32 offset, u32 size) {
+        if (!can_alias) {
+            return false;
+        }
+        keys.push_back(key);
+        bound_offset = offset;
+        bound_size = size;
+        return true;
+    }
+    u64 GetMaxStorageBufferRange() const {
+        return max_range;
+    }
+
+    void BindStorageBuffer(Buffer&, u32, u32 size, bool) {
+        bound_size = size;
+    }
+
+    bool can_alias{true};
+    u64 max_range{1ULL << 30};
+    std::vector<u32> pieces;
+    std::vector<u64> keys;
+    u32 bound_offset{}, bound_size{};
+};
+
+struct AliasPolicy : Policy {
+    using Runtime = ::AliasRuntime;
+};
+
+using AliasCache = VideoCommon::BufferCache<AliasPolicy>;
+
 /// Keeps the bytes a shader would read through the texture buffer bound last. Reads past them
 /// return zero, as robust buffer access does.
 struct TexelRuntime : Runtime {
@@ -506,7 +554,8 @@ using UsageCache = VideoCommon::BufferCache<UsagePolicy>;
 namespace VideoCommon {
 
 struct BufferCacheTestAccess {
-    static Binding Bind(Cache& cache, Tegra::MemoryManager& memory, GPUVAddr descriptor,
+    template <typename C>
+    static Binding Bind(C& cache, Tegra::MemoryManager& memory, GPUVAddr descriptor,
                         bool written = false, bool native = false, bool table = false,
                         bool compute = false) {
         cache.gpu_memory = &memory;
@@ -530,7 +579,8 @@ struct BufferCacheTestAccess {
         return cache.channel_state->compute_storage_buffers[0];
     }
     /// The binding of a native program's written pointer and the bytes marked GPU-written.
-    static std::pair<Binding, u32> BindNative(Cache& cache, bool replay,
+    template <class C>
+    static std::pair<Binding, u32> BindNative(C& cache, bool replay,
                                               const Shader::StorageWriteExtent& extent) {
         auto& engine = *cache.kepler_compute;
         engine.native_mode = true;
@@ -753,6 +803,26 @@ struct BufferCacheTestAccess {
         Binding binding{.gpu_addr = gpu_addr, .size = size};
         cache.ResolveMultiRangeStorage(binding, false, cache.graphics_segments);
         return binding;
+    }
+    /// Binds a joined storage buffer that the shader writes `written` bytes of.
+    static bool BindJoined(AliasCache& cache, Tegra::MemoryManager& memory, Binding binding,
+                           u64 written) {
+        cache.gpu_memory = &memory;
+        std::vector<MultiRangeSegment> pool;
+        cache.ResolveMultiRangeStorage(binding, true, pool);
+        return cache.BindMultiRangeStorage(binding, true, pool, written);
+    }
+    /// Binds the storage buffers of a dispatch. Returns the bytes it reports written.
+    static u64 DispatchWrites(AliasCache& cache) {
+        cache.UpdateComputeBuffers();
+        cache.BindHostComputeStorageBuffers();
+        u64 written = 0;
+        cache.ForEachWrittenComputeStorageBuffer(
+            [&written](const Buffer&, u64, DAddr, GPUVAddr, u32 size, bool) { written += size; });
+        return written;
+    }
+    static bool GpuModified(AliasCache& cache, DAddr address, u64 size) {
+        return cache.gpu_modified_ranges.Intersects(address, size);
     }
     /// A draw or dispatch that binds one texture buffer.
     static void TextureBuffer(TexelCache& cache, BufferCacheChannelInfo& channel, bool compute,
@@ -1232,6 +1302,119 @@ TEST_CASE("Storage binding cache preserves native and table size policies", "[bu
     REQUIRE(f.Bind(false, false, true).size == 80 << 20);
     f.Descriptor(base + (79 << 20), 0);
     REQUIRE(f.Bind(false, false, true).size == 1 << 20);
+}
+
+TEST_CASE("A split compute buffer is joined up to the device's storage buffer limit",
+          "[buffer_ports]") {
+    BasicFixture<AliasRuntime, AliasCache> f;
+    constexpr GPUVAddr base = 0x4000000;
+    constexpr u32 piece = 16 << 20;
+    constexpr u32 whole = 48 << 20;
+    f.memory->Map(base, 0x10000000, piece, Tegra::PTEKind::PITCH, true);
+    f.memory->Map(base + piece, 0x20000000, whole - piece, Tegra::PTEKind::PITCH, true);
+
+    // An unaligned pointer: what aligning it down adds has to fit as well.
+    const u32 pad = GENERATE(0U, 0x10U);
+    f.Descriptor(base + pad, whole - pad);
+
+    SECTION("within the limit") {
+        const auto binding = f.Bind(true, true, false, true);
+        REQUIRE(binding.size == piece);
+        REQUIRE(binding.joined_size == whole);
+    }
+    SECTION("past the limit") {
+        f.runtime.max_range = 32 << 20;
+        const auto binding = f.Bind(true, true, false, true);
+        REQUIRE(binding.size == piece);
+        REQUIRE(binding.joined_size > piece);
+        REQUIRE(binding.joined_size <= f.runtime.max_range);
+    }
+    SECTION("a first piece that reaches the limit") {
+        f.runtime.max_range = piece;
+        const auto binding = f.Bind(true, true, false, true);
+        REQUIRE(binding.size <= f.runtime.max_range);
+        REQUIRE(binding.joined_size == 0);
+    }
+}
+
+TEST_CASE("A joined buffer marks only what is written in each piece", "[buffer_ports]") {
+    BasicFixture<AliasRuntime, AliasCache> f;
+    constexpr GPUVAddr base = 0x200000;
+    constexpr u32 block = 0x10000;
+    f.memory->Map(base, 0x20000, block, Tegra::PTEKind::PITCH, true);
+    f.memory->Map(base + block, 0x40000, block, Tegra::PTEKind::PITCH, true);
+
+    // From the middle of the first block, with writes that end in the second.
+    f.Descriptor(base + 0x8000, 0x14000);
+    REQUIRE(Access::BindJoined(*f.cache, *f.memory, f.Bind(true, true, false, true), 0xa000));
+    REQUIRE(f.runtime.pieces == std::vector<u32>{block, block});
+    REQUIRE(f.runtime.bound_offset == 0x8000);
+    REQUIRE(f.runtime.bound_size == 0x14000);
+    REQUIRE_FALSE(Access::GpuModified(*f.cache, 0x20000, 0x8000));
+    REQUIRE(Access::GpuModified(*f.cache, 0x28000, 0x1000));
+    REQUIRE(Access::GpuModified(*f.cache, 0x2f000, 0x1000));
+    REQUIRE(Access::GpuModified(*f.cache, 0x41000, 0x1000));
+    REQUIRE_FALSE(Access::GpuModified(*f.cache, 0x42000, 0xe000));
+
+    // Another start in the same blocks uses the same alias.
+    f.Descriptor(base + 0x4000, 0x14000);
+    REQUIRE(Access::BindJoined(*f.cache, *f.memory, f.Bind(true, true, false, true), 0));
+    REQUIRE(f.runtime.bound_offset == 0x4000);
+    REQUIRE(f.runtime.keys.size() == 2);
+    REQUIRE(f.runtime.keys[0] == f.runtime.keys[1]);
+}
+
+TEST_CASE("A joined compute buffer stays whole for reads and reports what is bound as written",
+          "[buffer_ports]") {
+    BasicFixture<AliasRuntime, AliasCache> f;
+    constexpr GPUVAddr base = 0x200000;
+    constexpr u32 block = 0x10000;
+    f.memory->Map(base, 0x20000, block, Tegra::PTEKind::PITCH, true);
+    f.memory->Map(base + block, 0x40000, block, Tegra::PTEKind::PITCH, true);
+    f.Descriptor(base, 2 * block);
+    Tegra::Control::ChannelState state{0};
+    state.memory_manager = &*f.memory;
+    state.payload.emplace(f.system, *f.memory, state);
+    f.cache->CreateChannel(state);
+    f.cache->BindToChannel(state.bind_id);
+    auto& launch = state.payload->kepler_compute.launch_description;
+    launch.block_dim_x.Assign(1);
+    launch.block_dim_y.Assign(1);
+    launch.block_dim_z.Assign(1);
+    launch.grid_dim_x.Assign(1);
+    launch.grid_dim_y.Assign(1);
+    launch.grid_dim_z.Assign(1);
+    launch.const_buffer_enable_mask.Assign(1);
+    launch.const_buffer_config[0].address_low = 0x100000;
+    launch.const_buffer_config[0].size.Assign(16);
+    const auto bind = [&f](u32 written) {
+        const Shader::StorageWriteExtent extent{.bounded = true, .const_end = written};
+        return Access::BindNative(*f.cache, false, extent);
+    };
+
+    SECTION("writes in the first piece only") {
+        const auto [binding, mark] = bind(4);
+        CHECK(binding.joined_size == 2 * block);
+        CHECK(mark == 4);
+        CHECK(Access::DispatchWrites(*f.cache) == 4);
+        CHECK(f.runtime.bound_size == 2 * block);
+        CHECK_FALSE(Access::GpuModified(*f.cache, 0x21000, 0xf000));
+        CHECK_FALSE(Access::GpuModified(*f.cache, 0x40000, block));
+    }
+    SECTION("writes in both pieces") {
+        bind(0x18000);
+        CHECK(Access::DispatchWrites(*f.cache) == 0x18000);
+        CHECK(Access::GpuModified(*f.cache, 0x40000, 0x8000));
+        CHECK_FALSE(Access::GpuModified(*f.cache, 0x48000, 0x8000));
+    }
+    SECTION("writes in both pieces, which can't be aliased") {
+        f.runtime.can_alias = false;
+        bind(0x18000);
+        CHECK(Access::DispatchWrites(*f.cache) == block);
+        CHECK(f.runtime.bound_size == block);
+        CHECK(Access::GpuModified(*f.cache, 0x20000, block));
+        CHECK_FALSE(Access::GpuModified(*f.cache, 0x40000, block));
+    }
 }
 
 TEST_CASE("Storage binding cache does not reuse a destroyed address space", "[buffer_ports]") {

@@ -249,6 +249,7 @@ TEST_CASE("MaxwellDMA WritesOfLaunch accounts for remap element size on block-li
     };
 
     Launch launch{};
+    launch.data_transfer_type.Assign(Launch::DataTransferType::NON_PIPELINED);
     launch.multi_line_enable.Assign(1);
     launch.src_memory_layout.Assign(Launch::MemoryLayout::BLOCKLINEAR);
     launch.dst_memory_layout.Assign(Launch::MemoryLayout::PITCH);
@@ -488,6 +489,8 @@ TEST_CASE("MaxwellDMA CPU fallback rotates D24S8/S8D24 rows and preserves paddin
     call(0x73C, 0);
 
     Tegra::Engines::MaxwellDMA::LaunchDMA launch{};
+    launch.data_transfer_type.Assign(
+        Tegra::Engines::MaxwellDMA::LaunchDMA::DataTransferType::NON_PIPELINED);
     launch.multi_line_enable.Assign(1);
     launch.src_memory_layout.Assign(Tegra::Engines::MaxwellDMA::LaunchDMA::MemoryLayout::BLOCKLINEAR);
     launch.dst_memory_layout.Assign(Tegra::Engines::MaxwellDMA::LaunchDMA::MemoryLayout::PITCH);
@@ -568,6 +571,8 @@ TEST_CASE("MaxwellDMA CopyPitchToBlockLinear partial fallback flushes GPU-modifi
     call(0x720, (2U << 16) | 4U);
 
     Tegra::Engines::MaxwellDMA::LaunchDMA launch{};
+    launch.data_transfer_type.Assign(
+        Tegra::Engines::MaxwellDMA::LaunchDMA::DataTransferType::NON_PIPELINED);
     launch.multi_line_enable.Assign(1);
     launch.src_memory_layout.Assign(Tegra::Engines::MaxwellDMA::LaunchDMA::MemoryLayout::PITCH);
     launch.dst_memory_layout.Assign(Tegra::Engines::MaxwellDMA::LaunchDMA::MemoryLayout::BLOCKLINEAR);
@@ -698,6 +703,8 @@ TEST_CASE("CopyBlockLinearToPitch clamps CPU remap height to surface extent and 
     call(0x73C, origin_y << 16);
 
     Tegra::Engines::MaxwellDMA::LaunchDMA launch{};
+    launch.data_transfer_type.Assign(
+        Tegra::Engines::MaxwellDMA::LaunchDMA::DataTransferType::NON_PIPELINED);
     launch.multi_line_enable.Assign(1);
     launch.src_memory_layout.Assign(Tegra::Engines::MaxwellDMA::LaunchDMA::MemoryLayout::BLOCKLINEAR);
     launch.dst_memory_layout.Assign(Tegra::Engines::MaxwellDMA::LaunchDMA::MemoryLayout::PITCH);

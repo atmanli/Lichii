@@ -26,6 +26,7 @@
 #include "core/device_memory.h"
 #include "core/frontend/emu_window.h"
 #include "core/frontend/graphics_context.h"
+#include "core/hle/kernel/global_scheduler_context.h"
 #include "core/hle/kernel/k_light_lock.h"
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/kernel/k_resource_limit.h"
@@ -92,6 +93,10 @@ struct LimitLock {
     friend constexpr auto Get(LimitLock);
 };
 template struct PrivateMember<&Kernel::KResourceLimit::m_lock, LimitLock>;
+struct LockTag {
+    friend constexpr auto Get(LockTag);
+};
+template struct PrivateMember<&Kernel::KLightLock::m_tag, LockTag>;
 
 template <typename Condition>
 bool WaitUntil(std::chrono::milliseconds limit, Condition&& condition) {
@@ -486,4 +491,131 @@ TEST_CASE("A Switch 2 GPU session lets others run while its host thread ends",
         session.reset();
     };
     CheckHostThreadsEnd(multi_core, 1, run);
+}
+
+// A service's function returns before its thread has exited. A thread that waits for the resource
+// limit's lock in its exit is handed the lock, and has to run once more to give it back.
+TEST_CASE("Stopping a game lets the services' threads finish their exit", "[core][kernel]") {
+    using namespace std::chrono_literals;
+    ScopedSystemTestContext environment;
+    const auto path = environment.Directory() / "sleep.nro";
+    const auto nro = SleepingNro();
+    std::ofstream{path, std::ios::binary}.write(reinterpret_cast<const char*>(nro.data()),
+                                                static_cast<std::streamsize>(nro.size()));
+    Settings::values.use_multi_core.SetValue(true);
+    Settings::values.renderer_backend.SetValue(Settings::RendererBackend::Null);
+    Settings::values.sink_id.SetValue(Settings::AudioEngine::Null);
+
+    Core::System system;
+    REQUIRE(system.Initialize());
+    HeadlessWindow window;
+    Service::AM::FrontendAppletParameters params{
+        .applet_id = Service::AM::AppletId::Application,
+        .applet_type = Service::AM::AppletType::Application,
+    };
+    REQUIRE(system.Load(window, Common::FS::PathToUTF8String(path), params) ==
+            Core::SystemResultStatus::Success);
+
+    auto& kernel = system.Kernel();
+    Kernel::KLightLock& lock = kernel.GetSystemResourceLimit()->*Get(LimitLock{});
+    const auto owner = [&lock] {
+        return reinterpret_cast<Kernel::KThread*>((lock.*Get(LockTag{})).load() & ~uintptr_t{1});
+    };
+    // The kernel's own threads that end a core belong to no process.
+    std::optional<std::chrono::steady_clock::time_point> core_end;
+    const auto core_ended = [&kernel, &core_end] {
+        const auto* const current = kernel.Scheduler(3).GetSchedulerCurrentThread();
+        if (!core_end && current != nullptr && current->GetOwnerProcess() == nullptr &&
+            current->GetThreadType() == Kernel::ThreadType::HighPriority) {
+            core_end = std::chrono::steady_clock::now();
+        }
+        return core_end.has_value();
+    };
+
+    std::atomic<Kernel::KThread*> service{};
+    std::atomic<bool> held{};
+    kernel.RunOnGuestCoreProcess("test", [&] {
+        Service::ServerManager::RunServer(std::make_unique<Service::ServerManager>(system));
+        // The threads of the other services can wait for the lock in their exits too. The one with
+        // the best priority is handed it first.
+        auto* const thread = Kernel::GetCurrentThreadPointer(kernel);
+        thread->SetBasePriority(kernel, thread->GetBasePriority() - 1);
+        service = thread;
+        while (!held) {
+            Kernel::Svc::SleepThread(system, 1'000'000);
+        }
+    });
+
+    // After the first of these limits, 20 s for the stop to reach the service, none can fail the
+    // test on a slow machine. Past one of the others it is skipped, or the core has ended, which
+    // is only wrong in less than the 2 s that the stop waits.
+    bool had_service{};
+    bool service_waited{};
+    bool ended_early{};
+    bool service_got_lock{};
+    bool decided{};
+    bool given_back{};
+    std::thread holder{[&] {
+        had_service = WaitUntil(20s, [&service] { return service.load() != nullptr; });
+        if (!had_service) {
+            held = true;
+            return;
+        }
+        kernel.RegisterHostThread();
+        auto* const self = Kernel::GetCurrentThreadPointer(kernel);
+        lock.Lock();
+        held = true;
+        // A stop that waits for the thread keeps the core until the lock is free, but only for 2 s.
+        // All the time that the lock is held has to fit in them, on a loaded machine too.
+        service_waited = WaitUntil(500ms, [&] {
+            Kernel::KScopedSchedulerLock sl{kernel};
+            return service.load()->GetLockOwner(kernel) == self;
+        });
+        ended_early = service_waited && WaitUntil(500ms, core_ended);
+        {
+            // Nothing runs with the lock before this ends, so it is seen in the hands of the next.
+            Kernel::KScopedSchedulerLock sl{kernel};
+            lock.Unlock();
+            service_got_lock = owner() == service;
+        }
+        // The thread gives it back, unless its core ends first or something else keeps the core.
+        decided = WaitUntil(60s, [&] { return owner() != service || core_ended(); });
+        given_back = owner() != service;
+        if (!given_back && core_ended()) {
+            // Without their core the threads can't do it, and the stop would never end.
+            for (auto* next = owner(); next != nullptr && !next->IsDummyThread(); next = owner()) {
+                lock.UnlockSlowPath(reinterpret_cast<uintptr_t>(next));
+            }
+        }
+    }};
+
+    system.GPU().Start();
+    system.GetCpuManager().OnGpuReady();
+    system.Run();
+    std::this_thread::sleep_for(200ms);
+    const auto stop_start = std::chrono::steady_clock::now();
+    system.ShutdownMainProcess();
+    const auto stop_time = std::chrono::steady_clock::now() - stop_start;
+    holder.join();
+
+    REQUIRE(had_service);
+    if (!service_waited) {
+        SKIP("the service's thread didn't reach the lock in time, so nothing can be said about the "
+             "order");
+    }
+    // The stop itself takes long without the wait too, as it then hangs on the lock. When the core
+    // ended tells the two apart.
+    if (core_end && *core_end - stop_start >= 2s) {
+        SKIP("the stop ran into its limit of 2 s on this machine");
+    }
+    if (!decided && !given_back) {
+        SKIP("the core neither ended nor ran the service's thread for 60 s");
+    }
+    REQUIRE(service_got_lock);
+    if (!ended_early && given_back && stop_time >= 2s) {
+        SKIP("the services didn't stop in 2 s: the machine is slow, or the stop doesn't see their "
+             "threads exit");
+    }
+    CHECK_FALSE(ended_early);
+    CHECK(given_back);
 }

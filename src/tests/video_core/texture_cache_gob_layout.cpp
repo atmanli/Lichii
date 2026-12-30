@@ -197,6 +197,14 @@ struct TestRuntime {
     u64 GetDeviceMemoryUsage() const {
         return device_memory_usage;
     }
+    /// New images go to host memory.
+    bool device_memory_full{};
+    u64 GetDeviceMemoryBudget() const {
+        return device_memory_full ? 0 : u64{1} << 30;
+    }
+    u64 GetDeviceMemorySlack() const {
+        return 0;
+    }
     void TickFrame() {}
     u64 CurrentTick() const { return current_tick; }
     bool IsFree(u64 tick) const { return completed_tick >= tick; }
@@ -302,7 +310,8 @@ bool g_images_scale = false;
 struct TestImage : VideoCommon::ImageBase {
     TestImage(TestRuntime& runtime_, const VideoCommon::ImageInfo& image_info, GPUVAddr gpu_address,
               DAddr cpu_address)
-        : ImageBase{image_info, gpu_address, cpu_address}, runtime{&runtime_} {}
+        : ImageBase{image_info, gpu_address, cpu_address}, runtime{&runtime_},
+          in_host_memory{runtime_.device_memory_full} {}
     explicit TestImage(const VideoCommon::NullImageParams& params) : ImageBase{params} {}
     TestImage(TestImage&&) = default;
     TestImage& operator=(TestImage&&) = default;
@@ -454,7 +463,19 @@ struct TestImage : VideoCommon::ImageBase {
         return info.format == VideoCore::Surface::PixelFormat::D24_UNORM_S8_UINT ||
                info.format == VideoCore::Surface::PixelFormat::S8_UINT_D24_UNORM;
     }
+    bool IsRescaled() const {
+        return True(flags & VideoCommon::ImageFlagBits::Rescaled);
+    }
+    bool InHostMemory() const {
+        return in_host_memory;
+    }
+    TestImage MoveToDeviceMemory() {
+        TestImage moved{*runtime, info, gpu_addr, cpu_addr};
+        std::swap(in_host_memory, moved.in_host_memory);
+        return moved;
+    }
     TestRuntime* runtime{};
+    bool in_host_memory{};
     u64 allocation_tick{};
     std::vector<u8> gpu_bytes;
     std::shared_ptr<int> lifetime;
@@ -858,7 +879,7 @@ struct TextureCacheTestAccess {
     }
     template <class C>
     static bool ScaleUp(C& cache, ImageId id) {
-        return cache.ScaleUp(cache.slot_images[id]);
+        return cache.ScaleUp(id);
     }
     template <class C>
     static bool CanRescale(C& cache, ImageId id) {
@@ -6873,4 +6894,28 @@ TEST_CASE("Only colour images of one format share a multisampled target's sample
     REQUIRE(read);
     CHECK(f.runtime.msaa_copies->empty());
     CHECK(Access::Image(cache, read).aliased_images.empty());
+}
+
+TEST_CASE("An image sent to host memory moves to device memory once it has room",
+          "[video_core][texture_cache][host_placement]") {
+    Fixture f;
+    auto& cache = *f.cache;
+    f.runtime.allow_cpu_uploads = true;
+    f.runtime.device_memory_full = true;
+    const auto id = Access::Join(cache, MakeInfo(), 0x100000, 0x10000);
+    const auto& image = Access::Image(cache, id);
+    static_cast<void>(Access::View(cache, id));
+    const auto use_in_frame = [&] {
+        Access::PrepareWrite(cache, id);
+        cache.TickFrame();
+    };
+    use_in_frame();
+    use_in_frame();
+    CHECK(image.InHostMemory());
+
+    f.runtime.device_memory_full = false;
+    use_in_frame();
+    CHECK_FALSE(image.InHostMemory());
+    CHECK(image.image_view_ids.empty()); // They were the old host image's
+    CHECK(cache.TryFindFramebufferImageView({}, 0x10000).first != nullptr); // Still presented
 }

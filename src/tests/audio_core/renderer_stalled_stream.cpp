@@ -247,8 +247,9 @@ TEST_CASE("The sessions that are open render as fast as the audio plays",
     CAPTURE(first, second);
     SysmixTests::Context context;
     AudioCore::Sink::NullSink sink{""};
-    AudioRenderer renderer{context.system, sink};
+    // The renderer reads them until it stops.
     std::array<PlayList, 2> lists{};
+    AudioRenderer renderer{context.system, sink};
 
     constexpr auto Frame = 5ms;
     // Before the sink's streams start to play.

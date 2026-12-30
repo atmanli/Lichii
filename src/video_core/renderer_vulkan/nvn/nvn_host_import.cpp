@@ -14,6 +14,7 @@
 #include <fmt/format.h>
 
 #include "video_core/renderer_vulkan/nvn/nvn_host_import.h"
+#include "video_core/renderer_vulkan/nvn/nvn_import_registry.h"
 #include "video_core/vulkan_common/vulkan_device.h"
 #include "video_core/vulkan_common/vma.h"
 
@@ -43,6 +44,18 @@ void ReadPages(const u8* ptr, VkDeviceSize size) {
 }
 
 } // Anonymous namespace
+
+ImportedChunk::~ImportedChunk() {
+    address_buffer = {};
+    memory = {};
+    // Only now can its pages be imported again, or their memory given back.
+    if (pin_memory != nullptr && pin_host != nullptr) {
+        pin_memory->UnpinHostRange(pin_host, pin_size);
+    }
+    if (registry) {
+        registry->Remove(host);
+    }
+}
 
 void HostImporter::MakeResident(const u8* ptr, VkDeviceSize size,
                                 const Common::HostMemory* backing) {

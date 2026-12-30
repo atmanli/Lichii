@@ -7702,7 +7702,7 @@ void Recorder::WatchSnapshot(std::string tag, u64 peek_address, u32 size_overrid
         LOG_INFO(Render_Vulkan,
                  "[nvn] watch address {:#x}: pool {:#x} (+{:#x} bytes) flags {:#x} backing {} {}",
                  address, pool->address, pool->size, pool->flags, static_cast<int>(pool->backing),
-                 pool->chunk ? "in a chunk" : "own buffer");
+                 pool->chunk && pool->chunk->window ? "in a chunk" : "own buffer");
     }
     UploadRange(*pool, offset, size);
     FlushPending();

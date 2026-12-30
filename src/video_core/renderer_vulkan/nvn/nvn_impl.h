@@ -55,6 +55,7 @@
 #include "video_core/renderer_vulkan/nvn/nvn_gpu_writes.h"
 #include "video_core/renderer_vulkan/nvn/nvn_gpu_profile.h"
 #include "video_core/renderer_vulkan/nvn/nvn_host_import.h"
+#include "video_core/renderer_vulkan/nvn/nvn_import_registry.h"
 #include "video_core/renderer_vulkan/nvn/nvn_movie_network.h"
 #include "video_core/renderer_vulkan/nvn/nvn_pending_write_index.h"
 #include "video_core/renderer_vulkan/nvn/nvn_pool_mirror.h"
@@ -134,7 +135,7 @@ struct Pool {
     std::atomic<bool> pending{false};
     std::atomic<bool> released{false};
     bool upload_pending{false};
-    std::shared_ptr<ImportedChunk> chunk;
+    std::shared_ptr<ImportedChunk> chunk; ///< Before imported, whose buffer is bound in it.
     ImportedBuffer imported;
     vk::Buffer buffer;
     u8* host{};
@@ -243,16 +244,11 @@ struct Pool {
     struct SplitRun {
         u64 offset{};
         u64 size{};
-        ImportedBuffer imported;
+        std::shared_ptr<ImportedChunk> chunk{}; ///< Before imported, whose buffer is bound in it.
+        ImportedBuffer imported{};
         u64 device_address{};
-        Common::HostMemory* pin_memory{};
-        const void* pin_host{};
-        u64 pin_size{};
     };
     std::vector<SplitRun> split_runs;
-    Common::HostMemory* pin_memory{};
-    const void* pin_host{};
-    u64 pin_size{};
     [[nodiscard]] const SplitRun* FindSplitRun(u64 offset, u64 range_size) const noexcept {
         if (range_size == 0) {
             return nullptr;
@@ -806,6 +802,10 @@ struct Context::Impl {
         std::atomic<u64> pools_mirrored_no_import{};
         std::atomic<u64> pools_split_imported{};
         std::atomic<u64> split_runs{};
+        std::atomic<u64> pools_in_live_imports{};
+        std::atomic<u64> pools_overlap_split{};
+        std::atomic<u64> pools_overlap_mirrored{};
+        std::atomic<u64> split_runs_in_live_imports{};
         std::atomic<u64> mirror_upload_bytes{};
         std::atomic<u64> mirror_upload_runs{};
         std::atomic<u64> mirror_uploads{};
@@ -978,6 +978,7 @@ struct Context::Impl {
     std::atomic<u64> pool_bytes{0};
     std::atomic<u64> pool_slow_logged{0};
     std::vector<std::shared_ptr<ImportedChunk>> import_chunks;
+    std::shared_ptr<ImportRegistry> import_registry = std::make_shared<ImportRegistry>();
     std::atomic<bool> has_imported_guest_ranges{false};
     mutable std::mutex imported_ranges_mutex;
     std::vector<std::pair<u64, u64>> imported_guest_ranges;
@@ -1645,10 +1646,13 @@ struct Context::Impl {
         u64 size;
     };
     bool UploadPoolRanges(std::span<const PoolUpload> ranges, bool in_use);
-    VkResult ImportPoolBuffer(Pool& pool, u8* host, std::string& error);
-    void PinImportedHost(Common::HostMemory*& memory, const void*& host, u64& size,
-                         const void* range_host, u64 range_size);
-    void UnpinImportedHost(Common::HostMemory*& memory, const void*& host, u64& size);
+    /// partly_live: some of its pages are in other imports, so one buffer can't have them all.
+    VkResult ImportPoolBuffer(Pool& pool, u8* host, bool& partly_live, std::string& error);
+    /// Imports pages that no import has, and lists them.
+    [[nodiscard]] std::shared_ptr<ImportedChunk> ImportMemory(
+        u8* host, u64 size, VkResult& result, std::string& error,
+        HostImporter::ImportTiming* timing = nullptr);
+    void PinImportedHost(ImportedChunk& chunk, const void* host, u64 size);
     void CreateTextureNow(const VC::TextureDesc& desc);
     [[nodiscard]] std::shared_ptr<Texture> BuildTexture(const VC::TextureDesc& desc);
     [[nodiscard]] std::shared_ptr<Texture> TargetAlias(const Texture& texture,

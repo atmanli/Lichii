@@ -116,6 +116,10 @@ struct ContextStats {
     u64 pools_mirrored_no_import{};
     u64 pools_split_imported{};
     u64 split_runs{};
+    u64 pools_in_live_imports{};
+    u64 pools_overlap_split{};
+    u64 pools_overlap_mirrored{};
+    u64 split_runs_in_live_imports{};
     u64 mirror_uploads{};
     u64 mirror_upload_runs{};
     u64 mirror_upload_bytes{};

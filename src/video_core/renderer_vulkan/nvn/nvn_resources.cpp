@@ -128,28 +128,28 @@ void Context::Impl::CountHostRuns(u64 address, u64 size, u64& runs, u64& first_b
     }
 }
 
-void Context::Impl::PinImportedHost(Common::HostMemory*& memory, const void*& host, u64& size,
-                                    const void* range_host, u64 range_size) {
-    if (memory != nullptr || host != nullptr || size != 0 || range_host == nullptr ||
-        range_size == 0) {
-        return;
-    }
+void Context::Impl::PinImportedHost(ImportedChunk& chunk, const void* host, u64 size) {
     VC::GuestMemory* const guest_memory = guest.load(std::memory_order_acquire);
     Common::HostMemory* const backing = guest_memory ? guest_memory->HostMemoryBacking() : nullptr;
-    if (backing != nullptr && backing->PinHostRange(range_host, range_size)) {
-        memory = backing;
-        host = range_host;
-        size = range_size;
+    if (backing != nullptr && backing->PinHostRange(host, size)) {
+        chunk.pin_memory = backing;
+        chunk.pin_host = host;
+        chunk.pin_size = size;
     }
 }
 
-void Context::Impl::UnpinImportedHost(Common::HostMemory*& memory, const void*& host, u64& size) {
-    if (memory != nullptr && host != nullptr && size != 0) {
-        memory->UnpinHostRange(host, size);
+std::shared_ptr<ImportedChunk> Context::Impl::ImportMemory(u8* host, u64 size, VkResult& result,
+                                                           std::string& error,
+                                                           HostImporter::ImportTiming* timing) {
+    auto chunk = std::make_shared<ImportedChunk>();
+    PinImportedHost(*chunk, host, size);
+    result = importer->ImportChunk(host, size, pool_usage, *chunk, error, timing);
+    if (result != VK_SUCCESS) {
+        return nullptr;
     }
-    memory = nullptr;
-    host = nullptr;
-    size = 0;
+    import_registry->Add(chunk, host, size);
+    chunk->registry = import_registry;
+    return chunk;
 }
 
 bool Context::Impl::ImportSplitRuns(Pool& pool, std::string& error) {
@@ -160,7 +160,7 @@ bool Context::Impl::ImportSplitRuns(Pool& pool, std::string& error) {
         error = "host import not available";
         return false;
     }
-    std::vector<Pool::SplitRun> runs;
+    std::vector<Pool::SplitRun> spans;
     std::vector<u8*> hosts;
     for (u64 offset = 0; offset < pool.size;) {
         const u64 guest_address = pool.address + offset;
@@ -170,48 +170,64 @@ bool Context::Impl::ImportSplitRuns(Pool& pool, std::string& error) {
             error = fmt::format("guest page at +{:#x} has no host mapping", offset);
             return false;
         }
-        if (!runs.empty() && host == hosts.back() + runs.back().size) {
-            runs.back().size += length;
+        if (!spans.empty() && host == hosts.back() + spans.back().size) {
+            spans.back().size += length;
         } else {
-            if (runs.size() == MAX_RUNS) {
+            if (spans.size() == MAX_RUNS) {
                 error = fmt::format("more than {} host runs", MAX_RUNS);
                 return false;
             }
-            runs.push_back({.offset = offset, .size = length});
+            spans.push_back({.offset = offset, .size = length});
             hosts.push_back(host);
         }
         offset += length;
     }
-    const auto unpin_runs = [&]() {
-        for (Pool::SplitRun& run : runs) {
-            UnpinImportedHost(run.pin_memory, run.pin_host, run.pin_size);
-        }
-    };
+    std::vector<Pool::SplitRun> runs;
+    u64 live_runs = 0;
     try {
-        for (size_t i = 0; i < runs.size(); ++i) {
-            Pool::SplitRun& run = runs[i];
-            if (!importer->IsAligned(hosts[i], run.size)) {
-                unpin_runs();
+        for (size_t i = 0; i < spans.size(); ++i) {
+            if (!importer->IsAligned(hosts[i], spans[i].size)) {
                 error = fmt::format("run at +{:#x} ({:#x} bytes) is not aligned to {:#x}",
-                                    run.offset, run.size, importer->Alignment());
+                                    spans[i].offset, spans[i].size, importer->Alignment());
                 return false;
             }
-            std::string run_error;
-            PinImportedHost(run.pin_memory, run.pin_host, run.pin_size, hosts[i], run.size);
-            const VkResult result = importer->Import(hosts[i], run.size, run.pin_memory, pool_usage,
-                                                     run.imported, run_error);
-            if (result != VK_SUCCESS) {
-                unpin_runs();
-                error = fmt::format("run at +{:#x} ({:#x} bytes): {} ({})", run.offset, run.size,
-                                    run_error, static_cast<int>(result));
-                return false;
+            // Each span is cut once the ones before are listed: two may have the same pages.
+            for (ImportRegistry::Piece& piece : import_registry->Cut(hosts[i], spans[i].size)) {
+                if (runs.size() == MAX_RUNS) {
+                    error = fmt::format("more than {} runs, cut at other imports", MAX_RUNS);
+                    return false;
+                }
+                Pool::SplitRun run{
+                    .offset = spans[i].offset + static_cast<u64>(piece.host - hosts[i]),
+                    .size = piece.size,
+                    .chunk = std::move(piece.live),
+                };
+                std::string run_error;
+                VkResult result = VK_SUCCESS;
+                if (run.chunk) {
+                    ++live_runs;
+                } else {
+                    run.chunk = ImportMemory(piece.host, piece.size, result, run_error);
+                }
+                if (result == VK_SUCCESS) {
+                    result = importer->CreateBufferInChunk(
+                        *run.chunk, static_cast<u64>(piece.host - run.chunk->host), run.size,
+                        pool_usage, run.imported.buffer, run_error);
+                }
+                if (result != VK_SUCCESS) {
+                    error = fmt::format("run at +{:#x} ({:#x} bytes): {} ({})", run.offset,
+                                        run.size, run_error, static_cast<int>(result));
+                    return false;
+                }
+                run.imported.size = run.size;
+                runs.push_back(std::move(run));
             }
         }
     } catch (const vk::Exception& exception) {
-        unpin_runs();
         error = exception.what();
         return false;
     }
+    stats.split_runs_in_live_imports.fetch_add(live_runs, std::memory_order_relaxed);
     pool.split_runs = std::move(runs);
     for (const Pool::SplitRun& run : pool.split_runs) {
         NoteImportedGuestRange(pool.address + run.offset, run.size);
@@ -419,22 +435,8 @@ std::optional<Context::Impl::ChunkWindow> Context::Impl::ImportWindow(u64 addres
     }
     const uintptr_t h_pool_low = reinterpret_cast<uintptr_t>(base);
     const uintptr_t h_pool_high = h_pool_low + (pool_end - pool_begin);
-    uintptr_t h_low = h_pool_low - (pool_begin - low);
-    uintptr_t h_high = h_pool_low + (high - pool_begin);
-    for (const auto& candidate : import_chunks) {
-        const uintptr_t c_low = reinterpret_cast<uintptr_t>(candidate->host);
-        const uintptr_t c_high = c_low + candidate->size;
-        if (c_high <= h_low || c_low >= h_high) {
-            continue;
-        }
-        if (c_high <= h_pool_low) {
-            h_low = (std::max)(h_low, c_high);
-        } else if (c_low >= h_pool_high) {
-            h_high = (std::min)(h_high, c_low);
-        } else {
-            return std::nullopt;
-        }
-    }
+    const auto [h_low, h_high] = import_registry->FreeAround(
+        h_pool_low - (pool_begin - low), h_pool_low + (high - pool_begin), h_pool_low, h_pool_high);
     low = align_up(pool_begin - static_cast<u64>(h_pool_low - h_low));
     high = align_down(pool_begin + static_cast<u64>(h_high - h_pool_low));
     if (low > pool_begin || high < pool_end || high <= low) {
@@ -443,18 +445,66 @@ std::optional<Context::Impl::ChunkWindow> Context::Impl::ImportWindow(u64 addres
     return ChunkWindow{base - static_cast<std::ptrdiff_t>(pool_begin - low), low, high - low};
 }
 
-VkResult Context::Impl::ImportPoolBuffer(Pool& pool, u8* host, std::string& error) {
+VkResult Context::Impl::ImportPoolBuffer(Pool& pool, u8* host, bool& partly_live,
+                                         std::string& error) {
     const u64 address = pool.address;
     const u64 size = pool.size;
-    const auto per_pool_import = [&]() {
+    const u64 align = importer->Alignment();
+    const u64 head = reinterpret_cast<uintptr_t>(host) % align;
+    std::shared_ptr<ImportedChunk> chunk;
+    {
+        std::vector<ImportRegistry::Piece> pieces =
+            import_registry->Cut(host - head, (head + size + align - 1) & ~(align - 1));
+        if (pieces.size() > 1) {
+            partly_live = true;
+            error = "other imports have part of its memory";
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        chunk = std::move(pieces.front().live);
+    }
+    if (chunk) {
+        if (!chunk->window) {
+            stats.pools_in_live_imports.fetch_add(1, std::memory_order_relaxed);
+        }
+    } else if (guest.load(std::memory_order_acquire) &&
+               (reinterpret_cast<uintptr_t>(host) - address) % align == 0) {
+        if (const std::optional<ChunkWindow> window = ImportWindow(address, size, host)) {
+            const u64 low = window->guest_low;
+            const u64 high = low + window->size;
+            const auto t = std::chrono::steady_clock::now();
+            HostImporter::ImportTiming timing{};
+            VkResult result{};
+            chunk = ImportMemory(window->host, window->size, result, error, &timing);
+            const u64 ns = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                std::chrono::steady_clock::now() - t)
+                                                .count());
+            chunk_imports.fetch_add(1, std::memory_order_relaxed);
+            chunk_import_ns.fetch_add(ns, std::memory_order_relaxed);
+            chunk_import_bytes.fetch_add(high - low, std::memory_order_relaxed);
+            if (chunk_imports.load() <= 32) {
+                LOG_INFO(Render_Vulkan,
+                         "[nvn] import #{}: chunk guest {:#x}..{:#x} ({:.1f} MiB) for pool {:#x} "
+                         "({:#x} bytes): {:.2f} ms (make resident {:.2f} ms, pointer properties "
+                         "{:.2f} ms, allocate {:.2f} ms), result {}",
+                         chunk_imports.load(), low, high, (high - low) / 1048576.0, address, size,
+                         ns / 1e6, timing.resident_ns / 1e6, timing.props_ns / 1e6,
+                         timing.alloc_ns / 1e6, static_cast<int>(result));
+            }
+            if (chunk) {
+                chunk->window = true;
+                chunk->guest_base = low;
+                import_chunks.push_back(chunk);
+                import_chunks_live.fetch_add(1, std::memory_order_relaxed);
+                import_chunks_live_bytes.fetch_add(high - low, std::memory_order_relaxed);
+                NoteImportedGuestRange(low, high - low);
+            }
+        }
+    }
+    if (!chunk) {
         pool_import_fallbacks.fetch_add(1, std::memory_order_relaxed);
         const auto t = std::chrono::steady_clock::now();
-        PinImportedHost(pool.pin_memory, pool.pin_host, pool.pin_size, host, size);
-        const VkResult result =
-            importer->Import(host, size, pool.pin_memory, pool_usage, pool.imported, error);
-        if (result != VK_SUCCESS) {
-            UnpinImportedHost(pool.pin_memory, pool.pin_host, pool.pin_size);
-        }
+        VkResult result{};
+        chunk = ImportMemory(host, size, result, error);
         chunk_imports.fetch_add(1, std::memory_order_relaxed);
         chunk_import_ns.fetch_add(
             static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -462,71 +512,24 @@ VkResult Context::Impl::ImportPoolBuffer(Pool& pool, u8* host, std::string& erro
                                  .count()),
             std::memory_order_relaxed);
         chunk_import_bytes.fetch_add(size, std::memory_order_relaxed);
-        if (result == VK_SUCCESS) {
-            NoteImportedGuestRange(address, size);
-        }
-        return result;
-    };
-    if (!guest.load(std::memory_order_acquire) ||
-        (reinterpret_cast<uintptr_t>(host) - address) % importer->Alignment() != 0) {
-        return per_pool_import();
-    }
-    std::shared_ptr<ImportedChunk> chunk;
-    for (const auto& candidate : import_chunks) {
-        if (host >= candidate->host && host + size <= candidate->host + candidate->size) {
-            chunk = candidate;
-            break;
+        if (!chunk) {
+            return result;
         }
     }
-    if (!chunk) {
-        const std::optional<ChunkWindow> window = ImportWindow(address, size, host);
-        if (!window) {
-            return per_pool_import();
-        }
-        const u64 low = window->guest_low;
-        const u64 high = low + window->size;
-        const auto t = std::chrono::steady_clock::now();
-        auto imported = std::make_shared<ImportedChunk>();
-        HostImporter::ImportTiming timing{};
-        PinImportedHost(imported->pin_memory, imported->pin_host, imported->pin_size,
-                        window->host, window->size);
-        const VkResult result = importer->ImportChunk(window->host, window->size, pool_usage,
-                                                      *imported, error, &timing);
-        const u64 ns = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                            std::chrono::steady_clock::now() - t)
-                                            .count());
-        imported->guest_base = low;
-        chunk_imports.fetch_add(1, std::memory_order_relaxed);
-        chunk_import_ns.fetch_add(ns, std::memory_order_relaxed);
-        chunk_import_bytes.fetch_add(high - low, std::memory_order_relaxed);
-        if (chunk_imports.load() <= 32) {
-            LOG_INFO(Render_Vulkan,
-                     "[nvn] import #{}: chunk guest {:#x}..{:#x} ({:.1f} MiB) for pool {:#x} "
-                     "({:#x} bytes): {:.2f} ms (make resident {:.2f} ms, pointer properties "
-                     "{:.2f} ms, allocate {:.2f} ms), result {}",
-                     chunk_imports.load(), low, high, (high - low) / 1048576.0, address, size,
-                     ns / 1e6, timing.resident_ns / 1e6, timing.props_ns / 1e6,
-                     timing.alloc_ns / 1e6, static_cast<int>(result));
-        }
-        if (result != VK_SUCCESS) {
-            UnpinImportedHost(imported->pin_memory, imported->pin_host, imported->pin_size);
-            return per_pool_import();
-        }
-        chunk = std::move(imported);
-        import_chunks.push_back(chunk);
-        import_chunks_live.fetch_add(1, std::memory_order_relaxed);
-        import_chunks_live_bytes.fetch_add(high - low, std::memory_order_relaxed);
-        NoteImportedGuestRange(low, high - low);
-    }
-    const VkResult result = importer->CreateBufferInChunk(
-        *chunk, static_cast<u64>(host - chunk->host), size, pool_usage,
-        pool.imported.buffer, error);
+    const VkResult result =
+        importer->CreateBufferInChunk(*chunk, static_cast<u64>(host - chunk->host), size,
+                                      pool_usage, pool.imported.buffer, error);
     if (result != VK_SUCCESS) {
-        return per_pool_import();
+        // Its pages stay in that import, so they can't have one of their own.
+        return result;
+    }
+    if (chunk->window) {
+        pools_in_chunks.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        NoteImportedGuestRange(address, size);
     }
     pool.imported.size = size;
     pool.chunk = std::move(chunk);
-    pools_in_chunks.fetch_add(1, std::memory_order_relaxed);
     return VK_SUCCESS;
 }
 
@@ -707,9 +710,10 @@ void Context::Impl::BackPoolLocked(Pool& pool_ref) {
             pool->host = host;
             std::string import_error = "not attempted";
             VkResult import_result = VK_NOT_READY;
+            bool partly_live = false;
             if (host && HostImportEnabled()) {
                 t = Clock::now();
-                import_result = ImportPoolBuffer(*pool, host, import_error);
+                import_result = ImportPoolBuffer(*pool, host, partly_live, import_error);
                 ns_import = since(t);
                 path = "import";
                 if (import_result == VK_SUCCESS) {
@@ -717,6 +721,8 @@ void Context::Impl::BackPoolLocked(Pool& pool_ref) {
                     stats.pools_imported.fetch_add(1, std::memory_order_relaxed);
                     return;
                 }
+            }
+            if (host && HostImportEnabled() && !partly_live) {
                 stats.host_import_failures.fetch_add(1, std::memory_order_relaxed);
                 if (import_result == VK_ERROR_INVALID_EXTERNAL_HANDLE_KHR &&
                     stats.pools_imported.load(std::memory_order_relaxed) == 0 &&
@@ -734,16 +740,19 @@ void Context::Impl::BackPoolLocked(Pool& pool_ref) {
             u64 runs = 0;
             u64 first_break = desc.size;
             std::string split_error = "raw_split_import off";
-            if (host == nullptr) {
+            if (host == nullptr || partly_live) {
                 CountHostRuns(desc.guest_address, desc.size, runs, first_break);
                 if (raw_split_import.load(std::memory_order_relaxed)) {
                     if (HostImportEnabled()) {
                         const auto split_begin = Clock::now();
                         if (ImportSplitRuns(*pool, split_error)) {
                             pool->backing = Pool::Backing::Mirror;
+                            // As in the other split pools.
+                            pool->host = nullptr;
                             stats.pools_mirrored.fetch_add(1, std::memory_order_relaxed);
-                            stats.pools_mirrored_discontiguous.fetch_add(1,
-                                                                         std::memory_order_relaxed);
+                            (partly_live ? stats.pools_overlap_split
+                                         : stats.pools_mirrored_discontiguous)
+                                .fetch_add(1, std::memory_order_relaxed);
                             split_alias_generation.fetch_add(1, std::memory_order_release);
                             stats.pools_split_imported.fetch_add(1, std::memory_order_relaxed);
                             stats.split_runs.fetch_add(pool->split_runs.size(),
@@ -773,7 +782,14 @@ void Context::Impl::BackPoolLocked(Pool& pool_ref) {
             pool->InitMirrorPages(
                 static_cast<size_t>((desc.size + Pool::MIRROR_PAGE - 1) / Pool::MIRROR_PAGE));
             stats.pools_mirrored.fetch_add(1, std::memory_order_relaxed);
-            if (host == nullptr) {
+            if (partly_live) {
+                stats.pools_overlap_mirrored.fetch_add(1, std::memory_order_relaxed);
+                LOG_INFO(
+                    Render_Vulkan,
+                    "[nvn] pool {:#x} ({:#x} bytes, flags {:#x}) is a device-local mirror: {}; "
+                    "split import: {}",
+                    desc.guest_address, desc.size, desc.flags, import_error, split_error);
+            } else if (host == nullptr) {
                 stats.pools_mirrored_discontiguous.fetch_add(1, std::memory_order_relaxed);
                 LOG_INFO(Render_Vulkan,
                          "[nvn] pool {:#x} ({:#x} bytes, flags {:#x}) is a device-local mirror: the "
@@ -1431,10 +1447,6 @@ void Context::Impl::DestroyNow(u64 serial) {
         {
             std::scoped_lock backing_lock{backing_mutex};
             pool->released.store(true, std::memory_order_relaxed);
-            UnpinImportedHost(pool->pin_memory, pool->pin_host, pool->pin_size);
-            for (Pool::SplitRun& run : pool->split_runs) {
-                UnpinImportedHost(run.pin_memory, run.pin_host, run.pin_size);
-            }
         }
         if (!pool->split_runs.empty()) {
             split_alias_generation.fetch_add(1, std::memory_order_release);
@@ -1527,7 +1539,7 @@ const Context::Impl::RawGlobalTable& Context::Impl::RawGlobalMemoryTable() {
         return DeferDirectPoolBacking(pool.flags, pool.size, host_import_available);
     };
     const auto has_own_buffer = [](const Pool& pool) {
-        return (pool.backing == Pool::Backing::Imported && !pool.chunk) ||
+        return (pool.backing == Pool::Backing::Imported && !(pool.chunk && pool.chunk->window)) ||
                pool.backing == Pool::Backing::DeviceLocal;
     };
 

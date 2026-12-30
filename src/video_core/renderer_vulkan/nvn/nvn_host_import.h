@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <memory>
 #include <string>
 
 #include "common/common_types.h"
@@ -17,6 +18,8 @@ class Device;
 }
 
 namespace Vulkan::Nvn {
+
+class ImportRegistry;
 
 constexpr VkBufferUsageFlags POOL_BUFFER_USAGE =
     VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
@@ -40,10 +43,12 @@ struct ImportedBuffer {
     VkDeviceSize size{};
 };
 
+/// Guest memory imported into the driver. The buffers bound in it share it, and it goes with the
+/// last of them.
 struct ImportedChunk {
     ImportedChunk() = default;
-    ImportedChunk(ImportedChunk&&) = default;
-    /// It would unmap the old view before the memory imported through it goes.
+    ~ImportedChunk();
+    ImportedChunk(ImportedChunk&&) = delete;
     ImportedChunk& operator=(ImportedChunk&&) = delete;
 
     Common::ImportView view; ///< First, so that it goes after that memory.
@@ -52,12 +57,14 @@ struct ImportedChunk {
     VkDeviceSize size{};
     u32 memory_type_bits{};
     u32 type_index{};
+    bool window{}; ///< Made for all the pools in it, and kept until the context goes.
     u64 guest_base{};
     vk::Buffer address_buffer;
     u64 device_address{};
     Common::HostMemory* pin_memory{};
     const void* pin_host{};
     u64 pin_size{};
+    std::shared_ptr<ImportRegistry> registry; ///< Where it is listed, if anywhere.
 };
 
 class HostImporter {

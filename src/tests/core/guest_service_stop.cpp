@@ -13,6 +13,7 @@
 #include <memory>
 #include <optional>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
@@ -23,6 +24,7 @@
 #include "common/settings.h"
 #include "core/core.h"
 #include "core/cpu_manager.h"
+#include "core/debugger/nx2_session_use.h"
 #include "core/device_memory.h"
 #include "core/frontend/emu_window.h"
 #include "core/frontend/graphics_context.h"
@@ -555,7 +557,11 @@ TEST_CASE("Stopping a game lets the services' threads finish their exit", "[core
     bool service_got_lock{};
     bool decided{};
     bool given_back{};
-    std::thread holder{[&] {
+    // The holder looks at the lock and at the core until the end. Once the lock is given back the
+    // stop goes on, so it waits for this before it frees the kernel, after the cores have ended.
+    auto use = Core::Nx2Debug::SessionUse::Begin();
+    REQUIRE(use);
+    std::thread holder{[&, use_ = std::move(use)]() mutable {
         had_service = WaitUntil(20s, [&service] { return service.load() != nullptr; });
         if (!had_service) {
             held = true;
@@ -587,6 +593,7 @@ TEST_CASE("Stopping a game lets the services' threads finish their exit", "[core
                 lock.UnlockSlowPath(reinterpret_cast<uintptr_t>(next));
             }
         }
+        use_.reset();
     }};
 
     system.GPU().Start();

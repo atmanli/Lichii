@@ -650,6 +650,7 @@ static std::optional<NcaID> CheckMapForContentRecord(const ::Common::unordered_m
 
 std::optional<NcaID> RegisteredCache::GetNcaIDFromMetadata(u64 title_id,
                                                            ContentRecordType type) const {
+    std::shared_lock lock(meta_mutex);
     if (type == ContentRecordType::Meta && meta_id.find(title_id) != meta_id.end())
         return meta_id.at(title_id);
 
@@ -713,8 +714,12 @@ void RegisteredCache::ProcessFiles(const std::vector<NcaID>& ids) {
             if (section0_file->GetExtension() != "cnmt")
                 continue;
 
-            meta.insert_or_assign(nca->GetTitleId(), CNMT(section0_file));
-            meta_id.insert_or_assign(nca->GetTitleId(), id);
+            CNMT parsed_cnmt(section0_file);
+            {
+                std::unique_lock lock(meta_mutex);
+                meta.insert_or_assign(nca->GetTitleId(), std::move(parsed_cnmt));
+                meta_id.insert_or_assign(nca->GetTitleId(), id);
+            }
             break;
         }
     }
@@ -732,7 +737,9 @@ void RegisteredCache::AccumulateRawMeta() {
         }
 
         CNMT cnmt(file);
-        raw_meta.insert_or_assign(cnmt.GetTitleID(), std::move(cnmt));
+        const u64 title_id = cnmt.GetTitleID();
+        std::unique_lock lock(meta_mutex);
+        raw_meta.insert_or_assign(title_id, std::move(cnmt));
     }
 }
 
@@ -763,6 +770,7 @@ VirtualFile RegisteredCache::GetEntryUnparsed(u64 title_id, ContentRecordType ty
 }
 
 std::optional<u32> RegisteredCache::GetEntryVersion(u64 title_id) const {
+    std::shared_lock lock(meta_mutex);
     const auto meta_iter = meta.find(title_id);
     if (meta_iter != meta.cend()) {
         return meta_iter->second.GetTitleVersion();
@@ -792,6 +800,7 @@ template <typename T>
 void RegisteredCache::IterateAllMetadata(
     std::vector<T>& out, std::function<T(const CNMT&, const ContentRecord&)> proc,
     std::function<bool(const CNMT&, const ContentRecord&)> filter) const {
+    std::shared_lock lock(meta_mutex);
     for (const auto& kv : meta) {
         const auto& cnmt = kv.second;
         if (filter(cnmt, EMPTY_META_CONTENT_RECORD))
@@ -1177,32 +1186,72 @@ bool RegisteredCache::RawInstallMeta(const CNMT& cnmt) {
         }
     }
     Refresh();
+    std::shared_lock lock(meta_mutex);
     return std::find_if(raw_meta.begin(), raw_meta.end(), [&cnmt](const std::pair<u64, CNMT>& kv) {
         return kv.second.GetType() == cnmt.GetType() && kv.second.GetTitleID() == cnmt.GetTitleID();
     }) != raw_meta.end();
 }
 
+ContentProviderUnion::ContentProviderUnion() = default;
+
 ContentProviderUnion::~ContentProviderUnion() = default;
 
+void ContentProviderUnion::SetSlot(ContentProviderUnionSlot slot,
+                                   std::shared_ptr<ContentProvider> provider) {
+    ASSERT(provider.get() != this);
+    std::shared_ptr<ContentProvider> old;
+    {
+        std::unique_lock lock(mutex);
+        old = std::move(providers[size_t(slot)]);
+        providers[size_t(slot)] = std::move(provider);
+    }
+}
+
 void ContentProviderUnion::SetSlot(ContentProviderUnionSlot slot, ContentProvider* provider) {
-    providers[size_t(slot)] = provider;
+    ASSERT(provider != this);
+    SetSlot(slot, provider != nullptr
+                      ? std::shared_ptr<ContentProvider>{std::shared_ptr<void>{}, provider}
+                      : std::shared_ptr<ContentProvider>{});
+}
+
+void ContentProviderUnion::SetSlot(ContentProviderUnionSlot slot, std::nullptr_t) {
+    SetSlot(slot, std::shared_ptr<ContentProvider>{});
+}
+
+void ContentProviderUnion::SetSlots(std::span<const SlotProvider> slots) {
+    std::array<std::shared_ptr<ContentProvider>, size_t(ContentProviderUnionSlot::Count)>
+        displaced{};
+    {
+        std::unique_lock lock(mutex);
+        for (const auto& [slot, provider] : slots) {
+            ASSERT(provider.get() != this);
+            const auto index = size_t(slot);
+            if (!displaced[index]) {
+                displaced[index] = std::move(providers[index]);
+            }
+            providers[index] = provider;
+        }
+    }
 }
 
 void ContentProviderUnion::Refresh() {
-    for (auto e : providers)
+    std::shared_lock lock(mutex);
+    for (const auto& e : providers)
         if (e != nullptr)
             e->Refresh();
 }
 
 bool ContentProviderUnion::HasEntry(u64 title_id, ContentRecordType type) const {
-    for (auto const e : providers)
+    std::shared_lock lock(mutex);
+    for (const auto& e : providers)
         if (e && e->HasEntry(title_id, type))
             return true;
     return false;
 }
 
 std::optional<u32> ContentProviderUnion::GetEntryVersion(u64 title_id) const {
-    for (auto const e : providers) {
+    std::shared_lock lock(mutex);
+    for (const auto& e : providers) {
         if (e == nullptr)
             continue;
         if (auto const res = e->GetEntryVersion(title_id); res != std::nullopt)
@@ -1212,7 +1261,8 @@ std::optional<u32> ContentProviderUnion::GetEntryVersion(u64 title_id) const {
 }
 
 VirtualFile ContentProviderUnion::GetEntryUnparsed(u64 title_id, ContentRecordType type) const {
-    for (auto const e : providers) {
+    std::shared_lock lock(mutex);
+    for (const auto& e : providers) {
         if (e == nullptr)
             continue;
         if (auto const res = e->GetEntryUnparsed(title_id, type); res != nullptr)
@@ -1222,7 +1272,8 @@ VirtualFile ContentProviderUnion::GetEntryUnparsed(u64 title_id, ContentRecordTy
 }
 
 VirtualFile ContentProviderUnion::GetEntryRaw(u64 title_id, ContentRecordType type) const {
-    for (auto const e : providers) {
+    std::shared_lock lock(mutex);
+    for (const auto& e : providers) {
         if (e == nullptr)
             continue;
         if (auto const res = e->GetEntryRaw(title_id, type); res != nullptr)
@@ -1232,7 +1283,8 @@ VirtualFile ContentProviderUnion::GetEntryRaw(u64 title_id, ContentRecordType ty
 }
 
 std::unique_ptr<NCA> ContentProviderUnion::GetEntry(u64 title_id, ContentRecordType type) const {
-    for (auto const e : providers) {
+    std::shared_lock lock(mutex);
+    for (const auto& e : providers) {
         if (e == nullptr)
             continue;
         if (auto res = e->GetEntry(title_id, type); res != nullptr)
@@ -1243,10 +1295,13 @@ std::unique_ptr<NCA> ContentProviderUnion::GetEntry(u64 title_id, ContentRecordT
 
 std::vector<ContentProviderEntry> ContentProviderUnion::ListEntriesFilter(std::optional<TitleType> title_type, std::optional<ContentRecordType> record_type, std::optional<u64> title_id) const {
     std::vector<ContentProviderEntry> out;
-    for (auto const& e : providers) {
-        if (e != nullptr) {
-            auto const vec = e->ListEntriesFilter(title_type, record_type, title_id);
-            std::copy(vec.begin(), vec.end(), std::back_inserter(out));
+    {
+        std::shared_lock lock(mutex);
+        for (auto const& e : providers) {
+            if (e != nullptr) {
+                auto const vec = e->ListEntriesFilter(title_type, record_type, title_id);
+                std::copy(vec.begin(), vec.end(), std::back_inserter(out));
+            }
         }
     }
     std::sort(out.begin(), out.end());
@@ -1257,16 +1312,19 @@ std::vector<ContentProviderEntry> ContentProviderUnion::ListEntriesFilter(std::o
 std::vector<std::pair<ContentProviderUnionSlot, ContentProviderEntry>> ContentProviderUnion::ListEntriesFilterOrigin(std::optional<ContentProviderUnionSlot> origin, std::optional<TitleType> title_type, std::optional<ContentRecordType> record_type, std::optional<u64> title_id) const {
     std::vector<std::pair<ContentProviderUnionSlot, ContentProviderEntry>> out;
 
-    for (size_t i = 0; i < providers.size(); ++i) {
-        auto const& e = providers[i];
-        if (e == nullptr)
-            continue;
-        if (origin.has_value() && *origin != ContentProviderUnionSlot(i))
-            continue;
-        auto const vec = e->ListEntriesFilter(title_type, record_type, title_id);
-        std::transform(vec.begin(), vec.end(), std::back_inserter(out), [i](const ContentProviderEntry& entry) {
-            return std::make_pair(ContentProviderUnionSlot(i), entry);
-        });
+    {
+        std::shared_lock lock(mutex);
+        for (size_t i = 0; i < providers.size(); ++i) {
+            auto const& e = providers[i];
+            if (e == nullptr)
+                continue;
+            if (origin.has_value() && *origin != ContentProviderUnionSlot(i))
+                continue;
+            auto const vec = e->ListEntriesFilter(title_type, record_type, title_id);
+            std::transform(vec.begin(), vec.end(), std::back_inserter(out), [i](const ContentProviderEntry& entry) {
+                return std::make_pair(ContentProviderUnionSlot(i), entry);
+            });
+        }
     }
 
     std::sort(out.begin(), out.end());
@@ -1275,6 +1333,7 @@ std::vector<std::pair<ContentProviderUnionSlot, ContentProviderEntry>> ContentPr
 }
 
 std::optional<ContentProviderUnionSlot> ContentProviderUnion::GetSlotForEntry(u64 title_id, ContentRecordType type) const {
+    std::shared_lock lock(mutex);
     for (size_t i = 0; i < providers.size(); ++i) {
         auto const& e = providers[i];
         if (e != nullptr && e->HasEntry(title_id, type))
@@ -1283,8 +1342,16 @@ std::optional<ContentProviderUnionSlot> ContentProviderUnion::GetSlotForEntry(u6
     return std::nullopt;
 }
 
-const ExternalContentProvider* ContentProviderUnion::GetExternalProvider() const {
-    return static_cast<const ExternalContentProvider*>(providers[size_t(ContentProviderUnionSlot::External)]);
+std::shared_ptr<const ExternalContentProvider> ContentProviderUnion::GetExternalProvider() const {
+    std::shared_lock lock(mutex);
+    return std::static_pointer_cast<const ExternalContentProvider>(
+        providers[size_t(ContentProviderUnionSlot::External)]);
+}
+
+std::shared_ptr<const ContentProvider> ContentProviderUnion::GetSlotProvider(
+    ContentProviderUnionSlot slot) const {
+    std::shared_lock lock(mutex);
+    return providers[size_t(slot)];
 }
 
 ManualContentProvider::ManualContentProvider(
@@ -1294,12 +1361,14 @@ ManualContentProvider::ManualContentProvider(
 ManualContentProvider::~ManualContentProvider() = default;
 
 void ManualContentProvider::AddEntry(TitleType title_type, ContentRecordType content_type, u64 title_id, VirtualFile file) {
-    entries.insert_or_assign({title_type, content_type, title_id}, file);
+    std::unique_lock lock(mutex);
+    entries.insert_or_assign({title_type, content_type, title_id}, std::move(file));
 }
 
 void ManualContentProvider::AddEntryWithVersion(TitleType title_type, ContentRecordType content_type,
                                                 u64 title_id, u32 version,
                                                 const std::string& version_string, VirtualFile file) {
+    std::unique_lock lock(mutex);
     if (title_type == TitleType::Update) {
         if (content_type >= ContentRecordType::Count) {
             return;
@@ -1420,21 +1489,33 @@ bool ManualContentProvider::AddEntriesFromContainer(VirtualFile file, bool only_
 }
 
 void ManualContentProvider::ClearAllEntries() {
-    entries.clear();
-    multi_version_entries.clear();
+    decltype(entries) old_entries;
+    decltype(multi_version_entries) old_multi;
+    {
+        std::unique_lock lock(mutex);
+        old_entries.swap(entries);
+        old_multi.swap(multi_version_entries);
+    }
 }
 
 void ManualContentProvider::ReplaceApplicationPaths(GameListApplicationPaths paths) {
-    application_paths = std::move(paths);
+    GameListApplicationPaths old_paths;
+    {
+        std::unique_lock lock(mutex);
+        old_paths = std::move(application_paths);
+        application_paths = std::move(paths);
+    }
 }
 
 void ManualContentProvider::AddApplicationPaths(const GameListApplicationPaths& paths) {
+    std::unique_lock lock(mutex);
     for (const auto& [program_id, path] : paths) {
         application_paths.try_emplace(program_id, path);
     }
 }
 
 std::optional<std::string> ManualContentProvider::GetApplicationPath(u64 program_id) const {
+    std::shared_lock lock(mutex);
     const auto it = application_paths.find(program_id);
     return it != application_paths.end() ? std::optional{it->second} : std::nullopt;
 }
@@ -1444,6 +1525,7 @@ std::vector<u8> ManualContentProvider::ReadApplicationIcon(u64 program_id) const
 }
 
 std::vector<u64> ManualContentProvider::ListApplicationFiles() const {
+    std::shared_lock lock(mutex);
     std::vector<u64> program_ids;
     program_ids.reserve(application_paths.size());
     for (const auto& [program_id, path] : application_paths) {
@@ -1467,6 +1549,7 @@ VirtualFile ManualContentProvider::GetEntryUnparsed(u64 title_id, ContentRecordT
 }
 
 VirtualFile ManualContentProvider::GetEntryRaw(u64 title_id, ContentRecordType type) const {
+    std::shared_lock lock(mutex);
     const auto iter =
         std::find_if(entries.begin(), entries.end(), [title_id, type](const auto& entry) {
             const auto content_type = std::get<1>(entry.first);
@@ -1489,13 +1572,15 @@ std::vector<ContentProviderEntry> ManualContentProvider::ListEntriesFilter(
     std::optional<TitleType> title_type, std::optional<ContentRecordType> record_type,
     std::optional<u64> title_id) const {
     std::vector<ContentProviderEntry> out;
-
-    for (const auto& entry : entries) {
-        const auto [e_title_type, e_content_type, e_title_id] = entry.first;
-        if ((title_type == std::nullopt || e_title_type == *title_type) &&
-            (record_type == std::nullopt || e_content_type == *record_type) &&
-            (title_id == std::nullopt || e_title_id == *title_id)) {
-            out.emplace_back(ContentProviderEntry{e_title_id, e_content_type});
+    {
+        std::shared_lock lock(mutex);
+        for (const auto& entry : entries) {
+            const auto [e_title_type, e_content_type, e_title_id] = entry.first;
+            if ((title_type == std::nullopt || e_title_type == *title_type) &&
+                (record_type == std::nullopt || e_content_type == *record_type) &&
+                (title_id == std::nullopt || e_title_id == *title_id)) {
+                out.emplace_back(ContentProviderEntry{e_title_id, e_content_type});
+            }
         }
     }
 
@@ -1506,10 +1591,12 @@ std::vector<ContentProviderEntry> ManualContentProvider::ListEntriesFilter(
 
 std::vector<ExternalUpdateEntry> ManualContentProvider::ListUpdateVersions(u64 title_id) const {
     std::vector<ExternalUpdateEntry> out;
-
-    for (const auto& entry : multi_version_entries) {
-        if (entry.title_id == title_id) {
-            out.push_back(entry);
+    {
+        std::shared_lock lock(mutex);
+        for (const auto& entry : multi_version_entries) {
+            if (entry.title_id == title_id) {
+                out.push_back(entry);
+            }
         }
     }
 
@@ -1521,6 +1608,7 @@ std::vector<ExternalUpdateEntry> ManualContentProvider::ListUpdateVersions(u64 t
 }
 
 VirtualFile ManualContentProvider::GetEntryForVersion(u64 title_id, ContentRecordType type, u32 version) const {
+    std::shared_lock lock(mutex);
     for (const auto& entry : multi_version_entries) {
         if (entry.title_id == title_id && entry.version == version) {
             if (auto const p = entry.files[size_t(type)])
@@ -1539,19 +1627,28 @@ ExternalContentProvider::~ExternalContentProvider() = default;
 
 void ExternalContentProvider::AddDirectory(VirtualDir directory) {
     if (directory != nullptr) {
+        std::unique_lock lock(mutex);
         load_dirs.push_back(std::move(directory));
         ScanDirectory(load_dirs.back());
     }
 }
 
 void ExternalContentProvider::ClearDirectories() {
-    load_dirs.clear();
-    entries.clear();
-    versions.clear();
-    multi_version_entries.clear();
+    decltype(load_dirs) old_dirs;
+    decltype(entries) old_entries;
+    decltype(versions) old_versions;
+    decltype(multi_version_entries) old_multi;
+    {
+        std::unique_lock lock(mutex);
+        old_dirs.swap(load_dirs);
+        old_entries.swap(entries);
+        old_versions.swap(versions);
+        old_multi.swap(multi_version_entries);
+    }
 }
 
 void ExternalContentProvider::Refresh() {
+    std::unique_lock lock(mutex);
     entries.clear();
     versions.clear();
     multi_version_entries.clear();
@@ -1614,6 +1711,7 @@ bool ExternalContentProvider::HasEntry(u64 title_id, ContentRecordType type) con
 }
 
 std::optional<u32> ExternalContentProvider::GetEntryVersion(u64 title_id) const {
+    std::shared_lock lock(mutex);
     const auto it = versions.find(title_id);
     if (it != versions.end()) {
         return it->second;
@@ -1626,6 +1724,7 @@ VirtualFile ExternalContentProvider::GetEntryUnparsed(u64 title_id, ContentRecor
 }
 
 VirtualFile ExternalContentProvider::GetEntryRaw(u64 title_id, ContentRecordType type) const {
+    std::shared_lock lock(mutex);
     // Try to find in AOC (DLC) entries
     {
         const auto it = entries.find({title_id, type, TitleType::AOC});
@@ -1658,14 +1757,16 @@ std::vector<ContentProviderEntry> ExternalContentProvider::ListEntriesFilter(
     std::optional<TitleType> title_type, std::optional<ContentRecordType> record_type,
     std::optional<u64> title_id) const {
     std::vector<ContentProviderEntry> out;
+    {
+        std::shared_lock lock(mutex);
+        for (const auto& [key, file] : entries) {
+            const auto& [e_title_id, e_content_type, e_title_type] = key;
 
-    for (const auto& [key, file] : entries) {
-        const auto& [e_title_id, e_content_type, e_title_type] = key;
-
-        if ((title_type == std::nullopt || e_title_type == *title_type) &&
-            (record_type == std::nullopt || e_content_type == *record_type) &&
-            (title_id == std::nullopt || e_title_id == *title_id)) {
-            out.emplace_back(ContentProviderEntry{e_title_id, e_content_type});
+            if ((title_type == std::nullopt || e_title_type == *title_type) &&
+                (record_type == std::nullopt || e_content_type == *record_type) &&
+                (title_id == std::nullopt || e_title_id == *title_id)) {
+                out.emplace_back(ContentProviderEntry{e_title_id, e_content_type});
+            }
         }
     }
 
@@ -1676,10 +1777,12 @@ std::vector<ContentProviderEntry> ExternalContentProvider::ListEntriesFilter(
 
 std::vector<ExternalUpdateEntry> ExternalContentProvider::ListUpdateVersions(u64 title_id) const {
     std::vector<ExternalUpdateEntry> out;
-
-    for (const auto& entry : multi_version_entries) {
-        if (entry.title_id == title_id) {
-            out.push_back(entry);
+    {
+        std::shared_lock lock(mutex);
+        for (const auto& entry : multi_version_entries) {
+            if (entry.title_id == title_id) {
+                out.push_back(entry);
+            }
         }
     }
 
@@ -1691,6 +1794,7 @@ std::vector<ExternalUpdateEntry> ExternalContentProvider::ListUpdateVersions(u64
 }
 
 VirtualFile ExternalContentProvider::GetEntryForVersion(u64 title_id, ContentRecordType type, u32 version) const {
+    std::shared_lock lock(mutex);
     for (const auto& entry : multi_version_entries)
         if (entry.title_id == title_id && entry.version == version)
             if (auto const p = entry.files[size_t(type)])

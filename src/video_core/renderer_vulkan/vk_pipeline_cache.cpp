@@ -2768,7 +2768,9 @@ u64 WarmVariant(bool persisted, const Device& device, u64 emission_stamp) {
         .fix_bloom_effects = Settings::values.fix_bloom_effects.GetValue(),
         .renderer_debug = Settings::values.renderer_debug.GetValue(),
         .persisted = persisted,
-        .push_descriptor_supported = device.IsKhrPushDescriptorSupported(),
+        .push_descriptor_supported =
+            device.IsKhrPushDescriptorSupported() &&
+            !ShouldAvoidPushDescriptorsInGuestPipelines(device.GetDriverID()),
         .descriptor_buffer_supported = device.IsExtDescriptorBufferSupported(),
     });
 }

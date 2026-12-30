@@ -56,9 +56,6 @@ class GamesViewModel : ViewModel() {
     var lastScrollPosition: Int = 0
 
     init {
-        // Ensure keys are loaded so that ROM metadata can be decrypted.
-        NativeLibrary.reloadKeys()
-
         getGameDirsAndExternalContent()
         reloadGames(directoriesChanged = false, firstStartup = true)
     }

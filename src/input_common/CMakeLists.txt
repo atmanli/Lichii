@@ -65,6 +65,8 @@ else()
         drivers/sdl_driver.h
         helpers/dualsense_haptics.cpp
         helpers/dualsense_haptics.h
+        helpers/steam_input_gyro.cpp
+        helpers/steam_input_gyro.h
         helpers/joycon_driver.cpp
         helpers/joycon_driver.h
         helpers/switch2_protocol.cpp
@@ -106,7 +108,7 @@ else()
     endif()
 
     if (WIN32)
-        target_link_libraries(input_common PRIVATE cfgmgr32)
+        target_link_libraries(input_common PRIVATE cfgmgr32 hid setupapi)
     endif()
 
     # C++/WinRT ships with the Windows SDK, not with MinGW.

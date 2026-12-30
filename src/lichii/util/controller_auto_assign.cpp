@@ -96,27 +96,66 @@ void AutoAssignController(Core::HID::HIDCore& hid_core,
         }
     }
 
-    // Re-evaluate when the pad or the saved mapping changes: a per-game profile can load stale
-    // bindings while the same pad stays connected, and this scan runs every second.
-    std::string mapping_key =
-        device_engine + "|" + device_guid + "|" + std::to_string(device_port) + "|";
-    for (const auto& button : player.buttons) {
-        mapping_key += button;
-    }
-    for (const auto& analog : player.analogs) {
-        mapping_key += analog;
-    }
-    for (const auto& motion : player.motions) {
-        mapping_key += motion;
-    }
+    const auto motions = input_subsystem.GetMotionMappingForDevice(device);
+    const bool device_has_motion = !motions.empty();
+
+    // Re-evaluate when the pad, its motion capability, or the saved mapping changes: a per-game
+    // profile can load stale bindings while the same pad stays connected, and this scan runs every
+    // second.
+    const std::string device_id_key = device_engine + "|" + device_guid + "|" +
+                                      std::to_string(device_port) + "|" +
+                                      (device_has_motion ? "1|" : "0|");
+    const auto build_mapping_key = [&] {
+        std::string key = device_id_key;
+        for (const auto& button : player.buttons) {
+            key += button;
+        }
+        for (const auto& analog : player.analogs) {
+            key += analog;
+        }
+        for (const auto& motion : player.motions) {
+            key += motion;
+        }
+        return key;
+    };
+    const bool was_same_device_with_motion =
+        device_has_motion && last_key.starts_with(device_id_key);
+    std::string mapping_key = build_mapping_key();
     if (mapping_key == last_key) {
         return;
     }
     last_key = std::move(mapping_key);
 
-    // Already bound to the pad that is connected: nothing to do. A saved mapping for a pad that
-    // is no longer present falls through and is replaced.
+    // Already bound to the pad that is connected: nothing to do, unless the pad just gained
+    // motion and at least one motion slot is unset or points to a stale controller.
     if (std::ranges::any_of(player.buttons, is_on_device)) {
+        if (!device_has_motion || was_same_device_with_motion) {
+            return;
+        }
+        auto* controller = hid_core.GetEmulatedController(active_id);
+        if (controller == nullptr) {
+            return;
+        }
+        const auto display = device.Get("display", "controller");
+        bool updated = false;
+        for (const auto& [index, mapping] : motions) {
+            const auto slot = static_cast<std::size_t>(index);
+            if (slot >= player.motions.size() || is_on_device(player.motions[slot]) ||
+                !is_controller_engine(Common::ParamPackage{player.motions[slot]}.Get("engine", ""))) {
+                continue;
+            }
+            auto param = mapping;
+            param.Set("display", display);
+            player.motions[slot] = param.Serialize();
+            controller->SetMotionParam(slot, param);
+            updated = true;
+        }
+        if (!updated) {
+            return;
+        }
+        last_key = build_mapping_key();
+        LOG_INFO(Frontend, "Auto-assigned motion for {} to {} (engine={} guid={} port={})",
+                 player_name, display, device_engine, device_guid, device_port);
         return;
     }
 
@@ -149,7 +188,7 @@ void AutoAssignController(Core::HID::HIDCore& hid_core,
         player.analogs[slot] = param.Serialize();
         controller->SetStickParam(slot, param);
     }
-    for (const auto& [index, mapping] : input_subsystem.GetMotionMappingForDevice(device)) {
+    for (const auto& [index, mapping] : motions) {
         const auto slot = static_cast<std::size_t>(index);
         if (slot >= player.motions.size() ||
             !is_controller_engine(Common::ParamPackage{player.motions[slot]}.Get("engine", ""))) {

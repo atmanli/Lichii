@@ -619,6 +619,9 @@ private:
 
     void MakePipeline(VkRenderPass render_pass, Common::ThreadWorker* fragment_workers);
 
+    /// Frees what a failed build had made. Only at the end of the build, before it counts as built.
+    void ReleaseFailedBuild() noexcept;
+
     void Validate();
 
     const GraphicsPipelineCacheKey key;

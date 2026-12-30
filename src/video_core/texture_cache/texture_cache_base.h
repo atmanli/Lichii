@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <deque>
 #include <functional>
 #include <limits>
@@ -114,10 +115,11 @@ struct ComputePools {
     bool linked_tsc{};
 };
 
-/// A texture handle word a draw read, and where.
+/// A texture handle a draw read, and where.
 struct TextureHandleRead {
     GPUVAddr address{};
-    u32 raw{};
+    u32 raw{};       ///< The handle: the word at the address with handle_or
+    u32 handle_or{}; ///< What the shader ORs into the word (Shader::TextureDescriptor::handle_or)
 };
 
 /// What a draw's sampled textures were resolved from, kept by the pipeline that drew them. The
@@ -132,11 +134,19 @@ struct SampledTextureMemo {
         const u8* tsc_host{};
         TICEntry tic{};
         TSCEntry tsc{};
-        u32 raw{};        ///< The handle word
+        u32 raw{};        ///< The handle: the word with handle_or
+        u32 handle_or{};  ///< What the shader ORs into the word
         u32 view_index{}; ///< The texture header index the handle gives
         u32 tic_index{};  ///< The clamped TIC table index bound_ids[] holds
         ImageViewId view{};
         SamplerId sampler{};
+
+        /// Whether the word in memory still gives the handle.
+        [[nodiscard]] bool HandleHolds() const {
+            u32 word;
+            std::memcpy(&word, handle_host, sizeof(word));
+            return (word | handle_or) == raw;
+        }
     };
     std::vector<Entry> entries;
     const void* memory{};      ///< The address space the pointers belong to

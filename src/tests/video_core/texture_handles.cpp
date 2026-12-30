@@ -2327,6 +2327,52 @@ TEST_CASE("A predicate that does not guard the sample does not unwrap its Phi of
     CHECK(fixture.sample->Arg(0).IsEmpty());
 }
 
+TEST_CASE("A sampler index the shader ORs into a handle word is kept",
+          "[video_core][texture_handles]") {
+    constexpr u32 sampler = 0x10500000;
+    HandleProgram shader;
+    const Value word{shader.Emit(Opcode::GetCbufU32, {Value{0U}, Value{0U}})};
+    SECTION("over the whole word, in the descriptor") {
+        shader.env.expected_handle = 0xabc | sampler;
+        const bool constant_first = GENERATE(false, true);
+        const Value handle{constant_first
+                               ? shader.Emit(Opcode::BitwiseOr32, {Value{sampler}, word})
+                               : shader.Emit(Opcode::BitwiseOr32, {word, Value{sampler}})};
+        auto& sample{shader.Sample(handle)};
+        auto& plain{shader.Sample(word)};
+        shader.env.integer_textures = {{0xabc, false}, {0xabc | sampler, false}};
+        shader.Run();
+        const auto& desc{shader.Descriptor(sample)};
+        CHECK(desc.handle_program == ~0U);
+        CHECK(desc.handle_or == sampler);
+        CHECK(VideoCommon::WithHandleConstant(desc, 0xabc, false) == (0xabc | sampler));
+        // The header index names the sampler too: the word is the index alone.
+        CHECK(VideoCommon::WithHandleConstant(desc, 0xabc, true) == 0xabc);
+        CHECK(shader.Descriptor(plain).handle_or == 0);
+        CHECK(shader.program.info.texture_descriptors.size() == 2);
+    }
+    SECTION("over a masked word, in a handle program") {
+        // Bits over the mask are other data: the texture's format is that of the masked index.
+        const bool integer = GENERATE(false, true);
+        shader.env.cbuf_values = {{{0, 0}, 0x3c000abc}};
+        shader.env.integer_textures = {{0xabc, integer}};
+        const Value index{shader.Emit(Opcode::BitwiseAnd32, {word, Value{0x7fffU}})};
+        auto& sample{shader.Sample(shader.Emit(Opcode::BitwiseOr32, {index, Value{sampler}}))};
+        shader.Run();
+        const auto& desc{shader.Descriptor(sample)};
+        CHECK(desc.is_integer == integer);
+        CHECK((sample.Flags<IR::TextureInstInfo>().is_integer != 0) == integer);
+        REQUIRE(desc.handle_program < shader.program.info.handle_programs.size());
+        const auto handle{Shader::EvaluateHandleProgram(
+            shader.program.info.handle_programs[desc.handle_program],
+            [](u32, u32) -> u32 { return 0x3c004d21; },
+            [](u32, u32) -> u32 { throw std::logic_error("Unexpected storage read"); })};
+        REQUIRE(handle);
+        CHECK(VideoCommon::WithHandleConstant(desc, *handle, false) == (0x4d21 | sampler));
+        CHECK(VideoCommon::WithHandleConstant(desc, *handle, true) == 0x4d21);
+    }
+}
+
 TEST_CASE("CbufBinding bounds-checks constant buffer handle reads",
           "[video_core][texture_handles]") {
     constexpr GPUVAddr cbuf = 0x4000;

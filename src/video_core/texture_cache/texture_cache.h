@@ -2713,7 +2713,7 @@ bool TextureCache<P>::TextureMemoStillHolds(const SampledTextureMemo& memo,
     for (size_t i = 0; i < handle_addresses.size(); ++i) {
         const SampledTextureMemo::Entry& entry = memo.entries[i];
         if (entry.handle_address != handle_addresses[i] ||
-            std::memcmp(entry.handle_host, &entry.raw, sizeof(entry.raw)) != 0 ||
+            !entry.HandleHolds() ||
             entry.tic_index >= image_table.bound_ids.size() ||
             image_table.bound_ids[entry.tic_index] != entry.view ||
             std::memcmp(entry.tic_host, &entry.tic, sizeof(entry.tic)) != 0 ||
@@ -2822,13 +2822,14 @@ void TextureCache<P>::MemoizeTextures(SampledTextureMemo& memo,
             .tic = image_table.descriptors[tic_index],
             .tsc = sampler_table.descriptors[sampler_index],
             .raw = reads[i].raw,
+            .handle_or = reads[i].handle_or,
             .view_index = view_index,
             .tic_index = tic_index,
             .view = views[i].id,
             .sampler = samplers[i],
         };
         if (entry.handle_host == nullptr || entry.tic_host == nullptr || entry.tsc_host == nullptr ||
-            std::memcmp(entry.handle_host, &entry.raw, sizeof(entry.raw)) != 0 ||
+            !entry.HandleHolds() ||
             std::memcmp(entry.tic_host, &entry.tic, sizeof(entry.tic)) != 0 ||
             std::memcmp(entry.tsc_host, &entry.tsc, sizeof(entry.tsc)) != 0) {
             memo.entries.clear();

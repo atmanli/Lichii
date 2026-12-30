@@ -718,6 +718,7 @@ private:
         u64 root_tables_serial{};
         boost::container::small_vector<BackCacheCbuf, 8> cbufs;
         boost::container::small_vector<u32, 24> handles;
+        bool via_header{}; ///< Whether the handles were read with ViaHeaderBinding
         bool valid{};
     };
     BackCache back_cache{};

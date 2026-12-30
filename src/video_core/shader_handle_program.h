@@ -350,6 +350,19 @@ private:
     inline static std::unordered_map<u64, std::vector<u32>> seen;
 };
 
+/// The handle of texture descriptor `desc` whose constant buffer words or program give `raw`:
+/// with the sampler index the shader ORs in. Where the header index names the sampler, `raw` is the
+/// index alone.
+template <typename Descriptor>
+[[nodiscard]] constexpr u32 WithHandleConstant(const Descriptor& desc, u32 raw,
+                                               bool via_header_index) {
+    if constexpr (requires { desc.handle_or; }) {
+        return via_header_index ? raw : raw | desc.handle_or;
+    } else {
+        return raw;
+    }
+}
+
 /// Whether texture descriptor `desc`'s handle word (element `index`) is where a storage buffer of
 /// the same program keeps its address. The translation falls back to such a word when the shader
 /// loads the handle per invocation, which no draw-time evaluation can give (a light's texture

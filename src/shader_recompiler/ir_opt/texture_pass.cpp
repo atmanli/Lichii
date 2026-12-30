@@ -31,6 +31,9 @@
 
 namespace Shader::Optimization {
 namespace {
+/// The texture index bits of a handle (Tegra::Texture::TextureHandle); the sampler's are above.
+constexpr u32 HANDLE_TEXTURE_MASK{0xFFFFF};
+
 struct TextureInst {
     ConstBufferAddr cbuf;
     IR::Inst* inst;
@@ -413,7 +416,7 @@ u32 DynamicSampledTextureArrayCount(
     // their descriptors do (Descriptors::Add) but for the count, which the cap sets: two arrays
     // differing only in count share a descriptor once both reach it.
     boost::container::small_vector<
-        std::tuple<u32, u32, u32, bool, u32, u32, u32, u32, u32, u32, bool>, 8>
+        std::tuple<u32, u32, u32, bool, u32, u32, u32, u32, u32, u32, u32, bool>, 8>
         arrays;
     for (const TextureInst& inst : to_replace) {
         const ConstBufferAddr& cbuf{inst.cbuf};
@@ -434,6 +437,7 @@ u32 DynamicSampledTextureArrayCount(
                                    cbuf.secondary_shift_left,
                                    DescriptorSizeShift(cbuf),
                                    cbuf.handle_program,
+                                   cbuf.handle_or,
                                    static_cast<u32>(flags.type.Value()),
                                    flags.is_depth != 0};
             if (std::ranges::find(arrays, array) == arrays.end()) {
@@ -530,23 +534,45 @@ static inline u32 GetTextureHandleCached(Environment& env, const ConstBufferAddr
     return handle;
 }
 
+// Programs built while making the texture instructions of the pass running on this thread.
+thread_local std::vector<std::vector<u32>>* g_handle_programs{};
+
+// The handle whose descriptor tells a texture's type and format at translation time. A masked
+// constant buffer word has one as the word alone does; other handles computed per draw have none.
+static std::optional<u32> TranslationTimeHandle(Environment& env, const ConstBufferAddr& cbuf) {
+    if (cbuf.handle_program == ~0U) {
+        return GetTextureHandleCached(env, cbuf);
+    }
+    if (!cbuf.masked_word) {
+        return std::nullopt;
+    }
+    bool reads_storage{};
+    const std::optional<u32> handle{EvaluateHandleProgram(
+        (*g_handle_programs)[cbuf.handle_program],
+        [&env](u32 index, u32 offset) { return ReadCbufCached(env, index, offset); },
+        [&reads_storage](u32, u32) {
+            reads_storage = true;
+            return 0U;
+        })};
+    return reads_storage ? std::nullopt : handle;
+}
+
 // Cached variants of existing helpers
-// A handle computed per draw has no descriptor to read at translation time: assume an ordinary
-// floating-point 2D texture, the instruction's own type deciding the rest (see the TexturePass
-// ImageQueryDimensions case, which has none).
+// Without a descriptor to read, assume an ordinary floating-point 2D texture, the instruction's own
+// type deciding the rest (see the TexturePass ImageQueryDimensions case, which has none).
 static inline TextureType ReadTextureTypeCached(Environment& env, const ConstBufferAddr& cbuf) {
-    if (cbuf.handle_program != ~0U) return TextureType::Color2D;
-    return env.ReadTextureType(GetTextureHandleCached(env, cbuf));
+    const auto handle{TranslationTimeHandle(env, cbuf)};
+    return handle ? env.ReadTextureType(*handle) : TextureType::Color2D;
 }
 static inline TexturePixelFormat ReadTexturePixelFormatCached(Environment& env,
                                                                 const ConstBufferAddr& cbuf) {
-    if (cbuf.handle_program != ~0U) return TexturePixelFormat::A8B8G8R8_UNORM;
-    return env.ReadTexturePixelFormat(GetTextureHandleCached(env, cbuf));
+    const auto handle{TranslationTimeHandle(env, cbuf)};
+    return handle ? env.ReadTexturePixelFormat(*handle) : TexturePixelFormat::A8B8G8R8_UNORM;
 }
 static inline bool IsTexturePixelFormatIntegerCached(Environment& env,
                                                         const ConstBufferAddr& cbuf) {
-    if (cbuf.handle_program != ~0U) return false;
-    return env.IsTexturePixelFormatInteger(GetTextureHandleCached(env, cbuf));
+    const auto handle{TranslationTimeHandle(env, cbuf)};
+    return handle && env.IsTexturePixelFormatInteger(*handle);
 }
 
 
@@ -736,6 +762,36 @@ bool ReadsCbufAtDynamicOffset(const IR::Value& value) {
     return inst->GetOpcode() == IR::Opcode::GetCbufU32 && !inst->Arg(1).Resolve().IsImmediate();
 }
 
+// Whether a handle's constant buffer word is cut to some of its bits, or limited to a range, before
+// use: the word holds other data beside the texture index, or an index the shader checks. The word
+// itself is not the handle then, the sampler index it would give being that other data.
+bool MasksHandleWord(const IR::Value& value, const IR::Block* block) {
+    IR::Value current{ResolveConditionalPhi(value, block)};
+    // A mask or a limit has one operand that isn't constant: a chain, a few operations long.
+    for (int depth = 0; depth < 8 && !current.IsImmediate(); ++depth) {
+        const IR::Inst* const inst{current.InstRecursive()};
+        switch (inst->GetOpcode()) {
+        case IR::Opcode::BitwiseAnd32:
+        case IR::Opcode::UMax32:
+        case IR::Opcode::UMin32:
+            return inst->Arg(0).IsImmediate() != inst->Arg(1).IsImmediate();
+        case IR::Opcode::Identity:
+            current = ResolveConditionalPhi(inst->Arg(0), block);
+            break;
+        default:
+            return false;
+        }
+    }
+    return false;
+}
+
+// (word & mask) | sampler constant: the shader's own handle, made of a masked word.
+bool IsMaskedWordWithConstant(const IR::Inst& inst, const IR::Block* block) {
+    return inst.GetOpcode() == IR::Opcode::BitwiseOr32 &&
+           inst.Arg(0).IsImmediate() != inst.Arg(1).IsImmediate() &&
+           MasksHandleWord(inst.Arg(inst.Arg(0).IsImmediate() ? 1 : 0), block);
+}
+
 std::optional<ConstBufferAddr> Track(const IR::Value& value, Environment& env, const HostTranslateInfo& host_info, const IR::Block* block) {
     ++g_track_calls;
     // A value loaded from memory is not a constant buffer word, whatever its address is built
@@ -769,6 +825,10 @@ std::optional<ConstBufferAddr> Track(const IR::Value& value, Environment& env, c
         if (inst->GetOpcode() == IR::Opcode::BitwiseOr32 &&
             (ComputedFromLoadedWord(inst->Arg(0), block) ||
              ComputedFromLoadedWord(inst->Arg(1), block))) {
+            return std::nullopt;
+        }
+        // (word & mask) | sampler: likewise, a handle program computes it.
+        if (IsMaskedWordWithConstant(*inst, block)) {
             return std::nullopt;
         }
         if (IsMemoryLoad(inst->GetOpcode()) || IsCbufLoad(inst->GetOpcode())) {
@@ -1402,9 +1462,6 @@ bool BuildHandleNode(const IR::Value& value, std::vector<u32>& code, int& budget
     }
 }
 
-// Programs built while making the texture instructions of the pass running on this thread.
-thread_local std::vector<std::vector<u32>>* g_handle_programs{};
-
 // The operands following op in a handle program.
 size_t HandleOperands(HandleOp op) {
     switch (op) {
@@ -1704,6 +1761,23 @@ std::optional<ConstBufferAddr> TryGetConstBuffer(const IR::Inst* inst, Environme
     default:
         return std::nullopt;
     case IR::Opcode::BitwiseOr32: {
+        // word | constant: a texture index from the buffer and a sampler index the shader names.
+        // The word alone would be sampled with sampler 0.
+        if (inst->Arg(0).IsImmediate() != inst->Arg(1).IsImmediate()) {
+            const size_t word_arg{inst->Arg(0).IsImmediate() ? size_t{1} : size_t{0}};
+            const IR::Value word{inst->Arg(word_arg)};
+            const u32 constant{inst->Arg(1 - word_arg).U32()};
+            if (constant == 0 || (constant & HANDLE_TEXTURE_MASK) != 0 ||
+                ReadsCbufAtDynamicOffset(word) || ComputedFromLoadedWord(word, block) ||
+                MasksHandleWord(word, block)) {
+                return std::nullopt;
+            }
+            std::optional handle{TrackCached(word, env, host_info, block)};
+            if (handle) {
+                handle->handle_or |= constant;
+            }
+            return handle;
+        }
         std::optional lhs{TrackCached(inst->Arg(0), env, host_info, block)};
         std::optional rhs{TrackCached(inst->Arg(1), env, host_info, block)};
         if (!lhs || !rhs) {
@@ -1731,6 +1805,7 @@ std::optional<ConstBufferAddr> TryGetConstBuffer(const IR::Inst* inst, Environme
             .size_shift = lhs->size_shift,
             .count = lhs->count,
             .has_secondary = true,
+            .handle_or = lhs->handle_or | rhs->handle_or,
         };
     }
     case IR::Opcode::ShiftLeftLogical32: {
@@ -1745,6 +1820,7 @@ std::optional<ConstBufferAddr> TryGetConstBuffer(const IR::Inst* inst, Environme
         std::optional lhs{TrackCached(inst->Arg(0), env, host_info, block)};
         if (lhs) {
             lhs->shift_left = shift.U32();
+            lhs->handle_or <<= shift.U32();
         }
         return lhs;
     }
@@ -1779,6 +1855,7 @@ std::optional<ConstBufferAddr> TryGetConstBuffer(const IR::Inst* inst, Environme
             // zero here is not taken to mean the handle is zero.
             const u32 mask{op2.U32()};
             lhs->shift_left = mask == 0 ? 0U : static_cast<u32>(std::countr_zero(mask));
+            lhs->handle_or &= mask;
         }
         return lhs;
         break;
@@ -1917,12 +1994,29 @@ std::optional<TextureInst> MakeInst(Environment& env, IR::Block* block, IR::Inst
             WarnDroppedImageWrite(inst);
             return std::nullopt;
         } else {
+            // (word & mask) | sampler constant: the program gives the texture index, and the
+            // constant goes where it goes for a whole word (TextureDescriptor::handle_or).
+            IR::Value handle{inst.Arg(0)};
+            u32 handle_or{};
+            bool masked_word{};
+            if (const IR::Value start{ResolveConditionalPhi(handle, block)}; !start.IsImmediate()) {
+                const IR::Inst& root{*start.InstRecursive()};
+                if (IsMaskedWordWithConstant(root, block)) {
+                    masked_word = true;
+                    const size_t word_arg{root.Arg(0).IsImmediate() ? size_t{1} : size_t{0}};
+                    const u32 constant{root.Arg(1 - word_arg).U32()};
+                    if ((constant & HANDLE_TEXTURE_MASK) == 0) {
+                        handle = root.Arg(word_arg);
+                        handle_or = constant;
+                    }
+                }
+            }
             // Read from a storage buffer (a handle table): computed for each draw.
             std::vector<u32> code;
             int budget = 4096;
             g_handle_failure = IR::Opcode::Void;
             g_handle_too_deep = false;
-            bool built{g_handle_programs && BuildHandleProgram(inst.Arg(0), code, budget, block) &&
+            bool built{g_handle_programs && BuildHandleProgram(handle, code, budget, block) &&
                        !g_handle_too_deep};
             bool too_deep{g_handle_too_deep};
             IR::Value index{};
@@ -1938,7 +2032,7 @@ std::optional<TextureInst> MakeInst(Environment& env, IR::Block* block, IR::Inst
                 g_handle_index = IR::Value{};
                 g_handle_index_allowed = true;
                 g_handle_too_deep = false;
-                built = BuildHandleProgram(inst.Arg(0), code, budget, block) && !g_handle_too_deep;
+                built = BuildHandleProgram(handle, code, budget, block) && !g_handle_too_deep;
                 too_deep = too_deep || g_handle_too_deep;
                 g_handle_index_allowed = false;
                 index = built ? g_handle_index : IR::Value{};
@@ -1951,7 +2045,7 @@ std::optional<TextureInst> MakeInst(Environment& env, IR::Block* block, IR::Inst
                 budget = 4096;
                 g_handle_first_instance = true;
                 g_handle_too_deep = false;
-                built = BuildHandleProgram(inst.Arg(0), code, budget, block) && !g_handle_too_deep;
+                built = BuildHandleProgram(handle, code, budget, block) && !g_handle_too_deep;
                 too_deep = too_deep || g_handle_too_deep;
                 g_handle_first_instance = false;
             }
@@ -2047,6 +2141,8 @@ std::optional<TextureInst> MakeInst(Environment& env, IR::Block* block, IR::Inst
                 .count = count,
                 .has_secondary = false,
                 .handle_program = static_cast<u32>(it - programs.begin()),
+                .handle_or = handle_or,
+                .masked_word = masked_word,
             };
         }
     } else {
@@ -2213,7 +2309,8 @@ public:
                    desc.secondary_shift_left == existing.secondary_shift_left &&
                    desc.count == existing.count && desc.size_shift == existing.size_shift &&
                    desc.handle_program == existing.handle_program &&
-                   desc.handle_is_pointer_word == existing.handle_is_pointer_word;
+                   desc.handle_is_pointer_word == existing.handle_is_pointer_word &&
+                   desc.handle_or == existing.handle_or;
         })};
         // TODO: Read this from TIC
         texture_descriptors[index].is_multisample |= desc.is_multisample;
@@ -2437,7 +2534,7 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
     bool last_is_integer{false};
     const auto is_texture_pixel_format_integer{[&](const ConstBufferAddr& cbuf_addr) {
         if (cbuf_addr.handle_program != ~0U) {
-            // Every handle program is at cbuf 0 offset 0: there is no handle to read there.
+            // Every handle program is at cbuf 0 offset 0: not a handle to keep as the last.
             return IsTexturePixelFormatIntegerCached(env, cbuf_addr);
         }
         // By handle: textures read with one sampler can share the constant buffer word of it.
@@ -2665,6 +2762,7 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
                     .handle_program = cbuf.handle_program,
                     .is_descriptor_array = cbuf.count > 1,
                     .handle_is_pointer_word = texture_inst.pointer_word,
+                    .handle_or = cbuf.handle_or,
                 });
                 flags.is_integer.Assign(is_integer ? 1 : 0);
             }

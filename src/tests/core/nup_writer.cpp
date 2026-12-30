@@ -3255,6 +3255,534 @@ TEST_CASE("Jamboree Edition with one base and a TV update starts its pipe launch
           (launch_tv ? Common::WallClock::Switch2CNTFRQ : Common::WallClock::CNTFRQ));
 }
 
+TEST_CASE("Jamboree Edition dual-base NUP keeps its launcher through extract and repack",
+          "[nup][boot-inputs][jamboree]") {
+    constexpr u64 LauncherId = 0x0100965017338000ULL;
+    constexpr u64 TvId = 0x0400965017338001ULL;
+    constexpr u64 DlcId = 0x0100965017339001ULL;
+    auto build = Common::HexStringToArray<16>("a48358d03301b958fbf997bf3cb2dc86");
+    bool launch_launcher = true;
+    SECTION("Verified Switch 1 launcher") {}
+    SECTION("Switch 1 base without the Edition launcher") {
+        build = Common::HexStringToArray<16>("d70ce1726c979e45ed4200e9c2b23b2a");
+        launch_launcher = false;
+    }
+    TempDir t;
+    const auto root = t.path / "dump";
+    std::string main(0x100, '\0');
+    main.replace(0, 4, "NSO0");
+    std::copy(build.begin(), build.end(), main.begin() + 0x40);
+    Put(root / "base/exefs/main", main);
+    Put(root / "base/exefs/main.npdm", BootNpdm(LauncherId, false));
+    Put(root / "base/romfs/launcher.bin", "launcher");
+    main[0x40] = 'T';
+    Put(root / "updates/65536/exefs/main", main);
+    Put(root / "updates/65536/exefs/main.npdm", BootNpdm(TvId, true));
+    Put(root / "updates/65536/romfs/tv.bin", "tv");
+    Put(root / "dlc/0100965017339001/0/romfs/dlc.bin", "dlc");
+    const auto packed = t.path / "packed.nup";
+    REQUIRE(FileSys::Nup::PackDump(root, packed) == FileSys::Nup::PackResult::Success);
+    const auto dual = PatchArchive(ReadAll(packed), [&](std::string& bytes, u64 toc) {
+        const auto second = toc + 0x30 + 0x40;
+        SetLe(bytes, second, TvId, 8);
+        SetLe(bytes, second + 0x14, 0, 4);
+        bytes[second + 0x18] = 0;
+    });
+    const auto dual_path = t.path / "dual.nup";
+    Put(dual_path, Read(dual));
+    const auto check_boot = [&](const FileSys::VirtualFile& file) {
+        Loader::AppLoader_NUP boot{file, 0};
+        u64 id{};
+        REQUIRE(boot.ReadProgramId(id) == Loader::ResultStatus::Success);
+        CHECK(id == (launch_launcher ? LauncherId : TvId));
+        FileSys::VirtualFile romfs;
+        REQUIRE(boot.ReadRomFS(romfs) == Loader::ResultStatus::Success);
+        const auto tree = FileSys::ExtractRomFS(romfs);
+        REQUIRE(tree);
+        if (launch_launcher) {
+            REQUIRE(tree->GetFile("launcher.bin"));
+            CHECK(Read(tree->GetFile("launcher.bin")) == "launcher");
+            CHECK_FALSE(tree->GetFile("tv.bin"));
+        } else {
+            REQUIRE(tree->GetFile("tv.bin"));
+            CHECK(Read(tree->GetFile("tv.bin")) == "tv");
+            CHECK_FALSE(tree->GetFile("launcher.bin"));
+        }
+    };
+    check_boot(dual);
+    {
+        FileSys::NupContainer container{dual};
+        REQUIRE(container.GetStatus() == Loader::ResultStatus::Success);
+        REQUIRE(container.GetPackages().size() == 3);
+        CHECK(container.GetPackages()[0].title_id == LauncherId);
+        CHECK(container.GetPackages()[1].title_id == TvId);
+        CHECK(container.GetPackages()[2].title_id == DlcId);
+    }
+
+    const auto out = t.path / "extracted";
+    std::string error;
+    REQUIRE(FileSys::Nup::ExtractNup(dual_path, out, {}, nullptr, &error) ==
+            FileSys::Nup::ExtractResult::Success);
+    INFO(error);
+    CHECK(fs::exists(out / "base/exefs/main"));
+    CHECK(fs::exists(out / "base2/exefs/main"));
+    CHECK(fs::exists(out / "dlc/0100965017339001/0/romfs/dlc.bin"));
+
+    const auto repacked = t.path / "repacked.nup";
+    REQUIRE(FileSys::Nup::PackDump(out, repacked) == FileSys::Nup::PackResult::Success);
+    FileSys::RealVfsFilesystem vfs;
+    const auto file =
+        vfs.OpenFile(Common::FS::PathToUTF8String(repacked), FileSys::OpenMode::Read);
+    REQUIRE(file);
+    FileSys::NupContainer container{file};
+    REQUIRE(container.GetStatus() == Loader::ResultStatus::Success);
+    REQUIRE(container.GetPackages().size() == 3);
+    CHECK(container.GetPackages()[0].title_id == LauncherId);
+    CHECK(container.GetPackages()[1].title_id == TvId);
+    CHECK(container.GetPackages()[2].title_id == DlcId);
+    check_boot(file);
+}
+
+TEST_CASE("NUP loose dump lookup recognizes numbered base folders", "[nup]") {
+    TempDir t;
+    SECTION("Split extraction layout resolves to the dump root") {
+        const auto root = t.path / "games";
+        Put(root / "base/exefs/main", "launcher");
+        Put(root / "base/exefs/main.npdm", BootNpdm(0x0100965017338000ULL, false));
+        Put(root / "base/romfs/base.bin", "base");
+        Put(root / "base2/exefs/main", "tv");
+        Put(root / "base2/exefs/main.npdm", BootNpdm(0x0400965017338001ULL, true));
+        Put(root / "base2/romfs/tv.bin", "tv");
+        const auto resolved = FileSys::Nup::DumpRootFromMain(root / "base2/exefs/main");
+        REQUIRE(resolved);
+        CHECK(*resolved == root);
+    }
+    SECTION("Bare dump named base2 stays resolvable") {
+        const auto root = t.path / "games" / "base2";
+        Put(root / "exefs/main", "main");
+        Put(root / "exefs/main.npdm", Npdm(TitleId));
+        Put(root / "romfs/file", "rom");
+        const auto resolved = FileSys::Nup::DumpRootFromMain(root / "exefs/main");
+        REQUIRE(resolved);
+        CHECK(*resolved == root);
+    }
+    SECTION("Bare dump nested under a bare dump keeps its own root") {
+        const auto root = t.path / "games" / "Game";
+        Put(root / "exefs/main", "parent");
+        Put(root / "exefs/main.npdm", BootNpdm(TitleId, true));
+        Put(root / "romfs/parent.bin", "parent");
+        Put(root / "base2/exefs/main", "child");
+        Put(root / "base2/exefs/main.npdm", BootNpdm(TitleId + 0x2000, true));
+        Put(root / "base2/romfs/child.bin", "child");
+        const auto resolved = FileSys::Nup::DumpRootFromMain(root / "base2/exefs/main");
+        REQUIRE(resolved);
+        CHECK(*resolved == root / "base2");
+    }
+}
+
+TEST_CASE("PackDump accepts split multi-base dumps without a bootable first base", "[nup]") {
+    TempDir t;
+    const auto root = t.path / "dump";
+    enum class FirstBase { RomFS, RootFiles, IncompleteExeFS };
+    FirstBase first_base = FirstBase::RomFS;
+    SECTION("First base has only RomFS") {}
+    SECTION("First base has only root-level files") {
+        first_base = FirstBase::RootFiles;
+    }
+    SECTION("First base has an incomplete ExeFS") {
+        first_base = FirstBase::IncompleteExeFS;
+    }
+    if (first_base == FirstBase::RomFS) {
+        Put(root / "base/romfs/base.bin", "base");
+    } else if (first_base == FirstBase::RootFiles) {
+        Put(root / "base/extra.bin", "extra");
+        Put(root / "updates/65536/exefs/main", "update");
+        Put(root / "updates/65536/exefs/main.npdm", Npdm(TitleId));
+        Put(root / "updates/65536/romfs/update.bin", "update");
+    } else {
+        Put(root / "base/exefs/main", "incomplete");
+    }
+    Put(root / "base2/exefs/main", "edition");
+    Put(root / "base2/exefs/main.npdm", BootNpdm(TitleId, true));
+    Put(root / "base2/romfs/tv.bin", "tv");
+    const auto archive = t.path / "dump.nup";
+    std::string error;
+    REQUIRE(FileSys::Nup::PackDump(root, archive, {}, {}, nullptr, &error) ==
+            FileSys::Nup::PackResult::Success);
+    INFO(error);
+    FileSys::RealVfsFilesystem vfs;
+    const auto file = vfs.OpenFile(archive.string(), FileSys::OpenMode::Read);
+    REQUIRE(file);
+    FileSys::NupContainer nup{file};
+    REQUIRE(nup.GetStatus() == Loader::ResultStatus::Success);
+    REQUIRE(nup.GetPackages().size() == (first_base == FirstBase::RootFiles ? 3 : 2));
+    CHECK(nup.GetPackages()[0].kind == NupContainer::PackageKind::Base);
+    CHECK(nup.GetPackages()[0].title_id == TitleId);
+    const auto boot_romfs = nup.GetRomFSDir(0);
+    REQUIRE(boot_romfs);
+    REQUIRE(boot_romfs->GetFile("tv.bin"));
+    CHECK(Read(boot_romfs->GetFile("tv.bin")) == "tv");
+    CHECK(nup.GetPackages()[1].kind == NupContainer::PackageKind::Base);
+    if (first_base == FirstBase::RomFS) {
+        const auto other_romfs = nup.GetRomFSDir(1);
+        REQUIRE(other_romfs);
+        REQUIRE(other_romfs->GetFile("base.bin"));
+        CHECK(Read(other_romfs->GetFile("base.bin")) == "base");
+    } else if (first_base == FirstBase::RootFiles) {
+        const auto other_dir = nup.GetPackageDir(1);
+        REQUIRE(other_dir);
+        REQUIRE(other_dir->GetFile("extra.bin"));
+        CHECK(Read(other_dir->GetFile("extra.bin")) == "extra");
+        CHECK(nup.GetPackages()[2].kind == NupContainer::PackageKind::Update);
+        CHECK_FALSE(nup.GetPackages()[2].standalone_update);
+    } else {
+        const auto other_exefs = nup.GetExeFSDir(1);
+        REQUIRE(other_exefs);
+        REQUIRE(other_exefs->GetFile("main"));
+        CHECK(Read(other_exefs->GetFile("main")) == "incomplete");
+    }
+    CHECK(Loader::IsBootableGameContainer(file, Loader::FileType::NUP));
+    Loader::AppLoader_NUP boot{file, 0};
+    u64 program_id{};
+    REQUIRE(boot.ReadProgramId(program_id) == Loader::ResultStatus::Success);
+    CHECK(program_id == TitleId);
+}
+
+TEST_CASE("PackDump packs a bare root dump even when base holds stray files", "[nup]") {
+    TempDir t;
+    const auto root = t.path / "Game";
+    Put(root / "ExeFS/main", "main");
+    Put(root / "ExeFS/main.npdm", Npdm(TitleId));
+    Put(root / "RomFS/file", "rom");
+    Put(root / "base/notes.txt", "stray");
+    const auto archive = t.path / "Game.nup";
+    REQUIRE(FileSys::Nup::PackDump(root, archive) == FileSys::Nup::PackResult::Success);
+    FileSys::RealVfsFilesystem vfs;
+    const auto file = vfs.OpenFile(archive.string(), FileSys::OpenMode::Read);
+    REQUIRE(file);
+    FileSys::NupContainer nup{file};
+    REQUIRE(nup.GetStatus() == Loader::ResultStatus::Success);
+    REQUIRE(nup.GetPackages().size() == 1);
+    CHECK(nup.GetPackages()[0].kind == NupContainer::PackageKind::Base);
+    const auto exefs = nup.GetExeFSDir(0);
+    REQUIRE(exefs);
+    REQUIRE(exefs->GetFile("main"));
+    CHECK(Read(exefs->GetFile("main")) == "main");
+    const auto romfs = nup.GetRomFSDir(0);
+    REQUIRE(romfs);
+    REQUIRE(romfs->GetFile("file"));
+    CHECK(Read(romfs->GetFile("file")) == "rom");
+    CHECK_FALSE(nup.GetPackageDir(0)->GetFile("notes.txt"));
+}
+
+TEST_CASE("ExtractNup and PackDump keep a complete numbered base", "[nup]") {
+    constexpr u64 FirstId = TitleId;
+    constexpr u64 SecondId = TitleId + 0x2000;
+    bool empty_first = false;
+    SECTION("First base has ExeFS without RomFS") {}
+    SECTION("First base is empty") {
+        empty_first = true;
+    }
+    TempDir t;
+    const auto root = t.path / "dump";
+    std::string main(0x100, '\0');
+    main.replace(0, 4, "NSO0");
+    Put(root / "base/exefs/main", main);
+    Put(root / "base/exefs/main.npdm", BootNpdm(FirstId, true));
+    if (empty_first) {
+        Put(root / "base/placeholder.txt", "placeholder");
+        fs::create_directories(root / "base/emptydir");
+    }
+    Put(root / "updates/65536/exefs/main", main);
+    Put(root / "updates/65536/exefs/main.npdm", BootNpdm(SecondId, true));
+    Put(root / "updates/65536/romfs/tv.bin", "tv");
+    const auto packed = t.path / "packed.nup";
+    REQUIRE(FileSys::Nup::PackDump(root, packed) == FileSys::Nup::PackResult::Success);
+    FileSys::RealVfsFilesystem vfs;
+    const auto packed_file =
+        vfs.OpenFile(Common::FS::PathToUTF8String(packed), FileSys::OpenMode::Read);
+    REQUIRE(packed_file);
+    std::optional<u32> empty_dir;
+    {
+        FileSys::NupContainer container{packed_file};
+        REQUIRE(container.GetStatus() == Loader::ResultStatus::Success);
+        REQUIRE(container.GetPackages().size() == 2);
+        if (empty_first) {
+            empty_dir = container.FindPackageSubdirectoryIndex(0, "emptydir");
+            REQUIRE(empty_dir);
+        }
+    }
+    const auto dual = PatchArchive(ReadAll(packed), [&](std::string& bytes, u64 toc) {
+        const auto first = toc + 0x30;
+        const auto second = first + 0x40;
+        if (empty_first) {
+            SetLe(bytes, first + 0x08, *empty_dir, 4);
+            SetLe(bytes, first + 0x0C, 0xFFFFFFFFULL, 4);
+            SetLe(bytes, first + 0x10, 0xFFFFFFFFULL, 4);
+        }
+        SetLe(bytes, second, SecondId, 8);
+        SetLe(bytes, second + 0x14, 0, 4);
+        bytes[second + 0x18] = 0;
+    });
+    const auto dual_path = t.path / "dual.nup";
+    Put(dual_path, Read(dual));
+    const auto out = t.path / "extracted";
+    std::string error;
+    REQUIRE(FileSys::Nup::ExtractNup(dual_path, out, {}, nullptr, &error) ==
+            FileSys::Nup::ExtractResult::Success);
+    INFO(error);
+    if (empty_first) {
+        CHECK(fs::exists(out / "base"));
+        CHECK_FALSE(fs::exists(out / "base/exefs/main"));
+    } else {
+        CHECK(fs::exists(out / "base/exefs/main"));
+        CHECK_FALSE(fs::exists(out / "base/romfs"));
+    }
+    CHECK(fs::exists(out / "base2/exefs/main"));
+    CHECK(fs::exists(out / "base2/romfs/tv.bin"));
+
+    const auto repacked = t.path / "repacked.nup";
+    REQUIRE(FileSys::Nup::PackDump(out, repacked, {}, {}, nullptr, &error) ==
+            FileSys::Nup::PackResult::Success);
+    INFO(error);
+    const auto repacked_file =
+        vfs.OpenFile(Common::FS::PathToUTF8String(repacked), FileSys::OpenMode::Read);
+    REQUIRE(repacked_file);
+    FileSys::NupContainer nup{repacked_file};
+    REQUIRE(nup.GetStatus() == Loader::ResultStatus::Success);
+    REQUIRE(nup.GetPackages().size() == (empty_first ? 1 : 2));
+    CHECK(nup.GetPackages()[0].title_id == SecondId);
+    const auto romfs = nup.GetRomFSDir(0);
+    REQUIRE(romfs);
+    REQUIRE(romfs->GetFile("tv.bin"));
+    CHECK(Read(romfs->GetFile("tv.bin")) == "tv");
+    CHECK(Loader::IsBootableGameContainer(repacked_file, Loader::FileType::NUP));
+    Loader::AppLoader_NUP boot{repacked_file, 0};
+    u64 program_id{};
+    REQUIRE(boot.ReadProgramId(program_id) == Loader::ResultStatus::Success);
+    CHECK(program_id == SecondId);
+    FileSys::VirtualFile boot_romfs;
+    REQUIRE(boot.ReadRomFS(boot_romfs) == Loader::ResultStatus::Success);
+    const auto tree = FileSys::ExtractRomFS(boot_romfs);
+    REQUIRE(tree);
+    REQUIRE(tree->GetFile("tv.bin"));
+    CHECK(Read(tree->GetFile("tv.bin")) == "tv");
+}
+
+TEST_CASE("ExtractNup and PackDump prefer the complete base over an empty RomFS folder", "[nup]") {
+    constexpr u64 FirstId = TitleId;
+    constexpr u64 SecondId = TitleId + 0x2000;
+    TempDir t;
+    const auto root = t.path / "dump";
+    std::string main(0x100, '\0');
+    main.replace(0, 4, "NSO0");
+    Put(root / "base/exefs/main", main);
+    Put(root / "base/exefs/main.npdm", BootNpdm(FirstId, true));
+    Put(root / "base/romfs/.listing", "listing");
+    Put(root / "updates/65536/exefs/main", main);
+    Put(root / "updates/65536/exefs/main.npdm", BootNpdm(SecondId, true));
+    Put(root / "updates/65536/romfs/tv.bin", "tv");
+    const auto packed = t.path / "packed.nup";
+    REQUIRE(FileSys::Nup::PackDump(root, packed) == FileSys::Nup::PackResult::Success);
+    const auto dual = PatchArchive(ReadAll(packed), [&](std::string& bytes, u64 toc) {
+        const auto second = toc + 0x30 + 0x40;
+        SetLe(bytes, second, SecondId, 8);
+        SetLe(bytes, second + 0x14, 0, 4);
+        bytes[second + 0x18] = 0;
+    });
+    const auto dual_path = t.path / "dual.nup";
+    Put(dual_path, Read(dual));
+    const auto out = t.path / "extracted";
+    std::string error;
+    REQUIRE(FileSys::Nup::ExtractNup(dual_path, out, {}, nullptr, &error) ==
+            FileSys::Nup::ExtractResult::Success);
+    INFO(error);
+    CHECK(fs::exists(out / "base/exefs/main"));
+    CHECK(fs::exists(out / "base/romfs"));
+    CHECK_FALSE(fs::exists(out / "base/romfs/tv.bin"));
+    CHECK(fs::exists(out / "base2/exefs/main"));
+    CHECK(fs::exists(out / "base2/romfs/tv.bin"));
+
+    const auto repacked = t.path / "repacked.nup";
+    REQUIRE(FileSys::Nup::PackDump(out, repacked, {}, {}, nullptr, &error) ==
+            FileSys::Nup::PackResult::Success);
+    INFO(error);
+    FileSys::RealVfsFilesystem vfs;
+    const auto file = vfs.OpenFile(Common::FS::PathToUTF8String(repacked), FileSys::OpenMode::Read);
+    REQUIRE(file);
+    FileSys::NupContainer nup{file};
+    REQUIRE(nup.GetStatus() == Loader::ResultStatus::Success);
+    REQUIRE(nup.GetPackages().size() == 2);
+    CHECK(nup.GetPackages()[0].title_id == SecondId);
+    const auto romfs = nup.GetRomFSDir(0);
+    REQUIRE(romfs);
+    REQUIRE(romfs->GetFile("tv.bin"));
+    CHECK(Read(romfs->GetFile("tv.bin")) == "tv");
+    CHECK(Loader::IsBootableGameContainer(file, Loader::FileType::NUP));
+    Loader::AppLoader_NUP boot{file, 0};
+    u64 program_id{};
+    REQUIRE(boot.ReadProgramId(program_id) == Loader::ResultStatus::Success);
+    CHECK(program_id == SecondId);
+    FileSys::VirtualFile boot_romfs;
+    REQUIRE(boot.ReadRomFS(boot_romfs) == Loader::ResultStatus::Success);
+    const auto tree = FileSys::ExtractRomFS(boot_romfs);
+    REQUIRE(tree);
+    REQUIRE(tree->GetFile("tv.bin"));
+    CHECK(Read(tree->GetFile("tv.bin")) == "tv");
+}
+
+TEST_CASE("PackDump rejects a split multi-base dump whose ExeFS and RomFS live in different bases",
+          "[nup]") {
+    constexpr u64 SecondId = TitleId + 0x2000;
+    TempDir t;
+    const auto root = t.path / "dump";
+    Put(root / "base/romfs/base.bin", "base");
+    Put(root / "updates/65536/exefs/main", "edition");
+    Put(root / "updates/65536/exefs/main.npdm", BootNpdm(SecondId, true));
+    const auto packed = t.path / "packed.nup";
+    REQUIRE(FileSys::Nup::PackDump(root, packed) == FileSys::Nup::PackResult::Success);
+    const auto dual = PatchArchive(ReadAll(packed), [&](std::string& bytes, u64 toc) {
+        const auto second = toc + 0x30 + 0x40;
+        SetLe(bytes, second, SecondId, 8);
+        SetLe(bytes, second + 0x14, 0, 4);
+        bytes[second + 0x18] = 0;
+    });
+    const auto dual_path = t.path / "dual.nup";
+    Put(dual_path, Read(dual));
+    const auto out = t.path / "extracted";
+    std::string error;
+    REQUIRE(FileSys::Nup::ExtractNup(dual_path, out, {}, nullptr, &error) ==
+            FileSys::Nup::ExtractResult::Success);
+    INFO(error);
+    CHECK(fs::exists(out / "base/romfs/base.bin"));
+    CHECK(fs::exists(out / "base2/exefs/main"));
+    CHECK_FALSE(fs::exists(out / "base2/romfs"));
+    CHECK_FALSE(FileSys::Nup::IsLooseDump(out));
+    const auto repacked = t.path / "repacked.nup";
+    CHECK(FileSys::Nup::PackDump(out, repacked, {}, {}, nullptr, &error) ==
+          FileSys::Nup::PackResult::InvalidSource);
+}
+
+TEST_CASE("PackDump rejects a matching native base that lacks RomFS", "[nup]") {
+    constexpr u64 LegacyId = 0x0100ABCD00010000ULL;
+    constexpr u64 EditionId = TitleId + 1;
+    TempDir t;
+    const auto root = t.path / "dump";
+    std::string main(0x100, '\0');
+    main.replace(0, 4, "NSO0");
+    Put(root / "base/exefs/main", main);
+    Put(root / "base/exefs/main.npdm", BootNpdm(LegacyId, false));
+    Put(root / "base/romfs/base.bin", "base");
+    Put(root / "updates/65536/exefs/main", main);
+    Put(root / "updates/65536/exefs/main.npdm", BootNpdm(EditionId, true));
+    const auto packed = t.path / "packed.nup";
+    REQUIRE(FileSys::Nup::PackDump(root, packed) == FileSys::Nup::PackResult::Success);
+    const auto dual = PatchArchive(ReadAll(packed), [&](std::string& bytes, u64 toc) {
+        const auto second = toc + 0x30 + 0x40;
+        SetLe(bytes, second, EditionId, 8);
+        SetLe(bytes, second + 0x14, 0, 4);
+        bytes[second + 0x18] = 0;
+    });
+    const auto dual_path = t.path / "dual.nup";
+    Put(dual_path, Read(dual));
+    const auto out = t.path / "extracted";
+    std::string error;
+    REQUIRE(FileSys::Nup::ExtractNup(dual_path, out, {}, nullptr, &error) ==
+            FileSys::Nup::ExtractResult::Success);
+    CHECK(fs::exists(out / "base/exefs/main"));
+    CHECK(fs::exists(out / "base/romfs/base.bin"));
+    CHECK(fs::exists(out / "base2/exefs/main"));
+    CHECK_FALSE(fs::exists(out / "base2/romfs"));
+    CHECK_FALSE(FileSys::Nup::IsLooseDump(out));
+    const auto repacked = t.path / "repacked.nup";
+    CHECK(FileSys::Nup::PackDump(out, repacked, {}, {}, nullptr, &error) ==
+          FileSys::Nup::PackResult::InvalidSource);
+}
+
+TEST_CASE("PackDump validates numbered bases with the raw NPDM program ID fallback", "[nup]") {
+    constexpr u64 LegacyId = 0x0100ABCD00010000ULL;
+    constexpr u64 EditionId = 0x0400ABCD00010001ULL;
+    TempDir t;
+    const auto root = t.path / "dump";
+    std::string main(0x100, '\0');
+    main.replace(0, 4, "NSO0");
+    Put(root / "base/exefs/main", main);
+    Put(root / "base/exefs/main.npdm", Npdm(LegacyId));
+    Put(root / "base/romfs/base.bin", "base");
+    Put(root / "base2/exefs/main", main);
+    Put(root / "base2/exefs/main.npdm", BootNpdm(EditionId, true));
+    bool base2_romfs = false;
+    SECTION("Native base without RomFS is rejected") {}
+    SECTION("Native base with RomFS is kept") {
+        base2_romfs = true;
+        Put(root / "base2/romfs/tv.bin", "tv");
+    }
+    const auto archive = t.path / "dump.nup";
+    std::string error;
+    if (!base2_romfs) {
+        CHECK_FALSE(FileSys::Nup::IsLooseDump(root));
+        CHECK(FileSys::Nup::PackDump(root, archive, {}, {}, nullptr, &error) ==
+              FileSys::Nup::PackResult::InvalidSource);
+        return;
+    }
+    REQUIRE(FileSys::Nup::PackDump(root, archive, {}, {}, nullptr, &error) ==
+            FileSys::Nup::PackResult::Success);
+    FileSys::RealVfsFilesystem vfs;
+    const auto file = vfs.OpenFile(archive.string(), FileSys::OpenMode::Read);
+    REQUIRE(file);
+    FileSys::NupContainer nup{file};
+    REQUIRE(nup.GetStatus() == Loader::ResultStatus::Success);
+    REQUIRE(nup.GetPackages().size() == 2);
+    CHECK(nup.GetPackages()[0].title_id == LegacyId);
+    CHECK(nup.GetPackages()[1].title_id == EditionId);
+    Loader::AppLoader_NUP boot{file, 0};
+    u64 program_id{};
+    REQUIRE(boot.ReadProgramId(program_id) == Loader::ResultStatus::Success);
+    CHECK(program_id == EditionId);
+    FileSys::VirtualFile romfs;
+    REQUIRE(boot.ReadRomFS(romfs) == Loader::ResultStatus::Success);
+    const auto tree = FileSys::ExtractRomFS(romfs);
+    REQUIRE(tree);
+    REQUIRE(tree->GetFile("tv.bin"));
+    CHECK(Read(tree->GetFile("tv.bin")) == "tv");
+}
+
+TEST_CASE("PackDump keeps a valid bare root dump over numbered base folders", "[nup]") {
+    TempDir t;
+    const auto root = t.path / "Game";
+    Put(root / "ExeFS/main", "root main");
+    Put(root / "ExeFS/main.npdm", BootNpdm(TitleId, true));
+    Put(root / "RomFS/file", "root rom");
+    Put(root / "base/notes.txt", "stray");
+    Put(root / "base2/exefs/main", "numbered main");
+    Put(root / "base2/exefs/main.npdm", BootNpdm(TitleId + 0x2000, true));
+    const auto archive = t.path / "Game.nup";
+    std::string error;
+    REQUIRE(FileSys::Nup::PackDump(root, archive, {}, {}, nullptr, &error) ==
+            FileSys::Nup::PackResult::Success);
+    INFO(error);
+    FileSys::RealVfsFilesystem vfs;
+    const auto file = vfs.OpenFile(archive.string(), FileSys::OpenMode::Read);
+    REQUIRE(file);
+    FileSys::NupContainer nup{file};
+    REQUIRE(nup.GetStatus() == Loader::ResultStatus::Success);
+    REQUIRE(nup.GetPackages().size() == 1);
+    CHECK(nup.GetPackages()[0].title_id == TitleId);
+    const auto exefs = nup.GetExeFSDir(0);
+    REQUIRE(exefs);
+    REQUIRE(exefs->GetFile("main"));
+    CHECK(Read(exefs->GetFile("main")) == "root main");
+    const auto romfs = nup.GetRomFSDir(0);
+    REQUIRE(romfs);
+    REQUIRE(romfs->GetFile("file"));
+    CHECK(Read(romfs->GetFile("file")) == "root rom");
+    CHECK(Loader::IsBootableGameContainer(file, Loader::FileType::NUP));
+    Loader::AppLoader_NUP boot{file, 0};
+    u64 program_id{};
+    REQUIRE(boot.ReadProgramId(program_id) == Loader::ResultStatus::Success);
+    CHECK(program_id == TitleId);
+}
+
 TEST_CASE("Multi-program Switch 2 Edition NUP mounts distinct RomFS per program index",
           "[nup][boot-inputs]") {
     constexpr u64 Switch1Id = 0x010019A01E2F2000ULL;

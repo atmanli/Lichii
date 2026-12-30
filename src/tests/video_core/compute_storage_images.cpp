@@ -5,6 +5,7 @@
 #include <array>
 #include <bit>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -12,6 +13,7 @@
 #include <optional>
 #include <semaphore>
 #include <span>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -113,6 +115,9 @@ constexpr GPUVAddr VertexProgram = Program + 0x1030; ///< Its code is aligned, n
 constexpr GPUVAddr SplitPages = GpuBase + 0x100000;  ///< See Fixture::MapSplit
 constexpr GPUVAddr Between = Other + 0x1800;         ///< Starts between the split pages
 constexpr u32 StoragePointer = 0x310; ///< In constant buffer 0, where NVN keeps them
+
+using Topology = Tegra::Engines::Maxwell3D::Regs::PrimitiveTopology;
+constexpr u32 WaitForIdle = 0x44; ///< The 3D engine's method
 
 /// What writes to the split pages (Fixture::TryWriteSplit)
 enum class SplitWrite { Draw, ImageCopy };
@@ -225,6 +230,16 @@ struct ScopedRenderThread {
     const bool ampere = Tegra::g_nx2_ampere.load();
 };
 
+/// A command that reads or writes, or one of the memory barriers around them
+struct WatchedCommand {
+    enum class Kind { Draw, DrawIndexed, Dispatch, CopyToImage, Barrier };
+    Kind kind;
+    VkPipelineStageFlags2 src_stages{};
+    VkAccessFlags2 src_access{};
+    VkPipelineStageFlags2 dst_stages{};
+    VkAccessFlags2 dst_access{};
+};
+
 /// Watches the commands a device records: Vulkan takes no dispatch inside a render pass.
 class CommandWatch {
 public:
@@ -233,6 +248,7 @@ public:
         original = dispatch;
         in_pass.clear();
         pass_widths.clear();
+        commands.clear();
         dispatches = 0;
         dispatches_in_pass = 0;
         dispatch.vkCmdBeginRenderPass = [](VkCommandBuffer cmdbuf,
@@ -258,8 +274,50 @@ public:
                 ++dispatches;
                 dispatches_in_pass += in_pass[cmdbuf] ? 1 : 0;
             }
+            Note({.kind = WatchedCommand::Kind::Dispatch});
             original.vkCmdDispatch(cmdbuf, x, y, z);
         };
+        dispatch.vkCmdDraw = [](VkCommandBuffer cmdbuf, u32 vertices, u32 instances,
+                                u32 first_vertex, u32 first_instance) {
+            Note({.kind = WatchedCommand::Kind::Draw});
+            original.vkCmdDraw(cmdbuf, vertices, instances, first_vertex, first_instance);
+        };
+        dispatch.vkCmdDrawIndexed = [](VkCommandBuffer cmdbuf, u32 indices, u32 instances,
+                                       u32 first_index, s32 vertex_offset, u32 first_instance) {
+            Note({.kind = WatchedCommand::Kind::DrawIndexed});
+            original.vkCmdDrawIndexed(cmdbuf, indices, instances, first_index, vertex_offset,
+                                      first_instance);
+        };
+        dispatch.vkCmdCopyBufferToImage = [](VkCommandBuffer cmdbuf, VkBuffer buffer, VkImage image,
+                                             VkImageLayout image_layout, u32 num_regions,
+                                             const VkBufferImageCopy* regions) {
+            Note({.kind = WatchedCommand::Kind::CopyToImage});
+            original.vkCmdCopyBufferToImage(cmdbuf, buffer, image, image_layout, num_regions,
+                                            regions);
+        };
+        dispatch.vkCmdPipelineBarrier = [](VkCommandBuffer cmdbuf, VkPipelineStageFlags src,
+                                           VkPipelineStageFlags dst, VkDependencyFlags flags,
+                                           u32 num_memory, const VkMemoryBarrier* memory,
+                                           u32 num_buffers, const VkBufferMemoryBarrier* buffers,
+                                           u32 num_images, const VkImageMemoryBarrier* images) {
+            for (u32 index = 0; index < num_memory; ++index) {
+                Note({WatchedCommand::Kind::Barrier, src, memory[index].srcAccessMask, dst,
+                      memory[index].dstAccessMask});
+            }
+            original.vkCmdPipelineBarrier(cmdbuf, src, dst, flags, num_memory, memory, num_buffers,
+                                          buffers, num_images, images);
+        };
+        if (original.vkCmdPipelineBarrier2) {
+            dispatch.vkCmdPipelineBarrier2 = [](VkCommandBuffer cmdbuf,
+                                                const VkDependencyInfo* info) {
+                for (u32 index = 0; index < info->memoryBarrierCount; ++index) {
+                    const VkMemoryBarrier2& barrier = info->pMemoryBarriers[index];
+                    Note({WatchedCommand::Kind::Barrier, barrier.srcStageMask,
+                          barrier.srcAccessMask, barrier.dstStageMask, barrier.dstAccessMask});
+                }
+                original.vkCmdPipelineBarrier2(cmdbuf, info);
+            };
+        }
     }
     ~CommandWatch() {
         dispatch = original;
@@ -270,8 +328,21 @@ public:
     static inline std::vector<u32> pass_widths;
     static inline u32 dispatches{};
     static inline u32 dispatches_in_pass{};
+    static inline std::vector<WatchedCommand> commands; ///< In the order they were recorded
+
+    /// Call with nothing being recorded.
+    static void Forget() {
+        std::scoped_lock lock{mutex};
+        pass_widths.clear();
+        commands.clear();
+    }
 
 private:
+    static void Note(const WatchedCommand& command) {
+        std::scoped_lock lock{mutex};
+        commands.push_back(command);
+    }
+
     static inline Vulkan::vk::DeviceDispatch original;
     Vulkan::vk::DeviceDispatch& dispatch;
 };
@@ -437,6 +508,13 @@ struct Fixture {
     /// Draws a point for each of `words` words of a storage buffer, with AddOnePerVertex and
     /// without a rasterizer.
     void Draw(GPUVAddr address, u32 words) {
+        SetDraw(address, words);
+        auto& maxwell = channel.payload->maxwell_3d;
+        maxwell.draw_manager.DrawArray(maxwell, Topology::Points, 0, words, 0, 1);
+    }
+
+    /// Sets what Draw draws with, for draws that change some of it.
+    void SetDraw(GPUVAddr address, u32 words) {
         SetStorage(address, words);
         auto& maxwell = channel.payload->maxwell_3d;
         auto& regs = maxwell.regs;
@@ -451,7 +529,24 @@ struct Fixture {
         maxwell.state.shader_stages[0].const_buffers[0] = {
             .address = Constants, .size = 0x1000, .enabled = true};
         maxwell.dirty.flags.set();
-        maxwell.draw_manager.DrawArray(maxwell, Regs::PrimitiveTopology::Points, 0, words, 0, 1);
+    }
+
+    /// Has draws capture the first generic output's x with transform feedback.
+    void StartCapture(GPUVAddr address, u32 size) {
+        auto& regs = channel.payload->maxwell_3d.regs;
+        regs.transform_feedback_enabled = 1;
+        auto& target = regs.transform_feedback.buffers[0];
+        target.enable = 1;
+        target.address_high = static_cast<u32>(address >> 32);
+        target.address_low = static_cast<u32>(address);
+        target.size = size;
+        regs.transform_feedback.controls[0].varying_count.Assign(1);
+        regs.transform_feedback.controls[0].stride = sizeof(u32);
+        regs.stream_out_layout[0][0].attribute0.Assign(0x80 / sizeof(u32));
+    }
+
+    void StopCapture() {
+        channel.payload->maxwell_3d.regs.transform_feedback_enabled = 0;
     }
 
     /// Runs AddOne over a storage buffer of `words` words.
@@ -513,6 +608,21 @@ struct Fixture {
         SetDma(0x730, ImageHeight);
         SetDma(0x734, 1);
         LaunchDma((1U << 8) | (1U << 9), ImageHeight); // To pitch, more than one line
+    }
+
+    /// Copies lines ImagePitch bytes apart to a block linear image.
+    void CopyFromLines(GPUVAddr source, GPUVAddr destination) {
+        SetDma(0x400, static_cast<u32>(source >> 32));
+        SetDma(0x404, static_cast<u32>(source));
+        SetDma(0x408, static_cast<u32>(destination >> 32));
+        SetDma(0x40c, static_cast<u32>(destination));
+        SetDma(0x410, ImagePitch);
+        SetDma(0x418, ImagePitch);
+        SetDma(0x70c, 0); // Blocks of one GOB
+        SetDma(0x710, ImagePitch);
+        SetDma(0x714, ImageHeight);
+        SetDma(0x718, 1);
+        LaunchDma((1U << 7) | (1U << 9), ImageHeight); // From pitch, more than one line
     }
 
     /// Two pages that follow each other to the GPU, with another between them in device memory
@@ -1029,18 +1139,9 @@ TEST_CASE("Transform feedback over split pages doesn't keep a dispatch from an i
     f.Write(Copies, 5);
     f.Blit(Copies, Neighbour);
     f.Dispatch(Neighbour); // The buffer and the image hold the same words
-    auto& regs = f.channel.payload->maxwell_3d.regs;
-    regs.transform_feedback_enabled = 1;
-    auto& target = regs.transform_feedback.buffers[0];
-    target.enable = 1;
-    target.address_high = static_cast<u32>(Split >> 32);
-    target.address_low = static_cast<u32>(Split);
-    target.size = 2 * ImageBytes;
-    regs.transform_feedback.controls[0].varying_count.Assign(1); // The first generic output's x
-    regs.transform_feedback.controls[0].stride = sizeof(u32);
-    regs.stream_out_layout[0][0].attribute0.Assign(0x80 / sizeof(u32));
+    f.StartCapture(Split, 2 * ImageBytes);
     f.Draw(Storage, 2 * ImageWords);
-    regs.transform_feedback_enabled = 0;
+    f.StopCapture();
     // A fill after it is what the dispatch finds
     const bool filled = GENERATE(false, true);
     CAPTURE(filled);
@@ -1459,4 +1560,208 @@ TEST_CASE("A dispatch leaves a target it can't take scaled",
     CHECK(f.watch.pass_widths == cleared);
     CHECK(f.watch.dispatches != 0);
     CHECK(f.watch.dispatches_in_pass == 0);
+}
+
+namespace {
+/// Draws to render passes of any width, with a program that writes the storage buffer or only
+/// reads it.
+struct PassDraws {
+    explicit PassDraws(Fixture& f_) : f{f_} {
+        auto load_only = AddOnePerVertex;
+        std::ranges::replace(load_only, 0xeedc200000070003ULL, 0x50b0000000070f00ULL); // STG, NOP
+        std::memcpy(f.Bytes(LoadOnly), load_only.data(), sizeof(load_only));
+    }
+
+    void Draw(GPUVAddr address, u32 words, u32 pass_width, bool writes) {
+        auto& maxwell = f.channel.payload->maxwell_3d;
+        f.SetDraw(address, words);
+        maxwell.regs.surface_clip.width.Assign(pass_width);
+        maxwell.regs.pipelines[1].offset =
+            static_cast<u32>((writes ? VertexProgram : LoadOnly) - Program);
+        maxwell.draw_manager.DrawArray(maxwell, Topology::Points, 0, words, 0, 1);
+    }
+
+    static constexpr GPUVAddr LoadOnly = Program + 0x2030;
+    Fixture& f;
+};
+
+/// Whether a game's wait can leave its render pass active in this environment
+bool PutsOffWaits(const Vulkan::Device& device) {
+    const char* const value = std::getenv("EDEN_NX2_DEFER_WFI");
+    return device.IsMoltenVK() || value == nullptr || std::string_view{value} != "0";
+}
+} // Anonymous namespace
+
+TEST_CASE("A game's wait inside a render pass orders the writes before it",
+          "[video_core][vulkan][compute_storage_images][game_wait]") {
+    using Kind = WatchedCommand::Kind;
+    enum class Writer { EarlierPass, SamePass, BothPasses, Capture, Dispatch };
+    const auto writer = GENERATE(Writer::EarlierPass, Writer::SamePass, Writer::BothPasses,
+                                 Writer::Capture, Writer::Dispatch);
+    const auto reader = GENERATE(Kind::Draw, Kind::DrawIndexed, Kind::Dispatch, Kind::CopyToImage);
+    // Whether the worker thread has the start of the pass when the wait comes
+    const bool handed_over = GENERATE(false, true);
+    CAPTURE(static_cast<int>(writer), static_cast<int>(reader), handed_over);
+    const auto fixture = std::make_unique<Fixture>();
+    auto& f = *fixture;
+    auto& maxwell = f.channel.payload->maxwell_3d;
+    if (writer == Writer::Capture && !f.vulkan.device->IsExtTransformFeedbackSupported()) {
+        SKIP("The device has no VK_EXT_transform_feedback");
+    }
+    const bool wrote_in_pass = writer == Writer::SamePass || writer == Writer::BothPasses;
+    PassDraws draws{f};
+    f.layout = Fermi2D::MemoryLayout::BlockLinear;
+    f.Write(Storage, 9);
+    f.Blit(Storage, Lines);
+    // The first turn makes the buffers. Its uploads bring barriers of their own
+    for (u32 turn = 0; turn < 2; ++turn) {
+        f.scheduler.Finish();
+        CommandWatch::Forget();
+        if (writer == Writer::Dispatch) {
+            f.Dispatch(Copies);
+        } else if (writer == Writer::Capture) {
+            f.StartCapture(Copies, ImageBytes);
+            draws.Draw(Storage, ImageWords, ImageWidth, false);
+            f.StopCapture();
+        } else if (writer != Writer::SamePass) {
+            if (handed_over) {
+                f.Dispatch(Copies); // For the hand-over to order, but not what the draw writes
+            }
+            // Two passes that write the same words would need a wait between them
+            draws.Draw(writer == Writer::BothPasses ? Storage : Copies, ImageWords, ImageWidth,
+                       true);
+            if (handed_over) {
+                f.scheduler.DispatchWork();
+            }
+        }
+        if (wrote_in_pass) {
+            draws.Draw(Copies, ImageWords, ImageWidth / 2, true);
+        }
+        draws.Draw(Other, 1, ImageWidth / 2, false);
+        if (handed_over) {
+            f.scheduler.DispatchWork();
+        }
+        maxwell.CallMethod(f.system, WaitForIdle, 0, true);
+        if (reader == Kind::Draw) {
+            draws.Draw(Copies, ImageWords, ImageWidth / 2, true);
+        } else if (reader == Kind::DrawIndexed) {
+            f.SetDraw(Storage, ImageWords);
+            auto& index_buffer = maxwell.regs.index_buffer;
+            index_buffer.format = Tegra::Engines::Maxwell3D::Regs::IndexFormat::UnsignedInt;
+            index_buffer.start_addr_high = static_cast<u32>(Copies >> 32);
+            index_buffer.start_addr_low = static_cast<u32>(Copies);
+            index_buffer.limit_addr_high = static_cast<u32>((Copies + ImageBytes - 1) >> 32);
+            index_buffer.limit_addr_low = static_cast<u32>(Copies + ImageBytes - 1);
+            maxwell.draw_manager.DrawIndex(maxwell, Topology::Points, 0, 8, 0, 0, 1);
+        } else if (reader == Kind::Dispatch) {
+            f.Dispatch(Copies);
+        } else {
+            f.CopyFromLines(Copies, Lines);
+        }
+    }
+    f.scheduler.Finish();
+
+    // What the last command does with the buffer
+    const auto [stage, access] = [reader]() -> std::pair<VkPipelineStageFlags2, VkAccessFlags2> {
+        constexpr VkAccessFlags2 Both = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        switch (reader) {
+        case Kind::Draw:
+            return {VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, Both};
+        case Kind::DrawIndexed:
+            return {VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, VK_ACCESS_INDEX_READ_BIT};
+        case Kind::Dispatch:
+            return {VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, Both};
+        default:
+            return {VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT};
+        }
+    }();
+    const auto [write_stage,
+                write_access] = [writer]() -> std::pair<VkPipelineStageFlags2, VkAccessFlags2> {
+        switch (writer) {
+        case Writer::Dispatch:
+            return {VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT};
+        case Writer::Capture:
+            return {VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT,
+                    VK_ACCESS_TRANSFORM_FEEDBACK_WRITE_BIT_EXT};
+        default:
+            return {VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT};
+        }
+    }();
+    const auto has_stage = [](VkPipelineStageFlags2 stages, VkPipelineStageFlags2 wanted) {
+        constexpr VkPipelineStageFlags2 Graphics = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+                                                   VK_PIPELINE_STAGE_VERTEX_INPUT_BIT |
+                                                   VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT;
+        return (stages & (wanted | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT)) != 0 ||
+               ((wanted & Graphics) != 0 && (stages & VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT) != 0);
+    };
+    const auto has_access = [](VkAccessFlags2 accesses, VkAccessFlags2 wanted) {
+        constexpr VkAccessFlags2 Writes =
+            VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFORM_FEEDBACK_WRITE_BIT_EXT;
+        const bool reads = (wanted & ~Writes) == 0 || (accesses & VK_ACCESS_MEMORY_READ_BIT) != 0 ||
+                           (accesses & wanted & ~Writes) != 0;
+        const bool writes = (wanted & Writes) == 0 ||
+                            (accesses & (VK_ACCESS_MEMORY_WRITE_BIT | (wanted & Writes))) != 0;
+        return reads && writes;
+    };
+    const auto& commands = CommandWatch::commands;
+    auto first = std::ranges::find(
+        commands, writer == Writer::Dispatch ? Kind::Dispatch : Kind::Draw, &WatchedCommand::kind);
+    if (writer == Writer::BothPasses && first != commands.end()) {
+        first = std::ranges::find(first + 1, commands.end(), Kind::Draw, &WatchedCommand::kind);
+    }
+    const auto last =
+        std::ranges::find(commands.rbegin(), commands.rend(), reader, &WatchedCommand::kind);
+    REQUIRE(first != commands.end());
+    REQUIRE(last != commands.rend());
+    REQUIRE(first < last.base() - 1);
+    CHECK(std::any_of(first, last.base() - 1, [&](const WatchedCommand& command) {
+        return command.kind == Kind::Barrier && has_stage(command.src_stages, write_stage) &&
+               has_access(command.src_access, write_access) &&
+               has_stage(command.dst_stages, stage) && has_access(command.dst_access, access);
+    }));
+
+    // The wait ends the pass only if the pass wrote the buffer.
+    if (reader == Kind::Draw && PutsOffWaits(*f.vulkan.device)) {
+        const std::vector<u32> passes = CommandWatch::pass_widths;
+        std::vector<u32> expected;
+        if (writer != Writer::SamePass && writer != Writer::Dispatch) {
+            expected.push_back(ImageWidth);
+        }
+        expected.push_back(ImageWidth / 2);
+        if (wrote_in_pass) {
+            expected.push_back(ImageWidth / 2);
+        }
+        CHECK(passes == expected);
+    }
+}
+
+TEST_CASE("A game's wait with no writes to order leaves the render pass alone",
+          "[video_core][vulkan][compute_storage_images][game_wait]") {
+    const bool handed_over = GENERATE(false, true);
+    CAPTURE(handed_over);
+    const auto fixture = std::make_unique<Fixture>();
+    auto& f = *fixture;
+    if (!PutsOffWaits(*f.vulkan.device)) {
+        SKIP("Waits aren't put off in this environment");
+    }
+    auto& maxwell = f.channel.payload->maxwell_3d;
+    PassDraws draws{f};
+    f.Dispatch(Copies);
+    // The first turn's wait orders the dispatch
+    for (u32 turn = 0; turn < 2; ++turn) {
+        f.scheduler.Finish();
+        CommandWatch::Forget();
+        draws.Draw(Other, 1, ImageWidth, false);
+        if (handed_over) {
+            f.scheduler.DispatchWork();
+        }
+        maxwell.CallMethod(f.system, WaitForIdle, 0, true);
+        draws.Draw(Other, 1, ImageWidth, false);
+    }
+    f.scheduler.Finish();
+    CHECK(CommandWatch::pass_widths == std::vector<u32>{ImageWidth});
+    CHECK(std::ranges::none_of(CommandWatch::commands, [](const WatchedCommand& command) {
+        return command.kind == WatchedCommand::Kind::Barrier &&
+               command.dst_stages == VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    }));
 }

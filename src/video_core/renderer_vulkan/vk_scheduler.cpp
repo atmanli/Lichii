@@ -455,10 +455,59 @@ void Scheduler::Hoist(HoistedCommand&& command) {
     hoist_slot->push_back(std::move(command));
 }
 
+void Scheduler::RecordWaitBarrier(vk::CommandBuffer cmdbuf, VkPipelineStageFlags dst_stage) const {
+    // Everything but wait pixel operations. This intentionally includes FRAGMENT_SHADER_BIT because
+    // fragment shaders can still write storage buffers.
+    VkPipelineStageFlags src_stage =
+        VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT |
+        VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+    if (device.IsTessellationSupported()) {
+        src_stage |= VK_PIPELINE_STAGE_TESSELLATION_CONTROL_SHADER_BIT |
+                     VK_PIPELINE_STAGE_TESSELLATION_EVALUATION_SHADER_BIT;
+    }
+    if (device.IsGeometryShaderSupported()) {
+        src_stage |= VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT;
+    }
+    if (device.IsExtTransformFeedbackSupported()) {
+        src_stage |= VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT;
+    }
+    if (device.IsExtMeshShaderSupported()) {
+        src_stage |= VK_PIPELINE_STAGE_TASK_SHADER_BIT_EXT | VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT;
+    }
+    static constexpr VkMemoryBarrier WFI_BARRIER{
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .pNext = nullptr,
+        .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+    };
+    cmdbuf.PipelineBarrier(src_stage, dst_stage, 0, WFI_BARRIER);
+}
+
+bool Scheduler::PutOffWait() {
+    JoinRecorders();
+    if (writes_since_wait) {
+        if (render_pass_has_stores || render_pass_used_xfb || !wait_before_pass) {
+            return false;
+        }
+        *wait_before_pass = true;
+        writes_since_wait = false;
+    }
+    DeferFragmentBarrier();
+    return true;
+}
+
 void Scheduler::DispatchWork() {
     JoinRecorders();
-    // The worker runs the slot's commands from here on.
+    // The worker runs the slot's commands and starts the render pass from here on.
     hoist_slot.reset();
+    if (wait_before_pass) {
+        // A wait that comes later in the pass would have to end it, so its barrier goes in now.
+        // That doesn't order what the pass itself wrote.
+        *wait_before_pass = true;
+        wait_before_pass.reset();
+        writes_since_wait = render_pass_has_stores || render_pass_used_xfb;
+    }
     if (VideoCommon::GpuSplit::check_owner) [[unlikely]] {
         VideoCommon::GpuSplit::CheckOwner("Scheduler::DispatchWork");
     }
@@ -552,8 +601,9 @@ void Scheduler::BeginRenderPassImpl(const Framebuffer* framebuffer, VkRenderPass
         values[i] = clear_values[i];
     }
     const bool after_compute = std::exchange(compute_writes_pending, false);
-    Record([renderpass, framebuffer_handle, render_area, values, clear_value_count,
-            after_compute](vk::CommandBuffer cmdbuf) {
+    auto wait = writes_since_wait ? std::make_shared<bool>(false) : nullptr;
+    Record([this, renderpass, framebuffer_handle, render_area, values, clear_value_count,
+            after_compute, wait](vk::CommandBuffer cmdbuf) {
         const VkRenderPassBeginInfo renderpass_bi{
             .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
             .pNext = nullptr,
@@ -567,7 +617,9 @@ void Scheduler::BeginRenderPassImpl(const Framebuffer* framebuffer, VkRenderPass
             .clearValueCount = clear_value_count,
             .pClearValues = clear_value_count != 0 ? values.data() : nullptr,
         };
-        if (after_compute) {
+        if (wait && *wait) {
+            RecordWaitBarrier(cmdbuf, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+        } else if (after_compute) {
             // Draws read compute output as indirect arguments, vertices and resources; nothing
             // else orders those reads after the dispatch.
             static constexpr VkMemoryBarrier COMPUTE_TO_GRAPHICS{
@@ -581,6 +633,8 @@ void Scheduler::BeginRenderPassImpl(const Framebuffer* framebuffer, VkRenderPass
         }
         cmdbuf.BeginRenderPass(renderpass_bi, VK_SUBPASS_CONTENTS_INLINE);
     });
+    // Assigned after Record: a full chunk makes Record dispatch, which drops the previous one.
+    wait_before_pass = std::move(wait);
     num_renderpass_images = framebuffer->NumImages();
     renderpass_images = framebuffer->Images();
     renderpass_image_ranges = framebuffer->ImageRanges();
@@ -1462,6 +1516,7 @@ void Scheduler::EndRenderPass()
             return;
         }
         hoist_slot.reset();
+        wait_before_pass.reset();
         ++recording_epoch;
         // Compute dispatches or internal passes between render passes may push constants with
         // incompatible pipeline layouts, disturbing both graphics rescaling words and down_factor.

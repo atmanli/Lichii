@@ -53,7 +53,4 @@ void ExportDataDir(FrontendCommon::DataManager::DataDir dir, const std::string& 
 void ImportDataDir(FrontendCommon::DataManager::DataDir dir, const std::string& user_id = "",
                    std::function<void()> callback = {});
 
-// Loader //
-void configureFilesystemProvider(const std::string& filepath);
-
 } // namespace QtCommon::Content

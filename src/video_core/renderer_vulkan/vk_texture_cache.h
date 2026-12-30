@@ -1233,8 +1233,9 @@ private:
     const SlotVector<Image>* slot_images = nullptr;
 
     struct NullImages {
-        vk::Image one_dimensional;
-        vk::Image two_dimensional;
+        using Set = std::array<vk::Image, 3>; ///< By VkImageType
+        Set sampled;
+        std::array<Set, static_cast<size_t>(Shader::ImageFormat::R32G32B32A32_UINT) + 1> storage;
     };
     std::unique_ptr<NullImages> null_images;
     mutable std::array<vk::ImageView, Shader::NUM_TEXTURE_TYPES> image_views;

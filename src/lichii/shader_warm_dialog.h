@@ -4,6 +4,7 @@
 #pragma once
 
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <thread>
 
@@ -30,7 +31,7 @@ namespace Spotlight {
 class Notice;
 }
 
-/// True when the title has a shader precache file.
+/// True when the title has a compute or graphics shader precache file.
 bool ShaderWarmFilesExist(u64 title_id);
 
 /// True when the user asked to precompile all of the title's shaders (Precompile All Shaders).
@@ -42,14 +43,15 @@ bool SetShaderWarmRequested(u64 title_id, bool requested);
 /// Removes the title's precache files. Returns false and fills `error` on failure.
 bool DeleteShaderWarmFiles(u64 title_id, std::string& error);
 
-/// Window that builds a game's shader precache file on a worker thread and shows its stages, the
+/// Window that builds a game's shader precache files on a worker thread and shows its stages, the
 /// progress and the result. Closing it while it works stops the build first.
 class ShaderWarmDialog : public Spotlight::Dialog {
     Q_OBJECT
 
 public:
     explicit ShaderWarmDialog(Core::System& system, std::filesystem::path game_path, u64 title_id,
-                              const QString& game_name, QWidget* parent = nullptr);
+                              const QString& game_name, QWidget* parent = nullptr,
+                              std::optional<u32> state_variants = std::nullopt);
     ~ShaderWarmDialog() override;
 
     void Start();
@@ -76,6 +78,7 @@ private:
     Core::System& system;
     std::filesystem::path game_path;
     u64 title_id;
+    std::optional<u32> state_variants;
 
     struct Stage {
         QLabel* tile;

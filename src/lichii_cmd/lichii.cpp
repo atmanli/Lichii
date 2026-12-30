@@ -9,6 +9,7 @@
 #include <iterator>
 #include <fstream>
 #include <vector>
+#include <cerrno>
 #include <cstdlib>
 #include <chrono>
 #include <cstdio>
@@ -427,12 +428,16 @@ static bool EditNup(const Core::LaunchParams& lp) {
     }
 }
 
-/// Hidden test hook (not in --help): builds a game's shader precache file without booting it.
-///   lichii-cmd --build-warm <game file> <title id hex> <output dir>
+/// Hidden test hook (not in --help): builds a game's shader precache files without booting it.
+///   lichii-cmd --build-warm <game file> <title id hex> <output dir> [--defaults | cache ...]
+/// With pipeline cache files (lichii-cache.v2.bin logs or older vulkan.fork-v<N>.bin caches), the
+/// draw state guesses come from them; --defaults uses the built-in guesses; neither uses the
+/// title's own pipeline cache when it exists.
 static bool BuildWarm(Core::System& system, int argc, char** argv) {
     namespace ShaderWarm = VideoCommon::ShaderWarm;
     if (argc < 5) {
-        fmt::print(stderr, "usage: --build-warm <game> <title id> <output dir>\n");
+        fmt::print(stderr, "usage: --build-warm <game> <title id> <output dir> "
+                           "[--defaults | cache ...] [--states N]\n");
         return false;
     }
     system.SetContentProvider(std::make_unique<FileSys::ContentProviderUnion>());
@@ -440,6 +445,30 @@ static bool BuildWarm(Core::System& system, int argc, char** argv) {
     const u64 title_id = std::strtoull(argv[3], nullptr, 16);
     ShaderWarm::BuildOptions options;
     options.output_dir = Common::FS::ToU8String(argv[4]);
+    std::vector<std::filesystem::path> caches;
+    bool defaults = false;
+    for (int i = 5; i < argc; ++i) {
+        if (std::string_view{argv[i]} == "--defaults") {
+            defaults = true;
+        } else if (std::string_view{argv[i]} == "--states" && i + 1 < argc) {
+            char* end = nullptr;
+            errno = 0;
+            const unsigned long states = std::strtoul(argv[++i], &end, 10);
+            if (errno != 0 || end == argv[i] || *end != '\0' || states < 1 || states > 32) {
+                fmt::print(stderr, "--build-warm: --states must be 1..32\n");
+                return false;
+            }
+            options.state_variants = static_cast<u32>(states);
+        } else if (std::string_view{argv[i]}.starts_with("--")) {
+            fmt::print(stderr, "--build-warm: unknown option {}\n", argv[i]);
+            return false;
+        } else {
+            caches.emplace_back(Common::FS::ToU8String(argv[i]));
+        }
+    }
+    if (defaults || !caches.empty()) {
+        options.runtime_caches = caches;
+    }
     std::string last_stage;
     auto last_print = std::chrono::steady_clock::now();
     const auto begin = last_print;
@@ -486,8 +515,9 @@ static bool BuildWarm(Core::System& system, int argc, char** argv) {
         }
     }
     fmt::print("{{\"ok\": {}, \"error\": \"{}\", \"archives\": {}, \"compute\": {}, "
-               "\"skipped\": {}, \"seconds\": {:.1f}}}\n",
-               result.ok, error, result.archives, result.compute_programs, result.skipped,
+               "\"vertex\": {}, \"fragment\": {}, \"skipped\": {}, \"seconds\": {:.1f}}}\n",
+               result.ok, error, result.archives, result.compute_programs,
+               result.vertex_programs, result.fragment_programs, result.skipped,
                std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count());
     std::fflush(stdout);
     return result.ok;

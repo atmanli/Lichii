@@ -2535,6 +2535,69 @@ void LimitSampledTextureArrays(IR::Program& program, const HostTranslateInfo& ho
     }
 }
 
+void CheckStorageImageArrays(IR::Program& program, const HostTranslateInfo& host_info) {
+    Info& info{program.info};
+    const auto is_array = [](const auto& desc) { return desc.count > 1; };
+    if (std::ranges::none_of(info.image_descriptors, is_array) &&
+        std::ranges::none_of(info.image_buffer_descriptors, is_array)) {
+        return;
+    }
+    // Dead code elimination drops a read nothing uses, but not its descriptor. The backend reads
+    // zeros, and no image, where the host needs a format and there is none to declare.
+    const auto reads_zeros = [&](const IR::Inst& inst, const IR::TextureInstInfo& flags) {
+        return host_info.needs_typeless_read_formats &&
+               inst.GetOpcode() == IR::Opcode::ImageRead &&
+               flags.image_format == ImageFormat::Typeless &&
+               (flags.type == TextureType::Buffer ||
+                !info.image_descriptors[flags.descriptor_index].read_format);
+    };
+    std::vector<bool> used_images(info.image_descriptors.size());
+    std::vector<bool> used_buffers(info.image_buffer_descriptors.size());
+    for (const IR::Block* const block : program.blocks) {
+        for (const IR::Inst& inst : block->Instructions()) {
+            if (IsStorageImageOpcode(inst.GetOpcode())) {
+                const auto flags{inst.Flags<IR::TextureInstInfo>()};
+                if (reads_zeros(inst, flags)) {
+                    continue;
+                }
+                (flags.type == TextureType::Buffer ? used_buffers
+                                                   : used_images)[flags.descriptor_index] = true;
+            }
+        }
+    }
+    const auto cut_unused = [](auto& descriptors, const std::vector<bool>& used) {
+        for (size_t index = 0; index < used.size(); ++index) {
+            if (!used[index]) {
+                descriptors[index].count = 1;
+            }
+        }
+    };
+    cut_unused(info.image_descriptors, used_images);
+    cut_unused(info.image_buffer_descriptors, used_buffers);
+    if (std::ranges::any_of(info.image_buffer_descriptors, is_array)) {
+        throw NotImplementedException("Array of storage texel buffers");
+    }
+    if (std::ranges::none_of(info.image_descriptors, is_array)) {
+        return;
+    }
+    if (!host_info.support_storage_image_arrays) {
+        throw NotImplementedException("Storage image array on a host that can't index one");
+    }
+    const u32 images =
+        NumDescriptors(info.image_descriptors) + NumDescriptors(info.image_buffer_descriptors);
+    const u32 resources = images + NumDescriptors(info.constant_buffer_descriptors) +
+                          NumDescriptors(info.storage_buffers_descriptors) +
+                          NumDescriptors(info.texture_buffer_descriptors) +
+                          NumDescriptors(info.texture_descriptors);
+    if (images > host_info.max_per_stage_descriptor_storage_images ||
+        images > host_info.max_descriptor_set_storage_images ||
+        resources > host_info.max_per_stage_resources) {
+        throw NotImplementedException(
+            "Storage image arrays exceed descriptor limits: images={}, resources={}", images,
+            resources);
+    }
+}
+
 void LimitPipelineSampledTextureArrays(std::span<IR::Program* const> programs,
                                        const HostTranslateInfo& host_info) {
     const PipelineTextures textures{programs};

@@ -944,7 +944,8 @@ add_test(NAME shader_translation_tests COMMAND shader_translation_tests)
 
 if (TARGET vtx_shader_recompiler)
     add_executable(vtx_shader_tests video_core/vtx_shader.cpp
-                                    video_core/vtx_demote_reorder.cpp)
+                                    video_core/vtx_demote_reorder.cpp
+                                    video_core/vtx_texture_index.cpp)
     target_link_libraries(vtx_shader_tests PRIVATE vtx_shader_recompiler Catch2::Catch2WithMain)
     add_test(NAME vtx_shader_tests COMMAND vtx_shader_tests)
 endif()

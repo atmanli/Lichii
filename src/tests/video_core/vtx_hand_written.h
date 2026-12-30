@@ -46,6 +46,18 @@ inline constexpr Instruction MovReg(u32 dest, u32 src) {
 inline constexpr Instruction Add(u32 dest, u32 src, u32 value) {
     return {{0x7810U | dest << 16 | src << 24, value, 0x07ffe0ff, Sched}};
 }
+inline constexpr Instruction AddReg(u32 dest, u32 lhs, u32 rhs) {
+    return {{0x7210U | dest << 16 | lhs << 24, rhs, 0x07ffe0ff, Sched}};
+}
+inline constexpr Instruction ShiftRight(u32 dest, u32 src, u32 bits) {
+    return {{0x7819U | dest << 16 | RZ << 24, bits, 0x00011600 | src, Sched}};
+}
+inline constexpr Instruction And(u32 dest, u32 src, u32 value) {
+    return {{0x7812U | dest << 16 | src << 24, value, 0x078ec0ff, Sched}};
+}
+inline constexpr Instruction Or(u32 dest, u32 lhs, u32 rhs) {
+    return {{0x7212U | dest << 16 | lhs << 24, rhs, 0x078efcff, Sched}};
+}
 inline constexpr Instruction Mul(u32 dest, u32 src, u32 value) {
     return {{0x7824U | dest << 16 | src << 24, value, 0x078e00ff, Sched}};
 }

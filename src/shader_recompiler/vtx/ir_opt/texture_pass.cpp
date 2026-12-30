@@ -34,10 +34,21 @@
 
 namespace VtxShader::Optimization {
 namespace {
+// Where the handle of a texture instruction comes from, for a table that became an array of
+// descriptors: the reads of that table behind it, each with the index word of the element it reads.
+struct TableReads {
+    std::unordered_map<const IR::Inst*, IR::U32> reads;
+    /// The values made from them, and the reads, each with its steps to the nearest read, counted
+    /// from a higher start where none has the tracked index
+    std::unordered_map<const IR::Inst*, u32> leading;
+    bool one_index{}; ///< Whether the tracked read's index is right wherever the instruction runs
+};
+
 struct TextureInst {
     ConstBufferAddr cbuf;
     IR::Inst* inst;
     IR::Block* block;
+    std::optional<TableReads> table{}; ///< With a tracked address of more than one element
 };
 
 using TextureInstVector = boost::container::small_vector<TextureInst, 24>;
@@ -436,6 +447,20 @@ static inline std::optional<ConstBufferAddr> TrackCached(const IR::Value& v, Env
 
 std::optional<ConstBufferAddr> TryGetConstBuffer(const IR::Inst* inst, Environment& env, const HostTranslateInfo& host_info, const IR::Block* block);
 
+bool IsCbufLoad(IR::Opcode opcode) {
+    switch (opcode) {
+    case IR::Opcode::GetCbufU8:
+    case IR::Opcode::GetCbufS8:
+    case IR::Opcode::GetCbufU16:
+    case IR::Opcode::GetCbufS16:
+    case IR::Opcode::GetCbufU32:
+    case IR::Opcode::GetCbufU32x2:
+        return true;
+    default:
+        return false;
+    }
+}
+
 bool IsMemoryLoad(IR::Opcode opcode) {
     switch (opcode) {
     case IR::Opcode::LoadGlobalU8: case IR::Opcode::LoadGlobalS8: case IR::Opcode::LoadGlobalU16:
@@ -578,8 +603,18 @@ public:
             }
             return false;
         }
-        const size_t target{numbers.at(def_block->second)};
-        for (size_t number = numbers.at(use_block->second); idom[number] != NONE;) {
+        return Dominates(def_block->second, use_block->second);
+    }
+
+    /// Whether def is another block that every path to use goes through.
+    [[nodiscard]] bool Dominates(const IR::Block* def, const IR::Block* use) const {
+        const auto def_number{numbers.find(def)};
+        const auto use_number{numbers.find(use)};
+        if (def_number == numbers.end() || use_number == numbers.end()) {
+            return false; // No path reaches one of them.
+        }
+        const size_t target{def_number->second};
+        for (size_t number = use_number->second; idom[number] != NONE;) {
             if (idom[number] == number) {
                 return false;
             }
@@ -590,11 +625,18 @@ public:
         }
         return false;
     }
+
+    /// The block of an instruction; null where the program had none of it when this was built.
+    [[nodiscard]] IR::Block* BlockOf(const IR::Inst* inst) const {
+        const auto it{blocks.find(inst)};
+        return it != blocks.end() ? it->second : nullptr;
+    }
+
 private:
     static constexpr size_t NONE{~size_t{0}};
     const IR::BlockList& order;
     std::unordered_map<const IR::Block*, size_t> numbers;
-    std::unordered_map<const IR::Inst*, const IR::Block*> blocks;
+    std::unordered_map<const IR::Inst*, IR::Block*> blocks;
     std::vector<size_t> idom;
 };
 
@@ -1302,6 +1344,180 @@ std::optional<ConstBufferAddr> TryGetConstBuffer(const IR::Inst* inst, Environme
     };
 }
 
+// The operands a handle can come from: not the address of a load, nor what a texture instruction or
+// floating-point math starts from. Track also looks at the address of a constant buffer load, but
+// a word it finds there is no handle, and takes the first element here if it can't be used as is.
+template <typename Func>
+void ForEachHandleSource(const IR::Inst& inst, Func&& func) {
+    if (IsMemoryLoad(inst.GetOpcode()) || IsCbufLoad(inst.GetOpcode()) ||
+        IsTextureInstruction(inst) || IsFloatValue(inst)) {
+        return;
+    }
+    // A select's condition picks the handle, but it isn't one.
+    const size_t first{inst.GetOpcode() == IR::Opcode::SelectU32 ? size_t{1} : size_t{0}};
+    for (size_t arg = inst.NumArgs(); arg-- > first;) {
+        func(inst.Arg(arg));
+    }
+}
+
+// The reads of the table at cbuf behind a handle.
+std::optional<TableReads> FindTableReads(const IR::Inst& inst, const IR::Block* block,
+                                         const ConstBufferAddr& cbuf, Environment& env,
+                                         const HostTranslateInfo& host_info) {
+    const IR::Inst* const tracked{cbuf.dynamic_offset.TryInstRecursive()};
+    if (cbuf.count <= 1 || tracked == nullptr || g_program == nullptr) {
+        return std::nullopt;
+    }
+    if (!g_dominance) {
+        g_dominance.emplace(*g_program);
+    }
+    const IR::Block* const def{g_dominance->BlockOf(tracked)};
+    TableReads table{.one_index = g_dominance->Dominates(tracked, &inst)};
+    std::unordered_map<const IR::Inst*, std::vector<const IR::Inst*>> users;
+    std::vector<const IR::Inst*> pending;
+    const auto visit{[&](const IR::Value& value, const IR::Inst* user) {
+        if (const IR::Inst* const source{value.TryInstRecursive()}) {
+            const auto [it, inserted]{users.try_emplace(source)};
+            it->second.push_back(user);
+            if (inserted) {
+                pending.push_back(source);
+            }
+        }
+    }};
+    visit(inst.Arg(0), nullptr);
+    while (!pending.empty()) {
+        const IR::Inst* const value{pending.back()};
+        pending.pop_back();
+        const IR::Opcode op{value->GetOpcode()};
+        if (op == IR::Opcode::GetCbufU32 || op == IR::Opcode::GetCbufU32x2) {
+            const std::optional read{TryGetConstBuffer(value, env, host_info, block)};
+            if (read && !read->dynamic_offset.IsEmpty() && read->index == cbuf.index &&
+                read->offset == cbuf.offset &&
+                DynamicDescriptorSizeShift(read->dynamic_offset) ==
+                    DynamicDescriptorSizeShift(cbuf.dynamic_offset)) {
+                table.reads.emplace(value, read->dynamic_offset);
+                table.one_index &= read->dynamic_offset.TryInstRecursive() == tracked;
+                continue;
+            }
+        }
+        if (op == IR::Opcode::Phi) {
+            // A loop that brings the handle of an earlier iteration may have a new index by now.
+            const IR::Block* const join{g_dominance->BlockOf(value)};
+            if (join == def || g_dominance->Dominates(join, def)) {
+                for (size_t arg = 0; arg < value->NumArgs(); ++arg) {
+                    const IR::Block* const from{value->PhiBlock(arg)};
+                    table.one_index &= from != join && !g_dominance->Dominates(join, from);
+                }
+            }
+        }
+        ForEachHandleSource(*value, [&](const IR::Value& arg) { visit(arg, value); });
+    }
+    // Whatever leads to a read with the tracked index comes before all the rest: the steps to the
+    // others start past the most that those can have.
+    std::queue<const IR::Inst*> nearest;
+    for (const bool with_tracked_index : {true, false}) {
+        const u32 start{with_tracked_index ? 0U : static_cast<u32>(users.size())};
+        for (const auto& [read, index] : table.reads) {
+            if ((index.TryInstRecursive() == tracked) == with_tracked_index &&
+                table.leading.emplace(read, start).second) {
+                nearest.push(read);
+            }
+        }
+        while (!nearest.empty()) {
+            const IR::Inst* const value{nearest.front()};
+            nearest.pop();
+            const u32 steps{table.leading.at(value) + 1};
+            for (const IR::Inst* const user : users.at(value)) {
+                if (user != nullptr && table.leading.emplace(user, steps).second) {
+                    nearest.push(user);
+                }
+            }
+        }
+    }
+    return table;
+}
+
+// The index word of a handle: where a Phi or a select brings the handle from different reads, one
+// of their index words beside it. It is 0 for a handle that isn't read from the table.
+class HandleIndex {
+public:
+    explicit HandleIndex(const TableReads& table_) : table{table_} {}
+
+    [[nodiscard]] IR::U32 Of(const IR::Value& handle) {
+        const IR::Value value{Index(handle)};
+        while (!pending.empty()) {
+            const auto [source, index]{pending.back()};
+            pending.pop_back();
+            if (source->GetOpcode() == IR::Opcode::SelectU32) {
+                index->SetArg(1, Index(source->Arg(1)));
+                index->SetArg(2, Index(source->Arg(2)));
+                continue;
+            }
+            for (size_t arg = 0; arg < source->NumArgs(); ++arg) {
+                index->AddPhiOperand(source->PhiBlock(arg), Index(source->Arg(arg)));
+            }
+        }
+        return IR::U32{value};
+    }
+
+private:
+    IR::Value Index(const IR::Value& handle) {
+        const IR::Inst* value{Leading(handle)};
+        while (value != nullptr) {
+            if (const auto it{table.reads.find(value)}; it != table.reads.end()) {
+                return it->second;
+            }
+            if (value->GetOpcode() == IR::Opcode::Phi ||
+                value->GetOpcode() == IR::Opcode::SelectU32) {
+                return Beside(value);
+            }
+            // Towards the read that Track found, or else the nearest: of two as near, the first in
+            // this order, as Track takes them.
+            const IR::Inst* source{};
+            ForEachHandleSource(*value, [&](const IR::Value& arg) {
+                const IR::Inst* const next{Leading(arg)};
+                if (next != nullptr &&
+                    (source == nullptr || table.leading.at(next) < table.leading.at(source))) {
+                    source = next;
+                }
+            });
+            value = source;
+        }
+        return IR::Value{0U};
+    }
+
+    const IR::Inst* Leading(const IR::Value& value) const {
+        const IR::Inst* const inst{value.TryInstRecursive()};
+        return inst != nullptr && table.leading.contains(inst) ? inst : nullptr;
+    }
+
+    // The Phi or select of the index words beside the handle's, its operands still to be set
+    IR::Value Beside(const IR::Inst* handle) {
+        IR::Block* const block{g_dominance->BlockOf(handle)};
+        if (block == nullptr) {
+            return IR::Value{0U}; // No path reaches it.
+        }
+        const auto [it, inserted]{indices.try_emplace(handle)};
+        if (inserted) {
+            if (handle->GetOpcode() == IR::Opcode::Phi) {
+                it->second = &*block->PrependNewInst(block->begin(), IR::Opcode::Phi);
+                it->second->SetFlags(IR::Type::U32);
+            } else {
+                const auto place{
+                    IR::Block::InstructionList::s_iterator_to(const_cast<IR::Inst&>(*handle))};
+                it->second = &*block->PrependNewInst(
+                    place, IR::Opcode::SelectU32, {handle->Arg(0), IR::Value{0U}, IR::Value{0U}});
+            }
+            pending.emplace_back(handle, it->second);
+        }
+        return IR::Value{it->second};
+    }
+
+    const TableReads& table;
+    std::unordered_map<const IR::Inst*, IR::Inst*> indices;     // Of the handles' Phis and selects
+    std::vector<std::pair<const IR::Inst*, IR::Inst*>> pending; // Without their operands yet
+};
+
 TextureInst MakeInst(Environment& env, IR::Block* block, IR::Inst& inst, const HostTranslateInfo& host_info) {
     ConstBufferAddr addr;
     if (IsBindless(inst)) {
@@ -1362,7 +1578,10 @@ TextureInst MakeInst(Environment& env, IR::Block* block, IR::Inst& inst, const H
                 LOG_WARNING(Shader, "Bindless texture handle is not computable per draw (stopped at {}, budget {}); "
                                     "falling back to constant buffer c{}[{:#x}]",
                             g_handle_failure, budget, legacy->index, legacy->offset);
-                return TextureInst{.cbuf = *legacy, .inst = &inst, .block = block};
+                addr = *legacy;
+                std::optional<TableReads> table{FindTableReads(inst, block, addr, env, host_info)};
+                return TextureInst{
+                    .cbuf = addr, .inst = &inst, .block = block, .table = std::move(table)};
             }
             TrimTrailingTees(code);
             auto& programs{*g_handle_programs};
@@ -1407,10 +1626,15 @@ TextureInst MakeInst(Environment& env, IR::Block* block, IR::Inst& inst, const H
             .has_secondary = false,
         };
     }
+    std::optional<TableReads> table;
+    if (IsBindless(inst) && addr.handle_program == ~0U) {
+        table = FindTableReads(inst, block, addr, env, host_info);
+    }
     return TextureInst{
         .cbuf = addr,
         .inst = &inst,
         .block = block,
+        .table = std::move(table),
     };
 }
 
@@ -1843,7 +2067,10 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
                 inst->SetArg(0, ir.UMin(IR::U32{cbuf.dynamic_offset}, ir.Imm32(count - 1)));
             } else {
                 const IR::U32 shift{ir.Imm32(size_shift)};
-                inst->SetArg(0, ir.UMin(ir.ShiftRightLogical(cbuf.dynamic_offset, shift), ir.Imm32(count - 1)));
+                const auto& table{texture_inst.table};
+                const IR::U32 word{table && !table->one_index ? HandleIndex{*table}.Of(inst->Arg(0))
+                                                              : cbuf.dynamic_offset};
+                inst->SetArg(0, ir.UMin(ir.ShiftRightLogical(word, shift), ir.Imm32(count - 1)));
             }
         } else {
             inst->SetArg(0, IR::Value{});

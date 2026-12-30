@@ -7444,7 +7444,9 @@ void RasterizerVulkan::UpdateDynamicStates(const GraphicsPipeline* pipeline) {
         state_tracker.InvalidateInputState();
     }
     const auto topology = DrawEngine().draw_manager.draw_state.topology;
-    const bool topology_changed = !emulated_mesh && state_tracker.ChangePrimitiveTopology(topology);
+    const bool has_tessellation = pipeline != nullptr && pipeline->HasTessellation();
+    const bool topology_changed =
+        !emulated_mesh && state_tracker.ChangePrimitiveTopology(topology, has_tessellation);
     if (topology_changed) {
         flags[Dirty::DepthBiasEnable] = true;
         flags[Dirty::PrimitiveRestartEnable] = true;
@@ -7504,8 +7506,9 @@ void RasterizerVulkan::UpdateDynamicStates(const GraphicsPipeline* pipeline) {
             UpdateStencilTestEnable(regs);
         }
         if (topology_changed) {
-            RecordDynamic([topology_vk = MaxwellToVK::PrimitiveTopology(device, topology)](
-                                 vk::CommandBuffer cmdbuf) {
+            const auto topology_vk = MaxwellToVK::DynamicTopology(device, device.GetDriverID(),
+                                                                  topology, has_tessellation);
+            RecordDynamic([topology_vk](vk::CommandBuffer cmdbuf) {
                 cmdbuf.SetPrimitiveTopologyEXT(topology_vk);
             });
         }
@@ -7513,7 +7516,7 @@ void RasterizerVulkan::UpdateDynamicStates(const GraphicsPipeline* pipeline) {
 
     if (device.IsExtExtendedDynamicState2Supported()) {
         if (!emulated_mesh) {
-            UpdatePrimitiveRestartEnable(regs);
+            UpdatePrimitiveRestartEnable(regs, has_tessellation);
         }
         UpdateRasterizerDiscardEnable(regs);
         UpdateDepthBiasEnable(regs);
@@ -7962,7 +7965,8 @@ void RasterizerVulkan::UpdateDepthWriteEnable(Tegra::Engines::Maxwell3D::Regs& r
     });
 }
 
-void RasterizerVulkan::UpdatePrimitiveRestartEnable(Tegra::Engines::Maxwell3D::Regs& regs) {
+void RasterizerVulkan::UpdatePrimitiveRestartEnable(Tegra::Engines::Maxwell3D::Regs& regs,
+                                                    bool has_tessellation) {
     if (!state_tracker.TouchPrimitiveRestartEnable()) {
         return;
     }
@@ -7971,8 +7975,9 @@ void RasterizerVulkan::UpdatePrimitiveRestartEnable(Tegra::Engines::Maxwell3D::R
     if (device.IsMoltenVK()) {
         enable = true;
     } else if (enable) {
-        const auto topology =
-            MaxwellToVK::PrimitiveTopology(device, DrawEngine().draw_manager.draw_state.topology);
+        const auto topology = MaxwellToVK::DynamicTopology(
+            device, device.GetDriverID(), DrawEngine().draw_manager.draw_state.topology,
+            has_tessellation);
         enable = IsPrimitiveRestartSupported(device, topology);
     }
 

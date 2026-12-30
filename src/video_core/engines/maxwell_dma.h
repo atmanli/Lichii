@@ -118,6 +118,14 @@ public:
     virtual bool BufferToImage(const DMA::ImageCopy& copy_info, const DMA::BufferOperand& src,
                                const DMA::ImageOperand& dst) = 0;
 
+    /// Copies between two images the host holds, without guest memory. Returns false if it copied
+    /// nothing: the caller then copies guest memory.
+    virtual bool ImageToImage([[maybe_unused]] const DMA::ImageCopy& copy_info,
+                              [[maybe_unused]] const DMA::ImageOperand& src,
+                              [[maybe_unused]] const DMA::ImageOperand& dst) {
+        return false;
+    }
+
     /// Whether a cached image at `address` is read in the Maxwell GOB order, so block-linear
     /// copies done in guest memory must use that order too.
     virtual bool UsesMaxwellGobLayout([[maybe_unused]] GPUVAddr address,

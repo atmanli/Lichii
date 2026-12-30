@@ -182,6 +182,9 @@ MaxwellDMA::LaunchWrites MaxwellDMA::WritesOfLaunch(std::span<const u32, Registe
     } else if (launch.semaphore_type == LaunchDMA::SemaphoreType::RELEASE_FOUR_WORD_SEMAPHORE) {
         writes.semaphore = {address(offsetof(Regs, semaphore)), 4 * sizeof(u32)};
     }
+    if (launch.data_transfer_type == LaunchDMA::DataTransferType::NONE) {
+        return writes;
+    }
     const GPUVAddr in = address(offsetof(Regs, offset_in));
     const GPUVAddr out = address(offsetof(Regs, offset_out));
     const s32 pitch_out = static_cast<s32>(word(offsetof(Regs, pitch_out)));
@@ -244,6 +247,9 @@ MaxwellDMA::LaunchWrites MaxwellDMA::WritesOfLaunch(std::span<const u32, Registe
 
 MaxwellDMA::WriteRange MaxwellDMA::SourceOfLaunch() const {
     const LaunchDMA& launch = regs.launch_dma;
+    if (launch.data_transfer_type == LaunchDMA::DataTransferType::NONE) {
+        return {};
+    }
     const GPUVAddr in = regs.offset_in;
     const u64 length = regs.line_length_in;
     const u64 lines = regs.line_count;
@@ -337,6 +343,12 @@ void MaxwellDMA::Launch() {
     // TODO(Subv): Perform more research and implement all features of this engine.
     const LaunchDMA& launch = regs.launch_dma;
     ASSERT(launch.interrupt_type == LaunchDMA::InterruptType::NONE);
+
+    if (launch.data_transfer_type == LaunchDMA::DataTransferType::NONE) {
+        // Only the semaphore: the registers still hold the copy launched before.
+        ReleaseSemaphore();
+        return;
+    }
 
     // Copies through guest memory, or through buffers filled from it.
     if (auto& split = VideoCommon::GpuSplit::Get(); !split.AcquiredReleasesLanded()) {
@@ -766,6 +778,30 @@ void MaxwellDMA::CopyBlockLinearToBlockLinear() {
                                  LinesInSurface(dst, dst_y_offset, regs.line_count));
     if (lines == 0) {
         return;
+    }
+
+    if (!is_remapping && src.depth <= 1 && dst.depth <= 1 && OriginZ(src) == 0 &&
+        OriginZ(dst) == 0) {
+        // Images the host drew are copied there: guest memory would take a download and an upload
+        // of both images whole.
+        const auto operand = [](const DMA::Parameters& params, GPUVAddr address, u32 x, u32 y) {
+            DMA::ImageOperand result{};
+            result.bytes_per_pixel = 1;
+            result.params = params;
+            result.address = address;
+            result.origin_x = x;
+            result.origin_y = y;
+            return result;
+        };
+        const DMA::ImageCopy copy_info{
+            .length_x = x_elements * bytes_per_pixel,
+            .length_y = lines,
+        };
+        if (rasterizer->AccessAccelerateDMA().ImageToImage(
+                copy_info, operand(src, regs.offset_in, regs.src_origin_x, src_y_offset),
+                operand(dst, regs.offset_out, regs.dst_origin_x, dst_y_offset))) {
+            return;
+        }
     }
 
     const u32 pitch = x_elements * bytes_per_pixel;

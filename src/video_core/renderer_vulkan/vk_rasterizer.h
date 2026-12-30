@@ -93,6 +93,9 @@ public:
     bool BufferToImage(const Tegra::DMA::ImageCopy& copy_info, const Tegra::DMA::BufferOperand& src,
                        const Tegra::DMA::ImageOperand& dst) override;
 
+    bool ImageToImage(const Tegra::DMA::ImageCopy& copy_info, const Tegra::DMA::ImageOperand& src,
+                      const Tegra::DMA::ImageOperand& dst) override;
+
     bool UsesMaxwellGobLayout(GPUVAddr address, size_t size) override;
 
     void MarkNativeLayout(GPUVAddr address, size_t size) override;

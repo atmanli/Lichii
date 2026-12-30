@@ -7555,6 +7555,17 @@ bool AccelerateDMA::BufferToImage(const Tegra::DMA::ImageCopy& copy_info,
     return DmaBufferImageCopy<true>(copy_info, buffer_operand, image_operand);
 }
 
+bool AccelerateDMA::ImageToImage(const Tegra::DMA::ImageCopy& copy_info,
+                                 const Tegra::DMA::ImageOperand& src,
+                                 const Tegra::DMA::ImageOperand& dst) {
+    RENDER_LEND_RESULT(ImageToImage(copy_info, src, dst))
+    std::scoped_lock lock{buffer_cache.mutex, texture_cache.mutex};
+    return texture_cache.DmaCopyImage(
+        copy_info, src, dst,
+        [this](DAddr addr, size_t size) { return buffer_cache.IsRegionGpuModified(addr, size); },
+        [this](DAddr addr, size_t size) { buffer_cache.WriteMemory(addr, size, true, true); });
+}
+
 bool AccelerateDMA::UsesMaxwellGobLayout(GPUVAddr address, size_t size) {
     RENDER_LEND_RESULT(UsesMaxwellGobLayout(address, size))
     std::scoped_lock lock{texture_cache.mutex};

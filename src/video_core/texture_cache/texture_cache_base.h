@@ -677,6 +677,15 @@ public:
                                      const Tegra::DMA::BufferOperand& buffer_operand,
                                      bool is_upload);
 
+    /// Copies a rectangle of one level from an image the GPU wrote to another image of its format.
+    /// `buffers_wrote(addr, size)` tells whether the buffer cache holds GPU-written bytes,
+    /// `replace_buffers(addr, size)` drops them. Returns false if it copied nothing.
+    [[nodiscard]] bool DmaCopyImage(const Tegra::DMA::ImageCopy& copy_info,
+                                    const Tegra::DMA::ImageOperand& src_operand,
+                                    const Tegra::DMA::ImageOperand& dst_operand,
+                                    const std::function<bool(DAddr, size_t)>& buffers_wrote,
+                                    const std::function<void(DAddr, size_t)>& replace_buffers);
+
     [[nodiscard]] std::pair<Image*, BufferImageCopy> DmaBufferImageCopy(
         const Tegra::DMA::ImageCopy& copy_info, const Tegra::DMA::BufferOperand& buffer_operand,
         const Tegra::DMA::ImageOperand& image_operand, ImageId image_id, bool modifies_image);

@@ -39,7 +39,6 @@ Core::Frontend::EmuWindow::WindowSystemInfo GetWindowSystemInfo(QWindow* window)
 
 void Init(QWidget* root);
 
-void SetupContentProviders();
 void SetupHID();
 
 // TODO: Find a better place for these

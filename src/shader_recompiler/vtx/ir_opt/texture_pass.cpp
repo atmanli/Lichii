@@ -8,6 +8,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <atomic>
 #include <map>
 #include <queue>
 #include <unordered_map>
@@ -435,14 +436,78 @@ static inline bool IsTexturePixelFormatIntegerCached(Environment& env,
 }
 
 std::optional<ConstBufferAddr> Track(const IR::Value& value, Environment& env, const HostTranslateInfo& host_info, const IR::Block* block);
+thread_local u64 g_track_calls{}; // TrackCalls(): for tests
+
+// One search for a handle: from an outermost TrackCached call, through the TrackCached calls the
+// Or32, shift-by-immediate and And32 cases make for their operands.
+struct TrackSearch {
+    std::vector<const IR::Inst*> resolving; // the keys being tracked, outermost first
+    std::vector<const IR::Inst*> cached;    // the keys this search added to the cache
+    bool cut{};                             // the search came back to a key it was resolving,
+                                            // or nested past MaxTrackDepth
+};
+
+// How many keys one search may be resolving at once, the outermost included (so 63 nested
+// searches). Each Or, shift and And on a path the search walks, the handle's own or the
+// arithmetic of an index or offset feeding it, nests another search of an operand's whole value,
+// a few stack frames deep, so a long chain of them overflowed the stack. A search that would go
+// deeper is cut, as for a re-entry. Only searches not answered from the cache nest, so this
+// depends on what the block searched before: a value whose result is already kept adds no levels.
+constexpr size_t MaxTrackDepth = 64;
+thread_local TrackSearch* g_track_search{};
+
 static inline std::optional<ConstBufferAddr> TrackCached(const IR::Value& v, Environment& env, const HostTranslateInfo& host_info, const IR::Block* block) {
-    if (const IR::Inst* key = v.TryInstRecursive()) {
-        if (auto it = env.track_cache.find(key); it != env.track_cache.end()) return it->second;
-        auto found = Track(v, env, host_info, block);
-        if (found) env.track_cache.emplace(key, *found);
+    const IR::Inst* const key{v.TryInstRecursive()};
+    if (!key) {
+        return Track(v, env, host_info, block);
+    }
+    if (auto it = env.track_cache.find(key); it != env.track_cache.end())
+        return it->second;
+    // A value carried around a loop through one of those operations (shifted or masked each time
+    // round) brings the search back to a key it is still resolving. A result is cached only once
+    // its search ends, so the search would recurse until the stack ran out; answering the re-entry
+    // with nothing would leave a guess (the loop's entry word with one application of the
+    // operation). A re-entry cuts the whole search instead: nothing more is tracked, nothing it
+    // found is kept, and the outermost call answers that it cannot track, as for any other value
+    // computed in a way it can't follow. A search that never comes back to a key is not changed.
+    if (g_track_search) {
+        TrackSearch& search{*g_track_search};
+        if (search.cut || search.resolving.size() >= MaxTrackDepth ||
+            std::ranges::find(search.resolving, key) != search.resolving.end()) {
+            search.cut = true;
+            return std::nullopt;
+        }
+        search.resolving.push_back(key);
+        const std::optional found{Track(v, env, host_info, block)};
+        search.resolving.pop_back();
+        if (search.cut) {
+            return std::nullopt;
+        }
+        // Not found is kept too: otherwise every operation's nested searches searched each
+        // operand below it again, doubling the work per level (2^33 searches for 33 levels). A
+        // search that was not cut never met a key it was resolving, so its answer depends on the
+        // key alone and holds for the whole block.
+        env.track_cache.emplace(key, found);
+        search.cached.push_back(key);
         return found;
     }
-    return Track(v, env, host_info, block);
+    TrackSearch search;
+    search.resolving.push_back(key);
+    g_track_search = &search;
+    struct EndSearch {
+        ~EndSearch() {
+            g_track_search = nullptr;
+        }
+    } const end_search;
+    const std::optional found{Track(v, env, host_info, block)};
+    if (search.cut) {
+        for (const IR::Inst* const inner : search.cached) {
+            env.track_cache.erase(inner);
+        }
+        return std::nullopt;
+    }
+    env.track_cache.emplace(key, found);
+    return found;
 }
 
 std::optional<ConstBufferAddr> TryGetConstBuffer(const IR::Inst* inst, Environment& env, const HostTranslateInfo& host_info, const IR::Block* block);
@@ -495,6 +560,7 @@ bool ReadsCbufAtDynamicOffset(const IR::Value& value) {
 }
 
 std::optional<ConstBufferAddr> Track(const IR::Value& value, Environment& env, const HostTranslateInfo& host_info, const IR::Block* block) {
+    ++g_track_calls;
     const IR::Value start{ResolveConditionalHandle(value, block)};
     if (start.IsImmediate()) {
         return std::nullopt;
@@ -504,6 +570,10 @@ std::optional<ConstBufferAddr> Track(const IR::Value& value, Environment& env, c
     queue.push(start.InstRecursive());
     visited.insert(start.InstRecursive());
     while (!queue.empty()) {
+        // A cut search's answer is discarded (TrackCached): don't walk on for it.
+        if (g_track_search && g_track_search->cut) {
+            return std::nullopt;
+        }
         const IR::Inst* const inst{queue.front()};
         queue.pop();
         if (const std::optional result = TryGetConstBuffer(inst, env, host_info, block)) {
@@ -544,6 +614,10 @@ bool IsUndefined(IR::Opcode opcode) {
 thread_local std::unordered_map<const IR::Inst*, u32> g_handle_slots;
 thread_local u32 g_handle_slot_count{};
 thread_local int g_handle_depth{};
+// Set when the build went past MaxHandleDepth. Not every path consults the budget (a value
+// already built is loaded from its slot, and a load whose address does not build may become the
+// index word), so the caller drops a build that went too deep even when it returned a program.
+thread_local bool g_handle_too_deep{};
 
 thread_local bool g_handle_index_allowed{};
 thread_local IR::Value g_handle_index{};
@@ -746,11 +820,26 @@ std::optional<IR::Value> SpilledWord(const IR::Inst& load) {
 
 bool BuildHandleNode(const IR::Value& value, std::vector<u32>& code, int& budget,
                      const IR::Block* block);
+
+// How deep BuildHandleProgram calls may nest. The build recurses once per operation on the way to
+// a handle's sources, so a long chain of dependent operations nests as deep as the budget allows
+// (4096), several stack frames a level, and overflowed the stack of a thread with less than a few
+// MiB. A pass whose build goes deeper, failed branches included, is given up whole
+// (g_handle_too_deep); the handle takes the earlier search unless MakeInst's index-allowed pass
+// builds it within the bound.
+constexpr int MaxHandleDepth = 256;
+
 bool BuildHandleProgram(const IR::Value& value, std::vector<u32>& code, int& budget,
                         const IR::Block* block) {
     using Op = HandleOp;
     if (value.IsImmediate()) {
         return BuildHandleNode(value, code, budget, block);
+    }
+    if (g_handle_depth >= MaxHandleDepth) {
+        g_handle_failure = value.InstRecursive()->GetOpcode();
+        g_handle_too_deep = true;
+        budget = -1;
+        return false;
     }
     const bool outermost = g_handle_depth++ == 0;
     if (outermost) {
@@ -1529,7 +1618,9 @@ TextureInst MakeInst(Environment& env, IR::Block* block, IR::Inst& inst, const H
             std::vector<u32> code;
             int budget = 4096;
             g_handle_failure = IR::Opcode::Void;
-            bool built{g_handle_programs && BuildHandleProgram(inst.Arg(0), code, budget, block)};
+            g_handle_too_deep = false;
+            bool built{g_handle_programs && BuildHandleProgram(inst.Arg(0), code, budget, block) &&
+                       !g_handle_too_deep};
             IR::Value index{};
             const bool sampled{!IsStorageImageOpcode(IndexedInstruction(inst)) &&
                                inst.Flags<IR::TextureInstInfo>().type != TextureType::Buffer};
@@ -1541,7 +1632,8 @@ TextureInst MakeInst(Environment& env, IR::Block* block, IR::Inst& inst, const H
                 budget = 4096;
                 g_handle_index = IR::Value{};
                 g_handle_index_allowed = true;
-                built = BuildHandleProgram(inst.Arg(0), code, budget, block);
+                g_handle_too_deep = false;
+                built = BuildHandleProgram(inst.Arg(0), code, budget, block) && !g_handle_too_deep;
                 g_handle_index_allowed = false;
                 index = built ? g_handle_index : IR::Value{};
                 g_handle_index = IR::Value{};
@@ -1809,6 +1901,10 @@ void PatchTexelFetch(IR::Block& block, IR::Inst& inst, TexturePixelFormat pixel_
                               ir.FPMul(ir.ConvertSToF(32, 32, ir.BitCast<IR::U32>(w)), max_value));
     inst.ReplaceUsesWith(converted);
 }
+}
+
+u64 TrackCalls() {
+    return g_track_calls;
 }
 
 void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo& host_info) {

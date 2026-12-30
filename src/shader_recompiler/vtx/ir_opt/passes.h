@@ -36,6 +36,8 @@ void SsaRewritePass(IR::Program& program);
 void PositionPass(Environment& env, IR::Program& program);
 void BlitConstantsPass(Environment& env, IR::Program& program);
 void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo& host_info);
+/// How many times this thread has run the texture pass's handle search (for tests).
+[[nodiscard]] u64 TrackCalls();
 void LayerPass(IR::Program& program, const HostTranslateInfo& host_info);
 void ValueNumberingPass(IR::Program& program);
 void VendorWorkaroundPass(IR::Program& program);

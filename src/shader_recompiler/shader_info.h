@@ -208,6 +208,8 @@ struct TextureBufferDescriptor {
     /// storage buffer), ~0 when it is the constant buffer word.
     u32 handle_program{~0U};
 
+    bool is_integer{};
+
     auto operator<=>(const TextureBufferDescriptor&) const = default;
 };
 using TextureBufferDescriptors = boost::container::small_vector<TextureBufferDescriptor, 6>;

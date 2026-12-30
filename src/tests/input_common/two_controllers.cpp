@@ -389,3 +389,43 @@ TEST_CASE("AutoAssign preserves manual motion clear across intervening two-pad s
     CHECK(Common::ParamPackage{setup.players[0].motions[0]}.Get("engine", "") == "sdl");
     CHECK(Common::ParamPackage{setup.players[0].motions[1]}.Get("engine", "") == "sdl");
 }
+
+TEST_CASE("AutoAssign repairs nonempty stale motion after reconciliation while keeping clears",
+          "[input_common]") {
+    Setup setup;
+    setup.players[1].connected = false;
+    VirtualPad first{setup.input, "Motion Test Pad 1", XboxOneS, SDL_JOYSTICK_TYPE_GAMEPAD, true};
+    setup.Give(NpadIdType::Player1, first);
+    const std::string connected_guid = first.Device().Get("guid", "");
+    setup.AutoAssign();
+    REQUIRE(Common::ParamPackage{setup.players[0].motions[0]}.Get("guid", "") == connected_guid);
+
+    // Manually clear slot 0, then trigger an intervening two-pad scan.
+    setup.players[0].motions[0].clear();
+    setup.AutoAssign();
+    {
+        VirtualPad second{setup.input, "Motion Test Pad 2", XboxOneSNewFirmware,
+                          SDL_JOYSTICK_TYPE_GAMEPAD, true};
+        setup.AutoAssign();
+    }
+
+    // Load a nonempty stale controller-engine binding into slot 1 while keeping slot 0 cleared.
+    const Common::ParamPackage stale_motion{
+        {"engine", "sdl"},
+        {"motion", "0"},
+        {"guid", "050000007e0500000920000000006803"},
+        {"port", "0"},
+    };
+    setup.players[0].motions[1] = stale_motion.Serialize();
+    setup.AutoAssign();
+
+    CHECK(Common::ParamPackage{setup.players[0].motions[0]}.Get("engine", "").empty());
+    CHECK(Common::ParamPackage{setup.players[0].motions[1]}.Get("engine", "") == "sdl");
+    CHECK(Common::ParamPackage{setup.players[0].motions[1]}.Get("guid", "") == connected_guid);
+
+    // Explicit non-controller source remains untouched.
+    const Common::ParamPackage udp_motion{{"engine", "cemuhookudp"}, {"port", "26760"}};
+    setup.players[0].motions[1] = udp_motion.Serialize();
+    setup.AutoAssign();
+    CHECK(Common::ParamPackage{setup.players[0].motions[1]}.Get("engine", "") == "cemuhookudp");
+}

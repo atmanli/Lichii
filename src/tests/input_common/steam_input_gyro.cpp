@@ -183,14 +183,14 @@ TEST_CASE("DualSense USB/BT parsing, timestamp wraparound, and calibration", "[i
 }
 
 TEST_CASE("DualShock 4 USB/BT parsing, u16 wraparound, and calibration order", "[input_common]") {
-    // USB 0x02 groups all plus values before all minus values.
+    // Direct USB 0x02 interleaves plus/minus pairs per axis.
     std::array<u8, 37> usb_cal_buf{};
     usb_cal_buf[0] = 0x02;
     WriteS16LE(usb_cal_buf, 7, 1000);   // pitch plus
-    WriteS16LE(usb_cal_buf, 9, 2000);   // yaw plus
-    WriteS16LE(usb_cal_buf, 11, 3000);  // roll plus
-    WriteS16LE(usb_cal_buf, 13, -1000); // pitch minus
-    WriteS16LE(usb_cal_buf, 15, -2000); // yaw minus
+    WriteS16LE(usb_cal_buf, 9, -1000);  // pitch minus
+    WriteS16LE(usb_cal_buf, 11, 2000);  // yaw plus
+    WriteS16LE(usb_cal_buf, 13, -2000); // yaw minus
+    WriteS16LE(usb_cal_buf, 15, 3000);  // roll plus
     WriteS16LE(usb_cal_buf, 17, -3000); // roll minus
     WriteS16LE(usb_cal_buf, 19, 100);
     WriteS16LE(usb_cal_buf, 21, 100);
@@ -201,19 +201,19 @@ TEST_CASE("DualShock 4 USB/BT parsing, u16 wraparound, and calibration order", "
     WriteS16LE(usb_cal_buf, 31, 8192);
     WriteS16LE(usb_cal_buf, 33, -8192);
 
-    const SonyImuCalibration usb_cal = ParseDualShock4Calibration(usb_cal_buf, false);
+    const SonyImuCalibration usb_cal = ParseDualShock4Calibration(usb_cal_buf, false, false);
     CHECK(usb_cal.gyro_scale[0] == Approx((200.0f / 2000.0f) * DegToRad));
     CHECK(usb_cal.gyro_scale[1] == Approx((200.0f / 4000.0f) * DegToRad));
     CHECK(usb_cal.gyro_scale[2] == Approx((200.0f / 6000.0f) * DegToRad));
 
-    // BT 0x05 uses paired plus/minus values.
+    // Bluetooth 0x05 groups all plus values before all minus values.
     std::array<u8, 41> bt_cal_buf{};
     bt_cal_buf[0] = 0x05;
     WriteS16LE(bt_cal_buf, 7, 1000);
-    WriteS16LE(bt_cal_buf, 9, -1000);
-    WriteS16LE(bt_cal_buf, 11, 2000);
-    WriteS16LE(bt_cal_buf, 13, -2000);
-    WriteS16LE(bt_cal_buf, 15, 3000);
+    WriteS16LE(bt_cal_buf, 9, 2000);
+    WriteS16LE(bt_cal_buf, 11, 3000);
+    WriteS16LE(bt_cal_buf, 13, -1000);
+    WriteS16LE(bt_cal_buf, 15, -2000);
     WriteS16LE(bt_cal_buf, 17, -3000);
     WriteS16LE(bt_cal_buf, 19, 100);
     WriteS16LE(bt_cal_buf, 21, 100);
@@ -224,10 +224,19 @@ TEST_CASE("DualShock 4 USB/BT parsing, u16 wraparound, and calibration order", "
     WriteS16LE(bt_cal_buf, 31, 8192);
     WriteS16LE(bt_cal_buf, 33, -8192);
 
-    const SonyImuCalibration bt_cal = ParseDualShock4Calibration(bt_cal_buf, true);
+    const SonyImuCalibration bt_cal = ParseDualShock4Calibration(bt_cal_buf, true, true);
     CHECK(bt_cal.gyro_scale[0] == Approx(usb_cal.gyro_scale[0]));
     CHECK(bt_cal.gyro_scale[1] == Approx(usb_cal.gyro_scale[1]));
     CHECK(bt_cal.gyro_scale[2] == Approx(usb_cal.gyro_scale[2]));
+
+    // 0x0BA0 wireless dongle uses report ID 0x02 with the grouped Bluetooth layout.
+    std::array<u8, 37> dongle_cal_buf{};
+    std::memcpy(dongle_cal_buf.data(), bt_cal_buf.data(), dongle_cal_buf.size());
+    dongle_cal_buf[0] = 0x02;
+    const SonyImuCalibration dongle_cal = ParseDualShock4Calibration(dongle_cal_buf, false, true);
+    CHECK(dongle_cal.gyro_scale[0] == Approx(usb_cal.gyro_scale[0]));
+    CHECK(dongle_cal.gyro_scale[1] == Approx(usb_cal.gyro_scale[1]));
+    CHECK(dongle_cal.gyro_scale[2] == Approx(usb_cal.gyro_scale[2]));
 
     SteamGyroParserState state{};
     std::array<SteamGyroSample, 3> out{};
@@ -622,6 +631,51 @@ TEST_CASE("Physical controller instance matching and ambiguity rejection", "[inp
          .accessible = true},
     }};
     CHECK(SelectPhysicalCandidate(uncorrelated, multi_iface) == std::optional<std::size_t>{1});
+
+    // Inaccessible candidate with unrecoverable unique_id blocks ambiguous selection of B,
+    // while still permitting exact identity-based selection for B.
+    const std::array<CandidateDevice, 2> inaccessible_and_open{{
+        {.path = "winhid_a",
+         .physical_key = "dev_a",
+         .unique_id = "",
+         .protocol = ControllerProtocol::SwitchPro,
+         .claimed = false,
+         .accessible = false},
+        {.path = "winhid_b",
+         .physical_key = "dev_b",
+         .unique_id = "aa:bb:cc:dd:ee:ff",
+         .protocol = ControllerProtocol::SwitchPro,
+         .claimed = false,
+         .accessible = true},
+    }};
+    InputCommon::SteamInputGyroReader::Target target_a{
+        .vendor_id = NintendoVendorId,
+        .product_id = 0x2009,
+        .steam_handle = 0x0000112233445566ULL,
+    };
+    CHECK_FALSE(SelectPhysicalCandidate(target_a, inaccessible_and_open).has_value());
+    CHECK(SelectPhysicalCandidate(target, inaccessible_and_open) == std::optional<std::size_t>{1});
+
+    // Windows HID path VID/PID parsing across USB, BT Classic, and BLE path formats.
+    u16 vid = 0;
+    u16 pid = 0;
+    REQUIRE(ParseWinHidPathIds(
+        R"(\\?\hid#vid_057e&pid_2009&col01#7&1234abcd&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030})",
+        vid, pid));
+    CHECK(vid == 0x057E);
+    CHECK(pid == 0x2009);
+    REQUIRE(ParseWinHidPathIds(
+        R"(\\?\hid#{00001124-0000-1000-8000-00805f9b34fb}_vid&0002057e_pid&2009#8&1234&0&0000#{guid})",
+        vid, pid));
+    CHECK(vid == 0x057E);
+    CHECK(pid == 0x2009);
+    REQUIRE(ParseWinHidPathIds(
+        R"(\\?\hid#{00001812-0000-1000-8000-00805f9b34fb}_dev_vid&02054c_pid&0ce6_rev&0100#9&5678#)",
+        vid, pid));
+    CHECK(vid == 0x054C);
+    CHECK(pid == 0x0CE6);
+    CHECK_FALSE(ParseWinHidPathIds(R"(\\?\hid#generic_device#1)", vid, pid));
+    CHECK_FALSE(ParseWinHidPathIds(R"(\\?\hid#vid_zzzz&pid_2009#1)", vid, pid));
 }
 
 TEST_CASE("Valve lizard-mode HID descriptor filter detects keyboard and mouse", "[input_common]") {

@@ -136,22 +136,29 @@ void AutoAssignController(Core::HID::HIDCore& hid_core,
     }
     state.last_key = std::move(mapping_key);
 
-    // Already bound to the pad that is connected: nothing to do, unless the pad just gained
-    // motion and at least one motion slot is unset or points to a stale controller.
+    // Already bound to the pad that is connected: nothing to do, unless the pad has motion and a
+    // motion slot is unset (before reconciliation) or points to a stale controller.
     if (std::ranges::any_of(player.buttons, is_on_device)) {
-        if (!device_has_motion || state.motion_reconciled_device == current_device_id) {
+        if (!device_has_motion) {
             return;
         }
         auto* controller = hid_core.GetEmulatedController(active_id);
         if (controller == nullptr) {
             return;
         }
+        const bool already_reconciled = state.motion_reconciled_device == current_device_id;
         const auto display = device.Get("display", "controller");
         bool updated = false;
         for (const auto& [index, mapping] : motions) {
             const auto slot = static_cast<std::size_t>(index);
-            if (slot >= player.motions.size() || is_on_device(player.motions[slot]) ||
-                !is_controller_engine(Common::ParamPackage{player.motions[slot]}.Get("engine", ""))) {
+            if (slot >= player.motions.size() || is_on_device(player.motions[slot])) {
+                continue;
+            }
+            const std::string slot_engine = Common::ParamPackage{player.motions[slot]}.Get("engine", "");
+            if (!is_controller_engine(slot_engine)) {
+                continue;
+            }
+            if (already_reconciled && (slot_engine.empty() || slot_engine == "any")) {
                 continue;
             }
             auto param = mapping;

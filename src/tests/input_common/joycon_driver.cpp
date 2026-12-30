@@ -6,17 +6,29 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <list>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
 #include <vector>
 
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
 #include "common/input.h"
+#include "common/scope_exit.h"
+#include "common/settings.h"
+#include "input_common/drivers/joycon.h"
 #include "input_common/helpers/joycon_driver.h"
 
 using namespace InputCommon::Joycon;
@@ -29,14 +41,98 @@ struct SDL_hid_device {
     std::atomic<bool> plugged_in{true};
     bool answer_subcommands{true};
     u8 color{};
+    std::atomic<int> opened{};
 };
 
 namespace {
-std::map<std::wstring, SDL_hid_device> devices;
+// By the path that hidapi gives.
+std::map<std::string, SDL_hid_device> devices;
+
+// A text that ends where the memory that can be read does, or with other data after it.
+class ListedText {
+public:
+    ListedText(const std::wstring& text, wchar_t after) {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        page_size = info.dwPageSize;
+        memory = static_cast<u8*>(
+            VirtualAlloc(nullptr, 2 * page_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        REQUIRE(memory != nullptr);
+        DWORD previous{};
+        REQUIRE(VirtualProtect(memory + page_size, page_size, PAGE_NOACCESS, &previous));
+#else
+        page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+        void* const mapped = mmap(nullptr, 2 * page_size, PROT_READ | PROT_WRITE,
+                                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        REQUIRE(mapped != MAP_FAILED);
+        memory = static_cast<u8*>(mapped);
+        REQUIRE(mprotect(memory + page_size, page_size, PROT_NONE) == 0);
+#endif
+        const size_t extra = after == L'\0' ? 0 : 16;
+        auto* const end = reinterpret_cast<wchar_t*>(memory + page_size);
+        std::fill(end - extra, end, after);
+        data = end - extra - text.size() - 1;
+        std::copy_n(text.c_str(), text.size() + 1, data);
+    }
+    ~ListedText() {
+#ifdef _WIN32
+        VirtualFree(memory, 0, MEM_RELEASE);
+#else
+        munmap(memory, 2 * page_size);
+#endif
+    }
+    ListedText(const ListedText&) = delete;
+    ListedText& operator=(const ListedText&) = delete;
+
+    wchar_t* data{};
+
+private:
+    u8* memory{};
+    size_t page_size{};
+};
+
+// What hidapi finds each time that it looks for controllers.
+struct Listed {
+    std::string path;
+    std::unique_ptr<ListedText> serial_number;
+    SDL_hid_device_info info{};
+};
+std::list<Listed> listed;
+std::atomic<int> finished_scans;
 } // namespace
 
+int SDL_hid_init() {
+    return 0;
+}
+
+int SDL_hid_exit() {
+    return 0;
+}
+
+SDL_hid_device_info* SDL_hid_enumerate(unsigned short, unsigned short) {
+    return listed.empty() ? nullptr : &listed.front().info;
+}
+
+void SDL_hid_free_enumeration(SDL_hid_device_info*) {
+    ++finished_scans;
+}
+
+SDL_hid_device* SDL_hid_open_path(const char* path) {
+    auto& device = devices.at(path);
+    ++device.opened;
+    return &device;
+}
+
+// The first one with that serial number, or the first one if it is null.
 SDL_hid_device* SDL_hid_open(unsigned short, unsigned short, const wchar_t* serial_number) {
-    return &devices.at(serial_number);
+    for (const auto& entry : listed) {
+        const wchar_t* const other = entry.info.serial_number;
+        if (!serial_number || (other && std::wstring{other} == serial_number)) {
+            return SDL_hid_open_path(entry.info.path);
+        }
+    }
+    return nullptr;
 }
 
 int SDL_hid_set_nonblocking(SDL_hid_device*, int) {
@@ -123,22 +219,74 @@ bool WaitFor(Condition condition) {
     return true;
 }
 
-SDL_hid_device& PlugIn(const std::wstring& serial, u8 color) {
-    auto& device = devices[serial];
+SDL_hid_device& PlugIn(const std::string& path, u8 color) {
+    auto& device = devices[path];
     device.color = color;
     device.answer_subcommands = true;
     device.plugged_in = true;
     return device;
 }
 
-void Connect(JoyconDriver& driver, u16 product, std::wstring serial, Received& received) {
+void Connect(JoyconDriver& driver, u16 product, std::string path, Received& received) {
+    std::wstring serial{path.begin(), path.end()};
     SDL_hid_device_info info{};
     info.vendor_id = 0x057e;
     info.product_id = product;
     info.serial_number = serial.data();
+    info.path = path.data();
     REQUIRE(driver.RequestDeviceAccess(&info) == DriverResult::Success);
     REQUIRE(driver.InitializeDevice(received.Callbacks()) == DriverResult::Success);
 }
+
+struct Pad {
+    std::string path;
+    std::optional<std::wstring> serial_number;
+    /// What is in memory after the serial number. Nothing: it can't be read.
+    wchar_t after{};
+};
+
+/// How many times each path is opened when the driver finds these controllers, one after another.
+std::map<std::string, int> Scan(u16 product, const std::vector<Pad>& pads) {
+    devices.clear();
+    listed.clear();
+    for (const auto& pad : pads) {
+        PlugIn(pad.path, 0x77);
+        auto& entry = listed.emplace_back();
+        entry.path = pad.path;
+        entry.info.path = entry.path.data();
+        entry.info.vendor_id = 0x057e;
+        entry.info.product_id = product;
+        if (pad.serial_number) {
+            entry.serial_number = std::make_unique<ListedText>(*pad.serial_number, pad.after);
+            entry.info.serial_number = entry.serial_number->data;
+        }
+    }
+    for (auto entry = listed.begin(); entry != listed.end(); ++entry) {
+        const auto next = std::next(entry);
+        entry->info.next = next == listed.end() ? nullptr : &next->info;
+    }
+    SCOPE_EXIT {
+        listed.clear();
+    };
+
+    const bool joycons_enabled = Settings::values.enable_joycon_driver.GetValue();
+    Settings::values.enable_joycon_driver.SetValue(true);
+    SCOPE_EXIT {
+        Settings::values.enable_joycon_driver.SetValue(joycons_enabled);
+    };
+    finished_scans = 0;
+    {
+        InputCommon::Joycons driver{"joycon"};
+        REQUIRE(WaitFor([] { return finished_scans > 0; }));
+    }
+    std::map<std::string, int> opened;
+    for (const auto& [path, device] : devices) {
+        opened[path] = device.opened;
+    }
+    return opened;
+}
+
+using Opened = std::map<std::string, int>;
 } // namespace
 
 TEST_CASE("A controller that already sends reports is read from its first one", "[joycon_driver]") {
@@ -149,10 +297,10 @@ TEST_CASE("A controller that already sends reports is read from its first one", 
             {ProController, 18, 4, 2},
         }));
     CAPTURE(product);
-    PlugIn(L"first-report", 0x11);
+    PlugIn("first-report", 0x11);
     Received received;
     JoyconDriver driver{0};
-    Connect(driver, product, L"first-report", received);
+    Connect(driver, product, "first-report", received);
 
     REQUIRE(WaitFor([&] { return received.reports >= 3; }));
     driver.Stop();
@@ -164,9 +312,9 @@ TEST_CASE("A controller that already sends reports is read from its first one", 
 
 TEST_CASE("A reconnected controller reports to its new callbacks only", "[joycon_driver]") {
     std::array<Received, 20> connections;
-    auto& device = PlugIn(L"reconnected-pad", 0x22);
+    auto& device = PlugIn("reconnected-pad", 0x22);
     JoyconDriver driver{0};
-    Connect(driver, LeftJoycon, L"reconnected-pad", connections[0]);
+    Connect(driver, LeftJoycon, "reconnected-pad", connections[0]);
     REQUIRE(WaitFor([&] { return connections[0].reports > 0; }));
 
     for (size_t i = 1; i < connections.size(); ++i) {
@@ -175,8 +323,8 @@ TEST_CASE("A reconnected controller reports to its new callbacks only", "[joycon
         REQUIRE(WaitFor([&] { return !driver.IsConnected(); }));
         const int previous_reports = connections[i - 1].reports;
 
-        PlugIn(L"reconnected-pad", 0x33);
-        Connect(driver, LeftJoycon, L"reconnected-pad", connections[i]);
+        PlugIn("reconnected-pad", 0x33);
+        Connect(driver, LeftJoycon, "reconnected-pad", connections[i]);
         REQUIRE(WaitFor([&] { return connections[i].reports > 0; }));
         CHECK(connections[i].color == 0x333333);
         CHECK(connections[i - 1].reports == previous_reports);
@@ -184,16 +332,16 @@ TEST_CASE("A reconnected controller reports to its new callbacks only", "[joycon
 }
 
 TEST_CASE("A second controller joins while the first one is read", "[joycon_driver]") {
-    PlugIn(L"left-joycon-1", 0x44);
-    PlugIn(L"right-joycon-1", 0x55);
+    PlugIn("left-joycon-1", 0x44);
+    PlugIn("right-joycon-1", 0x55);
     Received left;
     Received right;
     JoyconDriver left_driver{0};
     JoyconDriver right_driver{0};
-    Connect(left_driver, LeftJoycon, L"left-joycon-1", left);
+    Connect(left_driver, LeftJoycon, "left-joycon-1", left);
     REQUIRE(WaitFor([&] { return left.reports > 0; }));
 
-    Connect(right_driver, RightJoycon, L"right-joycon-1", right);
+    Connect(right_driver, RightJoycon, "right-joycon-1", right);
     const int left_reports = left.reports;
     REQUIRE(WaitFor([&] { return right.reports > 0 && left.reports > left_reports; }));
     CHECK(left.color == 0x444444);
@@ -208,11 +356,11 @@ TEST_CASE("An input-only controller still reports buttons, sticks, and motion", 
             {ProController, ControllerType::Pro, 18, 4, 2},
         }));
     CAPTURE(product);
-    auto& device = PlugIn(L"input-only", 0x66);
+    auto& device = PlugIn("input-only", 0x66);
     device.answer_subcommands = false;
     Received received;
     JoyconDriver driver{0};
-    Connect(driver, product, L"input-only", received);
+    Connect(driver, product, "input-only", received);
 
     REQUIRE(WaitFor([&] { return received.reports >= 3; }));
     driver.Stop();
@@ -220,4 +368,53 @@ TEST_CASE("An input-only controller still reports buttons, sticks, and motion", 
     CHECK(received.buttons == received.reports * buttons);
     CHECK(received.sticks == received.reports * sticks);
     CHECK(received.motions == received.reports * motions);
+}
+
+TEST_CASE("Controllers of the same side are told apart by their whole serial number",
+          "[joycon_driver]") {
+    const u16 product = GENERATE(LeftJoycon, RightJoycon);
+    CAPTURE(product);
+    CHECK(Scan(product, {{"a", L"98:b6:e9:00:00:01"}, {"b", L"98:b6:e9:00:00:02"}}) ==
+          Opened{{"a", 1}, {"b", 1}});
+    CHECK(Scan(product, {{"a", L"98b6"}, {"b", L"98b6e9000002"}}) == Opened{{"a", 1}, {"b", 1}});
+}
+
+TEST_CASE("A controller that is listed again is not opened again", "[joycon_driver]") {
+    // A long serial number, a short one, and none. The memory after it is not part of it.
+    const auto serial_number = GENERATE(
+        std::optional<std::wstring>{L"98:b6:e9:00:00:01"}, std::optional<std::wstring>{L"1"},
+        std::optional<std::wstring>{L""}, std::optional<std::wstring>{});
+    CAPTURE(serial_number.has_value(), serial_number.value_or(L"").size());
+    CHECK(Scan(LeftJoycon, {{"a", serial_number, L'x'}, {"a", serial_number, L'y'}}) ==
+          Opened{{"a", 1}});
+}
+
+TEST_CASE("A controller with one serial number and two paths is opened once", "[joycon_driver]") {
+    CHECK(Scan(LeftJoycon, {{"a", L"98:b6:e9:00:00:01"}, {"b", L"98:b6:e9:00:00:01"}}) ==
+          Opened{{"a", 1}, {"b", 0}});
+}
+
+TEST_CASE("Controllers with no serial number are told apart by their paths", "[joycon_driver]") {
+    CHECK(Scan(LeftJoycon, {{"a", L"", L'x'}, {"b", L"", L'y'}}) == Opened{{"a", 1}, {"b", 1}});
+    CHECK(Scan(LeftJoycon, {{"a", {}}, {"b", {}}}) == Opened{{"a", 1}, {"b", 1}});
+    CHECK(Scan(LeftJoycon, {{"a", L"", L'x'}, {"b", {}}, {"c", L"98b6e9000001"}}) ==
+          Opened{{"a", 1}, {"b", 1}, {"c", 1}});
+}
+
+TEST_CASE("Nothing is read past the end of a serial number", "[joycon_driver]") {
+    const std::wstring serial_number = GENERATE(L"", L"1", L"12");
+    CAPTURE(serial_number.size());
+    CHECK(Scan(LeftJoycon, {{"a", serial_number}}) == Opened{{"a", 1}});
+}
+
+TEST_CASE("A controller with no serial number can be opened", "[joycon_driver]") {
+    PlugIn("no-serial-number", 0x88);
+    std::string path{"no-serial-number"};
+    SDL_hid_device_info info{};
+    info.vendor_id = 0x057e;
+    info.product_id = LeftJoycon;
+    info.path = path.data();
+    JoyconDriver driver{0};
+    CHECK(driver.RequestDeviceAccess(&info) == DriverResult::Success);
+    CHECK(devices.at(path).opened == 1);
 }

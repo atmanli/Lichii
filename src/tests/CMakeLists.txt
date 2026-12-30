@@ -1016,6 +1016,7 @@ if (NOT ANDROID)
     # Its own program, because it stands in for SDL's hidapi.
     add_executable(joycon_driver_tests
         input_common/joycon_driver.cpp
+        ../input_common/drivers/joycon.cpp
         ../input_common/helpers/joycon_driver.cpp
         ../input_common/helpers/joycon_protocol/calibration.cpp
         ../input_common/helpers/joycon_protocol/common_protocol.cpp
@@ -1024,7 +1025,8 @@ if (NOT ANDROID)
         ../input_common/helpers/joycon_protocol/nfc.cpp
         ../input_common/helpers/joycon_protocol/poller.cpp
         ../input_common/helpers/joycon_protocol/ringcon.cpp
-        ../input_common/helpers/joycon_protocol/rumble.cpp)
+        ../input_common/helpers/joycon_protocol/rumble.cpp
+        ../input_common/input_engine.cpp)
     target_include_directories(joycon_driver_tests PRIVATE
         $<TARGET_PROPERTY:SDL3::SDL3,INTERFACE_INCLUDE_DIRECTORIES>)
     target_link_libraries(joycon_driver_tests PRIVATE common Catch2::Catch2WithMain)

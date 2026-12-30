@@ -130,6 +130,25 @@ public:
     /// Windows and in use on Linux. 0 elsewhere. Safe in a crash handler.
     [[nodiscard]] static u64 SharedGuestBytes() noexcept;
 
+#ifdef __APPLE__
+    struct Footprint {
+        u64 bytes{};
+        /// Guest memory that is in it twice, because it was used through both of its mappings: what
+        /// the game uses and what Lichii uses. A page that the game itself mapped twice and Lichii
+        /// never used isn't found. No value when that isn't known.
+        std::optional<u64> twice;
+    };
+    /// What macOS says that this process uses. It waits for a lock and takes tens of milliseconds
+    /// and more, so it is neither for hot code nor for a signal handler. With reuse, `twice` can be
+    /// from the last second, also when it had no value, unless guest memory was made or released
+    /// since: what the game used or gave back in between is then missing.
+    [[nodiscard]] static std::optional<Footprint> ReadFootprint(bool reuse = false) noexcept;
+
+    /// One more of the Hypervisor backend's VMs maps guest memory, or one less. macOS counts what
+    /// the game uses through it once more, and doesn't tell how much that is.
+    static void NoteMappedInVm(bool mapped) noexcept;
+#endif
+
     /// Bytes of this guest memory committed so far (Windows, reserved section only).
     [[nodiscard]] u64 CommittedBytes() const noexcept;
 

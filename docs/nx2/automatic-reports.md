@@ -23,12 +23,12 @@ Only published builds report (`BugReports::CanReportAutomatically`): the address
 
 A report has these when they are known (`Common::MemoryNumbers`):
 
-- **PC memory, RAM and page file together:** the limit, what is left, and what Lichii uses, with the game's memory. On macOS it is only RAM, because macOS makes swap as it needs it.
+- **PC memory, RAM and page file together:** the limit, what is left, and what Lichii uses, with the game's memory. On macOS it is only RAM, because macOS makes swap as it needs it. There the process's footprint has the game's memory once for each mapping it was used through, so what was counted twice is taken off (`HostMemory::ReadFootprint`). When that isn't known, as with the Hypervisor CPU backend, the report has no number for Lichii. The record then has the footprint as `pc_lichii_most`, for who opens the file.
 - **Graphics memory:** what is used and what Lichii may use, as the renderer last read them from the driver. Not known without `VK_EXT_memory_budget`.
 - **The refused request:** its size, and whether it was PC or graphics memory. On an integrated graphics chip it counts as PC memory. The size of an ordinary `new` or `malloc` that failed isn't known.
 - **Graphics that don't start:** the name of the `VkResult` and the number of graphics cards.
 
-A crash reads them while it writes its record. A failed start gives its memory back before it is reported, so `NoteRefused` keeps the numbers of the moment of the refusal. When Windows refuses the game's own memory, the size stays for a later crash in the same game.
+A crash reads them while it writes its record. A failed start gives its memory back before it is reported, so `NoteRefused` keeps the numbers of the moment of the refusal. On macOS it can take a count of the last second for what was counted twice, since a request can be refused again and again. When Windows refuses the game's own memory, the size stays for a later crash in the same game.
 
 ## How it goes
 

@@ -4,6 +4,7 @@
 #include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QCoreApplication>
 #include <QDialogButtonBox>
 #include <QDir>
 #include <QFileDialog>
@@ -21,6 +22,8 @@
 namespace Spotlight {
 
 class FilePicker final : public Dialog {
+    Q_DECLARE_TR_FUNCTIONS(Spotlight::FilePicker)
+
 public:
     FilePicker(QWidget* parent, const QString& title, QFileDialog::FileMode mode_)
         : Dialog(QApplication::activeModalWidget() ? QApplication::activeModalWidget() : parent),

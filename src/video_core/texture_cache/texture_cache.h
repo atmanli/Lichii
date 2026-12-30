@@ -3829,7 +3829,12 @@ void TextureCache<P>::SyncComputeStorageWrite(BufferType src_buffer, u64 src_off
 
 template <class P>
 bool TextureCache<P>::IsDownloadable(const ImageBase& image) const noexcept {
-    if (!image.IsSafeGpuCopy() || True(image.flags & (ImageFlagBits::Unbacked | ImageFlagBits::TrimmedLevels))) {
+    return image.IsSafeGpuCopy() && CanCopyOut(image);
+}
+
+template <class P>
+bool TextureCache<P>::CanCopyOut(const ImageBase& image) const noexcept {
+    if (True(image.flags & (ImageFlagBits::Unbacked | ImageFlagBits::TrimmedLevels))) {
         return false;
     }
     if (image.info.num_samples == 1) {
@@ -4068,13 +4073,15 @@ std::optional<VideoCore::RasterizerDownloadArea> TextureCache<P>::GetFlushArea(
     }
     // Nothing is flushed, so GPU-written images beside the read (over a page, as skipped above)
     // need theirs again. They stay forgotten here, so that the next arm of the page still ends the
-    // cores' read areas. A further write to the same image doesn't arm (MarkModification), and
+    // cores' read areas. A further write to the same image may not arm (MarkModification), and
     // doesn't have to: its trap is set, and the area of this read stops short of it.
     // An image that DownloadImages left out gets its trap back here before TickFrame arms it, so
     // each read beside it can cost the next read of the image one more try.
     ForEachImageInRegion(page_begin, page_end - page_begin, [&](ImageId, ImageBase& image) {
+        // An image that can never be copied out stays as it is whatever a read asks. One that the
+        // guest wrote to as well (CpuModified) can be once that is uploaded, which doesn't arm.
         if (False(image.flags & ImageFlagBits::GpuModified) ||
-            False(image.flags & ImageFlagBits::Tracked)) {
+            False(image.flags & ImageFlagBits::Tracked) || !CanCopyOut(image)) {
             return;
         }
         const DAddr begin =

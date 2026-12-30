@@ -492,8 +492,9 @@ public:
 
     std::optional<VideoCore::RasterizerDownloadArea> GetFlushArea(DAddr device_addr, u64 size);
 
-    /// The core consumed the read traps of these pages for a read the texture cache answered:
-    /// the next GPU write here must arm them again (GetFlushArea forgets them otherwise).
+    /// The core has no read traps on these pages any more: a read that this cache didn't answer
+    /// took them (GetFlushArea forgets them otherwise), or the memory was unmapped from the GPU,
+    /// and its traps may go with it. The next GPU write here must arm them again.
     void ForgetReadTraps(DAddr device_addr, u64 size) {
         read_trapped_ranges.Subtract(
             Common::AlignDown(device_addr, Core::DEVICE_PAGESIZE),

@@ -25,9 +25,12 @@ namespace VideoCommon {
 /// the areas. A further write to that image may not arm (TextureCache::MarkModification): its trap
 /// is set, and the areas leave the image out (ReadAreaLimits).
 ///
-/// The exception is an image that a read asked for and that there was no memory to copy out
-/// (TextureCache::DownloadImages). It stays unflushed without a trap, and reads get old bytes,
-/// until TextureCache::TickFrame arms it again or a read beside it sets its trap.
+/// There are two exceptions:
+/// - An image that a read asked for and that there was no memory to copy out
+///   (TextureCache::DownloadImages). It stays unflushed without a trap, and reads get old bytes,
+///   until TextureCache::TickFrame arms it again or a read beside it sets its trap.
+/// - Pages that the guest unmaps from its processes and maps again without unmapping them from the
+///   GPU. That tells the core and no cache, which go on counting them as armed.
 class ReadTrapTracker {
 public:
     /// Arms this page-aligned range. Calls `arm(address, size)` for each part that was not armed

@@ -2859,8 +2859,10 @@ TEST_CASE("A read that flushes nothing keeps the read traps of the large images 
 
     SECTION("The small image's GPU write has landed") {
         Access::Image(cache, small).flags &= ~ImageFlagBits::GpuModified;
-        // Also when an earlier read flushed another write of theirs.
+        // Also when an earlier read flushed another write of theirs, and while a write of the
+        // guest's waits for its upload.
         Access::Image(cache, above).info.forced_flushed = true;
+        Access::Image(cache, below).flags |= GENERATE(ImageFlagBits{}, ImageFlagBits::CpuModified);
         VideoCore::ReadAreaLimits limits;
         REQUIRE_FALSE(TakeTrapAndAsk(f, 0x14400, limits).has_value());
         // A read of the others must still ask, so the page is armed and the core's area stops
@@ -2872,6 +2874,18 @@ TEST_CASE("A read that flushes nothing keeps the read traps of the large images 
         CHECK_FALSE(Access::ReadTrapArmed(cache, 0x14000, 4));
         write(small);
         CHECK(Access::ReadTrapArmed(cache, 0x14000, 4));
+    }
+    SECTION("The large images can't be copied out, so no read will") {
+        Access::Image(cache, small).flags &= ~ImageFlagBits::GpuModified;
+        Access::Image(cache, above).flags |=
+            GENERATE(ImageFlagBits::Unbacked, ImageFlagBits::TrimmedLevels);
+        // This cache can't download a multisampled one.
+        Access::Image(cache, below).info.num_samples = 4;
+        VideoCore::ReadAreaLimits limits;
+        REQUIRE_FALSE(TakeTrapAndAsk(f, 0x14400, limits).has_value());
+        CHECK_FALSE(guest.IsReadTrapArmed(0x14000, 4));
+        CHECK(limits.begin == 0);
+        CHECK(limits.end == ~DAddr{0});
     }
     SECTION("The read finds the small image's GPU write") {
         VideoCore::ReadAreaLimits limits;

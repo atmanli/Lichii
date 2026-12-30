@@ -783,6 +783,8 @@ private:
 
     /// Refresh the contents (pixel data) of an image
     [[nodiscard]] bool IsDownloadable(const ImageBase& image) const noexcept;
+    /// Whether the image's contents can be copied to the guest at all, whatever was written to it
+    [[nodiscard]] bool CanCopyOut(const ImageBase& image) const noexcept;
     /// False, leaving the images alone, when only the scheduler's owner may remove them
     [[nodiscard]] bool TryUnmapMemory(DAddr cpu_addr, size_t size, bool owns_scheduler);
     /// Runs func on the thread that owns the scheduler and waits for it

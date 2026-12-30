@@ -34,6 +34,7 @@
 #include "video_core/gpu.h"
 #include "video_core/gpu_split.h"
 #include "common/settings.h"
+#include "core/memory.h"
 #include "common/dkb_frame_trace.h"
 #include "common/slot_vector.h"
 #include "video_core/control/channel_state.h"
@@ -4001,8 +4002,8 @@ void TextureCache<P>::NoteRefusedHelper(std::string_view operation, const ImageB
 }
 
 template <class P>
-std::optional<VideoCore::RasterizerDownloadArea> TextureCache<P>::GetFlushArea(DAddr cpu_addr,
-                                                                               u64 size) {
+std::optional<VideoCore::RasterizerDownloadArea> TextureCache<P>::GetFlushArea(
+    DAddr cpu_addr, u64 size, VideoCore::ReadAreaLimits* limits) {
     VideoCommon::GpuSplit::RenderOwned("TextureCache::GetFlushArea");
     std::optional<VideoCore::RasterizerDownloadArea> area{};
     const DAddr page_begin = Common::AlignDown(cpu_addr, Core::DEVICE_PAGESIZE);
@@ -4061,12 +4062,25 @@ std::optional<VideoCore::RasterizerDownloadArea> TextureCache<P>::GetFlushArea(D
     // The core consumed the read's traps before asking: forget them even when no image here holds
     // GPU writes, or the next modification here would count them armed and not arm the core.
     ForgetReadTraps(page_begin, page_end - page_begin);
+    if (!Core::Memory::Memory::SoftwareReadTraps()) {
+        return area;
+    }
     // Nothing is flushed, so GPU-written images beside the read (over a page, as skipped above)
-    // need theirs again.
+    // need theirs again. They stay forgotten here, so that the next arm of the page still ends the
+    // cores' read areas. A further write to the same image doesn't arm (MarkModification), and
+    // doesn't have to: its trap is set, and the area of this read stops short of it.
     ForEachImageInRegion(page_begin, page_end - page_begin, [&](ImageId, ImageBase& image) {
-        if (True(image.flags & ImageFlagBits::GpuModified) &&
-            True(image.flags & ImageFlagBits::Tracked)) {
-            ArmReadTraps(image.cpu_addr, image.guest_size_bytes);
+        if (False(image.flags & ImageFlagBits::GpuModified) ||
+            False(image.flags & ImageFlagBits::Tracked)) {
+            return;
+        }
+        const DAddr begin =
+            (std::max)(page_begin, Common::AlignDown(image.cpu_addr, Core::DEVICE_PAGESIZE));
+        const DAddr end =
+            (std::min)(page_end, Common::AlignUp(image.cpu_addr_end, Core::DEVICE_PAGESIZE));
+        device_memory.KeepReadTraps(begin, end - begin);
+        if (limits != nullptr) {
+            limits->Exclude(image.cpu_addr, image.cpu_addr_end, cpu_addr, size);
         }
     });
     return area;

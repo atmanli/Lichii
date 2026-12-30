@@ -619,7 +619,9 @@ public:
     /// Download contents of host images to guest memory in a region
     void DownloadMemory(DAddr cpu_addr, size_t size);
 
-    std::optional<VideoCore::RasterizerDownloadArea> GetFlushArea(DAddr cpu_addr, u64 size);
+    /// Without an area, `limits` applies to the one the core gets for this read elsewhere.
+    std::optional<VideoCore::RasterizerDownloadArea> GetFlushArea(
+        DAddr cpu_addr, u64 size, VideoCore::ReadAreaLimits* limits = nullptr);
 
     /// Remove images in a region
     void UnmapMemory(Tegra::GPU& gpu, DAddr cpu_addr, size_t size);

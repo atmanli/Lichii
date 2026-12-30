@@ -513,6 +513,17 @@ public:
      */
     void RasterizerArmReadTraps(Common::ProcessAddress vaddr, u64 size);
 
+    /**
+     * Sets the software read traps of these pages again after a read took them, for GPU writes the
+     * read didn't flush. The cores keep their read areas, which must not cover those writes. Does
+     * nothing with other read traps.
+     */
+    void RasterizerKeepReadTraps(Common::ProcessAddress vaddr, u64 size);
+
+    /// Whether guest reads of cached pages check a bit in the page's software read trap, instead
+    /// of a host protection or nothing.
+    [[nodiscard]] static bool SoftwareReadTraps();
+
     /// Tests: guest reads of cached pages translate through `device_memory` and ask `on_read`
     /// instead of Host1x's device memory and System::GPU().
     void SetGpuReadsForTest(Core::DeviceMemoryManager<Tegra::MaxwellDeviceTraits>* device_memory,

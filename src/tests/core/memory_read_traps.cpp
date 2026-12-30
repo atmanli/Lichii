@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <cstring>
+#include <functional>
 #include <optional>
 #include <thread>
 #include <vector>
@@ -335,6 +336,7 @@ constexpr DAddr DevicePage = 0x10000;
 struct ReadTrapFixture {
     ReadTrapFixture() {
         Settings::values.use_reactive_flushing.SetValue(true);
+        Settings::values.force_reactive_flushing = false;
         Settings::values.cpu_backend.SetValue(Settings::CpuBackend::Dynarmic);
         system.Initialize();
         process.emplace(system.Kernel());
@@ -355,10 +357,14 @@ struct ReadTrapFixture {
         device.Map(DevicePage, GuestPage, 0x2000, asid);
         Memory().SetGpuReadsForTest(&device, [this](DAddr address, u64) {
             reads.push_back(address);
+            if (during_read) {
+                during_read();
+            }
             return VideoCore::RasterizerDownloadArea{
                 .start_address = DevicePage,
                 .end_address = DevicePage + 0x2000,
                 .preemtive = true,
+                .limits = limits,
             };
         });
         Memory().RasterizerMarkRegionCached(GuestPage, 0x2000, true);
@@ -369,6 +375,7 @@ struct ReadTrapFixture {
         device.UnregisterProcess(asid);
         system.Kernel().UnregisterKernelObject(&*process);
         Settings::values.use_reactive_flushing.SetValue(reactive);
+        Settings::values.force_reactive_flushing = force;
         Settings::values.cpu_backend.SetValue(backend);
     }
 
@@ -386,6 +393,7 @@ struct ReadTrapFixture {
     }
 
     bool reactive = Settings::values.use_reactive_flushing.GetValue();
+    bool force = Settings::values.force_reactive_flushing;
     Settings::CpuBackend backend = Settings::values.cpu_backend.GetValue();
     ScopedSystemTestContext context;
     Core::System system;
@@ -395,6 +403,8 @@ struct ReadTrapFixture {
     Core::Asid asid{};
     u8* bytes{};
     std::vector<DAddr> reads;
+    VideoCore::ReadAreaLimits limits{};
+    std::function<void()> during_read;
 };
 
 } // Anonymous namespace
@@ -416,4 +426,29 @@ TEST_CASE("A GPU write to a page still armed ends the read areas over it", "[cor
     });
     REQUIRE(counts == std::vector<size_t>{1, 1});
     REQUIRE(f.reads == std::vector<DAddr>{DevicePage, DevicePage + 0x1000});
+}
+
+TEST_CASE("Reads beside a GPU write that no read flushed ask the GPU once", "[core][read_traps]") {
+    ReadTrapFixture f;
+    // Another image in the second half of the page keeps its GPU write.
+    f.limits.Exclude(DevicePage + 0x800, DevicePage + 0xc00, DevicePage, 4);
+    f.during_read = [&f] { f.Memory().RasterizerKeepReadTraps(GuestPage, 0x1000); };
+    std::vector<size_t> counts;
+    f.OnCore([&] {
+        f.Memory().RasterizerArmReadTraps(GuestPage, 0x1000);
+        for (u64 offset = 0; offset < 0x800; offset += 4) {
+            (void)f.Memory().Read32(GuestPage + offset);
+        }
+        counts.push_back(f.reads.size());
+        // The other image's bytes are not in the area.
+        (void)f.Memory().Read32(GuestPage + 0x800);
+        counts.push_back(f.reads.size());
+        // Any new GPU write to the page ends the area.
+        (void)f.Memory().Read32(GuestPage);
+        f.Memory().RasterizerArmReadTraps(GuestPage, 0x1000);
+        f.reads.clear();
+        (void)f.Memory().Read32(GuestPage);
+        counts.push_back(f.reads.size());
+    });
+    REQUIRE(counts == std::vector<size_t>{1, 2, 1});
 }

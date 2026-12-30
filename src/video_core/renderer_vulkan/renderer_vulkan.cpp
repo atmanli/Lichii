@@ -256,41 +256,6 @@ try
     VideoCore::FxChain::Instance().LoadFromSettings();
 #endif
 
-    device_info = {
-        .model = std::string{device.GetModelName()},
-        .driver = device.GetDriverVersion() != 0
-                      ? fmt::format("{} {}", device.GetVendorName(), GetDriverVersion(device))
-                      : std::string{},
-        .api = "Vulkan",
-        .api_version = GetReadableVersion(device.ApiVersion()),
-        .device_local_memory = device.GetDeviceLocalMemory(),
-        .extensions = {device.GetAvailableExtensions().begin(),
-                       device.GetAvailableExtensions().end()},
-        .features =
-            {
-                {"geometry_shader", device.IsGeometryShaderSupported()},
-                {"tessellation", device.IsTessellationSupported()},
-                {"mesh_shader", device.IsExtMeshShaderSupported()},
-                {"descriptor_buffer", device.IsExtDescriptorBufferSupported()},
-                {"buffer_device_address", device.IsBufferDeviceAddressSupported()},
-                {"push_descriptor", device.IsKhrPushDescriptorSupported()},
-                {"vertex_input_dynamic_state", device.IsExtVertexInputDynamicStateSupported()},
-                {"extended_dynamic_state", device.IsExtExtendedDynamicStateSupported()},
-                {"transform_feedback", device.IsExtTransformFeedbackSupported()},
-                {"conservative_rasterization", device.IsExtConservativeRasterizationSupported()},
-                {"line_rasterization", device.IsExtLineRasterizationSupported()},
-                {"depth_clip_control", device.IsExtDepthClipControlSupported()},
-                {"shader_float_controls", device.IsKhrShaderFloatControlsSupported()},
-                {"subgroup_size_control", device.IsExtSubgroupSizeControlSupported()},
-                {"vulkan_memory_model", device.IsVulkanMemoryModelSupported()},
-                {"cooperative_hmma", device.IsCooperativeHmmaSupported()},
-                {"sparse_binding", device.IsSparseBindingSupported()},
-                {"optimal_astc", device.IsOptimalAstcSupported()},
-                {"optimal_bcn", device.IsOptimalBcnSupported()},
-                {"formatless_image_load", device.IsFormatlessImageLoadSupported()},
-                {"pipeline_binary", device.IsKhrPipelineBinarySupported()},
-            },
-    };
 #ifdef LICHII_ENABLE_VTX_HLE
     if (device.VtxRequested()) {
         const auto& dispatch = device.GetDispatchLoader();
@@ -331,6 +296,41 @@ try
         }
     }
 #endif
+    device_info = {
+        .model = std::string{device.GetModelName()},
+        .driver = device.GetDriverVersion() != 0
+                      ? fmt::format("{} {}", device.GetVendorName(), GetDriverVersion(device))
+                      : std::string{},
+        .api = "Vulkan",
+        .api_version = GetReadableVersion(device.ApiVersion()),
+        .device_local_memory = device.GetDeviceLocalMemory(),
+        .extensions = {device.GetAvailableExtensions().begin(),
+                       device.GetAvailableExtensions().end()},
+        .features =
+            {
+                {"geometry_shader", device.IsGeometryShaderSupported()},
+                {"tessellation", device.IsTessellationSupported()},
+                {"mesh_shader", device.IsExtMeshShaderSupported()},
+                {"descriptor_buffer", device.IsExtDescriptorBufferSupported()},
+                {"buffer_device_address", device.IsBufferDeviceAddressSupported()},
+                {"push_descriptor", device.IsKhrPushDescriptorSupported()},
+                {"vertex_input_dynamic_state", device.IsExtVertexInputDynamicStateSupported()},
+                {"extended_dynamic_state", device.IsExtExtendedDynamicStateSupported()},
+                {"transform_feedback", device.IsExtTransformFeedbackSupported()},
+                {"conservative_rasterization", device.IsExtConservativeRasterizationSupported()},
+                {"line_rasterization", device.IsExtLineRasterizationSupported()},
+                {"depth_clip_control", device.IsExtDepthClipControlSupported()},
+                {"shader_float_controls", device.IsKhrShaderFloatControlsSupported()},
+                {"subgroup_size_control", device.IsExtSubgroupSizeControlSupported()},
+                {"vulkan_memory_model", device.IsVulkanMemoryModelSupported()},
+                {"cooperative_hmma", device.IsCooperativeHmmaSupported()},
+                {"sparse_binding", device.IsSparseBindingSupported()},
+                {"optimal_astc", device.IsOptimalAstcSupported()},
+                {"optimal_bcn", device.IsOptimalBcnSupported()},
+                {"formatless_image_load", device.IsFormatlessImageLoadSupported()},
+                {"pipeline_binary", device.IsKhrPipelineBinarySupported()},
+            },
+    };
     Report();
 } catch (const vk::Exception& exception) {
     LOG_ERROR(Render_Vulkan, "Vulkan initialization failed with error: {}", exception.what());

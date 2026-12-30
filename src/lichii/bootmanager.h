@@ -79,6 +79,7 @@ public:
     QByteArray saveGeometry();                         // overridden
 
     qreal windowPixelRatio() const;
+    void RefreshMinimumClientAreaSize();
 
     std::pair<u32, u32> ScaleTouch(const QPointF& pos) const;
 
@@ -165,6 +166,7 @@ private:
     std::shared_ptr<Core::Frontend::GraphicsContext> main_context;
 
     QByteArray geometry;
+    std::optional<std::pair<u32, u32>> requested_min_client_area_size;
 
     QWidget* child_widget = nullptr;
 

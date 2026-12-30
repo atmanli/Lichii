@@ -1217,14 +1217,24 @@ void DeviceMemoryManager<Traits>::UpdatePagesCachedBatch(std::span<const std::pa
 
 template <typename Traits>
 void DeviceMemoryManager<Traits>::ArmReadTraps(DAddr addr, size_t size) {
-    const auto MarkRegionReadTrap = &DeviceMemoryManager<Traits>::DeviceMethods::MarkRegionReadTrap;
+    ForEachGuestRun(addr, size, &DeviceMethods::MarkRegionReadTrap);
+}
+
+template <typename Traits>
+void DeviceMemoryManager<Traits>::KeepReadTraps(DAddr addr, size_t size) {
+    ForEachGuestRun(addr, size, &DeviceMethods::KeepRegionReadTrap);
+}
+
+template <typename Traits>
+template <typename Func>
+void DeviceMemoryManager<Traits>::ForEachGuestRun(DAddr addr, size_t size, Func&& func) {
     Memory::Memory* run_inter = nullptr;
     u64 run_begin = 0;
     u64 run_pages = 0;
     const auto release_run = [&] {
         if (run_pages > 0 && run_inter != nullptr) {
-            MarkRegionReadTrap(run_inter, run_begin << Memory::LICHII_PAGEBITS,
-                               run_pages << Memory::LICHII_PAGEBITS);
+            func(run_inter, run_begin << Memory::LICHII_PAGEBITS,
+                 run_pages << Memory::LICHII_PAGEBITS);
         }
         run_pages = 0;
     };

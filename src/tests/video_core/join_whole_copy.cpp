@@ -50,6 +50,17 @@ TEST_CASE("CopiesWriteWholeImage accepts a 1x copy of every level and layer",
     REQUIRE(CopiesWriteWholeImage(dst, src, copies));
 }
 
+TEST_CASE("CopiesWriteWholeImage counts the pixels of multisampled images",
+          "[video_core][texture_cache]") {
+    ImageInfo info = Info(RGBA, 64, 32);
+    info.num_samples = 4;
+    const ImageBase dst(info, 0, 0);
+    const ImageBase src(info, 0, 0);
+    REQUIRE(CopiesWriteWholeImage(dst, src, std::vector{LevelCopy(0, 32, 16)}));
+    REQUIRE_FALSE(CopiesWriteWholeImage(dst, src, std::vector{LevelCopy(0, 31, 16)}));
+    REQUIRE_FALSE(CopiesWriteWholeImage(dst, src, std::vector{LevelCopy(0, 32, 15)}));
+}
+
 TEST_CASE("CopiesWriteWholeImage rejects compressed formats", "[video_core][texture_cache]") {
     const ImageBase dst(Info(PixelFormat::BC1_RGBA_UNORM, 64, 30), 0, 0);
     const ImageBase src(Info(PixelFormat::BC1_RGBA_UNORM, 64, 30), 0, 0);

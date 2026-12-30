@@ -1081,6 +1081,19 @@ target_link_libraries(crash_helper PRIVATE common ${PLATFORM_LIBRARIES})
 target_compile_definitions(tests PRIVATE CRASH_HELPER="$<TARGET_FILE:crash_helper>")
 add_dependencies(tests crash_helper)
 
+if (ENABLE_NVIDIA_DLSS AND LINUX AND ARCHITECTURE_x86_64)
+    # Stands in for the NGX library of NVIDIA's driver, whose name it has, in a folder of its own.
+    add_library(fake_ngx SHARED video_core/fake_ngx.cpp video_core/fake_ngx.h)
+    set_target_properties(fake_ngx PROPERTIES OUTPUT_NAME nvidia-ngx VERSION 1 SOVERSION 1
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/fake_ngx")
+    target_link_libraries(fake_ngx PRIVATE common Vulkan::Headers Vulkan::UtilityHeaders)
+    # It exports functions that no header declares.
+    target_compile_options(fake_ngx PRIVATE -Wno-missing-declarations)
+    target_sources(tests PRIVATE video_core/linux_dlss.cpp)
+    target_compile_definitions(tests PRIVATE FAKE_NGX_LIBRARY="$<TARGET_FILE:fake_ngx>")
+    add_dependencies(tests fake_ngx)
+endif()
+
 # needed for vma
 if (NOT MSVC)
     target_compile_options(tests PRIVATE

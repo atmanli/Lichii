@@ -17,6 +17,7 @@
 #include "hid_core/hid_core.h"
 #include "input_common/main.h"
 #include "lichii/util/controller_auto_assign.h"
+#include "lichii/util/controller_disconnect_watcher.h"
 #include "tests/core/system_test_context.h"
 
 #define VMA_IMPLEMENTATION
@@ -121,6 +122,11 @@ struct Setup {
         AutoAssignController(system.HIDCore(), input, auto_assign_key);
     }
 
+    /// Returns true when a player's controller went away since the last call.
+    bool LostController(bool can_pause = true) {
+        return disconnect_watcher.Update(input.GetInputDevices(), players, can_pause);
+    }
+
     std::vector<std::string> Labels() const {
         std::vector<std::string> labels;
         for (const auto& device : input.GetInputDevices()) {
@@ -150,6 +156,7 @@ struct Setup {
     InputCommon::InputSubsystem input;
     Core::System system;
     std::string auto_assign_key;
+    ControllerDisconnectWatcher disconnect_watcher;
 };
 
 } // namespace
@@ -264,4 +271,105 @@ TEST_CASE("Player 1 takes the only controller when nobody uses it", "[input_comm
     setup.AutoAssign();
     second.HoldA(true);
     CHECK(setup.HoldsA(NpadIdType::Player1));
+}
+
+TEST_CASE("Losing a player's controller is reported once", "[input_common]") {
+    Setup setup;
+    auto pad = std::make_unique<VirtualPad>(setup.input, 1);
+    setup.Give(NpadIdType::Player1, *pad);
+    CHECK_FALSE(setup.LostController());
+    CHECK_FALSE(setup.LostController());
+
+    pad.reset();
+    CHECK(setup.LostController());
+    CHECK_FALSE(setup.LostController());
+
+    pad = std::make_unique<VirtualPad>(setup.input, 1);
+    CHECK_FALSE(setup.LostController());
+    pad.reset();
+    CHECK(setup.LostController());
+}
+
+TEST_CASE("Losing the controller of any connected player is reported", "[input_common]") {
+    Setup setup;
+    VirtualPad first{setup.input, 1};
+    auto second = std::make_unique<VirtualPad>(setup.input, 2);
+    setup.Give(NpadIdType::Player1, first);
+    setup.Give(NpadIdType::Player2, *second);
+    CHECK_FALSE(setup.LostController());
+    second.reset();
+    CHECK(setup.LostController());
+}
+
+TEST_CASE("Losing a controller that nobody plays with is not reported", "[input_common]") {
+    Setup setup;
+    VirtualPad first{setup.input, 1};
+    auto second = std::make_unique<VirtualPad>(setup.input, 2);
+    setup.Give(NpadIdType::Player1, first);
+    SECTION("no player is mapped to it") {}
+    SECTION("its player is not connected") {
+        setup.Give(NpadIdType::Player2, *second);
+        setup.players[1].connected = false;
+    }
+    CHECK_FALSE(setup.LostController());
+    second.reset();
+    CHECK_FALSE(setup.LostController());
+}
+
+TEST_CASE("A controller mapped as a second binding is a player's controller", "[input_common]") {
+    Setup setup;
+    auto pad = std::make_unique<VirtualPad>(setup.input, 1);
+    Common::ParamPackage button{InputCommon::GenerateKeyboardParam(0)};
+    button.Set("alt", setup.input.GetButtonMappingForDevice(pad->Device())
+                          .at(Settings::NativeButton::A)
+                          .Serialize());
+    setup.players[0].buttons.fill(InputCommon::GenerateKeyboardParam(0));
+    setup.players[0].buttons[Settings::NativeButton::A] = button.Serialize();
+    CHECK_FALSE(setup.LostController());
+    pad.reset();
+    CHECK(setup.LostController());
+}
+
+TEST_CASE("A controller mapped only to a stick's directions is a player's controller",
+          "[input_common]") {
+    Setup setup;
+    auto pad = std::make_unique<VirtualPad>(setup.input, 1);
+    Common::ParamPackage stick{{"engine", "analog_from_button"}};
+    stick.Set("left", setup.input.GetButtonMappingForDevice(pad->Device())
+                          .at(Settings::NativeButton::A)
+                          .Serialize());
+    setup.players[0].buttons.fill(InputCommon::GenerateKeyboardParam(0));
+    setup.players[0].analogs.fill(stick.Serialize());
+    CHECK_FALSE(setup.LostController());
+    pad.reset();
+    CHECK(setup.LostController());
+}
+
+TEST_CASE("A controller lost while the game can't pause is reported once it can",
+          "[input_common]") {
+    Setup setup;
+    auto pad = std::make_unique<VirtualPad>(setup.input, 1);
+    setup.Give(NpadIdType::Player1, *pad);
+    CHECK_FALSE(setup.LostController(false));
+    pad.reset();
+    CHECK_FALSE(setup.LostController(false));
+    CHECK_FALSE(setup.LostController(false));
+    SECTION("the game can pause") {
+        CHECK(setup.LostController());
+        CHECK_FALSE(setup.LostController());
+    }
+    SECTION("the game stopped first") {
+        setup.disconnect_watcher.Reset();
+        CHECK_FALSE(setup.LostController());
+    }
+}
+
+TEST_CASE("A controller lost before a reset is not reported", "[input_common]") {
+    Setup setup;
+    auto pad = std::make_unique<VirtualPad>(setup.input, 1);
+    setup.Give(NpadIdType::Player1, *pad);
+    CHECK_FALSE(setup.LostController());
+    setup.disconnect_watcher.Reset();
+    pad.reset();
+    CHECK_FALSE(setup.LostController());
 }

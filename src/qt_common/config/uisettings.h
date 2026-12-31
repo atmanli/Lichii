@@ -131,6 +131,13 @@ struct Values {
                                            Settings::Specialization::Default,
                                            true,
                                            true};
+    Setting<bool> pause_on_controller_disconnect{linkage,
+                                                 false,
+                                                 "pauseOnControllerDisconnect",
+                                                 Category::UiGeneral,
+                                                 Settings::Specialization::Default,
+                                                 true,
+                                                 true};
     Setting<bool> mute_when_in_background{linkage,
                                           false,
                                           "muteWhenInBackground",

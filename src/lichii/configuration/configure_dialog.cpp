@@ -1563,6 +1563,9 @@ void ConfigureDialog::BuildGeneral(int general, int controls) {
                  QStringLiteral("pauseWhenInBackground|%1|%2")
                      .arg(tr("Pause when Lichii is in the background"),
                           tr("The game waits while you use another window")),
+                 QStringLiteral("pauseOnControllerDisconnect|%1|%2")
+                     .arg(tr("Pause when a controller disconnects"),
+                          tr("The game waits until you continue it")),
                  QStringLiteral("hideInactiveMouse|%1|%2")
                      .arg(tr("Hide the mouse when idle"),
                           tr("Over the game window, after a few seconds")),

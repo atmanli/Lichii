@@ -268,6 +268,8 @@ add_executable(lichii
     util/clickable_label.h
     util/controller_auto_assign.cpp
     util/controller_auto_assign.h
+    util/controller_disconnect_watcher.cpp
+    util/controller_disconnect_watcher.h
     util/controller_navigation.cpp
     util/controller_navigation.h
     util/limitable_input_dialog.cpp

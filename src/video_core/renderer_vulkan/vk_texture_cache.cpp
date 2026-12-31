@@ -4479,6 +4479,7 @@ void Image::RecycleTransientImages(VideoCommon::TransientImageReusePool<vk::Imag
     normal_framebuffer.reset();
     scale_view.reset();
     normal_view.reset();
+    scaled_layers.clear();
     storage_image_views.clear();
     raw_storage_image_views.clear();
     storage_layer_views.clear();
@@ -4544,7 +4545,7 @@ void Image::AllocateComputeUnswizzleBuffer(u32 max_slices) {
 }
 
 void Image::UploadMemory(VkBuffer buffer, VkDeviceSize offset,
-                         std::span<const VideoCommon::BufferImageCopy> copies) {
+                         std::span<const VideoCommon::BufferImageCopy> copies, bool keeps_scaled) {
     boost::container::small_vector<VideoCommon::BufferImageCopy, 16> host_copies;
     if (HostMipLevels() < static_cast<u32>(info.resources.levels)) {
         VideoCommon::AppendHostMipEntries(
@@ -4581,6 +4582,21 @@ void Image::UploadMemory(VkBuffer buffer, VkDeviceSize offset,
     if (is_rescaled) {
         ScaleDown(true);
     }
+    // If this throws, the scaled image is still whole and may be newer than the original one. An
+    // original one without contents stays in use, to be given its layout by what comes next.
+    auto keep_scaled = SCOPE_GUARD {
+        if (is_rescaled && initialized) {
+            ScaleUp(true);
+        }
+    };
+    const auto scale_back = [&] {
+        keep_scaled.Cancel();
+        if (is_rescaled && keeps_scaled) {
+            ScaleUpCopies(copies);
+        } else if (is_rescaled) {
+            ScaleUp();
+        }
+    };
 
     if (wants_msaa_upload) {
         const bool msaa_upload_copies_stencil =
@@ -4610,13 +4626,19 @@ void Image::UploadMemory(VkBuffer buffer, VkDeviceSize offset,
         image_copies.reserve(copies.size());
         for (const auto& copy : copies) {
             VideoCommon::ImageCopy image_copy{};
-            image_copy.src_offset = {0, 0, 0};
             image_copy.dst_offset = {copy.image_offset.x >> samples_x,
                                      copy.image_offset.y >> samples_y, copy.image_offset.z};
+            // In samples: the scratch image has one texel for each. From the first one of the
+            // pixel, or a copy that starts inside of it would move.
+            image_copy.src_offset = {image_copy.dst_offset.x << samples_x,
+                                     image_copy.dst_offset.y << samples_y, copy.image_offset.z};
             image_copy.src_subresource = copy.image_subresource;
             image_copy.dst_subresource = copy.image_subresource;
             image_copy.extent = {copy.image_extent.width >> samples_x,
                                  copy.image_extent.height >> samples_y, copy.image_extent.depth};
+            if (image_copy.extent.width == 0 || image_copy.extent.height == 0) {
+                continue; // Less than a pixel
+            }
             image_copies.push_back(image_copy);
         }
 
@@ -4640,9 +4662,7 @@ void Image::UploadMemory(VkBuffer buffer, VkDeviceSize offset,
             throw;
         }
 
-        if (is_rescaled) {
-            ScaleUp();
-        }
+        scale_back();
         return;
     }
 
@@ -4650,9 +4670,7 @@ void Image::UploadMemory(VkBuffer buffer, VkDeviceSize offset,
         // Stencil alone has no upload, but it is drawn into all the same: zeros instead of what the
         // memory held, and the layout with them.
         void(runtime->DefineRecycledContents(*this, true));
-        if (is_rescaled) {
-            ScaleUp();
-        }
+        scale_back();
         return;
     }
 
@@ -4681,9 +4699,7 @@ void Image::UploadMemory(VkBuffer buffer, VkDeviceSize offset,
     }
     initialized = true;
 
-    if (is_rescaled) {
-        ScaleUp();
-    }
+    scale_back();
 }
 
 void Image::UploadMemory(const StagingBufferRef& map, std::span<const BufferImageCopy> copies) {
@@ -4898,8 +4914,9 @@ bool Image::TryDownloadMemory(std::span<VkBuffer> buffers_span, std::span<size_t
         }
     };
     const bool is_rescaled = True(flags & ImageFlagBits::Rescaled);
-    if (is_rescaled) {
-        ScaleDown();
+    if (is_rescaled && !ScaleDown()) {
+        // The scaled image is still the current one, and the copies are for the guest's size.
+        return false;
     }
 
     if (info.num_samples > 1) {
@@ -6097,11 +6114,96 @@ bool Image::ScaleDown(bool ignore) {
     return true;
 }
 
-bool Image::BlitScaleHelper(bool scale_up) {
+void Image::ScaleUpCopies(std::span<const BufferImageCopy> copies) {
+    if (!ScaleUp(true)) {
+        return;
+    }
+    const auto [samples_x, samples_y] = VideoCommon::SamplesLog2(info.num_samples);
+    const auto scaled_size = [this](u32 size) { return runtime->resolution.ScaleUp(size); };
+    const u32 scaled_width = scaled_size(info.size.width);
+    const u32 scaled_height =
+        info.type == ImageType::e2D ? scaled_size(info.size.height) : info.size.height;
+    const bool uses_helper = NeedsScaleHelper();
+    for (const BufferImageCopy& copy : copies) {
+        const s32 level = copy.image_subresource.base_level;
+        const s32 x = copy.image_offset.x >> samples_x;
+        const s32 y = copy.image_offset.y >> samples_y;
+        Region2D src{{x, y},
+                     {x + static_cast<s32>(copy.image_extent.width >> samples_x),
+                      y + static_cast<s32>(copy.image_extent.height >> samples_y)}};
+        Region2D dst{};
+        // A scaled texel shows the one under its centre, as when all of the image is scaled. Take
+        // the scaled texels that show the copy's, and from the copy only what they show. False if
+        // none does.
+        const auto scale_axis = [level](u32 from, u32 to, s32 samples, s32& src_start, s32& src_end,
+                                        s32& dst_start, s32& dst_end) {
+            if (src_start >= src_end) {
+                return false; // Part of a pixel, which the upload leaves out too.
+            }
+            const s64 src_size = (std::max)(from >> samples >> level, 1U);
+            const s64 dst_size = (std::max)(to >> samples >> level, 1U);
+            const auto first_at = [&](s32 texel) {
+                return static_cast<s32>((2 * texel * dst_size + src_size - 1) / (2 * src_size));
+            };
+            const auto shown_by = [&](s32 scaled) {
+                return static_cast<s32>((2 * s64{scaled} + 1) * src_size / (2 * dst_size));
+            };
+            dst_start = first_at(src_start);
+            // A centre on the edge between two may show either, so both of them write it.
+            dst_end = static_cast<s32>((2 * src_end * dst_size + src_size) / (2 * src_size));
+            // Edges that scale to whole texels keep the scale of the image as they are.
+            if (src_start * dst_size % src_size != 0 || src_end * dst_size % src_size != 0) {
+                src_start = (std::min)(shown_by(dst_start), src_end - 1);
+                src_end = (std::min)(shown_by(dst_end - 1) + 1, src_end);
+            }
+            return dst_start < dst_end;
+        };
+        if (!scale_axis(info.size.width, scaled_width, samples_x, src.start.x, src.end.x,
+                        dst.start.x, dst.end.x) ||
+            !scale_axis(info.size.height, scaled_height, samples_y, src.start.y, src.end.y,
+                        dst.start.y, dst.end.y)) {
+            continue;
+        }
+        if (uses_helper) {
+            if (!BlitScaleHelper(true, std::pair{dst, src}, copy.image_subresource)) {
+                // The scaled image is whole, but without what was copied.
+                throw std::bad_alloc{};
+            }
+            continue;
+        }
+        const auto layers = MakeImageSubresourceLayers(copy.image_subresource, aspect_mask);
+        scheduler->RequestOutsideRenderPassOperationContext();
+        scheduler->Record(
+            [from = *original_image, to = *scaled_image,
+             blit = MakeImageBlit(dst, src, layers, layers)](vk::CommandBuffer cmdbuf) {
+                static constexpr VkMemoryBarrier barrier{
+                    .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                    .pNext = nullptr,
+                    .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+                    .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+                };
+                cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                       VK_PIPELINE_STAGE_TRANSFER_BIT, 0, barrier);
+                // Nearest: a filter would mix in what the original image holds around the copy.
+                cmdbuf.BlitImage(from, VK_IMAGE_LAYOUT_GENERAL, to, VK_IMAGE_LAYOUT_GENERAL, blit,
+                                 VK_FILTER_NEAREST);
+                cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                       VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, barrier);
+            });
+    }
+}
+
+bool Image::BlitScaleHelper(bool scale_up,
+                            const std::optional<std::pair<Region2D, Region2D>>& regions,
+                            const VideoCommon::SubresourceLayers& part) {
     using namespace VideoCommon;
+    constexpr VkImageAspectFlags drawn = VK_IMAGE_ASPECT_COLOR_BIT | VK_IMAGE_ASPECT_DEPTH_BIT;
+    if ((info.resources.layers > 1 || HostMipCount(info) > 1) && (aspect_mask & drawn) != 0) {
+        return BlitScaleLayers(scale_up, regions, part);
+    }
     static constexpr auto BLIT_OPERATION = Tegra::Engines::Fermi2D::Operation::SrcCopy;
     const bool is_color{aspect_mask == VK_IMAGE_ASPECT_COLOR_BIT};
-    const bool is_bilinear{is_color && !IsPixelFormatInteger(info.format)};
+    const bool is_bilinear{is_color && !regions && !IsPixelFormatInteger(info.format)};
     const auto operation = is_bilinear ? Tegra::Engines::Fermi2D::Filter::Bilinear
                                        : Tegra::Engines::Fermi2D::Filter::Point;
 
@@ -6132,14 +6234,9 @@ bool Image::BlitScaleHelper(bool scale_up) {
     const u32 src_height = (scale_up ? info.size.height : scaled_height) >> samples_y;
     const u32 dst_width = (scale_up ? scaled_width : info.size.width) >> samples_x;
     const u32 dst_height = (scale_up ? scaled_height : info.size.height) >> samples_y;
-    const Region2D src_region{
-        .start = {0, 0},
-        .end = {s32(src_width), s32(src_height)},
-    };
-    const Region2D dst_region{
-        .start = {0, 0},
-        .end = {s32(dst_width), s32(dst_height)},
-    };
+    const auto [dst_region, src_region] =
+        regions.value_or(std::pair{Region2D{{0, 0}, {s32(dst_width), s32(dst_height)}},
+                                   Region2D{{0, 0}, {s32(src_width), s32(src_height)}}});
     const VkExtent2D extent{.width = dst_width, .height = dst_height};
 
     if (aspect_mask == VK_IMAGE_ASPECT_COLOR_BIT) {
@@ -6149,8 +6246,8 @@ bool Image::BlitScaleHelper(bool scale_up) {
             runtime->blit_image_helper.BlitColorMSAA(&*blit_framebuffer, src_view,
                 dst_region, src_region);
         } else {
-            runtime->blit_image_helper.BlitColor(&*blit_framebuffer, src_view,
-                dst_region, src_region, operation, BLIT_OPERATION);
+            runtime->blit_image_helper.BlitColor(&*blit_framebuffer, src_view, dst_region,
+                                                 src_region, operation, BLIT_OPERATION, true);
         }
     } else if ((aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0) {
         if (!blit_framebuffer)
@@ -6173,6 +6270,131 @@ bool Image::BlitScaleHelper(bool scale_up) {
         flags &= ~ImageFlagBits::Rescaled;
         LOG_ERROR(Render_Vulkan, "Device does not support scaling format {}", info.format);
         return false;
+    }
+    return true;
+}
+
+void Image::MakeScaledLayers() {
+    using namespace VideoCommon;
+    const bool is_color = aspect_mask == VK_IMAGE_ASPECT_COLOR_BIT;
+    const bool reads_stencil = (aspect_mask & VK_IMAGE_ASPECT_STENCIL_BIT) != 0 &&
+                               runtime->device.IsExtShaderStencilExportSupported();
+    const auto& resolution = runtime->resolution;
+    const bool is_2d = info.type == ImageType::e2D;
+    const Extent3D scaled_size{
+        .width = resolution.ScaleUp(info.size.width),
+        .height = is_2d ? resolution.ScaleUp(info.size.height) : info.size.height,
+        .depth = 1,
+    };
+    const auto [samples_x, samples_y] = SamplesLog2(info.num_samples);
+    const auto make = [&](ScaledLayer::Side& side, vk::Image Image::* image, const Extent3D& size,
+                          const SubresourceRange& range) {
+        // A view takes the image current at its creation.
+        const auto current = std::exchange(current_image, image);
+        side.view = std::make_unique<ImageView>(
+            *runtime, ImageViewInfo(ImageViewType::e2D, info.format, range), NULL_IMAGE_ID, *this);
+        current_image = current;
+        ImageView& view = *side.view;
+        // The level's own size: scaling the size of the guest's level can round to another one.
+        view.size = {
+            .width = (std::max)(size.width >> range.base.level, 1U),
+            .height = (std::max)(size.height >> range.base.level, 1U),
+            .depth = 1,
+        };
+        // What the draws read is made now too, so that they don't fail halfway. A view that can't
+        // be made is null, and its error was logged.
+        if (!view.RenderTarget() ||
+            !(is_color ? view.Handle(Shader::TextureType::Color2D) : view.DepthView()) ||
+            (reads_stencil && !view.StencilView())) {
+            throw std::bad_alloc{};
+        }
+        side.extent = {
+            .width = (std::max)(view.size.width >> samples_x, 1U),
+            .height = (std::max)(view.size.height >> samples_y, 1U),
+        };
+        side.framebuffer.emplace(*runtime, is_color ? &view : nullptr, is_color ? nullptr : &view,
+                                 side.extent, false);
+    };
+    std::vector<ScaledLayer> layers;
+    for (s32 level = 0; level < static_cast<s32>(HostMipCount(info)); ++level) {
+        for (s32 layer = 0; layer < info.resources.layers; ++layer) {
+            const SubresourceRange range{.base = {level, layer}, .extent = {1, 1}};
+            ScaledLayer& scaled = layers.emplace_back();
+            make(scaled.normal, &Image::original_image, info.size, range);
+            make(scaled.scaled, &Image::scaled_image, scaled_size, range);
+        }
+    }
+    scaled_layers = std::move(layers);
+}
+
+bool Image::BlitScaleLayers(bool scale_up,
+                            const std::optional<std::pair<Region2D, Region2D>>& regions,
+                            const VideoCommon::SubresourceLayers& part) {
+    using namespace VideoCommon;
+    using Tegra::Engines::Fermi2D;
+    const bool is_color = aspect_mask == VK_IMAGE_ASPECT_COLOR_BIT;
+    const bool draws_stencil = (aspect_mask & VK_IMAGE_ASPECT_STENCIL_BIT) != 0 &&
+                               runtime->device.IsExtShaderStencilExportSupported();
+    const auto filter = is_color && !regions && !IsPixelFormatInteger(info.format)
+                            ? Fermi2D::Filter::Bilinear
+                            : Fermi2D::Filter::Point;
+    const auto region = [](const ScaledLayer::Side& side) {
+        return Region2D{
+            .start = {0, 0},
+            .end = {static_cast<s32>(side.extent.width), static_cast<s32>(side.extent.height)},
+        };
+    };
+    BlitImageHelper& helper = runtime->blit_image_helper;
+    try {
+        if (scaled_layers.empty()) {
+            // For both directions, before the first draw.
+            MakeScaledLayers();
+        }
+        for (ScaledLayer& layer : scaled_layers) {
+            const ScaledLayer::Side& src = scale_up ? layer.normal : layer.scaled;
+            const ScaledLayer::Side& dst = scale_up ? layer.scaled : layer.normal;
+            const SubresourceBase at = dst.view->range.base;
+            if (regions && (at.level != part.base_level || at.layer < part.base_layer ||
+                            at.layer >= part.base_layer + part.num_layers)) {
+                continue;
+            }
+            const auto [to, from] = regions.value_or(std::pair{region(dst), region(src)});
+            const Framebuffer* const target = &*dst.framebuffer;
+            if (is_color && info.num_samples > 1) {
+                helper.BlitColorMSAA(target, *src.view, to, from);
+            } else if (is_color) {
+                helper.BlitColor(target, *src.view, to, from, filter, Fermi2D::Operation::SrcCopy,
+                                 true);
+            } else if (info.num_samples > 1) {
+                helper.BlitDepthStencilMSAA(target, *src.view, to, from);
+            } else if (draws_stencil) {
+                helper.BlitDepthStencil(target, *src.view, to, from, filter,
+                                        Fermi2D::Operation::SrcCopy);
+            } else {
+                helper.BlitDepth(target, *src.view, to, from);
+            }
+        }
+    } catch (...) {
+        // The image scaled from still has everything, except when only a part is scaled up.
+        const bool goes_back = scale_up && !regions;
+        current_image = goes_back ? &Image::original_image : &Image::scaled_image;
+        if (goes_back) {
+            flags &= ~ImageFlagBits::Rescaled;
+        } else {
+            flags |= ImageFlagBits::Rescaled;
+        }
+        if (!TextureCacheRuntime::IsOutOfMemory(std::current_exception())) {
+            throw;
+        }
+        LOG_ERROR(Render_Vulkan, "No memory to scale an image with {} layers and {} levels",
+                  info.resources.layers, HostMipCount(info));
+        // As when there is no memory for the scaled image.
+        scale_refused |= goes_back;
+        return false;
+    }
+    if (ENABLE_MSAA_RESOLVE_CONSUME) {
+        // Each pass resolved its layer into the same one.
+        runtime->InvalidateResolveShadow(scale_up ? *scaled_image : *original_image);
     }
     return true;
 }

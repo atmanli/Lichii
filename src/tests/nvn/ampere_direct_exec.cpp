@@ -8,6 +8,7 @@
 #include <bit>
 #include <chrono>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <span>
@@ -174,13 +175,14 @@ std::array<u32, 2> Rel50(s64 byte_offset) {
 
 class CustomComputeRig {
 public:
-    static std::unique_ptr<CustomComputeRig> Create() {
+    /// The context's helper threads make pipelines, so what changes the device has to come before.
+    static std::unique_ptr<CustomComputeRig> Create(
+        const std::function<void(Vulkan::Device&)>& before_context = {}) {
         auto vulkan = std::make_unique<HeadlessVulkan>();
+        if (before_context) {
+            before_context(*vulkan->device);
+        }
         return std::unique_ptr<CustomComputeRig>(new CustomComputeRig(std::move(vulkan)));
-    }
-
-    Vulkan::Device& GetDevice() {
-        return *vulkan->device;
     }
 
     u32 SubgroupSize() const {
@@ -606,34 +608,33 @@ TEST_CASE("Direct Ampere GPU execution: only compute shaders that see their lane
           "[nvn][ampere_direct_exec]") {
     static PFN_vkCreateComputePipelines create;
     static std::atomic<u32> asked;
-    auto rig = CustomComputeRig::Create();
-    Vulkan::Device& device = rig->GetDevice();
+    asked = 0;
+    // The table is the device's own and goes with it.
+    auto rig = CustomComputeRig::Create([](Vulkan::Device& device) {
+        auto& dispatch = const_cast<Vulkan::vk::DeviceDispatch&>(device.GetDispatchLoader());
+        create = dispatch.vkCreateComputePipelines;
+        dispatch.vkCreateComputePipelines = [](VkDevice logical, VkPipelineCache cache, u32 count,
+                                               const VkComputePipelineCreateInfo* infos,
+                                               const VkAllocationCallbacks* allocator,
+                                               VkPipeline* pipelines) {
+            for (u32 i = 0; i < count; ++i) {
+                auto* next = static_cast<const VkBaseInStructure*>(infos[i].stage.pNext);
+                for (; next != nullptr; next = next->pNext) {
+                    using RequiredSize = VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT;
+                    constexpr VkStructureType required_size =
+                        VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT;
+                    if (next->sType == required_size) {
+                        const auto* size = reinterpret_cast<const RequiredSize*>(next);
+                        asked += size->requiredSubgroupSize == Vulkan::GuestWarpSize ? 1 : 0;
+                    }
+                }
+            }
+            return create(logical, cache, count, infos, allocator, pipelines);
+        };
+    });
     if (!rig->CanAskForGuestWarp()) {
         SKIP("the device can't be asked for 32 lanes in a compute shader");
     }
-    auto& dispatch = const_cast<Vulkan::vk::DeviceDispatch&>(device.GetDispatchLoader());
-    create = dispatch.vkCreateComputePipelines;
-    asked = 0;
-    SCOPE_EXIT {
-        dispatch.vkCreateComputePipelines = create;
-    };
-    dispatch.vkCreateComputePipelines = [](VkDevice logical, VkPipelineCache cache, u32 count,
-                                           const VkComputePipelineCreateInfo* infos,
-                                           const VkAllocationCallbacks* allocator,
-                                           VkPipeline* pipelines) {
-        for (u32 i = 0; i < count; ++i) {
-            for (auto* next = static_cast<const VkBaseInStructure*>(infos[i].stage.pNext); next;
-                 next = next->pNext) {
-                if (next->sType ==
-                    VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT) {
-                    const auto* size = reinterpret_cast<
-                        const VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT*>(next);
-                    asked += size->requiredSubgroupSize == Vulkan::GuestWarpSize ? 1 : 0;
-                }
-            }
-        }
-        return create(logical, cache, count, infos, allocator, pipelines);
-    };
 
     std::vector<u32> out(32);
     const std::array<Inst, 8> plain{{

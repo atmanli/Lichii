@@ -1656,6 +1656,7 @@ bool Recorder::CollectMirrorUploadParts(Pool& pool, u64 offset, u64 size,
     u64 hashed = 0;
     u64 trusted = 0;
     u64 gpu_owned = 0;
+    const u64 completed = impl.gpu_completed_seq.load(std::memory_order_acquire);
     for (u64 index = first; index <= last_page; ++index) {
         if (no_epoch_check && (index & 63) == 0 && index + 63 <= last_page &&
             pool.mirror_trusted_bits[static_cast<size_t>(index >> 6)] == ~u64{0}) {
@@ -1697,7 +1698,10 @@ bool Recorder::CollectMirrorUploadParts(Pool& pool, u64 offset, u64 size,
         const u64 hash = GuestPageHash(pool, index);
         const bool changed = !page.valid || !hash_fresh || page.hash != hash;
         page.hash = hash;
-        page.hash_valid = true;
+        // While the GPU still has to write the page, the copy gets or has bytes that the hash
+        // doesn't have yet.
+        page.hash_valid =
+            coverage == MirrorWriteCoverage::None && page.direct_write_seq <= completed;
         page.valid = true;
         page.checked = stamp;
         page.raw_epoch =
@@ -1895,6 +1899,9 @@ void Recorder::NotePoolWrite(Pool& pool, u64 offset, u64 size, bool invalidate_m
                 mirror_page.hash_valid = false;
                 mirror_page.valid = false;
                 mirror_page.checked = 0;
+                // A safeguard: a later submission can be recorded first, and one that fails
+                // before it reaches the queue is over without waiting for it.
+                mirror_page.direct_write_seq = (std::max)(mirror_page.direct_write_seq, flight.seq);
                 pool.SetMirrorPageTrusted(static_cast<size_t>(page), false);
             }
         }
@@ -1969,6 +1976,7 @@ void Recorder::NotePoolWrite(Pool& pool, u64 offset, u64 size, bool invalidate_m
             const size_t limit = pool.mirror_pages.size();
             for (u64 page = offset / Pool::MIRROR_PAGE;
                  page * Pool::MIRROR_PAGE < report_end && page < limit; ++page) {
+                pool.mirror_pages[static_cast<size_t>(page)].hash_valid = false;
                 pool.SetMirrorPageTrusted(static_cast<size_t>(page), false);
             }
         }

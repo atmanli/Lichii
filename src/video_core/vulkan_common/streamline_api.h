@@ -1,14 +1,17 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Streamline's API as loaded from the user's sl.interposer.dll. Only for the
-// Streamline sources: it pulls in <windows.h> and Streamline's (MIT-licensed) headers.
+// Streamline's API as loaded from the user's sl.interposer.dll, or on Linux the part of it that
+// streamline_ngx.cpp has. Only for the Streamline sources: it pulls in <windows.h> and Streamline's
+// (MIT-licensed) headers.
 
 #pragma once
 
 #include <mutex>
 
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 #include "common/common_types.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"

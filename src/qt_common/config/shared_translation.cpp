@@ -286,7 +286,9 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
     INSERT(Settings, ocarina_fsr, tr("Use AMD FSR 3.1 upscaling in Ocarina of Time"),
            tr("Replaces Ocarina of Time's native upscaler using scene depth and camera motion. "
               "Works on any supported Vulkan GPU. NVIDIA DLSS takes precedence when enabled and "
-              "available. RCAS Sharpness controls sharpening. Takes effect when a game starts."));
+              "available, unless the game starts in handheld with Max Resolution and without NVIDIA "
+              "DLSS Frame Generation. RCAS Sharpness controls sharpening. Takes effect when a game "
+              "starts."));
 #if defined(__linux__) && !defined(__ANDROID__)
     INSERT(Settings, amd_fsr4, tr("Use FSR 4 (fsr4-vk community Vulkan port) in place of FSR 3.1"),
            tr("Uses fsr4-vk, a community Vulkan port of AMD's ML-based FSR 4.1.1 that Lichii's "
@@ -303,6 +305,18 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
               "AMD when you ask. The files are AMD's, under AMD's licence. Without them, or if FSR 4 "
               "can't run, FSR 3.1 is used. Takes effect when a game starts."));
 #endif
+#if defined(__linux__) && !defined(__ANDROID__)
+    INSERT(Settings, nvidia_dlss, tr("Use NVIDIA DLSS in place of a game's DLSS (experimental)"),
+           tr("Uses NVIDIA DLSS on GeForce RTX cards in place of a Switch 2 game's own DLSS, "
+              "instead of AMD FSR 3.1.\nNeeds NVIDIA's own driver and the NVIDIA DLSS file; Lichii "
+              "does not ship NVIDIA's files. Use the download button below.\nIn Fire Emblem: "
+              "Fortune's Weave it replaces the game's DLSS while \"Use the game's own DLSS\" is "
+              "off.\nIn The Legend of Zelda: Ocarina of Time it replaces the game's upscaler at 1x "
+              "resolution scale.\nThe window adapting filter (the FSR 1, Bilinear and similar button "
+              "in the status bar) is separate and runs after DLSS. While DLSS runs, the status bar "
+              "shows DLSS, its mode and its preset. If DLSS fails, it stays off until the game "
+              "restarts and the log says why.\nTakes effect when a game starts."));
+#else
     INSERT(Settings, nvidia_dlss, tr("Use NVIDIA DLSS in place of a game's DLSS (experimental)"),
            tr("Uses NVIDIA DLSS on GeForce RTX cards in place of a Switch 2 game's own DLSS, "
               "instead of AMD FSR 3.1.\nNeeds NVIDIA's Streamline loader, and NVIDIA DLSS unless "
@@ -314,6 +328,7 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
               "runs, the status bar shows DLSS, its mode and its preset. If DLSS fails, it stays "
               "off until the game restarts and the log says why.\nTakes effect when a game "
               "starts."));
+#endif
     INSERT(Settings, nvidia_dlss_quality, tr("NVIDIA DLSS quality:"),
            tr("Applies only when a game uses its own DLSS.\nAutomatic selects a mode for the "
               "game's render/output sizes. Native (DLAA) "

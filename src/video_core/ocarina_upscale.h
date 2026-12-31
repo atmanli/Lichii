@@ -77,17 +77,21 @@ constexpr bool OcarinaUpscaleSizesMatch(OcarinaUpscalePass pass, bool full_size_
 /// reconstructs it when DLSS can't run.
 /// resolution_scaled: the resolution setting is not 1x. The upscaler refuses the rescaled scene on
 /// every frame, and its retries would switch No sharpening off and on.
+/// full_size_handheld: the session started handheld at full size, which only FSR 3.1 replaces, and
+/// the GPU runs FSR 3.1. With both upscalers on, DLSS would leave every handheld frame to the game.
 constexpr OcarinaUpscaleBackend SelectOcarinaUpscaler(bool fsr_enabled, bool dlss_enabled,
                                                     bool dlss_available, bool render_scaled,
                                                     std::string_view override,
-                                                    bool resolution_scaled = false) {
+                                                    bool resolution_scaled = false,
+                                                    bool full_size_handheld = false) {
     if (resolution_scaled || override == "native") {
         return OcarinaUpscaleBackend::Native;
     }
     if (override == "fsr") {
         return OcarinaUpscaleBackend::Fsr;
     }
-    if ((dlss_enabled || override == "dlss") && dlss_available) {
+    const bool dlss_wanted = dlss_enabled && !(fsr_enabled && full_size_handheld);
+    if ((dlss_wanted || override == "dlss") && dlss_available) {
         return OcarinaUpscaleBackend::Dlss;
     }
     return fsr_enabled || render_scaled ? OcarinaUpscaleBackend::Fsr

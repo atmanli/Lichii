@@ -30,6 +30,26 @@ TEST_CASE("OoT temporal backend selection is opt-in and vendor neutral", "[video
     CHECK(SelectOcarinaUpscaler(false, true, false, true, "native") == Native);
 }
 
+TEST_CASE("OoT started handheld at full size gets FSR when it is on, not DLSS",
+          "[video_core][ocarina]") {
+    using enum VideoCommon::OcarinaUpscaleBackend;
+    const auto select = [](bool fsr, bool dlss, bool dlss_available, std::string_view override,
+                           bool resolution_scaled = false) {
+        return VideoCommon::SelectOcarinaUpscaler(fsr, dlss, dlss_available, false, override,
+                                                  resolution_scaled, true);
+    };
+    CHECK(select(true, true, true, "") == Fsr);
+    CHECK(select(true, true, false, "") == Fsr);
+    CHECK(select(true, false, true, "") == Fsr);
+    // DLSS alone stays: it takes over when the console is docked.
+    CHECK(select(false, true, true, "") == Dlss);
+    CHECK(select(false, false, true, "") == Native);
+    CHECK(select(true, true, true, "dlss") == Dlss);
+    CHECK(select(false, true, true, "fsr") == Fsr);
+    CHECK(select(true, true, true, "native") == Native);
+    CHECK(select(true, true, true, "", true) == Native);
+}
+
 TEST_CASE("OoT keeps No sharpening on every frame at a resolution other than 1x",
           "[video_core][ocarina]") {
     using enum VideoCommon::OcarinaUpscaleBackend;

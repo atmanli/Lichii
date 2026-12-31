@@ -31,6 +31,10 @@ namespace VideoCore {
 class ShaderNotify;
 }
 
+namespace VideoCommon {
+struct RasterizerTestAccess;
+}
+
 namespace Vulkan {
 
 class Device;
@@ -49,6 +53,8 @@ class Scheduler;
 }
 
 class ComputePipeline {
+    friend struct VideoCommon::RasterizerTestAccess;
+
 public:
     /// `binary_key` is the pipeline's key for shader cache v2's driver layer, `binaries` (or null)
     explicit ComputePipeline(const Device& device, Scheduler& scheduler, vk::PipelineCache& pipeline_cache,

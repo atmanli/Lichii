@@ -140,8 +140,8 @@ TEST_CASE("SparseLargeVector leaves the memory after its last entry alone", "[co
     }
     CHECK_FALSE(both.IsWritable());
 
-    // The last entry is still one that can be written.
-    entries.GetAndFault(size - 1).Store(false, Common::PageType::Memory, 1, 0x1000);
+    // The last entry can be written, without GetAndFault, which would commit it.
+    entries.GetUnchecked(size - 1).Store(false, Common::PageType::Memory, 1, 0x1000);
     CHECK(entries[size - 1].Type() == Common::PageType::Memory);
 }
 #endif

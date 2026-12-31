@@ -133,6 +133,7 @@ struct ImportSettings {
 class QueueGate {
 public:
     explicit QueueGate(NvnTest::HeadlessVulkan& vulkan_) : vulkan{vulkan_} {
+        REQUIRE(signal_semaphore != nullptr);
         const auto& logical = vulkan.device->GetLogical();
         const VkSemaphoreTypeCreateInfo type{
             .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
@@ -189,15 +190,22 @@ public:
             .semaphore = *gate,
             .value = 1,
         };
-        const auto& device = *vulkan.device;
-        const auto signal_semaphore =
-            reinterpret_cast<PFN_vkSignalSemaphore>(device.GetDispatchLoader().vkGetDeviceProcAddr(
-                *device.GetLogical(), "vkSignalSemaphore"));
-        Vulkan::vk::Check(signal_semaphore(*device.GetLogical(), &signal));
+        Vulkan::vk::Check(signal_semaphore(*vulkan.device->GetLogical(), &signal));
     }
 
 private:
+    /// The core function, or the extension's on a Vulkan 1.1 device.
+    static PFN_vkSignalSemaphore SignalFunction(const Vulkan::Device& device) {
+        const auto get = [&](const char* name) {
+            return reinterpret_cast<PFN_vkSignalSemaphore>(
+                device.GetDispatchLoader().vkGetDeviceProcAddr(*device.GetLogical(), name));
+        };
+        const auto core = get("vkSignalSemaphore");
+        return core != nullptr ? core : get("vkSignalSemaphoreKHR");
+    }
+
     NvnTest::HeadlessVulkan& vulkan;
+    PFN_vkSignalSemaphore signal_semaphore{SignalFunction(*vulkan.device)};
     Vulkan::vk::Semaphore gate;
     Vulkan::vk::Fence fence;
     bool open{false};

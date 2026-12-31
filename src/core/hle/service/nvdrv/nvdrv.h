@@ -12,11 +12,14 @@
 #include <mutex>
 #include <span>
 #include <string>
+#include <type_traits>
+#include <utility>
 #include "common/container/unordered_map.h"
 
 #include "common/common_types.h"
 #include "core/hle/service/kernel_helpers.h"
 #include "core/hle/service/nvdrv/core/container.h"
+#include "core/hle/service/nvdrv/devices/nvdevice.h"
 #include "core/hle/service/nvdrv/nvdata.h"
 #include "core/hle/service/service.h"
 
@@ -62,10 +65,15 @@ public:
     explicit Module(Core::System& system_);
     ~Module();
 
-    /// Returns a pointer to one of the available devices, identified by its name.
+    /// Returns the open device of a file descriptor, or null if there is none or it is of another
+    /// class.
     template <typename T>
     std::shared_ptr<T> GetDevice(DeviceFD fd) {
-        return std::static_pointer_cast<T>(FindDevice(fd));
+        static_assert(std::is_final_v<T>, "The tag tells one class, and none derived from it");
+        auto device = FindDevice(fd);
+        if (!device || device->GetTag() != &Devices::device_tag<T>)
+            return nullptr;
+        return std::static_pointer_cast<T>(std::move(device));
     }
 
     NvResult VerifyFD(DeviceFD fd) const;

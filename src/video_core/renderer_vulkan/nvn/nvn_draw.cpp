@@ -919,7 +919,8 @@ void DrawContext::SetRenderTargets(const VC::RecordHeader* header) {
             const TargetBinding& bound = i < p->color_count ? color_targets[i] : depth_target;
             same = std::memcmp(&bound.game_ref, &refs[i], sizeof(VC::RenderTargetRef)) == 0;
         }
-        if (same) {
+        // Whether the depth still needs the guest's size can be another answer in each frame.
+        if (same && (!targets_reverted || reverted_frame == impl.recorded_frame)) {
             ++counters.render_targets_same;
             return;
         }
@@ -948,6 +949,7 @@ void DrawContext::SetRenderTargets(const VC::RecordHeader* header) {
     }
     depth_target = p->has_depth ? resolve(refs[p->color_count]) : TargetBinding{};
     DecideTargetScale();
+    KeepBoundDepthSize();
     pipeline_dirty = true;
     dynamic_dirty |= DIRTY_VIEWPORT | DIRTY_SCISSOR;
 }
@@ -955,6 +957,7 @@ void DrawContext::SetRenderTargets(const VC::RecordHeader* header) {
 void DrawContext::DecideTargetScale() {
     pass_key_valid = false;
     targets_scaled = false;
+    targets_reverted = false;
     const Rescale::Factor factor = impl.RescaleFactor();
     if (!factor.Active()) {
         return;
@@ -1246,6 +1249,123 @@ void DrawContext::EnsureScaledTargets() {
     }
 }
 
+bool DrawContext::TargetsUnscalable() const {
+    return !targets_scaled && !targets_reverted && color_target_count != 0;
+}
+
+void DrawContext::NoteDepthRewritten(Storage& depth) {
+    if (!TargetsUnscalable() || depth.depth_drawn == Rescale::DrawnSize::None) {
+        return;
+    }
+    depth.depth_drawn = Rescale::DrawnSize::Native;
+    // What an earlier frame drew isn't of this one for being cleared in part.
+    if (depth.depth_drawn_frame == impl.recorded_frame) {
+        depth.unscalable_depth_frame = impl.recorded_frame;
+    }
+}
+
+void DrawContext::NoteDepthClear(Storage& depth) {
+    // The smallest target says what the clear reaches.
+    u32 layers = depth.layers;
+    const auto reach = [&layers](const TargetBinding& target) {
+        if (target.texture && target.texture->storage) {
+            const VC::RenderTargetRef& ref = target.ref;
+            layers = (std::min)(layers, RenderTargetLayerCount(ref.view.set_layers != 0,
+                                                               ref.view.nlayers, ref.texture.layer,
+                                                               target.texture->storage->layers));
+        }
+    };
+    std::for_each_n(color_targets.begin(), color_target_count, reach);
+    reach(depth_target);
+    VkExtent2D extent{};
+    if (depth.levels == 1 && layers == depth.layers && TargetNativeExtent(extent) &&
+        extent.width == depth.extent.width && extent.height == depth.extent.height) {
+        depth.ForgetDrawnDepth();
+    } else {
+        NoteDepthRewritten(depth);
+    }
+}
+
+void DrawContext::RevertScaleForDepth() {
+    RevertTargetScale();
+    targets_reverted = true;
+    reverted_frame = impl.recorded_frame;
+}
+
+void DrawContext::KeepBoundDepthSize() {
+    if (!targets_scaled) {
+        return;
+    }
+    // Drawn in this frame at the guest's size, for its shading. If that waited for the draw that
+    // does it, one before it would have begun a scaled pass.
+    const Storage* const depth = CanonicalTargetStorage(depth_target.texture, depth_target.native);
+    if (depth != nullptr && depth->depth_drawn == Rescale::DrawnSize::Native &&
+        depth->depth_drawn_frame == impl.recorded_frame &&
+        Rescale::IsRecent(depth->unscaled_shading_frame, impl.recorded_frame)) {
+        // A set that can't be scaled isn't one that only follows its depth.
+        EnsureScaledTargets();
+        if (targets_scaled) {
+            RevertScaleForDepth();
+        }
+    }
+}
+
+void DrawContext::KeepDepthSize() {
+    draw_sets_depth_size = false;
+    if (!depth_target.texture || !impl.RescaleFactor().Active()) {
+        return;
+    }
+    const DynamicFixedState state = MakeDynamicFixedState(fixed);
+    const bool writes = state.depth_test_enable && state.depth_write_enable;
+    const bool shades = state.depth_test_enable && state.depth_compare_op == VK_COMPARE_OP_EQUAL;
+    draw_writes_depth = writes || state.stencil_test_enable;
+    if (draw_writes_depth) {
+        pass_depth_unwritten.reset();
+    }
+    Storage* const depth = CanonicalTargetStorage(depth_target.texture, depth_target.native);
+    if (depth == nullptr) {
+        return;
+    }
+    if (draw_writes_depth && !writes) {
+        NoteDepthRewritten(*depth);
+    }
+    if (!shades && !writes) {
+        return;
+    }
+    const u64 frame = impl.recorded_frame;
+    const bool unscalable = TargetsUnscalable();
+    if (writes && unscalable) {
+        depth->unscalable_depth_frame = frame;
+    }
+    if (shades && (unscalable || depth->unscalable_depth_frame == frame)) {
+        depth->NoteUnscaledShading(frame);
+    }
+    // That's only known after the first time. What was drawn at the scaled size in this frame has
+    // to stay with the rest of it, but what's left from earlier ones doesn't.
+    const bool reverts = shades ? depth->depth_drawn == Rescale::DrawnSize::Native
+                                : Rescale::IsRecent(depth->unscaled_shading_frame, frame) &&
+                                      !(depth->depth_drawn == Rescale::DrawnSize::Scaled &&
+                                        depth->depth_drawn_frame == frame);
+    if (targets_scaled && reverts) {
+        if (pass_open) {
+            EndPass(BreakCause::LayoutChange);
+        }
+        RevertScaleForDepth();
+    }
+    draw_sets_depth_size = writes;
+}
+
+void DrawContext::NoteDepthDrawn() {
+    if (!draw_sets_depth_size) {
+        return;
+    }
+    if (Storage* const depth = CanonicalTargetStorage(depth_target.texture, depth_target.native)) {
+        depth->NoteDrawnDepth(targets_scaled ? Rescale::DrawnSize::Scaled
+                                             : Rescale::DrawnSize::Native,
+                              impl.recorded_frame);
+    }
+}
+
 bool DrawContext::BeginPass(bool read_only_depth) {
     movie_network_input.reset();
     movie_network_skip = 0;
@@ -1341,6 +1461,7 @@ bool DrawContext::BeginPass(bool read_only_depth) {
     key.samples = samples;
 
     transition_scratch.clear();
+    pass_depth_unwritten.reset();
     for (u32 i = 0; i < attachment_count; ++i) {
         Attachment& attachment = attachments[i];
         const bool is_depth = attachment.storage->host.depth || attachment.storage->host.stencil;
@@ -1354,6 +1475,10 @@ bool DrawContext::BeginPass(bool read_only_depth) {
             }
         } else if (attachment.storage->scaled) {
             host->HostMakeNativeCurrent(*attachment.storage);
+            if (is_depth && !clears.clear_depth && !clears.clear_stencil && !draw_writes_depth &&
+                Rescale::TwinIsCurrent(attachment.storage->scale_state)) {
+                pass_depth_unwritten = attachment.texture->storage;
+            }
         }
         if (attachment.storage->pending_unrestricted_formats ||
             !attachment.storage->FormatListAllows(attachment.shape.key.format)) {
@@ -1623,6 +1748,11 @@ void DrawContext::EndPass(BreakCause cause) {
         bound_pipeline = VK_NULL_HANDLE;
         bound_state.Reset();
         host->HostPassEnded();
+        // Each pass is taken for a write. Without one, the scaled image is as good as it was.
+        if (const auto depth = std::exchange(pass_depth_unwritten, nullptr);
+            depth && depth->scaled && depth->scaled->image) {
+            depth->scale_state = Rescale::AfterBlit();
+        }
     }
     if (!diag_textures.empty()) {
         DiagFlushTextures();
@@ -2299,6 +2429,11 @@ void DrawContext::ClearDepthStencil(const VC::ClearDepthStencilPayload& p) {
                         CanonicalTargetStorage(depth_target.texture, depth_target.native)) {
                     canon->last_full_clear_frame =
                         impl.stats.presents.load(std::memory_order_relaxed) + 1;
+                    if (p.depth_mask && st->host.depth) {
+                        NoteDepthClear(*canon);
+                    } else {
+                        NoteDepthRewritten(*canon);
+                    }
                 }
             }
             if (p.depth_mask && st->host.depth) {
@@ -2322,6 +2457,10 @@ void DrawContext::ClearDepthStencil(const VC::ClearDepthStencilPayload& p) {
             ++counters.draws_skipped;
             return finish();
         }
+    }
+    pass_depth_unwritten.reset();
+    if (Storage* const canon = CanonicalTargetStorage(depth_target.texture, depth_target.native)) {
+        NoteDepthRewritten(*canon);
     }
     const Storage& storage = *depth_target.texture->storage;
     VkImageAspectFlags aspects = 0;
@@ -2351,6 +2490,10 @@ void DrawContext::ClearDepthStencil(const VC::ClearDepthStencilPayload& p) {
                     CanonicalTargetStorage(depth_target.texture, depth_target.native)) {
                 canon->last_full_clear_frame =
                     impl.stats.presents.load(std::memory_order_relaxed) + 1;
+                // One that the GPU may skip leaves what was drawn there.
+                if ((aspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0 && !host->HostConditional()) {
+                    NoteDepthClear(*canon);
+                }
             }
         }
     }
@@ -3661,6 +3804,7 @@ bool DrawContext::PrepareDraw(u32 mode, u32 element_count, const IndexRange* ind
     }
     // Before the descriptors, which take the scaled images if the targets are scaled
     EnsureScaledTargets();
+    KeepDepthSize();
     bool awaiting_async = false;
     std::shared_ptr<GraphicsPipeline> active = ResolvePipeline(mode, element_count, awaiting_async);
     if (!active) {
@@ -3829,6 +3973,7 @@ bool DrawContext::PrepareDraw(u32 mode, u32 element_count, const IndexRange* ind
             return false;
         }
     }
+    NoteDepthDrawn();
     host->HostBeforeDraw();
     const bool use_staged = !staged_vertex.empty() && !pass_shader_writes;
     const bool vtxcov = impl.vtxcov_diag || impl.vtxcov != 0;

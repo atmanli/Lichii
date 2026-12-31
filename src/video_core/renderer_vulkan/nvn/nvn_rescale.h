@@ -102,6 +102,19 @@ enum class State : u8 {
     return State::Both;
 }
 
+/// The size that a depth target was drawn at since it was last cleared. Until something is drawn
+/// all its texels are the same, so they can be copied to the other size.
+enum class DrawnSize : u8 {
+    None,
+    Native,
+    Scaled,
+};
+
+/// Whether a pass that had to be drawn at the guest's size is expected again
+[[nodiscard]] constexpr bool IsRecent(u64 noted_frame, u64 frame) noexcept {
+    constexpr u64 RECENT_FRAMES = 4;
+    return noted_frame != 0 && frame - noted_frame <= RECENT_FRAMES;
+}
 
 inline constexpr u32 HEIGHT_THRESHOLD = 288;
 

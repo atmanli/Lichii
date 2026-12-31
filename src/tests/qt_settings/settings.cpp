@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <memory>
 #include <system_error>
 #include <QCheckBox>
 #include <QComboBox>
@@ -30,6 +31,7 @@
 #include <QTemporaryDir>
 #include <QTest>
 #include <QTextDocument>
+#include <QThread>
 #include <QThreadPool>
 #include <QTimer>
 #include <QToolTip>
@@ -42,12 +44,14 @@
 #include <QTextLayout>
 #include "common/settings.h"
 #include "core/core.h"
+#include "core/hle/service/filesystem/filesystem.h"
 #include "core/internal_network/network_interface.h"
 #include "frontend_common/profile_import.h"
 #include "hid_core/frontend/emulated_controller.h"
 #include "hid_core/hid_core.h"
 #include "input_common/drivers/keyboard.h"
 #include "input_common/main.h"
+#include "qt_common/render/ncz_cache_notice.h"
 #include "lichii/automatic_reports_dialog.h"
 #include "lichii/bootmanager.h"
 #include "lichii/bug_report_dialog.h"
@@ -147,6 +151,54 @@ class SettingsTests final : public QObject {
     Q_OBJECT
 
 private slots:
+    void NczCacheNoticeAtShutdown() {
+        Core::System system;
+        auto& fs = system.GetFileSystemController();
+        enum class Timing { BeforePoll, Queued, Shown, DuringDrain };
+        for (const auto timing :
+             {Timing::BeforePoll, Timing::Queued, Timing::Shown, Timing::DuringDrain}) {
+            QList<u64> received;
+            const auto show = [&](u64 size) { received.append(size); };
+            {
+                NczCacheNotice session;
+                if (timing != Timing::DuringDrain) {
+                    fs.NoteNczCacheFailure(123);
+                }
+                if (timing == Timing::Queued || timing == Timing::Shown) {
+                    session.Queue(fs.FailedNczCacheSize(), show);
+                    QVERIFY(received.isEmpty());
+                }
+                if (timing == Timing::Shown) {
+                    QCoreApplication::processEvents();
+                    session.Queue(fs.FailedNczCacheSize(), show);
+                    QCOMPARE(received, QList<u64>{123});
+                }
+                auto stop = std::unique_ptr<QThread>{QThread::create([&] {
+                    if (timing == Timing::DuringDrain) {
+                        fs.NoteNczCacheFailure(123);
+                    }
+                    fs.Reset();
+                })};
+                stop->start();
+                QVERIFY(stop->wait());
+                QCOMPARE(fs.FailedNczCacheSize(), u64{0});
+                if (const u64 pending = session.TakeAfterJoin(fs.TakeStoppedNczCacheSize())) {
+                    show(pending);
+                }
+                QCOMPARE(received, QList<u64>{123});
+                QCOMPARE(fs.TakeStoppedNczCacheSize(), u64{0});
+            }
+            NczCacheNotice next;
+            next.Queue(fs.FailedNczCacheSize(), show);
+            QCoreApplication::processEvents();
+            QCOMPARE(received, QList<u64>{123});
+            next.Queue(456, show);
+            QCoreApplication::processEvents();
+            QCOMPARE(received, (QList<u64>{123, 456}));
+            QCOMPARE(next.TakeAfterJoin(456), u64{0});
+        }
+    }
+
     void GamepadNavigation() {
         using namespace Common::FS;
         QTemporaryDir temp;

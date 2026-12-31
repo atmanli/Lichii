@@ -1503,6 +1503,38 @@ TEST_CASE("Built-in DLSS render scale follows the NVIDIA DLSS quality", "[patch_
     }
 }
 
+TEST_CASE("Max Resolution notes whether the game started handheld", "[patch_manager]") {
+    struct SettingsGuard {
+        ~SettingsGuard() {
+            Settings::values.use_docked_mode.SetValue(Settings::ConsoleMode::Handheld);
+            Settings::SetOcarinaFullSizeHandheld(false);
+        }
+    } guard;
+    PatchManagerTestContext context;
+    const auto nso = MakeMain(OcarinaBuildId, TbzInstruction);
+    const auto noted = [&](Settings::ConsoleMode mode) {
+        Settings::values.use_docked_mode.SetValue(mode);
+        (void)context.Manager().PatchNSO(nso, "main");
+        return Settings::OcarinaFullSizeHandheld();
+    };
+    Settings::values.disabled_addons[OcarinaTitleId] = {std::string{MaxResolution}};
+    CHECK_FALSE(noted(Settings::ConsoleMode::Handheld));
+#ifdef __APPLE__ // off by default
+    Settings::values.disabled_addons[OcarinaTitleId] = {FileSys::EnabledAddonKey(MaxResolution)};
+#else
+    Settings::values.disabled_addons.erase(OcarinaTitleId);
+#endif
+    CHECK(noted(Settings::ConsoleMode::Handheld));
+    // Docking later doesn't change what the game started with.
+    Settings::values.use_docked_mode.SetValue(Settings::ConsoleMode::Docked);
+    CHECK(Settings::OcarinaFullSizeHandheld());
+    CHECK_FALSE(noted(Settings::ConsoleMode::Docked));
+    // The next game's main module clears it.
+    CHECK(noted(Settings::ConsoleMode::Handheld));
+    (void)context.Manager().PatchNSO({}, "main");
+    CHECK_FALSE(Settings::OcarinaFullSizeHandheld());
+}
+
 TEST_CASE("Built-in text speed is off until checked in Add-Ons", "[patch_manager]") {
     constexpr size_t SiteOffset = sizeof(Loader::NSOHeader) + 0xAFE1B4;
     constexpr size_t CaveOffset = sizeof(Loader::NSOHeader) + 0x3C46F00;

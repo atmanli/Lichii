@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// NVIDIA DLSS (through NVIDIA Streamline) in place of a game's DLSS
-// evaluation. NVIDIA's DLLs come from the user's PC; see vulkan_common/streamline.h.
+// NVIDIA DLSS in place of a game's DLSS evaluation. NVIDIA's libraries come from the user's PC;
+// see vulkan_common/streamline.h.
 
 #pragma once
 
@@ -103,6 +103,7 @@ private:
     VkExtent2D render_extent{};
     VkExtent2D upscale_extent{};
     bool hdr_input = true;
+    bool depth_inverted = true;
     Settings::NvidiaDlssQuality quality_mode{};
     Settings::NvidiaDlssPreset model_preset{};
     Settings::NvidiaDlssQuality evaluated_mode{}; ///< Recorded on the scheduler's worker

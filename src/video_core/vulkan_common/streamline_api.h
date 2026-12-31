@@ -68,6 +68,9 @@ void QueryFrameGenMax();
 /// first time only (DLSS-G rejects a second set). Frames that get none reuse the last ones.
 [[nodiscard]] bool ClaimFrameConstants(u32 index, const sl::Constants& constants);
 
+/// A second evaluation of the same DLSS-G frame uses the first evaluation's reset flag.
+[[nodiscard]] bool FrameHistoryReset(u32 index);
+
 /// slSetConstants with a frame's claimed constants; call with LockStreamline held.
 [[nodiscard]] sl::Result SetFrameConstants(u32 index, const sl::FrameToken& token);
 

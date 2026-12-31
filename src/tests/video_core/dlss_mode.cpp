@@ -3,6 +3,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include "common/settings.h"
 #include "video_core/dlss_mode.h"
+#include "video_core/ocarina_upscale.h"
 
 namespace Mode = VideoCommon::DlssMode;
 using Quality = Settings::NvidiaDlssQuality;
@@ -85,4 +86,83 @@ TEST_CASE("Automatic DLSS checks other modes when its ratio heuristic is invalid
                                      });
     REQUIRE(result.mode == Quality::Balanced);
     REQUIRE_FALSE(result.fallback);
+}
+
+TEST_CASE("Ocarina's dynamic DLSS pass keeps the game's 1440p target", "[dlss_mode]") {
+    using VideoCommon::OcarinaUpscale4k;
+    using enum VideoCommon::OcarinaUpscalePass;
+    using enum VideoCommon::OcarinaUpscaleBackend;
+    // Docked at 1920x1080, then a dynamic drop to 1366x768.
+    REQUIRE_FALSE(OcarinaUpscale4k(ThreeQuarter, Dlss, false, false, false));
+    REQUIRE_FALSE(OcarinaUpscale4k(Scaled, Dlss, true, false, false));
+    // Max Resolution, including all three of its fixed DLSS render scales.
+    REQUIRE(OcarinaUpscale4k(OneToOne, Dlss, true, false, false));
+    REQUIRE(OcarinaUpscale4k(Scaled, Dlss, true, false, true));
+    REQUIRE(OcarinaUpscale4k(ThreeQuarter, Dlss, true, false, true));
+    REQUIRE_FALSE(OcarinaUpscale4k(Scaled, Dlss, true, true, true));
+    REQUIRE_FALSE(OcarinaUpscale4k(Scaled, Dlss, false, false, true));
+    REQUIRE(OcarinaUpscale4k(Scaled, Fsr, true, false, false));
+}
+
+TEST_CASE("Ocarina reuses DLSS ranges and resumes after a small frame", "[dlss_mode]") {
+    using Preset = Settings::NvidiaDlssPreset;
+    constexpr Mode::Extent target{2560, 1440};
+    Mode::OcarinaRanges ranges;
+    int queries = 0;
+    const auto query = [&](Quality) {
+        ++queries;
+        return Mode::Range{{1280, 720}, {2560, 1440}};
+    };
+    const auto select = [&](Mode::Extent render) {
+        return ranges.Choose(Quality::Balanced, Preset::M, render, target, query).mode;
+    };
+    REQUIRE(select({1920, 1080}) == Quality::Balanced);
+    REQUIRE(select({1366, 768}) == Quality::Balanced);
+    REQUIRE(queries == 1);
+    // Repeated declines must still allow the very next frame at a supported size.
+    for (int i = 0; i < 6; ++i) {
+        REQUIRE_FALSE(select({1138, 640}));
+    }
+    REQUIRE(queries == 5);
+    REQUIRE_FALSE(select({1138, 640}));
+    REQUIRE(select({1366, 768}) == Quality::Balanced);
+    REQUIRE(queries == 5);
+    REQUIRE(ranges.Choose(Quality::Automatic, Preset::M, {1920, 1080}, target, query).mode ==
+            Quality::Quality);
+    REQUIRE(ranges.Choose(Quality::Automatic, Preset::M, {1366, 768}, target, query).mode ==
+            Quality::Performance);
+    REQUIRE(queries == 5);
+    REQUIRE(ranges.Choose(Quality::Balanced, Preset::K, target, target, query).mode ==
+            Quality::Balanced);
+    REQUIRE(queries == 6);
+    REQUIRE(ranges.Choose(Quality::Balanced, Preset::K, target, {3840, 2160}, query).mode ==
+            Quality::Balanced);
+    REQUIRE(queries == 7);
+}
+
+TEST_CASE("Ocarina retries failed DLSS queries even after selecting a fallback", "[dlss_mode]") {
+    Mode::OcarinaRanges ranges;
+    std::optional<Quality> available;
+    int queries = 0;
+    const auto query = [&](Quality mode) -> std::optional<Mode::Range> {
+        ++queries;
+        if (mode != available) {
+            return std::nullopt;
+        }
+        return Mode::Range{{1280, 720}, {2560, 1440}};
+    };
+    const auto select = [&] {
+        return ranges.Choose(Quality::Balanced, Settings::NvidiaDlssPreset::M, {1920, 1080},
+                             {2560, 1440}, query);
+    };
+    REQUIRE_FALSE(select().mode);
+    REQUIRE(queries == 5);
+    available = Quality::Quality;
+    const auto fallback = select();
+    REQUIRE(fallback.mode == Quality::Quality);
+    REQUIRE(fallback.fallback);
+    available = Quality::Balanced;
+    const auto restored = select();
+    REQUIRE(restored.mode == Quality::Balanced);
+    REQUIRE_FALSE(restored.fallback);
 }

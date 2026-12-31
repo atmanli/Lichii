@@ -17,6 +17,8 @@
 #include <utility>
 #include <vector>
 
+#include <boost/container/static_vector.hpp>
+
 #include "common/assert.h"
 #include "common/atomic_ops.h"
 #include "common/common_types.h"
@@ -958,7 +960,7 @@ struct Memory::Impl {
     /// Lock-free software read traps when reactive flushing is enabled: filters slow-path cached
     /// reads to GPU-written pages without modifying host page protections (avoiding per-page
     /// VirtualProtect TLB shootdowns and extra fastmem faults).
-    bool SoftwareReadTrapsEnabled() const {
+    static bool SoftwareReadTrapsEnabled() {
         static const bool disabled = [] {
             const char* value = std::getenv("EDEN_NX2_READ_TRAPS");
             return value != nullptr && value[0] == '0';
@@ -971,16 +973,31 @@ struct Memory::Impl {
 #endif
     }
 
+    /// EDEN_NX2_NO_REACTIVE=1: no read traps on Switch 2 programs.
+    static bool ReadTrapsOffForProgram() {
+        static const bool nx2_no_reactive = [] {
+            const char* value = std::getenv("EDEN_NX2_NO_REACTIVE");
+            return value != nullptr && value[0] == '1';
+        }();
+        return nx2_no_reactive && Settings::CurrentProgramIsSwitch2();
+    }
+
     void ArmSoftwareReadTraps(u64 vaddr, u64 size) {
+        SetSoftwareReadTraps(vaddr, size);
+        // Even when every trap was still set: a core's read area can cover them (reads inside it
+        // return before disarming), and must end at the new GPU write.
+        read_trap_generation.fetch_add(1, std::memory_order_release);
+    }
+
+    /// Without ending the cores' read areas: for GPU writes that none of them covers.
+    void SetSoftwareReadTraps(u64 vaddr, u64 size) {
         vaddr &= 0xffffffffffffULL;
         const u64 first_page = vaddr >> LICHII_PAGEBITS;
         const u64 page_end = ((vaddr + size - 1) >> LICHII_PAGEBITS) + 1;
-        bool any_new = false;
         u64 page = first_page;
         while (page < page_end) {
             const u64 l1 = page >> SwTrapL2Shift;
             if (l1 >= SwTrapL1Count) [[unlikely]] {
-                read_trap_generation.fetch_add(1, std::memory_order_release);
                 return;
             }
             SwTrapBlock* block = sw_trap_l1[l1].load(std::memory_order_acquire);
@@ -998,17 +1015,23 @@ struct Memory::Impl {
             const u64 bit = page & 63;
             const u64 take = (std::min)(page_end - page, u64{64} - bit);
             const u64 mask = take == 64 ? ~u64{0} : ((u64{1} << take) - 1) << bit;
-            const u64 prev = block->words[word_idx].fetch_or(mask, std::memory_order_release);
-            if ((prev & mask) != mask) {
-                any_new = true;
-            }
+            block->words[word_idx].fetch_or(mask, std::memory_order_release);
             page += take;
         }
-        if (any_new) {
-            if (!sw_trap_any.load(std::memory_order_relaxed)) {
-                sw_trap_any.store(true, std::memory_order_release);
-            }
-            read_trap_generation.fetch_add(1, std::memory_order_release);
+        if (!sw_trap_any.load(std::memory_order_relaxed)) {
+            sw_trap_any.store(true, std::memory_order_release);
+        }
+    }
+
+    void RasterizerKeepReadTraps(u64 vaddr, u64 size) {
+#ifdef HAS_NATIVE_PAGE_PROTECTION
+        if (nce_pages) {
+            return; // RasterizerArmReadTraps uses the host protection instead.
+        }
+#endif
+        if (vaddr != 0 && size != 0 && SoftwareReadTrapsEnabled() && !ReadTrapsOffForProgram() &&
+            AddressSpaceContains(*current_page_table, vaddr, size)) {
+            SetSoftwareReadTraps(vaddr, size);
         }
     }
 
@@ -1078,12 +1101,8 @@ struct Memory::Impl {
             return;
         }
 #endif
-        static const bool nx2_no_reactive = [] {
-            const char* value = std::getenv("EDEN_NX2_NO_REACTIVE");
-            return value != nullptr && value[0] == '1';
-        }();
         if (vaddr == 0 || size == 0 || !AddressSpaceContains(*current_page_table, vaddr, size) ||
-            (nx2_no_reactive && Settings::CurrentProgramIsSwitch2())) {
+            ReadTrapsOffForProgram()) {
             return;
         }
         if (SoftwareReadTrapsEnabled()) {
@@ -1737,28 +1756,48 @@ struct Memory::Impl {
                 LOG_INFO(HW_Memory, "Read of cached guest memory from a thread that is not a core");
             }
             Common::ScratchBuffer<u32> scratch;
+            bool disarmed = false;
             gpu_device_memory->ApplyOpOnPointer(p, scratch, [&](DAddr address) {
-                DisarmReadTraps(v_address, size);
-                (void)system.GPU().OnCPURead(address, size);
+                if (!std::exchange(disarmed, true)) {
+                    DisarmReadTraps(v_address, size);
+                }
+                (void)GpuOnCpuRead(address, size);
             });
             return;
         }
         auto& state = core_memory_states[core];
-        auto& current_area = state.read_area;
+        auto& areas = state.read_areas;
         if (const u64 generation = read_trap_generation.load(std::memory_order_acquire);
             state.read_area_generation != generation) {
-            current_area = {};
+            areas.clear();
             state.read_area_generation = generation;
         }
+        bool covered = true;
         gpu_device_memory->ApplyOpOnPointer(p, state.scratch_buffer, [&](DAddr address) {
-            const DAddr end_address = address + size;
-            if (current_area.start_address <= address && end_address <= current_area.end_address)
-                [[likely]] {
-                return;
-            }
-            DisarmReadTraps(v_address, size);
-            current_area = system.GPU().OnCPURead(address, size);
+            covered = covered && std::ranges::any_of(areas, [&](const auto& area) {
+                          return area.Covers(address, size);
+                      });
         });
+        if (covered) [[likely]] {
+            return;
+        }
+        // Once, before asking at any device address: an answer can set a trap again
+        // (RasterizerKeepReadTraps), which the next address must not take.
+        DisarmReadTraps(v_address, size);
+        areas.clear();
+        gpu_device_memory->ApplyOpOnPointer(p, state.scratch_buffer, [&](DAddr address) {
+            const auto area = GpuOnCpuRead(address, size);
+            if (areas.size() < areas.capacity()) {
+                areas.push_back(area);
+            }
+        });
+    }
+
+    VideoCore::RasterizerDownloadArea GpuOnCpuRead(DAddr address, size_t size) {
+        if (gpu_reads_for_test) {
+            return gpu_reads_for_test(address, size);
+        }
+        return system.GPU().OnCPURead(address, size);
     }
 
     /// Callers store the bytes after this and call EndRasterizerWrite once they landed.
@@ -2038,10 +2077,13 @@ struct Memory::Impl {
 
     Core::System& system;
     Tegra::MaxwellDeviceMemoryManager* gpu_device_memory{};
+    std::function<VideoCore::RasterizerDownloadArea(DAddr, u64)> gpu_reads_for_test;
     Common::PageTable* current_page_table = nullptr;
 
     struct alignas(64) CoreMemoryState {
-        VideoCore::RasterizerDownloadArea read_area{};
+        /// One for each device address of the last read that asked. A page with more addresses than
+        /// fit is never covered, and asks while its trap is set.
+        boost::container::static_vector<VideoCore::RasterizerDownloadArea, 4> read_areas;
         u64 read_area_generation{};
         GPUDirtyState write_area{};
         u64 write_area_generation{};
@@ -2334,6 +2376,21 @@ void Memory::RasterizerMarkRegionCached(Common::ProcessAddress vaddr, u64 size, 
 
 void Memory::RasterizerArmReadTraps(Common::ProcessAddress vaddr, u64 size) {
     impl->RasterizerArmReadTraps(GetInteger(vaddr), size);
+}
+
+void Memory::RasterizerKeepReadTraps(Common::ProcessAddress vaddr, u64 size) {
+    impl->RasterizerKeepReadTraps(GetInteger(vaddr), size);
+}
+
+bool Memory::SoftwareReadTraps() {
+    return Impl::SoftwareReadTrapsEnabled();
+}
+
+void Memory::SetGpuReadsForTest(
+    Core::DeviceMemoryManager<Tegra::MaxwellDeviceTraits>* device_memory,
+    std::function<VideoCore::RasterizerDownloadArea(DAddr, u64)> on_read) {
+    impl->gpu_device_memory = device_memory;
+    impl->gpu_reads_for_test = std::move(on_read);
 }
 
 bool Memory::IsReadTrapArmed(Common::ProcessAddress vaddr, u64 size) const {

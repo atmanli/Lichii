@@ -2022,6 +2022,107 @@ TEST_CASE("Constant buffer data skips WriteMemory only on pages no other buffer 
     REQUIRE_FALSE(f.cache->ConstantDataReachesBuffers(0x25000, 4));
 }
 
+TEST_CASE("A GPU write to memory that was unmapped and mapped again arms its pages",
+          "[buffer_ports][read_traps]") {
+    const bool reactive = Settings::values.use_reactive_flushing.GetValue();
+    const auto backend = Settings::values.cpu_backend.GetValue();
+    SCOPE_EXIT {
+        Settings::values.use_reactive_flushing.SetValue(reactive);
+        Settings::values.cpu_backend.SetValue(backend);
+    };
+    Settings::values.use_reactive_flushing.SetValue(true);
+    Settings::values.cpu_backend.SetValue(Settings::CpuBackend::Dynarmic);
+    Fixture f;
+    auto& memory = f.process->GetMemory();
+    auto& table = f.process->GetPageTable().GetImpl();
+    const auto id = Access::Add(*f.cache, 0x20000, 0x10000);
+    Access::MarkWritten(*f.cache, id, 0x20000, 0x1000);
+    REQUIRE(memory.IsReadTrapArmed(0x20000, 0x1000));
+
+    // The guest frees it without reading it, first on the GPU, and maps the pages again. The
+    // WriteMemory stands for the unmap from the GPU's address space, whose UnmapMemory calls it
+    // (RasterizerVulkan): only that tells this cache. A guest that maps the pages again without it
+    // still leaves the cache counting them as armed.
+    f.cache->WriteMemory(0x20000, 0x1000, false);
+    memory.UnmapRegion(table, 0x20000, 0x1000, false);
+    memory.MapMemoryRegion(table, 0x20000, 0x1000, Core::DramMemoryMap::Base + 0x20000,
+                           Common::MemoryPermission::ReadWrite, false);
+    REQUIRE_FALSE(memory.IsReadTrapArmed(0x20000, 0x1000));
+
+    Access::MarkWritten(*f.cache, id, 0x20000, 0x1000);
+    REQUIRE(memory.IsReadTrapArmed(0x20000, 0x1000));
+}
+
+TEST_CASE("A guest read takes the buffer cache's lock only for traps or GPU writes it can hold",
+          "[buffer_ports][read_traps]") {
+    const bool reactive = Settings::values.use_reactive_flushing.GetValue();
+    const bool force = Settings::values.force_reactive_flushing;
+    const auto backend = Settings::values.cpu_backend.GetValue();
+    const bool ampere = Tegra::g_nx2_ampere.load();
+    SCOPE_EXIT {
+        Settings::values.use_reactive_flushing.SetValue(reactive);
+        Settings::values.force_reactive_flushing = force;
+        Settings::values.cpu_backend.SetValue(backend);
+        Tegra::g_nx2_ampere = ampere;
+        Tegra::Nx2ClearGpuWrittenPages();
+    };
+    Settings::values.use_reactive_flushing.SetValue(true);
+    Settings::values.force_reactive_flushing = false;
+    Settings::values.cpu_backend.SetValue(Settings::CpuBackend::Dynarmic);
+    Tegra::Nx2ClearGpuWrittenPages();
+    Fixture f;
+    Tegra::Control::ChannelState state{0};
+    state.memory_manager = &*f.memory;
+    state.payload.emplace(f.system, *f.memory, state);
+    VideoCommon::BufferCacheChannelInfo channel{state};
+    Access::UseChannel(*f.cache, channel);
+    const auto id = Access::Add(*f.cache, 0x20000, 0x10000);
+
+    SECTION("Every fence downloads the GPU writes of a Switch 1 title") {
+        Tegra::g_nx2_ampere = false;
+        REQUIRE_FALSE(f.cache->FlushesOnCpuRead());
+        Access::MarkWritten(*f.cache, id, 0x20000, 0x1000);
+        CHECK_FALSE(f.cache->ReadNeedsLock(0x20000, 4));
+    }
+    SECTION("Reads flush the GPU writes without that") {
+        Tegra::g_nx2_ampere = false;
+        f.memory->EnableNativeTiling();
+        REQUIRE(f.cache->FlushesOnCpuRead());
+        CHECK(f.cache->ReadNeedsLock(0x20000, 4));
+    }
+    // What ReadNeedsLock relies on. A buffer write marks the page itself, so the DMA copy below is
+    // what fails if ArmReadTraps doesn't.
+    SECTION("A Switch 2 page is armed only once it is marked as written") {
+        Tegra::g_nx2_ampere = true;
+        f.memory->EnableNativeTiling();
+        REQUIRE(f.cache->FlushesOnCpuRead());
+        CHECK_FALSE(f.cache->ReadNeedsLock(0x20000, 4));
+        Access::MarkWritten(*f.cache, id, 0x20000, 0x1000);
+        REQUIRE(f.process->GetMemory().IsReadTrapArmed(0x20000, 4));
+        CHECK(f.cache->ReadNeedsLock(0x20000, 4));
+        CHECK_FALSE(f.cache->ReadNeedsLock(0x21000, 4));
+    }
+    SECTION("A DMA copy arms its whole destination, with GPU-written bytes in part of the source") {
+        Tegra::g_nx2_ampere = true;
+        f.memory->EnableNativeTiling();
+        f.memory->Map(0x200000, 0x20000, 0x10000, Tegra::PTEKind::PITCH, true);
+        Access::MarkWritten(*f.cache, id, 0x20000, 0x1000);
+        REQUIRE(f.cache->DMACopy(0x200000, 0x204000, 0x2000));
+        for (const DAddr page : {DAddr{0x24000}, DAddr{0x25000}}) {
+            REQUIRE(f.process->GetMemory().IsReadTrapArmed(page, 4));
+            CHECK(f.cache->ReadNeedsLock(page, 4));
+        }
+    }
+    SECTION("With another channel bound, only a software trap has to be forgotten") {
+        Tegra::g_nx2_ampere = true;
+        REQUIRE_FALSE(f.cache->FlushesOnCpuRead());
+        Access::MarkWritten(*f.cache, id, 0x20000, 0x1000);
+        CHECK(f.cache->ReadNeedsLock(0x20000, 4));
+        Settings::values.use_reactive_flushing.SetValue(false);
+        CHECK_FALSE(f.cache->ReadNeedsLock(0x20000, 4));
+    }
+}
+
 TEST_CASE("Read downloads stay GPU-modified until the reading thread writes them",
           "[buffer_ports]") {
     Fixture f;

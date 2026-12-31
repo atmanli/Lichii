@@ -303,6 +303,11 @@ void BufferCache<P>::UnmapGPUMemory(size_t as_id, GPUVAddr gpu_addr, size_t size
 template <class P>
 void BufferCache<P>::WriteMemory(DAddr device_addr, u64 size, bool keep_page_gpu_data,
                                  bool engine_write, bool already_claimed) {
+    if (!keep_page_gpu_data) {
+        // The memory is going away. The core forgets its read traps when the guest maps other
+        // memory there, and the next GPU write must arm them again.
+        ForgetReadTraps(device_addr, size);
+    }
     Nx2NoteListHostWrite(device_addr, size);
     NoteUniformWrite(device_addr, size);
     // EDEN_NX2_READ_CHECK: a newer value where an early download landed, as ClearDownload

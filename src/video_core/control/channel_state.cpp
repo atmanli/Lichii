@@ -68,6 +68,15 @@ ChannelState::ChannelState(s32 bind_id_)
     : bind_id{bind_id_}
 {}
 
+bool ChannelState::BindAddressSpace(std::shared_ptr<MemoryManager> memory) {
+    if (memory_manager != nullptr) {
+        return false;
+    }
+    address_space = std::move(memory);
+    memory_manager = address_space.get();
+    return true;
+}
+
 void ChannelState::Init(Core::System& system, u64 program_id_) {
     ASSERT(memory_manager);
     program_id = program_id_;

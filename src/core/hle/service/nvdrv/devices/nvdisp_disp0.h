@@ -36,6 +36,10 @@ public:
     void OnOpen(NvCore::SessionId session_id, DeviceFD fd) override;
     void OnClose(DeviceFD fd) override;
 
+    [[nodiscard]] const void* GetTag() const noexcept override {
+        return &device_tag<nvdisp_disp0>;
+    }
+
     /// Performs a screen flip, compositing each buffer.
     void Composite(std::span<const Nvnflinger::HwcLayer> sorted_layers);
 

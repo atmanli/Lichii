@@ -4726,6 +4726,7 @@ void GraphicsPipeline::ReleaseFailedBuild() noexcept {
     distribution_pipeline.reset();
     mesh_vertex_module.reset();
     distribution_module.reset();
+    kept_spirv = {}; // Keeping a later stage's can fail
 }
 
 void GraphicsPipeline::Validate() {

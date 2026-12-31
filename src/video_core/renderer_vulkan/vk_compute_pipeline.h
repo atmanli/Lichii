@@ -243,6 +243,7 @@ private:
     /// then the deferred emission's, set in the job's CPU stage before its driver stage builds.
     bool uses_cooperative_matrix{};
     u64 shader_hash{};
+    bool logged_grid_views{};
     u32 num_descriptor_entries{};
     bool unlend_ok{};
     u32 handle_cbufs{};

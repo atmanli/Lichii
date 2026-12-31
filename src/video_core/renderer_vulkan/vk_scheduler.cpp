@@ -606,12 +606,8 @@ void Scheduler::RealizeDeferredClear() {
     if (base.depth_format != VideoCore::Surface::PixelFormat::Invalid) {
         clear_values[count++] = dc.depth_stencil_value;
     }
-    const u32 color_discard_mask =
-        dc.framebuffer->DiscardsMsaaColor() ? dc.color_clear_mask : 0u;
-    const bool depth_stencil_discard =
-        dc.depth_stencil && dc.framebuffer->DiscardsMsaaDepthStencil();
-    const VkRenderPass renderpass = dc.framebuffer->RenderPassVariant(
-        dc.color_clear_mask, dc.depth_stencil, color_discard_mask, depth_stencil_discard);
+    const VkRenderPass renderpass =
+        dc.framebuffer->RenderPassVariant(dc.color_clear_mask, dc.depth_stencil);
     EndRenderPass();
     BeginRenderPassImpl(dc.framebuffer, renderpass, clear_values.data(), count);
 }

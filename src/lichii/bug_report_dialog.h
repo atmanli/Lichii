@@ -128,6 +128,7 @@ signals:
     void SettingsRequested();
 
 protected:
+    void changeEvent(QEvent* event) override;
     void paintEvent(QPaintEvent* event) override;
     bool eventFilter(QObject* watched, QEvent* event) override;
 
@@ -152,6 +153,7 @@ private:
     };
 
     void Present(Kind kind, const QString& title, const QString& text, const QString& id);
+    void RetranslateUI();
     void ApplyScale();
     void Fit();
 

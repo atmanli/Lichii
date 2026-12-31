@@ -615,6 +615,7 @@ TEST_CASE("The size of a block linear surface doesn't wrap", "[video_core][dma][
     CHECK(BlockLinearSize(4, 100, 20, 5, 1, 1) ==
           Tegra::Texture::CalculateSize(true, 4, 100, 20, 5, 1, 1));
     CHECK(BlockLinearSize(1, 64, 8, 0, 0, 0) == 0U);
+    CHECK(BlockLinearSize(1, 0x10000, 0x10000, 0, 0, 0) == 0U);
     // The largest one, and the next by each extent
     CHECK(BlockLinearSize(1, 0x10000, 0xfff8, 1, 0, 0) == 0xfff80000U);
     CHECK_FALSE(BlockLinearSize(1, 0x10000, 0xfff9, 1, 0, 0));

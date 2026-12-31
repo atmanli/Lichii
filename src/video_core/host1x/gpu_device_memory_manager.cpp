@@ -17,6 +17,11 @@ struct MaxwellDeviceMethods {
         interface->RasterizerArmReadTraps(address, size);
     }
 
+    static inline void KeepRegionReadTrap(Core::Memory::Memory* interface, VAddr address,
+                                          size_t size) {
+        interface->RasterizerKeepReadTraps(address, size);
+    }
+
     static inline bool CanBridgeCachedProtection(Core::Memory::Memory* interface) noexcept {
         return interface != nullptr && interface->CanBridgeCachedProtection();
     }

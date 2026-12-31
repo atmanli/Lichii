@@ -26,6 +26,7 @@
 #include "core/hle/kernel/k_scoped_resource_reservation.h"
 #include "core/hle/kernel/k_server_session.h"
 #include "core/hle/kernel/k_thread.h"
+#include "core/hle/kernel/k_worker_task_manager.h"
 #include "core/hle/kernel/svc.h"
 #include "core/hle/service/ipc_helpers.h"
 #include "core/hle/service/server_manager.h"
@@ -143,11 +144,14 @@ public:
     }
 
     ~Program() {
+        // From here on a call can wait for a lock, which only a dummy thread can do here.
+        kernel.SetCurrentEmuThread(&bootstrap);
         services.reset();
         loop = {};
+        // The worker may still be closing the service's thread.
+        CHECK(kernel.WorkerTaskManager().WaitForTasks(std::chrono::seconds{5}));
         deferral->Close(kernel);
         process->GetHandleTable().Finalize(kernel);
-        kernel.SetCurrentEmuThread(&bootstrap);
         kernel.GlobalSchedulerContext().RemoveThread(thread);
         thread->Close(kernel);
         process->UnregisterThread(kernel, &waiting);

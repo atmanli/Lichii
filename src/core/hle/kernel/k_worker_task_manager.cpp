@@ -3,6 +3,9 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <memory>
+#include <utility>
+
 #include "common/assert.h"
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/kernel/k_thread.h"
@@ -30,6 +33,14 @@ KWorkerTaskManager::KWorkerTaskManager() : m_waiting_thread(1, "KWorkerTaskManag
 void KWorkerTaskManager::AddTask(KernelCore& kernel, WorkerType type, KWorkerTask* task) {
     ASSERT(type <= WorkerType::Count);
     kernel.WorkerTaskManager().AddTask(kernel, task);
+}
+
+void KWorkerTaskManager::CloseHostThread(KernelCore& kernel, KThread* thread,
+                                         std::shared_ptr<void> running) {
+    // Unlike AddTask, this doesn't take the scheduler lock: unlocking it uses the KThread of the
+    // caller, which the worker can have freed by then.
+    kernel.WorkerTaskManager().m_waiting_thread.QueueWork(
+        [&kernel, thread, running_{std::move(running)}] { thread->Close(kernel); });
 }
 
 void KWorkerTaskManager::AddTask(KernelCore& kernel, KWorkerTask* task) {

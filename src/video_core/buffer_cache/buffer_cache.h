@@ -4169,8 +4169,9 @@ void BufferCache<P>::BindHostGraphicsUniformBuffer(size_t stage, u32 index, u32 
                 }
             }
             if (total_uploaded != 0) {
-                UploadMemory(buffer, total_uploaded, largest,
-                             std::span<BufferCopy>(upload_copies.data(), upload_copies.size()));
+                // Watched before the bytes are read, as ForEachUploadRange does for every other
+                // upload: the guest may write a part of the bank this draw does not use, and a
+                // write between the copy and the watch would never be uploaded.
                 if (!may_be_gpu_modified) {
                     for (const auto& [chunk_begin, chunk_size] : uploaded_chunks) {
                         const DAddr clear_begin =
@@ -4184,6 +4185,8 @@ void BufferCache<P>::BindHostGraphicsUniformBuffer(size_t stage, u32 index, u32 
                         }
                     }
                 }
+                UploadMemory(buffer, total_uploaded, largest,
+                             std::span<BufferCopy>(upload_copies.data(), upload_copies.size()));
             }
             if (!may_be_gpu_modified && total_uploaded != 0 && uncovered.size() == 1 &&
                 uncovered[0].first == device_addr && covered_bytes >= size &&

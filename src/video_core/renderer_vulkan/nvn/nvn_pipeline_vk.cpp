@@ -14,6 +14,7 @@
 #include "video_core/renderer_vulkan/nvn/nvn_bindless.h"
 #include "video_core/renderer_vulkan/nvn/nvn_pipeline_impl.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
+#include "video_core/vulkan_common/push_descriptor_policy.h"
 
 namespace Vulkan::Nvn {
 
@@ -169,7 +170,9 @@ VkRenderPass PipelineCache::Impl::GetRenderPass(const RenderPassKey& key,
 }
 
 bool PipelineCache::Impl::CanUsePush(u32 descriptor_count) const {
-    if (!device.IsKhrPushDescriptorSupported() || descriptor_count > device.MaxPushDescriptors()) {
+    if (!device.IsKhrPushDescriptorSupported() ||
+        ShouldAvoidPushDescriptorsInGuestPipelines(device.GetDriverID()) ||
+        descriptor_count > device.MaxPushDescriptors()) {
         return false;
     }
     return !device.IsExtDescriptorBufferSupported() ||

@@ -33,6 +33,7 @@ class System;
 
 namespace VideoCommon {
 struct BufferCacheTestAccess;
+struct RasterizerTestAccess;
 class GpuSplit;
 }
 
@@ -71,6 +72,7 @@ extern std::atomic<u32> g_nx2_trace_draws_after_upscale;
 
 class KeplerCompute final : public EngineInterface {
     friend struct ::VideoCommon::BufferCacheTestAccess;
+    friend struct ::VideoCommon::RasterizerTestAccess;
     friend struct ::VideoCommon::GpuTrace::StateAccess;
 
 public:

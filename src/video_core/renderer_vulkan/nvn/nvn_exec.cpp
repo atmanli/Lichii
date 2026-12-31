@@ -1352,7 +1352,7 @@ void Recorder::PrepareImagesSpan(std::span<const std::pair<Storage*, VkImageLayo
             .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
             .image = *storage->image,
             .subresourceRange{
-                .aspectMask = storage->aspect,
+                .aspectMask = storage->BarrierAspect(),
                 .baseMipLevel = 0,
                 .levelCount = VK_REMAINING_MIP_LEVELS,
                 .baseArrayLayer = 0,

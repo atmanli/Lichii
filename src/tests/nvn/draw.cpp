@@ -6,14 +6,17 @@
 #include <array>
 #include <chrono>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "common/literals.h"
 #include "common/scope_exit.h"
@@ -25,6 +28,7 @@
 #include "video_core/nvn/sink.h"
 #include "video_core/renderer_vulkan/nvn/nvn_context.h"
 #include "video_core/renderer_vulkan/nvn/nvn_draw.h"
+#include "video_core/renderer_vulkan/nvn/nvn_format.h"
 #include "video_core/renderer_vulkan/nvn/nvn_impl.h"
 #include "video_core/renderer_vulkan/nvn/nvn_texture_layout.h"
 #include "video_core/renderer_vulkan/nvn/nvn_viewport.h"
@@ -727,6 +731,140 @@ TEST_CASE("NVN draw: depth and partial stencil clears", "[nvn]") {
     const auto stats = rig.context.Stats();
     CHECK(stats.ops_failed == 0);
     CHECK(stats.ops_unsupported == 0);
+}
+
+// A device whose driver seems to lack S8_UINT. It notes the barriers of depth and stencil images.
+struct NoS8Vulkan : HeadlessVulkan {
+    NoS8Vulkan() {
+        get_format_properties = dld.vkGetPhysicalDeviceFormatProperties;
+        dld.vkGetPhysicalDeviceFormatProperties = [](VkPhysicalDevice physical, VkFormat format,
+                                                     VkFormatProperties* properties) {
+            get_format_properties(physical, format, properties);
+            if (format == VK_FORMAT_S8_UINT) {
+                *properties = {};
+            }
+        };
+        const VkPhysicalDevice physical = device->GetPhysical();
+        device.emplace(**instance, Vulkan::vk::PhysicalDevice(physical, dld), VK_NULL_HANDLE, dld);
+        barriers.clear();
+        auto& dispatch = const_cast<Vulkan::vk::DeviceDispatch&>(device->GetDispatchLoader());
+        original = dispatch;
+        dispatch.vkCmdPipelineBarrier = [](VkCommandBuffer cmdbuf, VkPipelineStageFlags src,
+                                           VkPipelineStageFlags dst, VkDependencyFlags flags,
+                                           u32 num_memory, const VkMemoryBarrier* memory,
+                                           u32 num_buffers, const VkBufferMemoryBarrier* buffers,
+                                           u32 num_images, const VkImageMemoryBarrier* images) {
+            Note(std::span{images, num_images});
+            original.vkCmdPipelineBarrier(cmdbuf, src, dst, flags, num_memory, memory, num_buffers,
+                                          buffers, num_images, images);
+        };
+        if (original.vkCmdPipelineBarrier2) {
+            dispatch.vkCmdPipelineBarrier2 = [](VkCommandBuffer cmdbuf,
+                                                const VkDependencyInfo* info) {
+                Note(std::span{info->pImageMemoryBarriers, info->imageMemoryBarrierCount});
+                original.vkCmdPipelineBarrier2(cmdbuf, info);
+            };
+        }
+    }
+
+    /// The aspects each barrier named, for every image with depth or stencil.
+    std::map<VkImage, std::vector<VkImageAspectFlags>> Barriers() const {
+        std::scoped_lock lock{mutex};
+        return barriers;
+    }
+
+private:
+    template <typename Barrier>
+    static void Note(std::span<const Barrier> images) {
+        std::scoped_lock lock{mutex};
+        for (const Barrier& barrier : images) {
+            const VkImageAspectFlags aspects = barrier.subresourceRange.aspectMask;
+            if ((aspects & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0) {
+                barriers[barrier.image].push_back(aspects);
+            }
+        }
+    }
+
+    static inline PFN_vkGetPhysicalDeviceFormatProperties get_format_properties;
+    static inline Vulkan::vk::DeviceDispatch original;
+    static inline std::mutex mutex;
+    static inline std::map<VkImage, std::vector<VkImageAspectFlags>> barriers;
+};
+
+TEST_CASE("NVN draw: barriers name both aspects of the format that stands in for S8_UINT",
+          "[nvn]") {
+    const bool scaled = GENERATE(false, true);
+    CAPTURE(scaled);
+    const auto previous = Settings::values.resolution_setup.GetValue();
+    Settings::values.resolution_setup.SetValue(scaled ? Settings::ResolutionSetup::Res2X
+                                                      : Settings::ResolutionSetup::Res1X);
+    Settings::values.UpdateRescalingInfo(0);
+    SCOPE_EXIT {
+        Settings::values.resolution_setup.SetValue(previous);
+        Settings::values.UpdateRescalingInfo(0);
+    };
+    const auto [format, aspects] =
+        GENERATE(std::pair<s32, VkImageAspectFlags>{0x31, VK_IMAGE_ASPECT_DEPTH_BIT |
+                                                              VK_IMAGE_ASPECT_STENCIL_BIT},
+                 std::pair<s32, VkImageAspectFlags>{0x34, VK_IMAGE_ASPECT_DEPTH_BIT});
+    CAPTURE(format);
+    const bool stencil = format == 0x31;
+    auto vulkan = std::make_unique<NoS8Vulkan>();
+    const auto host = Vulkan::Nvn::ResolveHostFormat(*vulkan->device, format);
+    REQUIRE(host);
+    if (host->format == VK_FORMAT_S8_UINT) {
+        SKIP("No format with depth and stencil can take the place of S8_UINT");
+    }
+    if (scaled && !vulkan->device->IsFormatSupported(
+                      host->format, VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT,
+                      Vulkan::FormatType::Optimal)) {
+        SKIP("Images of this format aren't scaled without blits");
+    }
+    Rig rig{*vulkan};
+    // Big enough for a color target to be scaled: depth alone is only scaled after one.
+    constexpr u32 size = 320;
+    const auto create = [&](u64 serial, s32 texture_format, u64 offset) {
+        VC::TextureDesc desc = MakeTexture(serial, texture_format, offset);
+        desc.width = size;
+        desc.height = size;
+        rig.context.CreateTexture(desc);
+    };
+    create(20, format, 0);
+    create(21, format, 512 * 1024);
+    std::vector<u64> list;
+    if (scaled) {
+        create(22, 0x25, 512 * 1024);
+        SetTargets(list, {Target(22)}, Target(20));
+        ClearColor(list, {0.0f, 0.0f, 0.0f, 0.0f});
+    } else {
+        SetTargets(list, {}, Target(20));
+    }
+    Push(list, VC::Op::ClearDepthStencil,
+         stencil ? VC::ClearDepthStencilPayload{0.0f, 0, 0xA5, 0xFF}
+                 : VC::ClearDepthStencilPayload{0.5f, 1, 0, 0});
+    if (!scaled) {
+        VC::CopyTextureToTexturePayload copy{};
+        copy.src = {.serial = 20, .level = 0, .layer = 0};
+        copy.src_region = {0, 0, 0, size, size, 1};
+        copy.dst = {.serial = 21, .level = 0, .layer = 0};
+        copy.dst_region = copy.src_region;
+        Push(list, VC::Op::CopyTextureToTexture, copy);
+    }
+    rig.Run(std::move(list), {20, scaled ? u64{22} : u64{21}});
+    if (scaled) {
+        // A guest read of it. It scales the image down first, then fails: the CPU can't access the
+        // pool.
+        CHECK_FALSE(rig.context.FlushTextureToGuest(20));
+    }
+    const auto stats = rig.context.Stats();
+    CHECK(stats.ops_failed == 0);
+    CHECK(stats.ops_unsupported == 0);
+    // The two images of the copy, or the image and its scaled twin.
+    const auto barriers = vulkan->Barriers();
+    REQUIRE(barriers.size() == 2);
+    for (const auto& [image, named] : barriers) {
+        CHECK(std::ranges::count(named, aspects) == std::ssize(named));
+    }
 }
 
 TEST_CASE("NVN draw: inline uniform updates reach memory before later copies", "[nvn]") {

@@ -214,6 +214,9 @@ private:
     static void SetImportGuardOffForTest(bool off);
     /// Windows: CommitBacking calls `pause` between its look at a granule and its commit.
     static void SetCommitPauseForTest(void (*pause)());
+    /// Windows: the fault handler calls `pause` for a failed write to the arena once it has found
+    /// no guard, before it looks at the page.
+    static void SetArenaWritePauseForTest(void (*pause)());
 #endif
     struct AllocationTestControl {
         size_t backing_size;

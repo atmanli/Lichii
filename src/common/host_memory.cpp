@@ -204,6 +204,9 @@ std::atomic<u64> g_section_bytes{};     ///< In every section, committed or not
 std::mutex g_backing_ranges_mutex;
 /// Tests: called by the handler once it has accepted a fault, before it commits or retries.
 std::atomic<void (*)()> g_fault_commit_pause{};
+/// Tests: called by the handler for a failed arena write once it has found no guard, before it
+/// looks at the page.
+std::atomic<void (*)()> g_arena_write_pause{};
 /// Tests: called by RemoveRange once the slot is marked odd, before it waits for the handlers.
 std::atomic<void (*)()> g_remove_range_entered{};
 
@@ -459,25 +462,38 @@ constinit thread_local RetriedWrite t_retried_write{};
 
 /// A failed write to the arena. It may be to a page that an import made read-only, also when that
 /// import is over by the time this runs. Any other is for the handlers after this one.
+/// It goes on to them only if no guard began or ended while this looked at the page. A write that
+/// can't succeed is tried once more if its page isn't resident, and again for each guard that comes
+/// meanwhile. So it gets there as soon as the imports leave it the time, and at the latest after
+/// the last one. A limit on the tries would end the process for a write that only had to wait.
 LONG HandleArenaWrite(AddressRange& range, uintptr_t address) {
+    const u32 epoch = range.guard_epoch.load(std::memory_order_seq_cst);
     if (const std::optional<u32> guard = RunningGuard(range, address, true)) {
         WaitForGuard(range, *guard);
         return EXCEPTION_CONTINUE_EXECUTION;
     }
-    const u32 epoch = range.guard_epoch.load(std::memory_order_acquire);
     if (epoch == 0) {
+        // No guard had begun when the write failed.
         return EXCEPTION_CONTINUE_SEARCH;
+    }
+    if (auto* const pause = g_arena_write_pause.load(std::memory_order_acquire)) {
+        pause();
     }
     g_checked_arena_writes.fetch_add(1, std::memory_order_relaxed);
-    if (const std::optional<bool> writable = ResidentPageWritable(address)) {
-        return *writable ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
+    const std::optional<bool> writable = ResidentPageWritable(address);
+    if (writable.value_or(false)) {
+        return EXCEPTION_CONTINUE_EXECUTION;
     }
-    if (t_retried_write.address == address && t_retried_write.epoch == epoch) {
-        t_retried_write = {};
-        return EXCEPTION_CONTINUE_SEARCH;
+    if (!writable && (t_retried_write.address != address || t_retried_write.epoch != epoch)) {
+        t_retried_write = {address, epoch};
+        return EXCEPTION_CONTINUE_EXECUTION;
     }
-    t_retried_write = {address, epoch};
-    return EXCEPTION_CONTINUE_EXECUTION;
+    if (range.guard_epoch.load(std::memory_order_seq_cst) != epoch) {
+        // It may be that guard's doing. If it's still there, the next try waits for it.
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    t_retried_write = {};
+    return EXCEPTION_CONTINUE_SEARCH;
 }
 
 LONG WINAPI ReservedBackingFaultHandler(PEXCEPTION_POINTERS info) {
@@ -2201,6 +2217,12 @@ HostMemory::ImportGuardStats HostMemory::GetImportGuardStats() noexcept {
 void HostMemory::SetImportGuardOffForTest([[maybe_unused]] bool off) {
 #ifdef _WIN32
     g_import_guard_off.store(off, std::memory_order_relaxed);
+#endif
+}
+
+void HostMemory::SetArenaWritePauseForTest([[maybe_unused]] void (*pause)()) {
+#ifdef _WIN32
+    g_arena_write_pause.store(pause, std::memory_order_release);
 #endif
 }
 

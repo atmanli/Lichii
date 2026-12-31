@@ -170,8 +170,10 @@ public:
         });
     }
     ~GatedWork() {
-        Open();
-        static_cast<void>(fence.Wait());
+        if (submitted) {
+            Open();
+            static_cast<void>(fence.Wait());
+        }
     }
 
     /// submit_mutex has to be taken.
@@ -198,6 +200,7 @@ public:
             .pSignalSemaphores = nullptr,
         };
         Vulkan::vk::Check(rig.vulkan->device->GetGraphicsQueue().Submit(submit, *fence));
+        submitted = true;
     }
     void Open() {
         if (!std::exchange(open, true)) {
@@ -208,9 +211,15 @@ public:
                 .value = 1,
             };
             const auto& device = *rig.vulkan->device;
-            const auto signal_semaphore = reinterpret_cast<PFN_vkSignalSemaphore>(
-                device.GetDispatchLoader().vkGetDeviceProcAddr(*device.GetLogical(),
-                                                               "vkSignalSemaphore"));
+            const auto get = [&](const char* name) {
+                return reinterpret_cast<PFN_vkSignalSemaphore>(
+                    device.GetDispatchLoader().vkGetDeviceProcAddr(*device.GetLogical(), name));
+            };
+            auto signal_semaphore = get("vkSignalSemaphore");
+            if (signal_semaphore == nullptr) {
+                // Vulkan 1.1 has it from the extension.
+                signal_semaphore = get("vkSignalSemaphoreKHR");
+            }
             Vulkan::vk::Check(signal_semaphore(*device.GetLogical(), &signal));
         }
     }
@@ -223,6 +232,7 @@ private:
     Vulkan::vk::Semaphore gate;
     Vulkan::vk::Fence fence;
     bool open{false};
+    bool submitted{false};
 };
 
 /// Sees the driver's waits for fences and its imports of host memory.

@@ -82,6 +82,12 @@ public:
     static void SetCommitPause(void (*pause)()) {
         HostMemory::SetCommitPauseForTest(pause);
     }
+
+    /// Windows: the fault handler calls `pause` for a failed write to the arena once it has found
+    /// no guard, before it looks at the page (nullptr: none).
+    static void SetArenaWritePause(void (*pause)()) {
+        HostMemory::SetArenaWritePauseForTest(pause);
+    }
 #endif
 
     /// Makes every CommitBacking of the memory fail, as when Windows is out of commit.

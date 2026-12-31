@@ -170,6 +170,36 @@ struct EarlyHandler {
     static inline std::atomic<DWORD> thread{};
 };
 
+/// Gets the failed writes of one thread that the guest memory's handler leaves to the next ones,
+/// where the process would end, and has them tried again once released.
+struct LateHandler {
+    LateHandler() : handle{AddVectoredExceptionHandler(0, &Handle)} {
+        REQUIRE(handle != nullptr);
+        thread = 0;
+        writes = 0;
+        released = false;
+    }
+    ~LateHandler() {
+        thread = 0;
+        RemoveVectoredExceptionHandler(handle);
+    }
+    static LONG WINAPI Handle(PEXCEPTION_POINTERS info) {
+        if (info->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION ||
+            thread.load() != GetCurrentThreadId()) {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        ++writes;
+        while (!released) {
+            std::this_thread::yield();
+        }
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    void* handle;
+    static inline std::atomic<DWORD> thread{};
+    static inline std::atomic<int> writes{};
+    static inline std::atomic<bool> released{};
+};
+
 /// Pauses only the first caller.
 std::atomic<bool> g_pause_next{};
 void PauseFirst() {
@@ -616,6 +646,9 @@ TEST_CASE("NVN host import: a write that failed before the guard ended is tried 
     const u64 waits = Common::HostMemory::GetImportGuardStats().waits;
     EarlyHandler early;
     std::jthread writer;
+    SCOPE_EXIT {
+        g_resume = true;
+    };
     {
         const Common::ImportGuard guard = guest.Guard();
         REQUIRE(guard != nullptr);
@@ -634,6 +667,101 @@ TEST_CASE("NVN host import: a write that failed before the guard ended is tried 
     CHECK(*word == 2);
     // The handler didn't find the guard any more.
     CHECK(Common::HostMemory::GetImportGuardStats().waits == waits);
+}
+
+TEST_CASE("NVN host import: a write waits for a guard that begins while its page is looked at",
+          "[nvn][host_import]") {
+    GuardedMemory guest;
+    const bool resident = GENERATE(true, false);
+    CAPTURE(resident);
+    constexpr size_t Page = GuardedMemory::First + 3 * PageSize;
+    volatile u32* const word =
+        reinterpret_cast<volatile u32*>(guest.memory.VirtualBasePointer() + Page);
+    *word = 1;
+    // Before the first guard, no failed write is looked at.
+    REQUIRE(guest.Guard() != nullptr);
+    guest.memory.Protect(Page, PageSize, Common::MemoryPermission::Read);
+    const u64 waits = Common::HostMemory::GetImportGuardStats().waits;
+    g_paused = false;
+    g_resume = false;
+    g_pause_next = true;
+    LateHandler late;
+    std::atomic<bool> done{false};
+    std::jthread writer;
+    Common::ImportGuard guard;
+    SCOPE_EXIT {
+        guard.reset();
+        g_resume = true;
+        LateHandler::released = true;
+        Common::HostMemoryTestAccess::SetArenaWritePause(nullptr);
+        guest.memory.Protect(Page, PageSize, Common::MemoryPermission::ReadWrite);
+    };
+    Common::HostMemoryTestAccess::SetArenaWritePause(&PauseFirst);
+    writer = std::jthread{[&] {
+        LateHandler::thread = GetCurrentThreadId();
+        *word = 2;
+        done = true;
+    }};
+    // The handler found no guard. The page can be written again by the time it looks at it, but for
+    // the guard that comes in between.
+    REQUIRE(Eventually([] { return g_paused.load(); }));
+    guest.memory.Protect(Page, PageSize, Common::MemoryPermission::ReadWrite);
+    guard = guest.Guard();
+    REQUIRE(guard != nullptr);
+    if (!resident) {
+        REQUIRE(SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1),
+                                         static_cast<SIZE_T>(-1)));
+    }
+    const u64 checked = Common::HostMemory::GetImportGuardStats().checked_writes;
+    g_resume = true;
+    CHECK(Eventually(
+        [&] { return Common::HostMemory::GetImportGuardStats().checked_writes > checked; }));
+    std::this_thread::sleep_for(50ms);
+    CHECK_FALSE(done);
+    CHECK(LateHandler::writes == 0);
+    guard.reset();
+    LateHandler::released = true;
+    writer.join();
+    CHECK(*word == 2);
+    CHECK(LateHandler::writes == 0);
+    CHECK(Common::HostMemory::GetImportGuardStats().waits == waits + 1);
+}
+
+TEST_CASE("NVN host import: a write that can't succeed isn't kept back by one guard after another",
+          "[nvn][host_import]") {
+    GuardedMemory guest;
+    constexpr size_t Page = GuardedMemory::First + 3 * PageSize;
+    volatile u32* const word =
+        reinterpret_cast<volatile u32*>(guest.memory.VirtualBasePointer() + Page);
+    *word = 1;
+    guest.memory.Protect(Page, PageSize, Common::MemoryPermission::Read);
+    LateHandler late;
+    std::atomic<bool> stop{false};
+    std::atomic<int> guards{0};
+    std::jthread writer;
+    std::jthread importer;
+    SCOPE_EXIT {
+        stop = true;
+        guest.memory.Protect(Page, PageSize, Common::MemoryPermission::ReadWrite);
+        LateHandler::released = true;
+    };
+    importer = std::jthread{[&] {
+        while (!stop) {
+            {
+                const Common::ImportGuard guard = guest.Guard();
+                std::this_thread::sleep_for(1ms);
+            }
+            ++guards;
+            std::this_thread::sleep_for(1ms);
+        }
+    }};
+    REQUIRE(Eventually([&] { return guards > 2; }));
+    writer = std::jthread{[&] {
+        LateHandler::thread = GetCurrentThreadId();
+        *word = 2;
+    }};
+    CHECK(Eventually([] { return LateHandler::writes > 0; }));
+    CHECK(*word == 1);
 }
 
 TEST_CASE("NVN host import: the guard takes pages protected one by one", "[nvn][host_import]") {
@@ -710,10 +838,12 @@ TEST_CASE("NVN host import: a second commit of the same memory ends before the g
     CHECK(protection == PAGE_READONLY);
 
     // Memory that is all there already needs no lock.
+    std::atomic<bool> done{false};
+    std::jthread again;
+    // If it does need it, it gets it at the end.
     const Common::ImportGuard guard = memory.GuardImport(page, Granule);
     REQUIRE(guard != nullptr);
-    std::atomic<bool> done{false};
-    std::jthread again{[&] { done = memory.CommitBacking(4 * Granule, Granule); }};
+    again = std::jthread{[&] { done = memory.CommitBacking(4 * Granule, Granule); }};
     CHECK(Eventually([&] { return done.load(); }));
 }
 
@@ -819,6 +949,9 @@ TEST_CASE("NVN host import: writes during an import survive it", "[nvn][host_imp
     std::atomic<bool> stop{false};
     std::atomic<u64> lost{};
     std::vector<std::jthread> writers;
+    SCOPE_EXIT {
+        stop = true;
+    };
     for (size_t writer = 0; writer < Writers; ++writer) {
         writers.emplace_back([&, writer] {
             for (u32 pass = 0; !stop; ++pass) {

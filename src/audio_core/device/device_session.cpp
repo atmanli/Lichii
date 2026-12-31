@@ -3,6 +3,9 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+#include <array>
+
 #include "audio_core/audio_core.h"
 #include "audio_core/audio_manager.h"
 #include "audio_core/device/audio_buffer.h"
@@ -82,6 +85,8 @@ Result DeviceSession::Start() {
             UseSilentInput();
             stream->Start();
         }
+        // Not the count of the previous stream, which would release the first buffers unplayed.
+        played_sample_count = stream->GetExpectedPlayedSampleCount();
         system.CoreTiming().ScheduleLoopingEvent(std::chrono::nanoseconds::zero(), INCREMENT_TIME,
                                                  thread_event);
         return ResultSuccess;
@@ -104,19 +109,23 @@ void DeviceSession::ClearBuffers() {
 
 void DeviceSession::AppendBuffers(std::span<const AudioBuffer> buffers) {
     for (const auto& buffer : buffers) {
+        const u64 frames = buffer.size / (channel_count * sizeof(s16));
         Sink::SinkBuffer new_buffer{
-            .frames = buffer.size / (channel_count * sizeof(s16)),
+            .frames = frames,
             .frames_played = 0,
             .tag = buffer.tag,
             .consumed = false,
         };
 
-        tmp_samples.resize_destructive(buffer.size / sizeof(s16));
         if (type == Sink::StreamType::In) {
-            stream->AppendBuffer(new_buffer, tmp_samples);
+            stream->AppendBuffer(new_buffer, {});
         } else {
-            Core::Memory::CpuGuestMemory<s16, Core::Memory::GuestMemoryFlags::UnsafeRead> samples(
-                handle->GetMemory(), buffer.samples, buffer.size / sizeof(s16));
+            // The size comes from the game: read no more than what the stream can hold.
+            const u64 read_frames = (std::min<u64>)(frames, stream->GetMaxWaitingFrames());
+            // This can be the game's memory itself, which the stream only reads.
+            const Core::Memory::CpuGuestMemory<s16, Core::Memory::GuestMemoryFlags::UnsafeRead>
+                samples(handle->GetMemory(), buffer.samples, read_frames * channel_count,
+                        &tmp_samples);
             stream->AppendBuffer(new_buffer, samples);
         }
     }
@@ -125,9 +134,23 @@ void DeviceSession::AppendBuffers(std::span<const AudioBuffer> buffers) {
 /// Copy captured PCM to the guest, padding short or odd-sized buffers with silence.
 void DeviceSession::ReleaseBuffer(const AudioBuffer& buffer) const {
     if (type == Sink::StreamType::In) {
-        auto samples{stream->ReleaseBuffer(buffer.size / sizeof(s16))};
-        samples.resize(buffer.size / sizeof(s16) + (buffer.size % sizeof(s16) != 0), 0);
-        handle->GetMemory().WriteBlockUnsafe(buffer.samples, samples.data(), buffer.size);
+        // The size comes from the game: take no more than what the stream can hold.
+        const u64 max_samples = u64{stream->GetMaxWaitingFrames()} * channel_count;
+        const auto samples{
+            stream->ReleaseBuffer((std::min)(buffer.size / sizeof(s16), max_samples))};
+        auto& memory{handle->GetMemory()};
+        const u64 captured = (std::min<u64>)(samples.size() * sizeof(s16), buffer.size);
+        memory.WriteBlockUnsafe(buffer.samples, samples.data(), captured);
+
+        static constexpr std::array<u8, 0x10000> silence{};
+        for (u64 offset = captured; offset < buffer.size;) {
+            const u64 size = (std::min<u64>)(buffer.size - offset, silence.size());
+            if (!memory.WriteBlockUnsafe(buffer.samples + offset, silence.data(), size)) {
+                // Past the memory of the game there can be much more of the buffer.
+                break;
+            }
+            offset += size;
+        }
     }
 }
 

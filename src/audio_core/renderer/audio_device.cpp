@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <array>
+#include <cmath>
 #include <span>
 
 #include "audio_core/audio_core.h"
@@ -64,6 +65,10 @@ u32 AudioDevice::ListAudioOutputDeviceName(std::span<AudioDeviceName> out_buffer
 }
 
 void AudioDevice::SetDeviceVolumes(const f32 volume) {
+    // Not a number is not a volume: keep the one there is.
+    if (std::isnan(volume)) {
+        return;
+    }
     output_sink.SetDeviceVolume(volume);
 }
 

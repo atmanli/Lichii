@@ -300,6 +300,9 @@ public:
     bool AddEntriesFromContainer(VirtualFile file, bool only_content = false,
                                  std::optional<u64> base_program_id = std::nullopt,
                                  const ScanObserver* observer = nullptr);
+    /// Adds the updates and DLC of the containers next to a game; of a NUP only the DLC, as
+    /// AddEntriesFromContainer does. Subfolders are not searched.
+    void AddEntriesFromGameFolder(const VirtualFile& game);
     void ClearAllEntries();
 
     /// Publish the paths from the last completed game-list scan, independently of NCA entries.

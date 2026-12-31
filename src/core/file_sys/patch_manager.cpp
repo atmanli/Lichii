@@ -2417,6 +2417,11 @@ std::optional<u32> PatchManager::GetGameVersion() const {
     return version || !parent_title_id ? version : content_provider.GetEntryVersion(*parent_title_id);
 }
 
+VirtualFile PatchManager::GetEnabledUpdateProgram() const {
+    const auto update = SelectUpdate(GetDisabledAddons());
+    return update ? update->Read(ContentRecordType::Program) : nullptr;
+}
+
 std::optional<std::string> PatchManager::GetEnabledUpdateDisplayVersion(
     bool include_revision) const {
     const auto update = SelectUpdate(GetDisabledAddons());

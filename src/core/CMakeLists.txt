@@ -519,6 +519,8 @@ add_library(core STATIC
     hle/service/am/service/library_applet_self_accessor.h
     hle/service/am/service/lock_accessor.cpp
     hle/service/am/service/lock_accessor.h
+    hle/service/am/service/movie_writer.cpp
+    hle/service/am/service/movie_writer.h
     hle/service/am/service/overlay_functions.cpp
     hle/service/am/service/overlay_functions.h
     hle/service/am/service/overlay_applet_proxy.cpp

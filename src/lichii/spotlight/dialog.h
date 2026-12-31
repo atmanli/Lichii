@@ -4,6 +4,7 @@
 #pragma once
 
 #include <QColor>
+#include <QCoreApplication>
 #include <QDialog>
 #include <QStringView>
 
@@ -52,6 +53,8 @@ public:
 };
 
 class PromptCard final : public QWidget {
+    Q_DECLARE_TR_FUNCTIONS(Spotlight::PromptCard)
+
 public:
     PromptCard(QDialog* dialog, const QString& title, const QString& text, QStringView icon,
                const QColor& tint, bool controller_cues);

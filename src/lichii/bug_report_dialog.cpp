@@ -725,6 +725,32 @@ void BugReportCard::Fit() {
     setGeometry(QRect{Corner(area, fitted, CardShadow, qRound(EdgeGap * scale)), fitted});
 }
 
+void BugReportCard::RetranslateUI() {
+    retry->setText(tr("Try again"));
+    open_folder->setText(tr("Open folder"));
+    view->setText(tr("View report"));
+    report->setText(tr("Report a Bug"));
+    cancel->setText(tr("Cancel"));
+    still_happens->setText(tr("Still happens"));
+    see_reports->setText(tr("See report"));
+    ok->setText(tr("OK"));
+    settings->setText(AutomaticReportsNotice::SettingsLabel());
+    if (isVisible()) {
+        if (kind == Kind::Notice) {
+            title->setText(AutomaticReportsNotice::Heading());
+            text->setText(AutomaticReportsNotice::Body());
+        }
+        Fit();
+    }
+}
+
+void BugReportCard::changeEvent(QEvent* event) {
+    if (event->type() == QEvent::LanguageChange) {
+        RetranslateUI();
+    }
+    QWidget::changeEvent(event);
+}
+
 bool BugReportCard::eventFilter(QObject* watched, QEvent* event) {
     if (isVisible() && (event->type() == QEvent::Move || event->type() == QEvent::Resize)) {
         Fit();

@@ -351,6 +351,27 @@ TEST_CASE("Fibers::StackGuard", "[common]") {
 }
 
 #ifndef _WIN32
+namespace {
+
+enum OverflowExit : int { NoFault = 10, FaultInGuard, FaultElsewhere };
+
+/// What the overflowing fiber writes to, for the handler
+volatile uintptr_t overflow_top{};
+volatile uintptr_t overflow_address{};
+
+void OnOverflow(int, siginfo_t* info, void*) {
+    constexpr uintptr_t step = 4096;
+    constexpr uintptr_t in_use = 64 * 1024; // At most, above the first variable of the fiber
+    const uintptr_t address = reinterpret_cast<uintptr_t>(info->si_addr);
+    const uintptr_t top = overflow_top;
+    // That very write, and as far down as the stack goes
+    const bool in_guard = top != 0 && address / step == overflow_address / step &&
+                          address <= top - (StackSize - in_use) && address >= top - StackSize;
+    _exit(in_guard ? FaultInGuard : FaultElsewhere);
+}
+
+} // Anonymous namespace
+
 TEST_CASE("Fibers::StackOverflow", "[common]") {
     const pid_t child = fork();
     REQUIRE(child >= 0);
@@ -358,8 +379,18 @@ TEST_CASE("Fibers::StackOverflow", "[common]") {
         alarm(30); // SIGALRM ends the process if it hangs
         const rlimit no_core{};
         setrlimit(RLIMIT_CORE, &no_core);
-        std::signal(SIGSEGV, SIG_DFL);
-        std::signal(SIGBUS, SIG_DFL);
+        // The stack in use is the one that ends, so the handler needs its own
+        static std::array<u8, 64 * 1024> handler_stack;
+        stack_t alternate{};
+        alternate.ss_sp = handler_stack.data();
+        alternate.ss_size = handler_stack.size();
+        struct sigaction action{};
+        action.sa_sigaction = OnOverflow;
+        action.sa_flags = SA_SIGINFO | SA_ONSTACK;
+        if (sigaltstack(&alternate, nullptr) != 0 || sigaction(SIGSEGV, &action, nullptr) != 0 ||
+            sigaction(SIGBUS, &action, nullptr) != 0) {
+            _exit(1);
+        }
         std::array<std::shared_ptr<Fiber>, 8> fibers;
         const auto thread_fiber = Fiber::ThreadToFiber();
         for (auto& fiber : fibers) {
@@ -367,14 +398,16 @@ TEST_CASE("Fibers::StackOverflow", "[common]") {
                 // Writes down to the end of the stack, and on to the memory under it
                 volatile u8 here{};
                 const uintptr_t top = reinterpret_cast<uintptr_t>(&here);
+                overflow_top = top;
                 for (size_t below = 0; below <= StackSize; below += 1024) {
+                    overflow_address = top - below;
                     *reinterpret_cast<volatile u8*>(top - below) = 0;
                 }
                 Fiber::YieldTo(fiber, *thread_fiber);
             });
         }
         Fiber::YieldTo(thread_fiber, *fibers[0]);
-        _exit(0);
+        _exit(NoFault);
     }
     int status{};
     pid_t waited;
@@ -383,9 +416,8 @@ TEST_CASE("Fibers::StackOverflow", "[common]") {
     } while (waited == -1 && errno == EINTR);
     REQUIRE(waited == child);
     CAPTURE(status);
-    REQUIRE(WIFSIGNALED(status));
-    const int signal = WTERMSIG(status);
-    CHECK((signal == SIGSEGV || signal == SIGBUS));
+    REQUIRE(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == FaultInGuard);
 }
 #endif
 

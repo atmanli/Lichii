@@ -14,6 +14,8 @@
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
+#include <catch2/generators/catch_generators_range.hpp>
 
 #include "common/literals.h"
 #include "common/scope_exit.h"
@@ -23,6 +25,7 @@
 #include "video_core/nvn/record.h"
 #include "video_core/nvn/shader/nvn_program_map.h"
 #include "video_core/nvn/sink.h"
+#include "video_core/nvn/state_layouts.h"
 #include "video_core/renderer_vulkan/nvn/nvn_context.h"
 #include "video_core/renderer_vulkan/nvn/nvn_draw.h"
 #include "video_core/renderer_vulkan/nvn/nvn_impl.h"
@@ -1200,4 +1203,521 @@ TEST_CASE("NVN draw: rendering through a block view of a 3D texture writes its s
     const auto stats = rig.context.Stats();
     CHECK(stats.ops_failed == 0);
     CHECK(stats.ops_unsupported == 0);
+}
+
+/// A big triangle whose corners come from a storage buffer: a position and two pairs of numbers
+static VC::ProgramDesc SlopeVertexProgram(u64 serial) {
+    using namespace AmpereExec;
+    constexpr u32 storage = VC::StorageBufferBase(VC::ShaderStage::Vertex);
+    // ALD of the vertex's number, AST of four components
+    constexpr Inst number{{0x7321U | 4U << 16 | 255U << 24, 255U | 0x2fcU << 8, 0, Sched}};
+    const auto store = [](u32 address, u32 from) {
+        return Inst{{0x7322U | 255U << 24, from | address << 8, 255U | 3U << 10, Sched}};
+    };
+    std::vector<Inst> code{MovC0(2, storage), MovC0(3, storage + 4), number};
+    for (u32 i = 0; i < 5; ++i) {
+        code.push_back(Add(4, 4, 4));
+    }
+    code.push_back(Add(2, 2, 4));
+    for (u32 i = 0; i < 8; ++i) {
+        code.push_back(Ldg(8 + i, 2, i * 4));
+    }
+    code.insert(code.end(), {store(0x70, 8), store(0x80, 12), Exit});
+    VtxShader::ProgramHeader header{};
+    header.common0.sph_type.Assign(1);
+    header.common0.shader_type.Assign(1);
+    header.vtg.omap_systemb.raw = 0xF0;
+    header.vtg.omap_generic_vector[0] = 0xF;
+    VC::ProgramDesc program{.serial = serial, .stage_mask = 1};
+    program.control[0].resize(0x100);
+    program.code[0].resize(0x400);
+    const auto put = [&](u32 offset, u32 word) {
+        std::memcpy(program.control[0].data() + offset, &word, sizeof(word));
+    };
+    put(0, VC::ControlMagic);
+    put(4, VC::ControlVersion);
+    put(0x38, static_cast<u32>(VC::GraphicsHeaderBytes + code.size() * sizeof(code[0])));
+    put(0x40, 0x400);
+    put(0x44, 0x400);
+    program.control[0][0x4c] = 24;
+    std::memcpy(program.code[0].data(), &header, sizeof(header));
+    std::memcpy(program.code[0].data() + VC::GraphicsHeaderBytes, code.data(),
+                code.size() * sizeof(code[0]));
+    return program;
+}
+
+/// Samples texture 0 at the first pair of numbers: an array's second layer if it says so. A second
+/// target gets the numbers.
+static VC::ProgramDesc SampleProgram(u64 serial, bool array = false, u32 targets = 1) {
+    using namespace AmpereExec;
+    const auto input = [](u32 rd, u32 address) {
+        return Inst{{0x7326U | rd << 16 | 255U << 24, 255U, address / 4 | 7U << 17, Sched}};
+    };
+    // The coordinates, with the layer before them, and TEX.LZ with the handle of the first texture
+    const std::array code{Inst{{0x7802U | 4U << 16, 1U, 0x00000f00U, Sched}},
+                          input(5, 0x80),
+                          input(6, 0x84),
+                          Inst{{0x7802U | 7U << 16, 0x3f800000U, 0x00000f00U, Sched}},
+                          Inst{{0x7b60U | (array ? 4U : 5U) << 24,
+                                (array ? 6U : 255U) | 8U << 8 | 2U << 22 | (array ? 5U : 1U) << 29,
+                                2U | 0xFU << 8 | 7U << 17 | 1U << 23, Sched}},
+                          Exit};
+    VtxShader::ProgramHeader header{};
+    header.common0.sph_type.Assign(2);
+    header.common0.shader_type.Assign(5);
+    header.ps.imap_generic_vector[0].raw = 0xFF;
+    header.ps.imap_systemb.raw = 0x30;
+    header.ps.omap.target = targets == 2 ? 0xFF : 0xF;
+    VC::ProgramDesc program{.serial = serial, .stage_mask = 2};
+    program.control[1].resize(0x100);
+    program.code[1].resize(0x400);
+    const auto put = [&](u32 offset, u32 word) {
+        std::memcpy(program.control[1].data() + offset, &word, sizeof(word));
+    };
+    put(0, VC::ControlMagic);
+    put(4, VC::ControlVersion);
+    put(0x38, static_cast<u32>(VC::GraphicsHeaderBytes + code.size() * sizeof(code[0])));
+    put(0x40, 0x400);
+    put(0x44, 0x400);
+    program.control[1][0x4c] = 24;
+    program.control[1][0x56] = 4;
+    put(0x58, 8);
+    std::memcpy(program.code[1].data(), &header, sizeof(header));
+    std::memcpy(program.code[1].data() + VC::GraphicsHeaderBytes, code.data(),
+                code.size() * sizeof(code[0]));
+    return program;
+}
+
+/// Settings under which a device is made for NVN draws. Another one can lack commands they record.
+struct NvnDeviceSettings {
+    NvnDeviceSettings() {
+        Settings::SetCurrentProgramIsSwitch2(true);
+        Settings::SetNvnFallbackReason({});
+        Settings::values.graphics_path.SetValue(Settings::GraphicsPath::Hle);
+    }
+    ~NvnDeviceSettings() {
+        Settings::SetCurrentProgramIsSwitch2(switch2);
+        Settings::SetNvnFallbackReason(fallback);
+        Settings::values.graphics_path.SetValue(path);
+    }
+
+    const bool switch2 = Settings::CurrentProgramIsSwitch2();
+    const std::string fallback = Settings::GetNvnFallbackReason();
+    const Settings::GraphicsPath path = Settings::values.graphics_path.GetValue();
+};
+
+/// A depth can only change size on a device that blits it.
+static bool ScalesDepth(const HeadlessVulkan& vulkan) {
+    return vulkan.device->IsFormatSupported(
+        VK_FORMAT_D32_SFLOAT, VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT,
+        Vulkan::FormatType::Optimal);
+}
+
+static u64 CountOf(const Vulkan::Nvn::Context& context, std::string_view what) {
+    std::vector<VC::SinkStat> rows;
+    context.CollectStats(rows);
+    const auto row = std::ranges::find_if(rows, [&](const VC::SinkStat& stat) {
+        return stat.reason.find(what) != std::string::npos;
+    });
+    return row != rows.end() ? row->count : 0;
+}
+
+TEST_CASE("NVN scaled draws sample what their own target had at the guest's size",
+          "[nvn][own_target]") {
+    const NvnDeviceSettings settings;
+    // The first pass isn't scaled, for its second target has levels. The next one is.
+    enum class Case {
+        Color,
+        Layer, ///< It draws in the first layer and samples the second one.
+        DepthWritten,
+        DepthTested, ///< Without a copy
+    };
+    const bool scaled = GENERATE(false, true);
+    const Case which = GENERATE(Case::Color, Case::Layer, Case::DepthWritten, Case::DepthTested);
+    const bool depth = which == Case::DepthWritten || which == Case::DepthTested;
+    CAPTURE(scaled, static_cast<int>(which));
+    const auto previous = Settings::values.resolution_setup.GetValue();
+    const bool asynchronous = Settings::values.use_asynchronous_shaders.GetValue();
+    Settings::values.use_asynchronous_shaders.SetValue(false);
+    Settings::values.resolution_setup.SetValue(scaled ? Settings::ResolutionSetup::Res2X
+                                                      : Settings::ResolutionSetup::Res1X);
+    Settings::values.UpdateRescalingInfo(0);
+    SCOPE_EXIT {
+        Settings::values.use_asynchronous_shaders.SetValue(asynchronous);
+        Settings::values.resolution_setup.SetValue(previous);
+        Settings::values.UpdateRescalingInfo(0);
+    };
+    HeadlessVulkan vulkan;
+    if (scaled && depth && !ScalesDepth(vulkan)) {
+        SKIP("the device can't scale a depth image");
+    }
+    FakeMemory memory;
+    memory.Add(TEXTURE_POOL_VA, 16_MiB);
+    u8* const buffer = memory.Add(BUFFER_POOL_VA, 4_MiB);
+    Vulkan::Nvn::Context context{*vulkan.device, vulkan.submit_mutex, nullptr, {}};
+    context.SetGuestMemory(&memory);
+    context.CreatePool({.serial = 1,
+                        .guest_address = TEXTURE_POOL_VA,
+                        .size = 16_MiB,
+                        .flags = POOL_CPU_NO_ACCESS});
+    context.CreatePool(
+        {.serial = 2, .guest_address = BUFFER_POOL_VA, .size = 4_MiB, .flags = POOL_CPU_CACHED});
+    constexpr u64 COLOR = 10;
+    constexpr u64 DEPTH = 11;
+    constexpr u64 LEVELS = 12;
+    constexpr u64 SAMPLER = 13;
+    constexpr u64 VERTEX = 14;
+    constexpr u64 FRAGMENT = 15;
+    constexpr s32 WIDTH = 512;
+    constexpr s32 HEIGHT = 768;
+    const auto create = [&](u64 serial, s32 format, u64 offset, s32 levels, s32 layers = 1) {
+        VC::TextureDesc desc = MakeTexture(serial, format, offset);
+        desc.width = WIDTH;
+        desc.height = HEIGHT;
+        desc.levels = levels;
+        if (layers != 1) {
+            desc.target = static_cast<s32>(Vulkan::Nvn::TexTarget::Dim2DArray);
+            desc.depth = layers;
+        }
+        context.CreateTexture(desc);
+    };
+    create(COLOR, 0x25, 0, 1, which == Case::Layer ? 2 : 1);
+    create(DEPTH, 0x34, 4_MiB, 1);
+    create(LEVELS, 0x25, 10_MiB, 3);
+    VC::SamplerDesc sampler{};
+    sampler.wrap_s = sampler.wrap_t = sampler.wrap_r = 7;
+    sampler.serial = SAMPLER;
+    context.CreateSampler(sampler);
+    context.CreateProgram(SlopeVertexProgram(VERTEX));
+    context.CreateProgram(SampleProgram(FRAGMENT, which == Case::Layer));
+    constexpr u64 CORNERS = 3_MiB;
+    const std::array<float, 24> corners{-1, -1, 0.5f, 1, 0, 0, 0, 0, //
+                                        3,  -1, 0.5f, 1, 2, 0, 0, 0, //
+                                        -1, 3,  0.5f, 1, 0, 2, 0, 0};
+    std::memcpy(buffer + CORNERS, corners.data(), sizeof(corners));
+    using DepthStencil = VideoCommon::Nvn::DepthStencilState;
+    u64 state = DepthStencil::WithDepthTestEnable(DepthStencil::Defaults(), depth);
+    if (depth) {
+        state = DepthStencil::WithDepthFunc(state, 8); // Always
+    }
+    state = DepthStencil::WithDepthWriteEnable(state, which == Case::DepthWritten);
+    const auto layer = [&](u32 index) {
+        VC::RenderTargetRef target = Target(COLOR);
+        if (which == Case::Layer) {
+            target.texture.layer = index;
+            target.view.set_layers = 1;
+            target.view.nlayers = 1;
+        }
+        return target;
+    };
+    const auto copies_up = [&] { return CountOf(context, "upscale blits"); };
+    const std::vector<u64> kept{2, COLOR, DEPTH, LEVELS, SAMPLER, VERTEX, FRAGMENT};
+    std::vector<u64> list;
+    u64 seq = 0;
+    for (u32 frame = 0; frame < 3; ++frame) {
+        CAPTURE(frame);
+        const float value = 0.2f * static_cast<float>(frame + 1);
+        list.clear();
+        Push(list, VC::Op::SetScissors, VC::SetScissorsPayload{0, 1},
+             Bytes(VC::ScissorRect{0, 0, WIDTH, HEIGHT}));
+        Push(list, VC::Op::SetViewports, VC::SetViewportsPayload{0, 1},
+             Bytes(VC::ViewportRect{0, 0, static_cast<f32>(WIDTH), static_cast<f32>(HEIGHT)}));
+        if (depth) {
+            SetTargets(list, {Target(LEVELS)}, Target(DEPTH));
+            Push(list, VC::Op::ClearDepthStencil, VC::ClearDepthStencilPayload{value, 1, 0, 0});
+            SetTargets(list, {Target(COLOR)}, Target(DEPTH));
+        } else {
+            SetTargets(list, {layer(1), Target(LEVELS)});
+            ClearColor(list, {value, 0, 0, 1});
+            SetTargets(list, {layer(0)});
+        }
+        Push(list, VC::Op::BindProgram, VC::BindProgramPayload{VERTEX, 1});
+        Push(list, VC::Op::BindProgram, VC::BindProgramPayload{FRAGMENT, 2});
+        Push(list, VC::Op::BindTextures, VC::BindHandlesPayload{1, 0, 1},
+             Bytes(u64{1} | 1ULL << 20));
+        Push(list, VC::Op::BindState,
+             VC::BindStatePayload{static_cast<u32>(VC::StateKind::DepthStencil), 8}, Bytes(state));
+        Push(list, VC::Op::BindStorageBuffers, VC::BindBuffersPayload{.stage = 0, .count = 1},
+             Bytes(VC::BufferRange{BUFFER_POOL_VA + CORNERS, 256}));
+        Push(list, VC::Op::Draw, VC::DrawPayload{.mode = 4, .count = 3, .instance_count = 1});
+        VC::CopyBufferTexturePayload copy{};
+        copy.buffer = BUFFER_POOL_VA;
+        copy.texture = {.serial = COLOR, .level = 0, .layer = 0};
+        copy.region = {0, 0, 0, WIDTH, HEIGHT, 1};
+        Push(list, VC::Op::CopyTextureToBuffer, copy);
+        PushEnd(list);
+        auto submission = MakeSubmission(++seq, list, kept);
+        submission.texture_pool_snapshot = VC::IdSnapshot{
+            std::make_shared<const std::vector<u64>>(std::vector<u64>{0, depth ? DEPTH : COLOR})};
+        submission.sampler_pool_snapshot =
+            VC::IdSnapshot{std::make_shared<const std::vector<u64>>(std::vector<u64>{0, SAMPLER})};
+        const u64 before = copies_up();
+        context.Submit(std::move(submission));
+        context.Present({.seq = ++seq});
+        REQUIRE(context.Wait(seq, 20s));
+        if (scaled) {
+            // Of what the first pass drew, whether it's done for the copy or for the pass
+            CHECK(copies_up() - before == 1);
+        }
+        const s32 expected = static_cast<s32>(value * 255.0f + 0.5f);
+        s32 right = 0;
+        for (s32 i = 0; i < WIDTH * HEIGHT; ++i) {
+            right += std::abs(buffer[i * 4] - expected) <= 1;
+        }
+        CAPTURE(expected, static_cast<int>(buffer[0]));
+        CHECK(right == WIDTH * HEIGHT);
+    }
+    CHECK(context.Stats().ops_failed == 0);
+    CHECK(context.Stats().ops_unsupported == 0);
+}
+
+/// Depth alone, colour over it, more of both, a copy of the depth made by a draw, a half-size pass
+/// with two colours and a depth that it writes with "always", and passes that sample all of that.
+/// The passes in the mask have another target, with levels, so they aren't scaled. Gives the
+/// pictures of two frames.
+static std::vector<std::vector<u8>> RunDepthChain(u32 unscaled) {
+    HeadlessVulkan vulkan;
+    FakeMemory memory;
+    memory.Add(TEXTURE_POOL_VA, 32_MiB);
+    u8* const buffer = memory.Add(BUFFER_POOL_VA, 16_MiB);
+    Vulkan::Nvn::Context context{*vulkan.device, vulkan.submit_mutex, nullptr, {}};
+    context.SetGuestMemory(&memory);
+    context.CreatePool({.serial = 1,
+                        .guest_address = TEXTURE_POOL_VA,
+                        .size = 32_MiB,
+                        .flags = POOL_CPU_NO_ACCESS});
+    context.CreatePool(
+        {.serial = 2, .guest_address = BUFFER_POOL_VA, .size = 16_MiB, .flags = POOL_CPU_CACHED});
+    enum : u64 {
+        SOURCE = 10,
+        SCENE,
+        DEPTH,
+        LINEAR,
+        HALF,
+        HALF_TOO,
+        HALF_DEPTH,
+        SHOWN,
+        LEVELS,
+        HALF_LEVELS,
+        END
+    };
+    constexpr u64 SAMPLER = 30;
+    constexpr u64 VERTEX = 31;
+    constexpr u64 ONE = 32;
+    constexpr u64 TWO = 33;
+    constexpr s32 W = 512;
+    constexpr s32 H = 768;
+    const auto create = [&](u64 serial, s32 format, s32 width, s32 height, u64 offset,
+                            s32 levels = 1) {
+        VC::TextureDesc desc = MakeTexture(serial, format, offset);
+        desc.levels = levels;
+        desc.width = width;
+        desc.height = height;
+        context.CreateTexture(desc);
+    };
+    create(SOURCE, 0x25, 64, 64, 0);
+    create(SCENE, 0x25, W, H, 2_MiB);
+    create(DEPTH, 0x34, W, H, 6_MiB);
+    create(LINEAR, 0x25, W, H, 10_MiB);
+    create(HALF, 0x25, W / 2, H / 2, 14_MiB);
+    create(HALF_TOO, 0x25, W / 2, H / 2, 16_MiB);
+    create(HALF_DEPTH, 0x34, W / 2, H / 2, 18_MiB);
+    create(SHOWN, 0x25, W, H, 20_MiB);
+    create(LEVELS, 0x25, W, H, 24_MiB, 3);
+    create(HALF_LEVELS, 0x25, W / 2, H / 2, 28_MiB, 3);
+    VC::SamplerDesc sampler{};
+    sampler.wrap_s = sampler.wrap_t = sampler.wrap_r = 7;
+    sampler.serial = SAMPLER;
+    context.CreateSampler(sampler);
+    context.CreateProgram(SlopeVertexProgram(VERTEX));
+    context.CreateProgram(SampleProgram(ONE));
+    context.CreateProgram(SampleProgram(TWO, false, 2));
+    constexpr u64 CORNERS = 12_MiB;
+    const auto corners = [&](u32 at, float a, float b, float c) {
+        const std::array<float, 24> words{-1, -1, a, 1, 0, 0, 0, 0, //
+                                          3,  -1, b, 1, 2, 0, 0, 0, //
+                                          -1, 3,  c, 1, 0, 2, 0, 0};
+        std::memcpy(buffer + CORNERS + at * 256, words.data(), sizeof(words));
+    };
+    u64 seq = 0;
+    std::vector<std::vector<u8>> pictures;
+    for (u32 frame = 0; frame < 2; ++frame) {
+        const float moved = 0.1f * static_cast<float>(frame);
+        // Far enough from each other for a depth that was copied between the sizes
+        corners(frame * 4, 0.2f + moved, 0.8f, 0.6f);
+        corners(frame * 4 + 1, 0.15f + moved, 0.75f, 0.55f);
+        corners(frame * 4 + 2, 0.1f, 0.3f + moved, 0.2f);
+        corners(frame * 4 + 3, 0.05f, 0.25f + moved, 0.15f);
+        std::vector<u64> list;
+        const auto area = [&](s32 x, s32 y, s32 width, s32 height) {
+            Push(list, VC::Op::SetScissors, VC::SetScissorsPayload{0, 1},
+                 Bytes(VC::ScissorRect{x, y, width, height}));
+        };
+        const auto view = [&](s32 width, s32 height) {
+            Push(list, VC::Op::SetViewports, VC::SetViewportsPayload{0, 1},
+                 Bytes(VC::ViewportRect{0, 0, static_cast<f32>(width), static_cast<f32>(height)}));
+            area(0, 0, width, height);
+        };
+        const auto draw = [&](u32 func, bool write, u32 slope, u64 fragment, u64 texture) {
+            using State = VideoCommon::Nvn::DepthStencilState;
+            u64 state = State::WithDepthTestEnable(State::Defaults(), func != 0);
+            if (func != 0) {
+                state = State::WithDepthFunc(state, func);
+            }
+            state = State::WithDepthWriteEnable(state, write);
+            Push(list, VC::Op::BindState,
+                 VC::BindStatePayload{static_cast<u32>(VC::StateKind::DepthStencil), 8},
+                 Bytes(state));
+            Push(list, VC::Op::BindProgram, VC::BindProgramPayload{VERTEX, 1});
+            Push(list, VC::Op::BindProgram, VC::BindProgramPayload{fragment, 2});
+            Push(list, VC::Op::BindStorageBuffers, VC::BindBuffersPayload{.stage = 0, .count = 1},
+                 Bytes(VC::BufferRange{BUFFER_POOL_VA + CORNERS + (frame * 4 + slope) * 256, 256}));
+            Push(list, VC::Op::BindTextures, VC::BindHandlesPayload{1, 0, 1},
+                 Bytes(u64{texture} | 1ULL << 20));
+            Push(list, VC::Op::Draw, VC::DrawPayload{.mode = 4, .count = 3, .instance_count = 1});
+        };
+        u32 pass = 0;
+        const auto targets = [&](std::vector<VC::RenderTargetRef> colors,
+                                 std::optional<VC::RenderTargetRef> depth, u64 levels) {
+            if ((unscaled >> pass++ & 1) != 0) {
+                colors.push_back(Target(levels));
+            }
+            SetTargets(list, colors, depth);
+        };
+        constexpr u32 LESS = 2;
+        constexpr u32 LESS_OR_EQUAL = 4;
+        constexpr u32 ALWAYS = 8;
+        if (frame == 0) {
+            SetTargets(list, {Target(SOURCE)});
+            view(64, 64);
+            ClearColor(list, {1, 0, 0, 1});
+            SetTargets(list, {Target(HALF)});
+            view(W / 2, H / 2);
+            ClearColor(list, {0, 1, 0, 1});
+        }
+        view(W, H);
+        targets({Target(SCENE)}, std::nullopt, LEVELS);
+        ClearColor(list, {0, 0, 1, 1});
+        targets({}, Target(DEPTH), LEVELS);
+        Push(list, VC::Op::ClearDepthStencil, VC::ClearDepthStencilPayload{1.0f, 1, 0, 0});
+        draw(LESS, true, 0, 0, SOURCE);
+        targets({Target(SCENE)}, Target(DEPTH), LEVELS);
+        draw(LESS_OR_EQUAL, false, 1, ONE, SOURCE);
+        targets({}, Target(DEPTH), LEVELS);
+        area(0, 0, W, H / 2);
+        draw(LESS, true, 2, 0, SOURCE);
+        view(W, H);
+        targets({Target(LINEAR)}, std::nullopt, LEVELS);
+        draw(0, false, 0, ONE, DEPTH);
+        // It samples the depth that it tests.
+        targets({Target(SCENE)}, Target(DEPTH), LEVELS);
+        area(W / 2, 0, W / 2, H);
+        draw(LESS, false, 3, ONE, DEPTH);
+        view(W / 2, H / 2);
+        targets({Target(HALF), Target(HALF_TOO)}, Target(HALF_DEPTH), HALF_LEVELS);
+        draw(ALWAYS, true, 0, TWO, LINEAR);
+        // Its own target
+        targets({Target(HALF)}, Target(HALF_DEPTH), HALF_LEVELS);
+        area(0, 0, W / 4, H / 2);
+        draw(LESS_OR_EQUAL, false, 1, ONE, HALF);
+        view(W, H);
+        targets({Target(SHOWN)}, std::nullopt, LEVELS);
+        draw(0, false, 0, ONE, HALF);
+        area(0, 0, W / 2, H / 2);
+        draw(0, false, 0, ONE, HALF_DEPTH);
+        const std::array outs{std::pair{SCENE, 0}, std::pair{LINEAR, 0}, std::pair{HALF, 1},
+                              std::pair{HALF_TOO, 1}, std::pair{SHOWN, 0}};
+        for (u32 i = 0; i < outs.size(); ++i) {
+            VC::CopyBufferTexturePayload copy{};
+            copy.buffer = BUFFER_POOL_VA + i * 2_MiB;
+            copy.texture = {.serial = outs[i].first, .level = 0, .layer = 0};
+            copy.region = {0, 0, 0, W >> outs[i].second, H >> outs[i].second, 1};
+            Push(list, VC::Op::CopyTextureToBuffer, copy);
+        }
+        PushEnd(list);
+        std::vector<u64> kept{2, SAMPLER, VERTEX, ONE, TWO};
+        std::vector<u64> ids(END, 0);
+        for (u64 serial = SOURCE; serial < END; ++serial) {
+            kept.push_back(serial);
+            ids[serial] = serial;
+        }
+        auto submission = MakeSubmission(++seq, std::move(list), kept);
+        submission.texture_pool_snapshot =
+            VC::IdSnapshot{std::make_shared<const std::vector<u64>>(ids)};
+        submission.sampler_pool_snapshot =
+            VC::IdSnapshot{std::make_shared<const std::vector<u64>>(std::vector<u64>{0, SAMPLER})};
+        const u64 before = CountOf(context, "passes drawn at the scaled size");
+        context.Submit(std::move(submission));
+        context.Present({.seq = ++seq});
+        REQUIRE(context.Wait(seq, 20s));
+        const u64 drawn = CountOf(context, "passes drawn at the scaled size") - before;
+        if (unscaled == 0) {
+            CHECK(drawn >= 3);
+        } else if (unscaled == 511) {
+            CHECK(drawn == (frame == 0 ? 1 : 0)); // The first clear isn't one of the nine.
+        }
+        for (u32 i = 0; i < outs.size(); ++i) {
+            const u8* const from = buffer + i * 2_MiB;
+            pictures.emplace_back(from, from + (W * H * 4 >> outs[i].second * 2));
+        }
+    }
+    CHECK(context.Stats().ops_failed == 0);
+    CHECK(context.Stats().ops_unsupported == 0);
+    return pictures;
+}
+
+static void CheckDepthChain(std::span<const u32> masks) {
+    const NvnDeviceSettings settings;
+    const auto previous = Settings::values.resolution_setup.GetValue();
+    const bool asynchronous = Settings::values.use_asynchronous_shaders.GetValue();
+    Settings::values.use_asynchronous_shaders.SetValue(false);
+    Settings::values.resolution_setup.SetValue(Settings::ResolutionSetup::Res2X);
+    Settings::values.UpdateRescalingInfo(0);
+    SCOPE_EXIT {
+        Settings::values.use_asynchronous_shaders.SetValue(asynchronous);
+        Settings::values.resolution_setup.SetValue(previous);
+        Settings::values.UpdateRescalingInfo(0);
+    };
+    const auto expected = RunDepthChain(0);
+    for (const u32 mask : masks) {
+        const auto found = RunDepthChain(mask);
+        for (u32 i = 0; i < found.size(); ++i) {
+            const s32 width = expected[i].size() == 512 * 768 * 4 ? 512 : 256;
+            const s32 height = width * 3 / 2;
+            u32 bad = 0;
+            s32 worst = 0;
+            for (s32 y = 0; y < height; ++y) {
+                for (s32 x = 0; x < width; ++x) {
+                    // The areas' edges are in the middle.
+                    if (std::abs(x - width / 2) < 8 || std::abs(y - height / 2) < 8) {
+                        continue;
+                    }
+                    s32 most = 0;
+                    for (s32 c = 0; c < 4; ++c) {
+                        const s32 at = (y * width + x) * 4 + c;
+                        most = (std::max)(most, std::abs(found[i][at] - expected[i][at]));
+                    }
+                    worst = (std::max)(worst, most);
+                    bad += most > 6;
+                }
+            }
+            CAPTURE(mask, i, worst);
+            CHECK(bad == 0);
+        }
+    }
+}
+
+TEST_CASE("NVN passes over one depth give the same pictures whichever of them are scaled",
+          "[nvn][own_target]") {
+    static constexpr std::array<u32, 10> MASKS{74, 111, 333, 370, 511, 1, 36, 148, 257, 292};
+    CheckDepthChain(MASKS);
+}
+
+TEST_CASE("NVN passes over one depth: every way of scaling them", "[.][nvn_every_own_target]") {
+    const u32 part = GENERATE(range(0U, 16U));
+    std::vector<u32> masks;
+    for (u32 mask = part; mask < 512; mask += 16) {
+        masks.push_back(mask);
+    }
+    CheckDepthChain(masks);
 }

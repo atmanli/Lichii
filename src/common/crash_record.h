@@ -41,7 +41,8 @@ struct Failure {
 };
 
 /// Writes the record. Only the first failure counts, since the others follow from it. Safe in a
-/// crashed thread: it allocates nothing and takes no lock of Lichii's.
+/// crashed thread: it allocates nothing and takes no lock of Lichii's, except on macOS, where no
+/// signal handler calls it (memory_numbers.h).
 void Write(const Failure& failure);
 
 /// The refused request while the calling thread handles an error about memory, or nothing. A crash

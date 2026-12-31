@@ -5,12 +5,18 @@
 #include <chrono>
 #include <cstring>
 #include <memory>
+#include <string>
 #include <thread>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
+#include <fmt/format.h>
 #ifdef _WIN32
 #include <windows.h>
+#elif defined(__APPLE__)
+#include <mach/mach.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 #include "common/alignment.h"
@@ -496,28 +502,264 @@ TEST_CASE("An allocation that doesn't fit in the host's commit takes none of it"
 
 TEST_CASE("What Lichii uses has the game's memory once", "[host_memory_commit]") {
     constexpr size_t Size = size_t{256} << 20;
-    const auto used = [] { return Common::MemoryNumbers::Now().pc_lichii.value_or(0); };
-    const u64 before = used();
-#if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
-    REQUIRE(before != 0);
+#ifdef __APPLE__
     {
-        Common::HostMemory memory{Size, Size * 2};
-        REQUIRE(memory.BackingBasePointer() != nullptr);
-        REQUIRE(memory.CommitBacking(0, Size));
-        std::memset(memory.BackingBasePointer(), 1, Size);
-        if (memory.VirtualBasePointer() != nullptr) {
-            memory.Map(0, 0, Size, Common::MemoryPermission::ReadWrite, false);
-            for (size_t at = 0; at < Size; at += 0x1000) {
-                REQUIRE(memory.VirtualBasePointer()[at] == 1);
-            }
+        const Common::HostMemory memory{Size, Size * 2};
+        if (!Common::MemoryNumbers::Now().pc_lichii) {
+            SKIP("macOS doesn't tell what it counts twice");
         }
-        const u64 added = used() - before;
-        CHECK(added >= Size * 7 / 8);
-        CHECK(added <= Size * 5 / 4);
     }
-    CHECK(used() <= before + Size / 4);
+#endif
+    const auto used = [] { return Common::MemoryNumbers::Now().pc_lichii.value_or(0); };
+#if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
+    // The number is for the whole process, and on macOS memory of other tests can go back late:
+    // graphics memory did up to a second later. So another try can be needed there.
+#ifdef __APPLE__
+    constexpr u32 Tries = 5;
+#else
+    constexpr u32 Tries = 1;
+#endif
+    std::string tries;
+    bool right = false;
+    for (u32 i = 0; i < Tries && !right; ++i) {
+        const u64 before = used();
+        REQUIRE(before != 0);
+        u64 with{};
+        {
+            Common::HostMemory memory{Size, Size * 2};
+            REQUIRE(memory.BackingBasePointer() != nullptr);
+            REQUIRE(memory.CommitBacking(0, Size));
+            std::memset(memory.BackingBasePointer(), 1, Size);
+            if (memory.VirtualBasePointer() != nullptr) {
+                memory.Map(0, 0, Size, Common::MemoryPermission::ReadWrite, false);
+                for (size_t at = 0; at < Size; at += 0x1000) {
+                    REQUIRE(memory.VirtualBasePointer()[at] == 1);
+                }
+            }
+            with = used();
+        }
+        const u64 after = used();
+        right = with >= before + Size * 7 / 8 && with <= before + Size * 5 / 4 &&
+                after <= before + Size / 4;
+        tries += fmt::format("{} before, {} with {} of guest memory, {} after\n", before, with,
+                             Size, after);
+    }
+    INFO(tries);
+    CHECK(right);
 #endif
 }
+
+#ifdef __APPLE__
+TEST_CASE("Only guest memory used through both mappings is counted twice", "[host_memory_commit]") {
+    namespace Numbers = Common::MemoryNumbers;
+    using Clock = std::chrono::steady_clock;
+    constexpr size_t Size = size_t{256} << 20;
+    constexpr size_t Quarter = Size / 4;
+    // Other tests can leave guest memory behind.
+    const auto all = [] { return Common::HostMemory::ReadFootprint().value().twice; };
+    const auto used = [] { return Numbers::Now().pc_lichii.value_or(0); };
+    const auto refused = [] {
+        Numbers::NoteRefused({});
+        return Numbers::LastRefusal().value().pc_lichii.value_or(0);
+    };
+    const auto footprint = [] {
+        task_vm_info_data_t info{};
+        mach_msg_type_number_t size = TASK_VM_INFO_COUNT;
+        REQUIRE(task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&info),
+                          &size) == KERN_SUCCESS);
+        return u64{info.phys_footprint};
+    };
+    const auto near = [](u64 a, u64 b, u64 most) { return (a > b ? a - b : b - a) <= most; };
+    // Whether a number is the footprint without this much. Memory of other tests can go back at any
+    // time, for a second or so, so only a number between two equal footprints counts.
+    const auto leaves_out = [&](const auto& number, u64 bytes) {
+        constexpr u64 Close = u64{1} << 20;
+        for (u32 i = 0; i < 50; ++i) {
+            const u64 before = footprint();
+            const u64 value = number();
+            if (near(footprint(), before, Close)) {
+                UNSCOPED_INFO(value << " of " << before << " without " << bytes);
+                return near(value + bytes, before, Close * 2);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds{20});
+        }
+        UNSCOPED_INFO("the footprint never stays the same");
+        return false;
+    };
+    SCOPE_EXIT {
+        Numbers::ForgetRefused();
+    };
+    if (const Common::HostMemory probe{Size, Size}; !all()) {
+        SKIP("macOS doesn't tell what it counts twice");
+    }
+    const u64 left_behind = all().value();
+    const auto twice = [&] { return all().value() - left_behind; };
+    // A VM can have guest memory that isn't shared memory, which has only one other mapping.
+    Common::HostMemory::NoteMappedInVm(true);
+    CHECK_FALSE(all());
+    Common::HostMemory::NoteMappedInVm(false);
+    const auto map = [](Common::HostMemory& memory) {
+        // The second half of the memory comes first in the guest's addresses.
+        memory.Map(Size, Size / 2, Size / 2, Common::MemoryPermission::ReadWrite, false);
+        memory.Map(Size * 2, 0, Size / 2, Common::MemoryPermission::ReadWrite, false);
+    };
+    auto memory = std::make_unique<Common::HostMemory>(Size, Size * 4);
+    u8* const backing = memory->BackingBasePointer();
+    u8* const guest = memory->VirtualBasePointer();
+    REQUIRE(guest != nullptr);
+    CHECK(twice() == u64{0});
+    map(*memory);
+    std::memset(backing, 1, Quarter * 3);
+    CHECK(twice() == u64{0});
+    CHECK(leaves_out(used, left_behind));
+    // Quarters 3 and 4 through the guest's mapping: only quarter 3 was used through both.
+    std::memset(guest + Size, 2, Size / 2);
+    CHECK(twice() == u64{Quarter});
+    CHECK(leaves_out(used, left_behind + Quarter));
+
+    SECTION("macOS counts a page for each mapping it was used through") {
+        std::string tries;
+        bool right = false;
+        for (u32 i = 0; i < 5 && !right; ++i) {
+            Common::HostMemory both{Size, Size};
+            both.Map(0, 0, Quarter, Common::MemoryPermission::ReadWrite, false);
+            const u64 none = footprint();
+            std::memset(both.BackingBasePointer(), 1, Quarter);
+            const u64 one = footprint();
+            std::memset(both.VirtualBasePointer(), 1, Quarter);
+            const u64 two = footprint();
+            both.Protect(0, Quarter, Common::MemoryPermission{});
+            const u64 hidden = footprint();
+            right = near(one, none + Quarter, Quarter / 4) &&
+                    near(two, one + Quarter, Quarter / 4) && near(hidden, one, Quarter / 4);
+            tries += fmt::format("{} {} {} {}\n", none, one, two, hidden);
+        }
+        INFO(tries);
+        CHECK(right);
+    }
+    SECTION("Pages that can't be accessed are not counted for that mapping") {
+        memory->Protect(Size, Quarter / 2, Common::MemoryPermission{});
+        CHECK(twice() == u64{Quarter / 2});
+        memory->Protect(Size, Quarter, Common::MemoryPermission{});
+        CHECK(twice() == u64{0});
+        CHECK(leaves_out(used, left_behind));
+        memory->Unmap(Size, Size / 2, false);
+        CHECK(twice() == u64{0});
+    }
+    SECTION("A refused request reuses a count of the last second") {
+        const auto start = Clock::now();
+        CHECK(leaves_out(used, left_behind + Quarter));
+        std::memset(guest + Size * 2, 3, Quarter);
+        const bool old = leaves_out(refused, left_behind + Quarter);
+        if (Clock::now() - start < std::chrono::milliseconds{900}) {
+            CHECK(old);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{1100});
+        CHECK(leaves_out(refused, left_behind + Quarter * 2));
+        // Anything else counts afresh.
+        std::memset(guest + Size * 2 + Quarter, 3, Quarter);
+        CHECK(leaves_out(used, left_behind + Quarter * 3));
+    }
+    SECTION("A count is not reused after guest memory is released") {
+        CHECK(leaves_out(used, left_behind + Quarter));
+        memory.reset();
+        CHECK(leaves_out(refused, left_behind));
+        memory = std::make_unique<Common::HostMemory>(Size, Size * 4);
+        std::memset(memory->BackingBasePointer(), 1, Size);
+        CHECK(leaves_out(refused, left_behind));
+    }
+    SECTION("All guest memories are counted") {
+        CHECK(leaves_out(refused, left_behind + Quarter));
+        auto other = std::make_unique<Common::HostMemory>(Size, Size * 4);
+        map(*other);
+        std::memset(other->BackingBasePointer(), 1, Quarter);
+        std::memset(other->VirtualBasePointer() + Size * 2, 2, Quarter);
+        // Also by a refused request: the count from before has nothing of the new one.
+        CHECK(leaves_out(refused, left_behind + Quarter * 2));
+        CHECK(twice() == u64{Quarter * 2});
+        CHECK(leaves_out(used, left_behind + Quarter * 2));
+        SECTION("The older one is left") {
+            other.reset();
+            CHECK(twice() == u64{Quarter});
+            CHECK(leaves_out(used, left_behind + Quarter));
+        }
+        SECTION("The newer one is left") {
+            memory.reset();
+            CHECK(twice() == u64{Quarter});
+            CHECK(leaves_out(used, left_behind + Quarter));
+        }
+    }
+    SECTION("Guest memory above 4 GiB is compared with itself") {
+        constexpr size_t GiB = size_t{1} << 30;
+        constexpr size_t Offset = Quarter;
+        // Nearly all of it is never used, so it takes no memory.
+        Common::HostMemory large{GiB * 6, GiB};
+        REQUIRE(large.VirtualBasePointer() != nullptr);
+        large.Map(0, GiB * 4 + Offset, Quarter, Common::MemoryPermission::ReadWrite, false);
+        large.VirtualBasePointer()[0] = 1;
+        large.BackingBasePointer()[Offset] = 1;
+        if (!all()) {
+            const Numbers::Numbers now = Numbers::Now();
+            CHECK_FALSE(now.pc_lichii);
+            CHECK(now.pc_lichii_most);
+            SKIP("macOS has this much shared memory in parts, so there is no number");
+        }
+        CHECK(twice() == u64{Quarter});
+        large.BackingBasePointer()[GiB * 4 + Offset] = 1;
+        CHECK(twice() == u64{Quarter} + static_cast<u64>(getpagesize()));
+    }
+    SECTION("The number isn't known when macOS has the shared memory in parts") {
+        const auto page = static_cast<size_t>(getpagesize());
+        auto other = std::make_unique<Common::HostMemory>(Size, Size);
+        REQUIRE(all());
+        // Something else in place of its last page
+        REQUIRE(mmap(other->BackingBasePointer() + Size - page, page, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != MAP_FAILED);
+        CHECK_FALSE(all());
+        CHECK_FALSE(Numbers::Now().pc_lichii);
+        CHECK(leaves_out([] { return Numbers::Now().pc_lichii_most.value_or(0); }, 0));
+        Numbers::NoteRefused({});
+        CHECK_FALSE(Numbers::LastRefusal().value().pc_lichii);
+        other.reset();
+        CHECK(leaves_out(refused, left_behind + Quarter));
+    }
+    SECTION("Guest memory can go away during a count") {
+        std::atomic<bool> done{};
+        std::atomic<u32> counts{};
+        std::thread counter{[&] {
+            while (!done) {
+                const auto number = all();
+                counts += number && *number >= left_behind + Quarter;
+                // The lock takes no turns: without a pause this thread would keep it.
+                std::this_thread::sleep_for(std::chrono::milliseconds{1});
+            }
+        }};
+        u32 rounds = 0;
+        for (; rounds < 50 || (counts < 5 && rounds < 5000); ++rounds) {
+            Common::HostMemory other{Quarter / 4, Quarter};
+            other.Map(0, 0, Quarter / 4, Common::MemoryPermission::ReadWrite, false);
+            std::memset(other.BackingBasePointer(), 1, Quarter / 64);
+            std::memset(other.VirtualBasePointer(), 1, Quarter / 64);
+        }
+        done = true;
+        counter.join();
+        CHECK(counts >= 5);
+        CHECK(twice() == u64{Quarter});
+    }
+    SECTION("The number isn't known while a VM has guest memory") {
+        Common::HostMemory::NoteMappedInVm(true);
+        CHECK_FALSE(all());
+        CHECK_FALSE(Numbers::Now().pc_lichii);
+        CHECK(leaves_out([] { return Numbers::Now().pc_lichii_most.value_or(0); }, 0));
+        // The next VM can be there before the last one is gone.
+        Common::HostMemory::NoteMappedInVm(true);
+        Common::HostMemory::NoteMappedInVm(false);
+        CHECK_FALSE(all());
+        Common::HostMemory::NoteMappedInVm(false);
+        CHECK(twice() == u64{Quarter});
+    }
+}
+#endif
 
 TEST_CASE("Guest memory counts as still to be committed until it is committed or released",
           "[host_memory_commit]") {

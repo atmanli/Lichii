@@ -1085,6 +1085,7 @@ if (LICHII_ENABLE_VTX_HLE)
         nvn/condition_prefetch.cpp
         nvn/draw.cpp
         nvn/gpu_conversions.cpp
+        nvn/gpu_dirty.cpp
         nvn/gpu_writes.cpp
         nvn/handle_storage_memo.cpp
         nvn/hle_cmdbuf.cpp
@@ -1109,6 +1110,7 @@ if (LICHII_ENABLE_VTX_HLE)
         nvn/pool_mirror.cpp
         nvn/present_pacing.cpp
         nvn/queue_sync.cpp
+        nvn/readback_order.cpp
         nvn/recorder.cpp
         nvn/sampler_aniso.cpp
         nvn/screenshot.cpp

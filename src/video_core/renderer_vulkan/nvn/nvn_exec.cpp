@@ -39,6 +39,7 @@
 #include "video_core/renderer_vulkan/nvn/nvn_condition_prefetch.h"
 #include "video_core/renderer_vulkan/nvn/nvn_draw.h"
 #include "video_core/renderer_vulkan/nvn/nvn_impl.h"
+#include "video_core/renderer_vulkan/nvn/nvn_readback_order.h"
 #include "video_core/renderer_vulkan/nvn/nvn_sparse.h"
 #include "video_core/renderer_vulkan/nvn/nvn_submit_policy.h"
 #include "video_core/renderer_vulkan/nvn/nvn_untile_staging.h"
@@ -1046,6 +1047,8 @@ private:
     u8* chunk_pointer{};
 
     u64 download_size{};
+    /// Writes to mirrors, in order. WriteReadbacks turns them into readbacks.
+    std::vector<ReadbackWrite> readback_writes;
     std::vector<InFlight::Readback> readbacks;
     std::unordered_set<Pool*> dirty_pool_set;
     std::vector<std::shared_ptr<Storage>> linear_writebacks;
@@ -1192,20 +1195,20 @@ void Recorder::Abort() {
     impl.MirrorInvalidateAll();
     for (Pool* pool : dirty_pool_set) {
         std::scoped_lock lock{pool->dirty_mutex};
-        for (const Pool::Dirty& d : pool->gpu_dirty) {
-            if (d.seq != flight.seq || pool->mirror_pages.empty() || d.begin >= pool->size) {
-                continue;
+        pool->gpu_dirty.ForEach(flight.seq, [pool](u64 begin, u64 dirty_end) {
+            if (pool->mirror_pages.empty() || begin >= pool->size) {
+                return;
             }
-            const u64 end = (std::min)(d.end, pool->size);
-            for (u64 page = d.begin / Pool::MIRROR_PAGE; page * Pool::MIRROR_PAGE < end; ++page) {
+            const u64 end = (std::min)(dirty_end, pool->size);
+            for (u64 page = begin / Pool::MIRROR_PAGE; page * Pool::MIRROR_PAGE < end; ++page) {
                 Pool::MirrorPage& mp = pool->mirror_pages[static_cast<size_t>(page)];
                 mp.valid = false;
                 mp.hash_valid = false;
                 pool->SetMirrorPageTrusted(static_cast<size_t>(page), false);
                 mp.checked = 0;
             }
-        }
-        std::erase_if(pool->gpu_dirty, [&](const Pool::Dirty& d) { return d.seq == flight.seq; });
+        });
+        pool->gpu_dirty.Forget(flight.seq);
     }
     for (const std::shared_ptr<Storage>& storage : linear_writebacks) {
         if (storage->linear_writeback_seq == flight.seq) {
@@ -1214,6 +1217,7 @@ void Recorder::Abort() {
     }
     linear_writebacks.clear();
     linear_writeback_set.clear();
+    readback_writes.clear();
     readbacks.clear();
 }
 
@@ -1489,9 +1493,7 @@ MirrorWriteCoverage Recorder::MirrorPageWrites(Pool& pool, u64 page, MirrorWrite
         mirror_pending_writes.clear();
         {
             std::scoped_lock lock{pool.dirty_mutex};
-            for (const Pool::Dirty& dirty : pool.gpu_dirty) {
-                mirror_pending_writes.emplace_back(dirty.begin, dirty.end);
-            }
+            pool.gpu_dirty.AppendTo(mirror_pending_writes);
         }
         MergePendingWrites(mirror_pending_writes);
         writes.snapshot_ready = true;
@@ -1621,9 +1623,7 @@ bool Recorder::MirrorHasPendingGpuWrites(Pool& pool, u64 offset, u64 size) {
         return true;
     }
     std::scoped_lock lock{pool.dirty_mutex};
-    return std::ranges::any_of(pool.gpu_dirty, [&](const Pool::Dirty& d) {
-        return d.begin < end && offset < d.end;
-    });
+    return pool.gpu_dirty.Overlaps(offset, end);
 }
 
 bool Recorder::CollectMirrorUploadParts(Pool& pool, u64 offset, u64 size,
@@ -1917,23 +1917,7 @@ void Recorder::NotePoolWrite(Pool& pool, u64 offset, u64 size, bool invalidate_m
     case Pool::Backing::Mirror: {
         if (size != 0) {
             std::scoped_lock lock{pool.dirty_mutex};
-            u64 lo = offset;
-            u64 hi = offset + size;
-            size_t out = 0;
-            for (size_t i = 0; i < pool.gpu_dirty.size(); ++i) {
-                const Pool::Dirty& dirty = pool.gpu_dirty[i];
-                if (dirty.seq == flight.seq && dirty.begin <= hi && lo <= dirty.end) {
-                    lo = (std::min)(lo, dirty.begin);
-                    hi = (std::max)(hi, dirty.end);
-                    continue;
-                }
-                if (out != i) {
-                    pool.gpu_dirty[out] = dirty;
-                }
-                ++out;
-            }
-            pool.gpu_dirty.resize(out);
-            pool.gpu_dirty.push_back({lo, hi, flight.seq});
+            pool.gpu_dirty.Note(offset, offset + size, flight.seq);
         }
         if (!host_timestamp_write && size != 0 && offset < pool.size && !pool.mirror_pages.empty()) {
             const bool tracked = MirrorTakeCpuWrites(pool);
@@ -1985,37 +1969,24 @@ void Recorder::NotePoolWrite(Pool& pool, u64 offset, u64 size, bool invalidate_m
             if (size == 0) {
                 break;
             }
-            u64 merged_begin = offset;
-            u64 merged_end = offset + size;
-            size_t out = 0;
-            for (size_t i = 0; i < readbacks.size(); ++i) {
-                const InFlight::Readback& existing = readbacks[i];
-                if (existing.pool.get() == &pool && existing.row_count == 0 &&
-                    existing.pool_offset <= merged_end &&
-                    merged_begin <= existing.pool_offset + existing.size) {
-                    merged_begin = (std::min)(merged_begin, existing.pool_offset);
-                    merged_end = (std::max)(merged_end, existing.pool_offset + existing.size);
-                    continue;
+            // Sorted out once, in WriteReadbacks. Most writes follow on from the last one.
+            if (!readback_writes.empty()) {
+                ReadbackWrite& last = readback_writes.back();
+                if (last.pool == pool.serial && last.row_count == 0 && offset <= last.end &&
+                    last.begin <= offset + size) {
+                    last.begin = (std::min)(last.begin, offset);
+                    last.end = (std::max)(last.end, offset + size);
+                    break;
                 }
-                if (out != i) {
-                    readbacks[out] = std::move(readbacks[i]);
-                }
-                ++out;
             }
-            readbacks.resize(out);
-            readbacks.push_back({impl.pools.at(pool.serial), merged_begin,
-                                 merged_end - merged_begin, 0, 0, 0, 0});
+            readback_writes.push_back({pool.serial, offset, offset + size});
             break;
         }
-        for (const InFlight::Readback& existing : readbacks) {
-            if (existing.pool.get() == &pool && existing.pool_offset == offset &&
-                existing.size == size && existing.row_bytes == row_bytes &&
-                existing.row_stride == row_stride && existing.row_count == row_count) {
-                return;
-            }
+        const ReadbackWrite rows{pool.serial, offset, offset + size,
+                                 row_bytes, row_stride, row_count};
+        if (readback_writes.empty() || readback_writes.back() != rows) {
+            readback_writes.push_back(rows);
         }
-        readbacks.push_back({impl.pools.at(pool.serial), offset, size, 0, row_bytes, row_stride,
-                             row_count});
         break;
     }
     default:
@@ -2024,6 +1995,12 @@ void Recorder::NotePoolWrite(Pool& pool, u64 offset, u64 size, bool invalidate_m
 }
 
 void Recorder::WriteReadbacks() {
+    KeepLastWrites(readback_writes);
+    for (const ReadbackWrite& write : readback_writes) {
+        readbacks.push_back({impl.pools.at(write.pool), write.begin, write.end - write.begin, 0,
+                             write.row_bytes, write.row_stride, write.row_count});
+    }
+    readback_writes.clear();
     if (readbacks.empty()) {
         return;
     }
@@ -6389,13 +6366,10 @@ bool Recorder::DecodeBufferToTexture(Storage& s, u32 level, u32 layer,
     }
     {
         std::scoped_lock lock{pool.dirty_mutex};
-        for (const Pool::Dirty& dirty : pool.gpu_dirty) {
-            if (dirty.begin < offset + span && dirty.end > offset) {
-                Unsupported("CopyBufferToTexture",
-                            "the blocks were written by the GPU: they cannot be decoded on the "
-                            "CPU");
-                return false;
-            }
+        if (pool.gpu_dirty.Overlaps(offset, offset + span)) {
+            Unsupported("CopyBufferToTexture",
+                        "the blocks were written by the GPU: they cannot be decoded on the CPU");
+            return false;
         }
     }
     Common::ScratchBuffer<u8> scratch;

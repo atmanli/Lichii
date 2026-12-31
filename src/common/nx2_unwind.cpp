@@ -844,8 +844,8 @@ Stop Walk(const Modules& modules, Registers registers, const Stack& stack, size_
         if (frames.size() == max_depth) {
             return Stop::Depth;
         }
-        frames.push_back(address);
         const uint64_t lookup = exact ? address : address - 1;
+        frames.push_back(lookup);
         const Module* const module = modules.Find(lookup);
         // Generated code ends the walk, as on Windows: the JIT gives no usable unwind data, and
         // its registers hold guest values.

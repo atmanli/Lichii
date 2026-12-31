@@ -90,8 +90,8 @@ enum class Stop {
     NoRegister ///< needs a register that isn't known
 };
 
-/// Walks from `registers`, innermost frame first. frames[0] is the instruction pointer and the
-/// others are return addresses.
+/// Walks from `registers`, innermost frame first. Each frame is an address inside the function: the
+/// instruction pointer, or the byte before a return address, which can be the next function's start.
 Stop Walk(const Modules& modules, Registers registers, const Stack& stack, size_t max_depth,
           std::vector<uint64_t>& frames);
 

@@ -750,12 +750,6 @@ private:
     std::map<std::string, std::string> build_ids;
 };
 
-/// A return address can be the start of the next function when the call is a function's last
-/// instruction, so a caller is looked up by the byte before it.
-uint64_t LookupAddress(const std::vector<uint64_t>& stack, size_t index) {
-    return index == 0 ? stack[index] : stack[index] - 1;
-}
-
 void ReportThread(const Target& target, unsigned Counts::*kind, Symbolizer& symbolizer,
                   std::string& text) {
     std::map<std::string, unsigned> self;
@@ -778,11 +772,11 @@ void ReportThread(const Target& target, unsigned Counts::*kind, Symbolizer& symb
         self[top] += count;
         addresses[stack[0]] += count;
         if (stack.size() > 1) {
-            self_caller[top + "  <-  " + symbolizer.Name(LookupAddress(stack, 1))] += count;
+            self_caller[top + "  <-  " + symbolizer.Name(stack[1])] += count;
         }
         std::set<std::string> seen;
         for (size_t i = 0; i < stack.size(); ++i) {
-            const std::string& name = symbolizer.Name(LookupAddress(stack, i));
+            const std::string& name = symbolizer.Name(stack[i]);
             if (seen.insert(name).second) {
                 inclusive[name] += count;
             }
@@ -821,6 +815,22 @@ void ReportThread(const Target& target, unsigned Counts::*kind, Symbolizer& symb
     text += "\n";
 }
 
+/// Says so if it fails.
+bool WriteFile(const std::string& path, const std::string& text) {
+    std::FILE* const file = std::fopen(path.c_str(), "we");
+    bool written = file != nullptr && std::fwrite(text.data(), 1, text.size(), file) == text.size();
+    int error = errno;
+    if (file != nullptr && std::fclose(file) != 0) {
+        error = written ? errno : error;
+        written = false;
+    }
+    if (!written) {
+        std::fprintf(stderr, "nx2 sampler: can't write %s: %s\n", path.c_str(),
+                     std::strerror(error));
+    }
+    return written;
+}
+
 std::string Report(const std::vector<Target>& targets, const Unwind::Modules& modules,
                    const std::string& path) {
     Symbolizer symbolizer{modules};
@@ -855,7 +865,7 @@ std::string Report(const std::vector<Target>& targets, const Unwind::Modules& mo
         for (const auto& [stack, counts] : target.stacks) {
             std::string line;
             for (size_t i = stack.size(); i-- > 0;) {
-                line += ";" + symbolizer.Name(LookupAddress(stack, i));
+                line += ";" + symbolizer.Name(stack[i]);
             }
             if (counts.running != 0) {
                 folded[target.name + line] += counts.running;
@@ -866,18 +876,13 @@ std::string Report(const std::vector<Target>& targets, const Unwind::Modules& mo
         }
     }
     text += symbolizer.ModuleList();
-    if (std::FILE* const file = std::fopen(path.c_str(), "we")) {
-        std::fwrite(text.data(), 1, text.size(), file);
-        std::fclose(file);
-    } else {
-        std::fprintf(stderr, "nx2 sampler: can't write %s: %s\n", path.c_str(),
-                     std::strerror(errno));
+    std::string stacks;
+    for (const auto& [line, count] : folded) {
+        stacks += line + " " + std::to_string(count) + "\n";
     }
-    if (std::FILE* const file = std::fopen((path + ".folded").c_str(), "we")) {
-        for (const auto& [line, count] : folded) {
-            std::fprintf(file, "%s %u\n", line.c_str(), count);
-        }
-        std::fclose(file);
+    const bool report_written = WriteFile(path, text);
+    if (WriteFile(path + ".folded", stacks) && report_written) {
+        std::fprintf(stderr, "nx2 sampler: report written to %s\n", path.c_str());
     }
     return text;
 }
@@ -903,7 +908,6 @@ std::string SampleThreads(const std::vector<std::string>& patterns, double secon
     Sampler sampler{targets, signal};
     sampler.Run(seconds);
     std::string text = Report(targets, sampler.modules, out);
-    std::fprintf(stderr, "nx2 sampler: report written to %s\n", out.c_str());
     for (const Target& target : targets) {
         for (const int file : {target.syscall_file, target.stat_file}) {
             if (file >= 0) {

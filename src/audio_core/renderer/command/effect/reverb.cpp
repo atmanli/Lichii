@@ -493,7 +493,10 @@ void ReverbCommand::Process(const AudioRenderer::CommandListProcessor& processor
     } else {
         // A new effect starts without what the last one left here.
         if (parameter.state == ReverbInfo::ParameterState::Initialized) {
+            // Kept, or a game that sends a new effect every frame would log every frame.
+            const bool logged{state_->invalid_parameters_logged};
             *state_ = {};
+            state_->invalid_parameters_logged = logged;
         }
         if (effect_enabled && !state_->invalid_parameters_logged) {
             state_->invalid_parameters_logged = true;

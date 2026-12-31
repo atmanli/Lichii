@@ -302,6 +302,13 @@ TEST_CASE("A reverb copies its input while its parameters are not valid", "[audi
     reverb.Update(ParameterState::Initialized);
     CHECK(reverb.Copies());
     CHECK(reverb.Copies());
+    // Another new one doesn't log it again. A disabled one logs nothing itself.
+    CHECK(reverb.State().invalid_parameters_logged);
+    reverb.enabled = false;
+    reverb.Update(ParameterState::Initialized);
+    CHECK(reverb.Copies());
+    CHECK(reverb.State().invalid_parameters_logged);
+    reverb.enabled = true;
     reverb.Update(ParameterState::Updating);
     CHECK(reverb.Copies());
     reverb.parameter = valid;

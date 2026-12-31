@@ -173,8 +173,11 @@ int TakeSignal() {
         // the loader, which must not happen inside a handler. Leaked if this thread blocks the
         // signal, as it may land later.
         auto* const slot = new Slot;
-        for (int run = 0; run < 2 && slot->state.load() != SlotState::Armed; ++run) {
+        for (int run = 0; run < 2; ++run) {
             SendSignal(gettid(), current, *slot);
+            if (slot->state.load(std::memory_order_acquire) != SlotState::Done) {
+                break; // no handler ran, so there are no registers
+            }
             slot->own_stack = slot->registers[Unwind::RegSp] - StackBytes / 2;
         }
         if (slot->state.load() != SlotState::Armed) {

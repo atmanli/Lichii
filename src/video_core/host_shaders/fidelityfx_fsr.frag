@@ -85,11 +85,11 @@ void CurrFilter(AU2 pos) {
     #ifndef LICHII_USE_FP16
         AF3 c;
         FsrEasuF(c, pos, Const0, Const1, Const2, Const3);
-        frag_color = AF4(c, texture(InputTexture, frag_texcoord).a);
+        frag_color = AF4(c, (Const3.w != 0u ? 1.0 : texture(InputTexture, frag_texcoord).a));
     #else
         AH3 c;
         FsrEasuH(c, pos, Const0, Const1, Const2, Const3);
-        frag_color = AH4(c, texture(InputTexture, frag_texcoord).a);
+        frag_color = AH4(c, (Const3.w != 0u ? 1.0 : texture(InputTexture, frag_texcoord).a));
     #endif
 #endif
 #if USE_RCAS

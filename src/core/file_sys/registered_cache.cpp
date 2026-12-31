@@ -187,7 +187,12 @@ static std::string GetCNMTName(TitleType type, u64 title_id) {
         index -= static_cast<std::size_t>(TitleType::Application) -
                  static_cast<std::size_t>(TitleType::FirmwarePackageB);
     }
-    return fmt::format("{}_{:016x}.cnmt", TITLE_TYPE_NAMES[index], title_id);
+    // The type comes from the metadata of a file, so it can be anything.
+    const char* name = index < TITLE_TYPE_NAMES.size() ? TITLE_TYPE_NAMES[index] : "Unknown";
+    if (type == TitleType::DataPatch) {
+        name = "DataPatch";
+    }
+    return fmt::format("{}_{:016x}.cnmt", name, title_id);
 }
 
 static std::shared_ptr<NSP> OpenExternalContainer(const VirtualFile& file, Loader::FileType type) {

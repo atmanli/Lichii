@@ -3486,12 +3486,15 @@ BufferRef DrawContext::TryCopyMirrorRangeToArena(Pool& pool, u64 pool_offset, u6
         pool.backing != Pool::Backing::Mirror) {
         return {};
     }
-    const u64 current_seq = host->HostFlight().seq;
+    // Most ranges are current, and that is the cheapest to find out.
     if (InlineUpdatePending(address, size) ||
-        HasOverlappingShadow(pool, pool_offset, pool_offset + size) ||
-        impl.NeedsGpuFlushForUniform(address, address + size, current_seq) ||
-        host->HostMirrorHasPendingGpuWrites(pool, pool_offset, size) ||
         !host->HostMirrorNeedsUpload(pool, pool_offset, size)) {
+        return {};
+    }
+    const u64 current_seq = host->HostFlight().seq;
+    if (HasOverlappingShadow(pool, pool_offset, pool_offset + size) ||
+        impl.NeedsGpuFlushForUniform(address, address + size, current_seq) ||
+        host->HostMirrorHasPendingGpuWrites(pool, pool_offset, size)) {
         return {};
     }
     u8* pointer = nullptr;

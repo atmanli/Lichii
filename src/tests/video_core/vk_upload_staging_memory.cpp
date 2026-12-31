@@ -7,6 +7,7 @@
 #include <cstring>
 #include <memory>
 #include <new>
+#include <numeric>
 #include <optional>
 #include <random>
 #include <span>
@@ -128,6 +129,9 @@ struct UploadMemoryTestAccess {
         flags[Dirty::RenderTargetControl] = true;
         cache.UpdateRenderTargets(false);
         return *cache.GetFramebuffer();
+    }
+    static ImageId BoundColor(Vulkan::TextureCache& cache) {
+        return cache.slot_image_views[cache.render_targets.color_buffer_ids[0]].image_id;
     }
     static std::vector<Vulkan::Image*> BoundImages(Vulkan::TextureCache& cache) {
         std::vector<Vulkan::Image*> images;
@@ -1690,4 +1694,95 @@ TEST_CASE("Render targets keep the guest's size with stencil that can't be scale
         h->scheduler->Finish();
         cache.TickFrame();
     }
+}
+
+TEST_CASE("Multisampled targets of two widths over the same memory pass on their samples",
+          "[video_core][vulkan][msaa_alias]") {
+    using Access = VideoCommon::UploadMemoryTestAccess;
+    static constexpr u32 Height = 256;
+    static constexpr u32 Wide = 256;
+    static constexpr u32 Narrow = 248;
+    const u32 samples = GENERATE(2U, 4U);
+    CAPTURE(samples);
+    const auto h = std::make_unique<Harness>();
+    if ((h->test.device->GetPhysical().GetProperties().limits.framebufferColorSampleCounts &
+         samples) == 0) {
+        SKIP("The device has no targets of this many samples");
+    }
+    const std::vector<u8> bytes(size_t{Wide} * Height * sizeof(u32));
+    const auto guest = std::make_unique<GuestTextures>(*h, bytes);
+    auto& cache = *guest->cache;
+    auto& regs = Access::Regs(cache);
+    regs.anti_alias_samples_mode =
+        samples == 4 ? Tegra::Texture::MsaaMode::Msaa2x2 : Tegra::Texture::MsaaMode::Msaa2x1;
+    regs.rt_control.count.Assign(1);
+    regs.rt[0].address_low = static_cast<u32>(GuestTextures::GpuAddr);
+    regs.rt[0].height = Height;
+    regs.rt[0].format = Tegra::RenderTargetFormat::A8B8G8R8_UNORM;
+    regs.rt[0].tile_mode.block_height.Assign(2);
+    regs.rt[0].depth.Assign(1);
+    const auto bind = [&](u32 width) {
+        regs.rt[0].width = width;
+        regs.surface_clip.width.Assign(width / 2);
+        regs.surface_clip.height.Assign(Height / (samples / 2));
+        Access::Draw(cache);
+        const VideoCommon::ImageId id = Access::BoundColor(cache);
+        REQUIRE(Access::Get(cache, id).info.size.width == width);
+        REQUIRE(Access::Get(cache, id).info.num_samples == samples);
+        return id;
+    };
+    // Every sample gets a word of its own.
+    const auto fill = [&](VideoCommon::ImageId id, u32 first) {
+        Vulkan::Image& image = Access::Get(cache, id);
+        std::vector<u32> words(size_t{image.info.size.width} * Height);
+        std::iota(words.begin(), words.end(), first);
+        const auto map =
+            h->staging->Request(words.size() * sizeof(u32), Vulkan::MemoryUsage::Upload);
+        std::memcpy(map.mapped_span.data(), words.data(), words.size() * sizeof(u32));
+        image.UploadMemory(map, VideoCommon::FullDownloadCopies(image.info));
+        Access::MarkDrawn(cache, id);
+        return words;
+    };
+    const auto read = [&](VideoCommon::ImageId id) {
+        Vulkan::Image& image = Access::Get(cache, id);
+        std::vector<u32> words(size_t{image.info.size.width} * Height);
+        const auto map =
+            h->staging->Request(words.size() * sizeof(u32), Vulkan::MemoryUsage::Download);
+        image.DownloadMemory(map, VideoCommon::FullDownloadCopies(image.info));
+        h->scheduler->Finish();
+        std::memcpy(words.data(), map.mapped_span.data(), words.size() * sizeof(u32));
+        return words;
+    };
+    const auto check_extents = [&](VideoCommon::ImageId id) {
+        const auto& aliases = Access::Get(cache, id).aliased_images;
+        REQUIRE(aliases.size() == 1);
+        REQUIRE(aliases[0].copies.size() == 1);
+        const VideoCommon::Extent3D& extent = aliases[0].copies[0].extent;
+        // In pixels, as the host's images
+        CHECK(extent.width == Narrow / 2);
+        CHECK(extent.height == Height / (samples / 2));
+    };
+
+    const auto wide = bind(Wide);
+    const std::vector<u32> old_words = fill(wide, 0x10000000);
+    REQUIRE((read(wide) == old_words));
+    const auto narrow = bind(Narrow);
+    REQUIRE(narrow != wide);
+    check_extents(wide);
+    check_extents(narrow);
+    const auto wrong = [](const std::vector<u32>& words, u32 width, const auto& expected) {
+        std::ptrdiff_t count = 0;
+        for (u32 i = 0; i < words.size(); ++i) {
+            count += words[i] != expected(i % width, i / width);
+        }
+        return count;
+    };
+    CHECK(wrong(read(narrow), Narrow, [&](u32 x, u32 y) { return old_words[y * Wide + x]; }) == 0);
+
+    const std::vector<u32> new_words = fill(narrow, 0x20000000);
+    REQUIRE(bind(Wide) == wide);
+    CHECK(wrong(read(wide), Wide, [&](u32 x, u32 y) {
+              return x < Narrow ? new_words[y * Narrow + x] : old_words[y * Wide + x];
+          }) == 0);
+    h->scheduler->Finish();
 }

@@ -1118,6 +1118,8 @@ if (LICHII_ENABLE_VTX_HLE)
         nvn/hle_state.cpp
         nvn/hle_texture.cpp
         nvn/hle_window.cpp
+        nvn/host_import.cpp
+        nvn/import_registry.cpp
         nvn/input_use.cpp
         nvn/lifecycle.cpp
         nvn/line_guard.cpp

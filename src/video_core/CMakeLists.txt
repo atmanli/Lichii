@@ -861,6 +861,8 @@ if (LICHII_ENABLE_VTX_HLE)
         renderer_vulkan/nvn/nvn_host_import.cpp
         renderer_vulkan/nvn/nvn_host_import.h
         renderer_vulkan/nvn/nvn_impl.h
+        renderer_vulkan/nvn/nvn_import_registry.cpp
+        renderer_vulkan/nvn/nvn_import_registry.h
         renderer_vulkan/nvn/nvn_input_use.cpp
         renderer_vulkan/nvn/nvn_input_use.h
         renderer_vulkan/nvn/nvn_line_guard.cpp

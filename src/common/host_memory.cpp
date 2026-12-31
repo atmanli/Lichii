@@ -66,6 +66,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <utility>
 
@@ -183,7 +184,15 @@ struct AddressRange {
     std::atomic<uintptr_t> begin{};
     std::atomic<uintptr_t> end{};
     std::atomic<CommitStats*> stats{};
+    std::atomic<uintptr_t> arena_begin{}; ///< Where the section's pages are mapped for the guest
+    std::atomic<uintptr_t> arena_end{};
     std::atomic<u32> in_flight{};
+    /// Odd while pages are read-only for an import (HostMemory::GuardImport). It never goes back,
+    /// so it also outlives the registration.
+    std::atomic<u32> guard_epoch{};
+    std::atomic<uintptr_t> guard_begin{}; ///< In the backing view
+    std::atomic<uintptr_t> guard_end{};
+    std::atomic<DWORD> guard_thread{};
 };
 constexpr size_t MaxRanges = 16;
 std::array<AddressRange, MaxRanges> g_backing_ranges;
@@ -195,8 +204,24 @@ std::atomic<u64> g_section_bytes{};     ///< In every section, committed or not
 std::mutex g_backing_ranges_mutex;
 /// Tests: called by the handler once it has accepted a fault, before it commits or retries.
 std::atomic<void (*)()> g_fault_commit_pause{};
+/// Tests: called by the handler for a failed arena write once it has found no guard, before it
+/// looks at the page.
+std::atomic<void (*)()> g_arena_write_pause{};
 /// Tests: called by RemoveRange once the slot is marked odd, before it waits for the handlers.
 std::atomic<void (*)()> g_remove_range_entered{};
+
+std::atomic<u64> g_import_waits{};
+std::atomic<u64> g_import_longest_wait_ns{};
+std::atomic<u64> g_checked_arena_writes{};
+/// Tests: called by CommitBacking between its look at a granule and its commit.
+std::atomic<void (*)()> g_commit_pause{};
+#ifdef LICHII_ENABLE_VTX_HLE
+std::atomic<u64> g_import_guards{};
+std::atomic<u64> g_import_guards_refused{};
+std::atomic<u64> g_import_longest_hold_ns{};
+/// Tests: guards leave the pages writable.
+std::atomic<bool> g_import_guard_off{};
+#endif
 
 /// One registration as the handler read it, and the sequence it read it at.
 struct Registration {
@@ -204,16 +229,21 @@ struct Registration {
     uintptr_t begin;
     uintptr_t end;
     CommitStats* stats;
+    uintptr_t arena_begin;
+    uintptr_t arena_end;
 };
 
 /// Writes a slot's fields as one change (the caller holds g_backing_ranges_mutex).
-void WriteRange(AddressRange& range, uintptr_t begin, uintptr_t end, CommitStats* stats) {
+void WriteRange(AddressRange& range, uintptr_t begin, uintptr_t end, uintptr_t arena_begin,
+                uintptr_t arena_end, CommitStats* stats) {
     const u64 sequence = range.sequence.load(std::memory_order_relaxed);
     range.sequence.store(sequence + 1, std::memory_order_relaxed);
     std::atomic_thread_fence(std::memory_order_release);
     range.begin.store(begin, std::memory_order_relaxed);
     range.end.store(end, std::memory_order_relaxed);
     range.stats.store(stats, std::memory_order_relaxed);
+    range.arena_begin.store(arena_begin, std::memory_order_relaxed);
+    range.arena_end.store(arena_end, std::memory_order_relaxed);
     range.sequence.store(sequence + 2, std::memory_order_release);
 }
 
@@ -230,6 +260,8 @@ std::optional<Registration> ReadRange(const AddressRange& range) {
         .begin = range.begin.load(std::memory_order_relaxed),
         .end = range.end.load(std::memory_order_relaxed),
         .stats = range.stats.load(std::memory_order_relaxed),
+        .arena_begin = range.arena_begin.load(std::memory_order_relaxed),
+        .arena_end = range.arena_end.load(std::memory_order_relaxed),
     };
     std::atomic_thread_fence(std::memory_order_acquire);
     if (range.sequence.load(std::memory_order_relaxed) != sequence || registration.begin == 0 ||
@@ -279,13 +311,13 @@ void ResetStats(CommitStats& stats) {
 
 /// Registers a backing range for the fault handler; returns the counters of its slot, or nullptr
 /// when every slot is taken.
-CommitStats* AddRange(uintptr_t begin, uintptr_t end) {
+CommitStats* AddRange(uintptr_t begin, uintptr_t end, uintptr_t arena_begin, uintptr_t arena_end) {
     std::scoped_lock lock{g_backing_ranges_mutex};
     for (size_t i = 0; i < MaxRanges; ++i) {
         auto& range = g_backing_ranges[i];
         if (range.begin.load(std::memory_order_relaxed) == 0) {
             ResetStats(g_backing_stats[i]);
-            WriteRange(range, begin, end, &g_backing_stats[i]);
+            WriteRange(range, begin, end, arena_begin, arena_end, &g_backing_stats[i]);
             return &g_backing_stats[i];
         }
     }
@@ -326,6 +358,8 @@ void RemoveRange(uintptr_t begin) {
         range.begin.store(0, std::memory_order_relaxed);
         range.end.store(0, std::memory_order_relaxed);
         range.stats.store(nullptr, std::memory_order_relaxed);
+        range.arena_begin.store(0, std::memory_order_relaxed);
+        range.arena_end.store(0, std::memory_order_relaxed);
         range.sequence.store(sequence + 2, std::memory_order_release);
     }
 }
@@ -364,6 +398,104 @@ bool ProtectionAllows(DWORD protect, ULONG_PTR access) {
     return writable || base == PAGE_READONLY || base == PAGE_EXECUTE_READ;
 }
 
+void StoreMax(std::atomic<u64>& target, u64 value) {
+    u64 current = target.load(std::memory_order_relaxed);
+    while (current < value &&
+           !target.compare_exchange_weak(current, value, std::memory_order_relaxed)) {
+    }
+}
+
+u64 NanosecondsSince(std::chrono::steady_clock::time_point begin) {
+    return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now() - begin)
+                                .count());
+}
+
+/// The epoch of the guard that another thread holds on the page, if there is one. Any page of the
+/// arena counts: the handler can't look up what it maps.
+std::optional<u32> RunningGuard(const AddressRange& range, uintptr_t address, bool in_arena) {
+    for (;;) {
+        const u32 epoch = range.guard_epoch.load(std::memory_order_seq_cst);
+        if ((epoch & 1) == 0) {
+            return std::nullopt;
+        }
+        const uintptr_t begin = range.guard_begin.load(std::memory_order_relaxed);
+        const uintptr_t end = range.guard_end.load(std::memory_order_relaxed);
+        const DWORD thread = range.guard_thread.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (range.guard_epoch.load(std::memory_order_relaxed) != epoch) {
+            continue;
+        }
+        if (thread == GetCurrentThreadId() || (!in_arena && (address < begin || address >= end))) {
+            return std::nullopt;
+        }
+        return epoch;
+    }
+}
+
+/// Waits for that guard to go. Never with a SlotHold: the guard waits for those.
+void WaitForGuard(AddressRange& range, u32 epoch) {
+    const auto begin = std::chrono::steady_clock::now();
+    range.guard_epoch.wait(epoch, std::memory_order_acquire);
+    g_import_waits.fetch_add(1, std::memory_order_relaxed);
+    StoreMax(g_import_longest_wait_ns, NanosecondsSince(begin));
+}
+
+/// Whether the page can be written now. Nothing if it isn't resident. VirtualQuery would tell, but
+/// it walks the region of equal pages, which can take tens of milliseconds.
+std::optional<bool> ResidentPageWritable(uintptr_t address) {
+    PSAPI_WORKING_SET_EX_INFORMATION page{};
+    page.VirtualAddress = reinterpret_cast<void*>(address);
+    if (!K32QueryWorkingSetEx(GetCurrentProcess(), &page, sizeof(page)) ||
+        page.VirtualAttributes.Valid == 0) {
+        return std::nullopt;
+    }
+    return ProtectionAllows(static_cast<DWORD>(page.VirtualAttributes.Win32Protection), 1);
+}
+
+/// The last arena write that this thread tried again without knowing why it had failed.
+struct RetriedWrite {
+    uintptr_t address;
+    u32 epoch;
+};
+constinit thread_local RetriedWrite t_retried_write{};
+
+/// A failed write to the arena. It may be to a page that an import made read-only, also when that
+/// import is over by the time this runs. Any other is for the handlers after this one.
+/// It goes on to them only if no guard began or ended while this looked at the page. A write that
+/// can't succeed is tried once more if its page isn't resident, and again for each guard that comes
+/// meanwhile. So it gets there as soon as the imports leave it the time, and at the latest after
+/// the last one. A limit on the tries would end the process for a write that only had to wait.
+LONG HandleArenaWrite(AddressRange& range, uintptr_t address) {
+    const u32 epoch = range.guard_epoch.load(std::memory_order_seq_cst);
+    if (const std::optional<u32> guard = RunningGuard(range, address, true)) {
+        WaitForGuard(range, *guard);
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (epoch == 0) {
+        // No guard had begun when the write failed.
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    if (auto* const pause = g_arena_write_pause.load(std::memory_order_acquire)) {
+        pause();
+    }
+    g_checked_arena_writes.fetch_add(1, std::memory_order_relaxed);
+    const std::optional<bool> writable = ResidentPageWritable(address);
+    if (writable.value_or(false)) {
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (!writable && (t_retried_write.address != address || t_retried_write.epoch != epoch)) {
+        t_retried_write = {address, epoch};
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (range.guard_epoch.load(std::memory_order_seq_cst) != epoch) {
+        // It may be that guard's doing. If it's still there, the next try waits for it.
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    t_retried_write = {};
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 LONG WINAPI ReservedBackingFaultHandler(PEXCEPTION_POINTERS info) {
     const auto* record = info->ExceptionRecord;
     if (record->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || record->NumberParameters < 2) {
@@ -373,7 +505,13 @@ LONG WINAPI ReservedBackingFaultHandler(PEXCEPTION_POINTERS info) {
     const auto address = static_cast<uintptr_t>(record->ExceptionInformation[1]);
     for (auto& range : g_backing_ranges) {
         const std::optional<Registration> registration = ReadRange(range);
-        if (!registration || address < registration->begin || address >= registration->end) {
+        if (!registration) {
+            continue;
+        }
+        if (address >= registration->arena_begin && address < registration->arena_end) {
+            return access == 1 ? HandleArenaWrite(range, address) : EXCEPTION_CONTINUE_SEARCH;
+        }
+        if (address < registration->begin || address >= registration->end) {
             continue;
         }
         const uintptr_t begin = registration->begin;
@@ -386,9 +524,20 @@ LONG WINAPI ReservedBackingFaultHandler(PEXCEPTION_POINTERS info) {
         // The view stays mapped from here until this returns: RemoveRange waits for the hold.
         // Nothing from here to the return may fault: an exception unwinding through this frame
         // would skip SlotHold's destructor and leave the slot held for good.
-        const SlotHold hold{range, *registration};
-        if (!hold.Held()) {
+        std::optional<SlotHold> hold{std::in_place, range, *registration};
+        if (!hold->Held()) {
             return EXCEPTION_CONTINUE_SEARCH;
+        }
+        if (access == 1) {
+            // Past this check a guard waits for the hold, so the commit below comes before it.
+            if (const std::optional<u32> guard = RunningGuard(range, address, false)) {
+                hold.reset();
+                WaitForGuard(range, *guard);
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            if (ResidentPageWritable(address).value_or(false)) {
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
         }
         MEMORY_BASIC_INFORMATION mbi{};
         if (VirtualQuery(reinterpret_cast<void*>(address), &mbi, sizeof(mbi)) == 0) {
@@ -437,6 +586,11 @@ void HostMemory::SetRemoveRangeEnteredForTest(void (*entered)()) {
     g_remove_range_entered.store(entered, std::memory_order_release);
 }
 
+#ifdef LICHII_ENABLE_VTX_HLE
+/// Windows' allocation granularity.
+constexpr size_t ImportViewAlignment = 0x10000;
+#endif
+
 class HostMemory::Impl {
 public:
     explicit Impl(size_t backing_size_, size_t virtual_size_)
@@ -482,8 +636,13 @@ public:
         // section whole instead, as SEC_COMMIT did, and keep its fastmem arena.
         if (!InstallFaultHandler()) {
             LOG_ERROR(HW_Memory, "Couldn't install the guest memory fault handler: committing all {} MiB of this section", backing_size >> 20);
-        } else if (CommitStats* const range_stats = AddRange(reinterpret_cast<uintptr_t>(backing_base), reinterpret_cast<uintptr_t>(backing_base) + backing_size)) {
+        } else if (CommitStats* const range_stats =
+                       AddRange(reinterpret_cast<uintptr_t>(backing_base),
+                                reinterpret_cast<uintptr_t>(backing_base) + backing_size,
+                                reinterpret_cast<uintptr_t>(virtual_base),
+                                reinterpret_cast<uintptr_t>(virtual_base) + virtual_size)) {
             stats = range_stats;
+            range = &g_backing_ranges[static_cast<size_t>(range_stats - g_backing_stats.data())];
             g_uncommitted_bytes.fetch_add(backing_size, std::memory_order_relaxed);
             CountSection();
             LOG_INFO(HW_Memory, "Guest memory section reserves {} MiB; pages are committed as the kernel hands them out", backing_size >> 20);
@@ -576,6 +735,11 @@ public:
         return true;
     }
 
+    /// Held by whoever looks at which pages are committed and commits the others.
+    [[nodiscard]] std::shared_lock<std::shared_mutex> LockCommits() {
+        return std::shared_lock{protect_mutex};
+    }
+
     /// Commits section pages through the backing view, which makes them valid in every view.
     bool Commit(size_t offset, size_t length) {
         return VirtualAlloc(backing_base + offset, length, MEM_COMMIT, PAGE_READWRITE) != nullptr;
@@ -606,6 +770,7 @@ public:
     bool reserve_only{true};
     bool counted{}; ///< In g_section_bytes
     CommitStats* stats{&g_untracked_stats};
+    AddressRange* range{}; ///< The fault handler's slot, while it tracks this section
     u64 reported_faults{}; ///< Faults in the last summary line
 
     ~Impl() {
@@ -711,7 +876,161 @@ public:
     u8* backing_base{};
     u8* virtual_base{};
 
+#ifdef LICHII_ENABLE_VTX_HLE
+    u8* MapImportView(size_t offset, size_t length) const {
+        // Views start at multiples of the allocation granularity.
+        const size_t slack = offset % ImportViewAlignment;
+        void* const view = pfn_MapViewOfFile3(backing_handle, process, nullptr, offset - slack,
+                                              length + slack, 0, PAGE_READWRITE, nullptr, 0);
+        return view ? static_cast<u8*>(view) + slack : nullptr;
+    }
+
+    [[nodiscard]] std::string_view ImportGuardObstacle() const noexcept {
+        // Without the handler a write would end the process.
+        return range == nullptr ? "no fault handler tracks it" : std::string_view{};
+    }
+
+    /// Makes the pages of [offset, offset + length) of the backing, all of them committed,
+    /// read-only in every view that threads write through. If it can't, it changes nothing and
+    /// returns the reason; EndImport undoes it. In between, a write waits in the fault handler and
+    /// nothing else changes a mapping or a protection.
+    [[nodiscard]] std::string_view BeginImport(size_t offset, size_t length) {
+        if (const std::string_view obstacle = ImportGuardObstacle(); !obstacle.empty()) {
+            return obstacle;
+        }
+        std::unique_lock placeholder_lock{placeholder_mutex};
+        std::unique_lock protect_lock{protect_mutex};
+        import_pieces.clear();
+        size_t most_runs = 0;
+        for (const auto& placeholder : placeholders) {
+            const auto it = placeholder_host_pointers.find(placeholder.lower());
+            if (it == placeholder_host_pointers.end()) {
+                continue;
+            }
+            const size_t begin = (std::max)(it->second, offset);
+            const size_t end =
+                (std::min)(it->second + placeholder.upper() - placeholder.lower(), offset + length);
+            if (begin < end) {
+                import_pieces.push_back({placeholder.lower() + (begin - it->second), end - begin});
+                // Write tracking protects single pages: at worst every other one is writable. And
+                // the last one is always a run of its own.
+                most_runs += (end - begin) / PageAlignment / 2 + 2;
+            }
+        }
+        guarded_offset = offset;
+        guarded_length = length;
+        guarded_runs.clear();
+        guarded_runs.reserve(most_runs);
+        // EndImport unlocks them.
+        placeholder_lock.release();
+        protect_lock.release();
+        guard_start = std::chrono::steady_clock::now();
+        guard_active = !g_import_guard_off.load(std::memory_order_relaxed);
+        if (!guard_active) {
+            return {};
+        }
+        const auto begin = reinterpret_cast<uintptr_t>(backing_base) + offset;
+        range->guard_begin.store(begin, std::memory_order_relaxed);
+        range->guard_end.store(begin + length, std::memory_order_relaxed);
+        range->guard_thread.store(GetCurrentThreadId(), std::memory_order_relaxed);
+        range->guard_epoch.fetch_add(1, std::memory_order_seq_cst);
+        // A handler that didn't see it may be about to commit pages, which makes them writable.
+        while (range->in_flight.load(std::memory_order_seq_cst) != 0) {
+            std::this_thread::yield();
+        }
+        DWORD old{};
+        bool good = VirtualProtect(backing_base + offset, length, PAGE_READONLY, &old) != 0;
+        for (auto piece = import_pieces.begin(); good && piece != import_pieces.end(); ++piece) {
+            good = GuardArena(piece->offset, piece->offset + piece->length);
+        }
+        if (!good) {
+            EndImport();
+            return "Windows didn't protect its pages";
+        }
+        return {};
+    }
+
+    void EndImport() {
+        bool restored = true;
+        if (guard_active) {
+            DWORD old{};
+            for (const GuardedRun& run : guarded_runs) {
+                restored &= VirtualProtect(virtual_base + run.offset, run.length, PAGE_READWRITE,
+                                           &old) != 0;
+            }
+            restored &= VirtualProtect(backing_base + guarded_offset, guarded_length,
+                                       PAGE_READWRITE, &old) != 0;
+            range->guard_epoch.fetch_add(1, std::memory_order_seq_cst);
+            range->guard_epoch.notify_all();
+        }
+        const u64 held = NanosecondsSince(guard_start);
+        protect_mutex.unlock();
+        placeholder_mutex.unlock();
+        StoreMax(g_import_longest_hold_ns, held);
+        if (!restored) {
+            LOG_CRITICAL(HW_Memory, "Guest memory was left read-only after an import");
+        }
+    }
+#endif
+
 private:
+#ifdef LICHII_ENABLE_VTX_HLE
+    struct GuardedRun {
+        size_t offset;
+        size_t length;
+    };
+
+    bool GuardRun(size_t offset, size_t length) {
+        // No allocation here: a thread that waits for the guard may hold the heap's lock.
+        DWORD old{};
+        if (guarded_runs.size() == guarded_runs.capacity() ||
+            !VirtualProtect(virtual_base + offset, length, PAGE_READONLY, &old)) {
+            return false;
+        }
+        guarded_runs.push_back({offset, length});
+        return true;
+    }
+
+    /// Makes the writable pages of one mapping's [offset, end) read-only and lists them.
+    bool GuardArena(size_t offset, size_t end) {
+        // VirtualQuery walks a whole region of equal pages, past the end too. So the last page is
+        // made to differ first. The read makes it resident; one that can't be read differs already.
+        const size_t last = end - PageAlignment;
+        u8 byte;
+        SIZE_T read;
+        if (ReadProcessMemory(process, virtual_base + last, &byte, sizeof(byte), &read)) {
+            std::optional<bool> writable =
+                ResidentPageWritable(reinterpret_cast<uintptr_t>(virtual_base + last));
+            if (!writable) {
+                MEMORY_BASIC_INFORMATION info{};
+                if (VirtualQuery(virtual_base + last, &info, sizeof(info)) != sizeof(info)) {
+                    return false;
+                }
+                writable = ProtectionAllows(info.Protect, 1);
+            }
+            if (*writable && !GuardRun(last, PageAlignment)) {
+                return false;
+            }
+        }
+        while (offset < last) {
+            MEMORY_BASIC_INFORMATION info{};
+            if (VirtualQuery(virtual_base + offset, &info, sizeof(info)) != sizeof(info)) {
+                return false;
+            }
+            const size_t region_end =
+                static_cast<size_t>(static_cast<u8*>(info.BaseAddress) - virtual_base) +
+                info.RegionSize;
+            const size_t run_end = (std::min)(region_end, last);
+            if (info.State == MEM_COMMIT && ProtectionAllows(info.Protect, 1) &&
+                !GuardRun(offset, run_end - offset)) {
+                return false;
+            }
+            offset = run_end;
+        }
+        return true;
+    }
+#endif
+
     /// Release all resources in the object
     void Release() {
         if (std::exchange(counted, false)) {
@@ -724,6 +1043,7 @@ private:
                     std::memory_order_relaxed);
                 stats = &g_untracked_stats;
             }
+            range = nullptr;
             RemoveRange(reinterpret_cast<uintptr_t>(backing_base));
         }
         if (!placeholders.empty()) {
@@ -942,6 +1262,15 @@ private:
     std::mutex placeholder_mutex;                                 ///< Mutex for placeholders
     std::shared_mutex protect_mutex;
     std::vector<ProtectionRun> kept_protections;
+#ifdef LICHII_ENABLE_VTX_HLE
+    // The import that BeginImport started, under both mutexes.
+    std::vector<GuardedRun> import_pieces; ///< Where the arena maps its pages
+    std::vector<GuardedRun> guarded_runs;  ///< The ones it made read-only there
+    size_t guarded_offset{};
+    size_t guarded_length{};
+    std::chrono::steady_clock::time_point guard_start{};
+    bool guard_active{};
+#endif
     boost::icl::separate_interval_set<size_t> placeholders;       ///< Mapped placeholders
     ::Common::unordered_map<size_t, size_t> placeholder_host_pointers; ///< Placeholder backing offset
 };
@@ -1822,6 +2151,98 @@ void HostMemory::UnpinHostRange(const void* host, size_t length) {
     }
 #endif
 }
+
+ImportView HostMemory::MapImportView(const void* host, size_t length) const {
+#ifdef _WIN32
+    const auto offset =
+        reinterpret_cast<uintptr_t>(host) - reinterpret_cast<uintptr_t>(backing_base);
+    if (impl && length != 0 && offset < backing_size && length <= backing_size - offset) {
+        return ImportView{impl->MapImportView(offset, length)};
+    }
+#endif
+    return {};
+}
+
+ImportGuard HostMemory::GuardImport([[maybe_unused]] const void* host,
+                                    [[maybe_unused]] size_t length,
+                                    [[maybe_unused]] std::string_view* reason) {
+#ifdef _WIN32
+    const auto offset =
+        reinterpret_cast<uintptr_t>(host) - reinterpret_cast<uintptr_t>(backing_base);
+    std::string_view refused;
+    if (!impl) {
+        refused = ImportGuardObstacle();
+    } else if (length == 0 || offset >= backing_size || length > backing_size - offset) {
+        refused = "it isn't guest memory";
+    } else if (UncommittedBytes(offset, length) != 0) {
+        refused = "part of it is not committed yet";
+    } else {
+        refused = impl->BeginImport(offset, length);
+    }
+    if (refused.empty()) {
+        g_import_guards.fetch_add(1, std::memory_order_relaxed);
+        return ImportGuard{this};
+    }
+    g_import_guards_refused.fetch_add(1, std::memory_order_relaxed);
+    if (reason != nullptr) {
+        *reason = refused;
+    }
+#endif
+    return {};
+}
+
+std::string_view HostMemory::ImportGuardObstacle() const noexcept {
+#ifdef _WIN32
+    return impl ? impl->ImportGuardObstacle() : "there is no arena";
+#else
+    return "only Windows needs it";
+#endif
+}
+
+HostMemory::ImportGuardStats HostMemory::GetImportGuardStats() noexcept {
+#ifdef _WIN32
+    return {
+        .guards = g_import_guards.load(std::memory_order_relaxed),
+        .refused = g_import_guards_refused.load(std::memory_order_relaxed),
+        .longest_hold_ns = g_import_longest_hold_ns.load(std::memory_order_relaxed),
+        .waits = g_import_waits.load(std::memory_order_relaxed),
+        .longest_wait_ns = g_import_longest_wait_ns.load(std::memory_order_relaxed),
+        .checked_writes = g_checked_arena_writes.load(std::memory_order_relaxed),
+    };
+#else
+    return {};
+#endif
+}
+
+void HostMemory::SetImportGuardOffForTest([[maybe_unused]] bool off) {
+#ifdef _WIN32
+    g_import_guard_off.store(off, std::memory_order_relaxed);
+#endif
+}
+
+void HostMemory::SetArenaWritePauseForTest([[maybe_unused]] void (*pause)()) {
+#ifdef _WIN32
+    g_arena_write_pause.store(pause, std::memory_order_release);
+#endif
+}
+
+void HostMemory::SetCommitPauseForTest([[maybe_unused]] void (*pause)()) {
+#ifdef _WIN32
+    g_commit_pause.store(pause, std::memory_order_release);
+#endif
+}
+
+void ImportGuardDeleter::operator()([[maybe_unused]] HostMemory* memory) const noexcept {
+#ifdef _WIN32
+    memory->impl->EndImport();
+#endif
+}
+
+void ImportViewDeleter::operator()(u8* view) const noexcept {
+#ifdef _WIN32
+    UnmapViewOfFile(view - reinterpret_cast<uintptr_t>(view) % ImportViewAlignment);
+#endif
+}
 #endif
 
 void HostMemory::ClearBackingRegion(size_t physical_offset, size_t length, u32 fill_value) {
@@ -1937,11 +2358,22 @@ bool HostMemory::CommitBacking(size_t physical_offset, size_t length) {
     // Requests stay within backing_size; the commits cover whole pages of the section.
     const size_t limit = AlignUp(backing_size, PageAlignment);
     const size_t last = (physical_offset + length - 1) >> GranuleShift;
-    for (size_t index = physical_offset >> GranuleShift; index <= last;) {
-        if ((granules[index].load(std::memory_order_acquire) & GranuleCommitted) != 0) {
+    size_t index = physical_offset >> GranuleShift;
+    const auto skip_committed = [&] {
+        while (index <= last &&
+               (granules[index].load(std::memory_order_acquire) & GranuleCommitted) != 0) {
             ++index;
-            continue;
         }
+    };
+    // Mostly there is nothing to commit, and the bits are never cleared.
+    skip_committed();
+    if (index > last) {
+        return true;
+    }
+    // Committing a page again makes it writable again. From the look at a granule's bit until its
+    // commit is done, nothing may protect it.
+    const std::shared_lock lock = impl->LockCommits();
+    for (skip_committed(); index <= last; skip_committed()) {
         size_t run_end = index + 1;
         while (run_end <= last &&
                (granules[run_end].load(std::memory_order_acquire) & GranuleCommitted) == 0) {
@@ -1949,6 +2381,9 @@ bool HostMemory::CommitBacking(size_t physical_offset, size_t length) {
         }
         const size_t begin = index << GranuleShift;
         const size_t end = (std::min)(run_end << GranuleShift, limit);
+        if (auto* const pause = g_commit_pause.load(std::memory_order_acquire)) {
+            pause();
+        }
         if (!impl->Commit(begin, end - begin)) {
             const DWORD error = GetLastError();
             const ProcessMemoryUsage usage = GetProcessMemoryUsage();

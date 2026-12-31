@@ -6,6 +6,7 @@
 #pragma once
 
 #include <atomic>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <memory>
@@ -30,6 +31,8 @@
 union Result;
 
 namespace FileSys {
+
+class RealVfsDirectory;
 
 // An enumeration representing what can be at the end of a path in a VfsFilesystem
 enum class VfsEntryType {
@@ -317,6 +320,35 @@ public:
 
     // Returns the full path of this directory as a string, recursively
     virtual std::string GetFullPath() const;
+
+    // Renames a subdirectory specified by src_path to dest_path relative to this directory.
+    virtual bool RenameSubdirectory(std::string_view src_path, std::string_view dest_path);
+
+    // Commits any pending directory-level transaction state.
+    virtual Result CommitDirectory();
+
+    // Rolls back any uncommitted directory-level transaction state.
+    virtual Result RollbackDirectory();
+
+    virtual RealVfsDirectory* AsRealDirectory() {
+        return nullptr;
+    }
+
+    virtual bool SupportsTwoPhaseCommit() const {
+        return false;
+    }
+
+    virtual Result PrepareCommit(u64 owner_id = 0, std::string_view decision_path = {});
+    virtual Result FinalizeCommit(u64 owner_id = 0);
+    virtual bool RevertPreparedCommit(u64 owner_id = 0);
+    virtual std::string GetCommitDecisionPath(u64 owner_id) const;
+    virtual std::string GetCommitMarkerPath() const;
+    virtual Result RecordCommitDecision(u64 owner_id, const std::vector<std::string>& marker_paths);
+    virtual void ClearCommitDecision(u64 owner_id);
+
+    // Returns the live host filesystem path for host-backed directories, or an empty path for
+    // virtual/in-memory directories.
+    virtual std::filesystem::path GetLivePath() const;
 };
 
 // A convenience partial-implementation of VfsDirectory that stubs out methods that should only work
@@ -336,6 +368,7 @@ public:
     bool CleanSubdirectoryRecursive(std::string_view name) override;
     bool DeleteFile(std::string_view name) override;
     bool Rename(std::string_view name) override;
+    bool RenameSubdirectory(std::string_view src_path, std::string_view dest_path) override;
 };
 
 // Compare the two files, byte-for-byte, in increments specified by block_size

@@ -125,6 +125,10 @@ void AlphaTest(EmitContext& ctx) {
     if (!Sirit::ValidId(ctx.frag_color[0])) {
         return;
     }
+    // Integer targets skip the test (EXT_texture_integer, section 4.1.4).
+    if (ctx.runtime_info.color_output_types[0] != AttributeType::Float) {
+        return;
+    }
 
     const Id type{ctx.F32[1]};
     const Id rt0_color{ctx.OpLoad(ctx.F32[4], ctx.frag_color[0])};

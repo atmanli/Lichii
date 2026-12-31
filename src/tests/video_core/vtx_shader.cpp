@@ -3,13 +3,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <array>
+#include <vector>
 
 #include <catch2/catch_test_macros.hpp>
+#include <spirv/unified1/spirv.hpp11>
 
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/vtx/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/vtx/frontend/ampere/control_flow.h"
 #include "shader_recompiler/vtx/frontend/ampere/translate_program.h"
+#include "shader_recompiler/vtx/frontend/ir/ir_emitter.h"
 #include "shader_recompiler/vtx/host_translate_info.h"
 #include "shader_recompiler/vtx/ir_opt/passes.h"
 
@@ -136,4 +139,45 @@ TEST_CASE("VTX keeps bindless textures out of the ordinary shader array set", "[
     CHECK(Shader::IsSeparateTextureArray(ordinary));
 }
 
+TEST_CASE("VTX fragments skip the alpha test on integer targets", "[vtx][shader][alpha_test]") {
+    // o0 = (1, 1, 1, 0.25), kept where alpha is over 0.5
+    const auto kills = [](VtxShader::AttributeType type) {
+        VtxShader::ObjectPool<VtxShader::IR::Inst> instructions;
+        VtxShader::IR::Block block{instructions};
+        VtxShader::IR::Program program;
+        program.stage = VtxShader::Stage::Fragment;
+        program.blocks = {&block};
+        program.post_order_blocks = {&block};
+        program.syntax_list = {
+            {{.block = &block}, VtxShader::IR::AbstractSyntaxNode::Type::Block},
+            {{}, VtxShader::IR::AbstractSyntaxNode::Type::Return},
+        };
+        program.info.stores_frag_color[0] = true;
+        VtxShader::IR::IREmitter ir{block};
+        ir.Prologue();
+        for (u32 component = 0; component < 4; ++component) {
+            ir.SetFragColor(0, component, ir.Imm32(component == 3 ? 0.25f : 1.0f));
+        }
+        ir.Epilogue();
+
+        VtxShader::Profile profile{};
+        profile.supported_spirv = 0x00010600;
+        VtxShader::RuntimeInfo runtime{};
+        runtime.alpha_test_func = VtxShader::CompareFunction::Greater;
+        runtime.alpha_test_reference = 0.5f;
+        runtime.color_output_types[0] = type;
+        VtxShader::Backend::Bindings bindings{};
+        const std::vector<u32> module =
+            VtxShader::Backend::SPIRV::EmitSPIRV(profile, runtime, program, bindings);
+        std::size_t count = 0;
+        for (std::size_t word = 5; word < module.size(); word += module[word] >> 16) {
+            REQUIRE((module[word] >> 16) != 0);
+            count += static_cast<spv::Op>(module[word] & 0xffffU) == spv::Op::OpKill;
+        }
+        return count;
+    };
+    CHECK(kills(VtxShader::AttributeType::Float) == 1);
+    CHECK(kills(VtxShader::AttributeType::SignedInt) == 0);
+    CHECK(kills(VtxShader::AttributeType::UnsignedInt) == 0);
+}
 }

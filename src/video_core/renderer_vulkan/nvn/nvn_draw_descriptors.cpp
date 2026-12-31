@@ -2465,7 +2465,10 @@ void DrawContext::RecordFeedbackCopies(DrawPlan& plan) {
         Storage& scratch = *copy.scratch;
         host->HostNoteTouched(copy.source);
         host->HostNoteTouched(copy.scratch);
-        if (host->HostNeedsCommands(source, false)) {
+        if (source.scale_owner != nullptr) {
+            // The last pass may have drawn at the guest's size, and this one hasn't begun.
+            host->HostPrepareScaledTarget(*source.scale_owner);
+        } else if (host->HostNeedsCommands(source, false)) {
             host->HostEnsureContents(source, false);
         }
         if (!source.image || !scratch.image) {

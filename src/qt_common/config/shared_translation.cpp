@@ -657,6 +657,9 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
            tr("Shows the controls hint when entering fullscreen."));
     INSERT(UISettings, pause_when_in_background, tr("Pause when not in focus"),
            tr("Pauses emulation when focusing on other windows."));
+    INSERT(UISettings, pause_on_controller_disconnect, tr("Pause when a controller disconnects"),
+           tr("Pauses emulation when a player's controller disconnects. Emulation stays paused "
+              "until you continue it."));
     INSERT(UISettings, confirm_before_stopping, tr("Confirm before stopping emulation"),
            tr("Overrides prompts asking to confirm stopping the emulation.\nEnabling "
               "it bypasses such prompts and directly exits the emulation."));

@@ -68,9 +68,11 @@ matched by shader hash, and stop matching when the lowering of their program cha
 - Scaled scenes: when the game's dynamic resolution shrinks the scene (handheld, down to 854x480)
   or a DLSS render scale does (docked), it upscales with the scaled passes (native programs
   `d8efd9f0c95abd80`, shader `03bf0ffc7d2d0bed`, `e4cda162ff6009e2`, shader
-  `9302bc0d6d1d9bc1`, and `6093c9143ba0904d`, shader `4fc573c197e2879c`). Any 16:9 scene up to the pass's output
-  size is taken: FSR/DLSS writes 1920x1080 handheld, and the 3840x2160 image above docked. When the
-  scene size changes, the upscaler's images are recreated and its history starts over.
+  `9302bc0d6d1d9bc1`, and `6093c9143ba0904d`, shader `4fc573c197e2879c`). Handheld output is
+  1920x1080. Docked FSR uses the 3840x2160 image above. Docked DLSS keeps the game's 2560x1440
+  target for dynamic resolution and uses 3840x2160 with a fixed render-scale patch. If no DLSS
+  mode supports the scene size, the game upscales that frame and DLSS retries on the next one.
+  A scene size change resets DLSS history even when the output image is reused.
 - The game has no motion vectors or jitter. Motion comes from the scene depth reprojected
   through this and the previous frame's camera (vertex constant buffer 3). Link's recognized
   skinned draw is replayed with both poses where his depth matches. Without his pose the frame

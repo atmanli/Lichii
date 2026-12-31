@@ -292,7 +292,11 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
     auto* streamer = impl->streamers[streamer_id];
     if (streamer == nullptr) [[unlikely]] {
         counter_type = QueryType::Payload;
-        payload = 1U;
+        // The 32-bit pixel count leads with the payload: payload, count, timestamp. NVIDIA's
+        // OpenGL driver polls that word for its own payload.
+        if (requested_type != QueryType::ZPassPixelCount) {
+            payload = 1U;
+        }
         streamer_id = static_cast<size_t>(counter_type);
         streamer = impl->streamers[streamer_id];
     }

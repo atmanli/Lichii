@@ -29,6 +29,7 @@ add_executable(tests
     video_core/bcn_compress.cpp
     video_core/decode_etc.cpp
     video_core/unswizzle_workers.cpp
+    video_core/blit_edges.cpp
     video_core/block_linear_swizzle.cpp
     video_core/download_landing_sources.cpp
     video_core/astc_decompress_bounds.cpp

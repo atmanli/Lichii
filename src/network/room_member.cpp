@@ -267,10 +267,14 @@ void RoomMember::RoomMemberImpl::StartLoop() {
                     enet_packet_destroy(event.packet);
                     break;
                 case ENET_EVENT_TYPE_DISCONNECT:
-                    if (state == State::Joined || state == State::Moderator) {
+                    // The room can also do it before it answers the request to join
+                    if (IsConnected()) {
+                        const bool joining = state == State::Joining;
                         SetState(State::Idle);
-                        SetError(Error::LostConnection);
+                        SetError(joining ? Error::CouldNotConnect : Error::LostConnection);
                     }
+                    // There is nobody to say goodbye to, or to send the rest to
+                    server = nullptr;
                     break;
                 case ENET_EVENT_TYPE_NONE:
                     break;
@@ -280,6 +284,9 @@ void RoomMember::RoomMemberImpl::StartLoop() {
                     ASSERT_MSG(false, "Received unexpected connect event while already connected");
                     break;
                 }
+            }
+            if (!server) {
+                break;
             }
             std::vector<QueuedPacket> packets;
             {

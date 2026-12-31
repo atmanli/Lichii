@@ -5,6 +5,7 @@
 
 #include "common/logging.h"
 #include "core/hle/service/caps/caps_manager.h"
+#include "core/hle/service/caps/caps_result.h"
 #include "core/hle/service/caps/caps_types.h"
 #include "core/hle/service/caps/caps_u.h"
 #include "core/hle/service/cmif_serialization.h"
@@ -24,7 +25,7 @@ IAlbumApplicationService::IAlbumApplicationService(Core::System& system_,
         {105, &IAlbumApplicationService::StubReplyZeroed, "DeleteAlbumFileByAruidForDebug"},
         {110, &IAlbumApplicationService::StubReplyZeroed, "LoadAlbumScreenShotImageByAruid"},
         {120, &IAlbumApplicationService::StubReplyZeroed, "LoadAlbumScreenShotThumbnailImageByAruid"},
-        {130, &IAlbumApplicationService::StubReplyZeroed, "PrecheckToCreateContentsByAruid"},
+        {130, D<&IAlbumApplicationService::PrecheckToCreateContentsByAruid>, "PrecheckToCreateContentsByAruid"},
         {140, &IAlbumApplicationService::StubReplyZeroed, "GetAlbumFileList1AafeAruidDeprecated"},
         {141, &IAlbumApplicationService::StubReplyZeroed, "GetAlbumFileList2AafeUidAruidDeprecated"},
         {142, C<&IAlbumApplicationService::GetAlbumFileList3AaeAruid>, "GetAlbumFileList3AaeAruid"},
@@ -62,6 +63,17 @@ Result IAlbumApplicationService::GetAlbumFileList0AafeAruidDeprecated(
     R_TRY(manager->IsAlbumMounted(AlbumStorage::Sd));
     R_RETURN(manager->GetAlbumFileList(out_entries, *out_entries_count, content_type,
                                        start_posix_time, end_posix_time, aruid.pid));
+}
+
+Result IAlbumApplicationService::PrecheckToCreateContentsByAruid(ContentType content_type, u64 size,
+                                                                 ClientAppletResourceUserId aruid) {
+    LOG_INFO(Service_Capture, "called. content_type={}, size={:#x}, applet_resource_user_id={}",
+             content_type, size, aruid.pid);
+
+    // An application asks this before it records a movie (am's IMovieWriter), which is not
+    // implemented. Told so here it can say so; later it has started its video encoder too.
+    R_UNLESS(content_type != ContentType::ExtraMovie, ResultIsNotMounted);
+    R_SUCCEED();
 }
 
 Result IAlbumApplicationService::GetAlbumFileList3AaeAruid(

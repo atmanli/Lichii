@@ -80,6 +80,7 @@ class QMenu;
 class QHBoxLayout;
 class WaitTreeWidget;
 class PerformanceOverlay;
+class SaveManager;
 namespace Spotlight {
 class FullscreenHint;
 class InGameBar;
@@ -599,8 +600,17 @@ private:
     void ShowMouseCursor();
     void OpenURL(const QUrl& url);
     void LoadTranslation();
-    void OpenPerGameConfiguration(u64 title_id, const std::string& file_name);
-    void OpenGlobalConfiguration(bool profiles, bool get_started = false, bool bug_reports = false);
+    void OpenPerGameConfiguration(u64 title_id, const std::string& file_name, bool saves = false);
+    enum class SavesView { None, Games, Folders };
+    void OpenGlobalConfiguration(bool profiles, bool get_started = false, bool bug_reports = false,
+                                 SavesView saves = SavesView::None);
+    void OpenGameSaves(u64 title_id, const std::string& file);
+    void PlayFromSettings(quint64 title_id);
+    QModelIndex FindInLibrary(u64 title_id) const;
+    /// Asks what to do while the player's save folder is missing. Returns whether to play.
+    bool CheckSaveFolder();
+    /// Says next to Play when the selected game's save was last backed up.
+    void UpdateSaveLine();
     bool OpenModStore(QWidget* parent, u64 initial_title_id, const std::string& file_name,
                       QSet<QString>& store_toggled);
     bool CheckFirmwarePresence();
@@ -700,6 +710,12 @@ private:
     BugReporter* bug_reporter{};
     PerformanceOverlay* perf_overlay = nullptr;
     Spotlight::FullscreenHint* screenshot_notice = nullptr;
+    Spotlight::FullscreenHint* save_notice = nullptr;
+    SaveManager* save_manager = nullptr;
+    /// Shown when the loading screen is gone.
+    QString save_warning;
+    QTimer save_line_timer;
+    u64 save_line_title = 0;
 #ifdef HAS_RESHADE
     ConfigurePostProcessing* post_processing_dialog = nullptr;
 #endif

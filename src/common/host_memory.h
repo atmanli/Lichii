@@ -23,6 +23,14 @@ enum class MemoryPermission : u32 {
 };
 DECLARE_ENUM_FLAG_OPERATORS(MemoryPermission)
 
+#ifdef LICHII_ENABLE_VTX_HLE
+/// Unmaps what HostMemory::MapImportView returned.
+struct ImportViewDeleter {
+    void operator()(u8* view) const noexcept;
+};
+using ImportView = std::unique_ptr<u8, ImportViewDeleter>;
+#endif
+
 /**
  * A low level linear memory buffer, which supports multiple mappings
  * Its purpose is to rebuild a given sparse memory layout, including mirrors.
@@ -67,6 +75,13 @@ public:
 #ifdef LICHII_ENABLE_VTX_HLE
     [[nodiscard]] bool PinHostRange(const void* host, size_t length);
     void UnpinHostRange(const void* host, size_t length);
+
+    /// Windows: a view of its own of the backing's [host, host + length), to import into a graphics
+    /// driver. The time some drivers take follows the size of the region of equal pages at the
+    /// pointer they get, which is gigabytes in the view of the whole backing and ends with the
+    /// range in this one. The view may outlive this object. Empty elsewhere, and when it can't be
+    /// mapped.
+    [[nodiscard]] ImportView MapImportView(const void* host, size_t length) const;
 #endif
 
     /// Memory written once and read again rarely: its pages leave the working set (backing and,

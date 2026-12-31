@@ -299,7 +299,9 @@ def name_samples(path, modules):
     """Writes <path>.named and <path>.named.folded with names for the offsets of `modules`."""
     report = Path(path).read_text(encoding="utf-8", errors="replace")
     ids = report_ids(report)
-    modules = {name: file for name, file in modules.items() if ids.get(name) == binary_id(file)}
+    # A module without a build ID can't be told from another build's.
+    modules = {name: file for name, file in modules.items()
+               if name in ids and ids[name] == binary_id(file)}
     if not modules:
         sys.exit("these symbols are from another build than the report")
     folded = Path(f"{path}.folded").read_text(encoding="utf-8", errors="replace")

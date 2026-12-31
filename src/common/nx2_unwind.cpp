@@ -12,6 +12,7 @@
 
 #include <dlfcn.h>
 #include <link.h>
+#include <sys/auxv.h>
 #include <unistd.h>
 
 namespace Nx2Sampler::Unwind {
@@ -785,6 +786,7 @@ void Modules::Refresh() {
     Found found{&added, &modules, 0};
     dl_iterate_phdr(AddModule, &found);
     adds = found.adds;
+    const uint64_t vdso = getauxval(AT_SYSINFO_EHDR);
     for (Module& module : added) {
         if (module.path.empty()) {
             // The program itself, which is never unloaded.
@@ -795,13 +797,15 @@ void Modules::Refresh() {
             module.path = "/proc/self/exe";
         } else {
             module.name = module.path.substr(module.path.rfind('/') + 1);
-            if (module.path.find('/') == std::string::npos) {
-                module.path.clear(); // the vdso, which has no file
+            if (vdso >= module.begin && vdso < module.end) {
+                module.path.clear(); // it has no file, and is never unloaded
             } else {
                 module.pin = dlopen(module.path.c_str(), RTLD_LAZY | RTLD_NOLOAD);
-                if (module.pin == nullptr) {
-                    // Unloaded since, or in another namespace: its memory could vanish, so
-                    // only its name is used.
+                const link_map* map = nullptr;
+                if (module.pin == nullptr || dlinfo(module.pin, RTLD_DI_LINKMAP, &map) != 0 ||
+                    map->l_addr != module.bias) {
+                    // Unloaded since, loaded again elsewhere, or in another namespace: its memory
+                    // could vanish, so only its name is used.
                     module.eh_frame_hdr = nullptr;
                     module.text.clear();
                 }

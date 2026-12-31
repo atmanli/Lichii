@@ -118,6 +118,14 @@ class Symbolize(unittest.TestCase):
         self.assertEqual(Path(f"{report}.named.folded").read_text(),
                          "GPU (waiting);Outer(int*) 3\nGPU;libc.so.6+0x10;Outer(int*) 2\n")
 
+    def test_refuses_symbols_when_neither_side_has_a_build_id(self):
+        report = self.root / "samples.txt"
+        report.write_text("5 lichii+0x10\n\nmodules, with their build ID, PDB GUID or UUID:\n"
+                          "  lichii (none)\n")
+        with mock.patch.object(symbolize, "binary_id", return_value=None), \
+                self.assertRaisesRegex(SystemExit, "another build"):
+            symbolize.name_samples(report, {"lichii": self.root / "lichii.debug"})
+
     def test_stack_frames_after_the_first_are_return_addresses(self):
         crash = "Host crash: unhandled exception at a.dll+0x10 on thread 1; stack: a.dll+0x10 lichii.exe+0x20"
         self.assertEqual(list(symbolize.parse_stack(crash)),

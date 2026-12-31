@@ -382,7 +382,10 @@ public:
             std::this_thread::sleep_for(std::chrono::milliseconds{1});
         }
         for (Target& target : targets) {
-            if (target.slot->state.load() == SlotState::Armed) {
+            // Looked at once: a handler that finishes after this counts as unanswered.
+            if (target.slot->state.load() != SlotState::Armed) {
+                Harvest(target);
+            } else {
                 target.unanswered.running += target.armed.running;
                 target.unanswered.waiting += target.armed.waiting;
                 // The handler may still write to it.
@@ -453,7 +456,8 @@ private:
         if (sp >= top || top - sp > MaxStack || target.foreign_stacks >= MaxTries) {
             return;
         }
-        for (uint64_t at = sp; at < top; at = (at / PageBytes + 1) * PageBytes) {
+        // The handler copies from RedZone below the stack pointer.
+        for (uint64_t at = sp - RedZone; at < top; at = (at / PageBytes + 1) * PageBytes) {
             unsigned char byte;
             if (CopyMemory(at, &byte, 1) != 1) {
                 ++target.foreign_stacks;
@@ -480,6 +484,7 @@ private:
             ++(state.running ? target.armed.running : target.armed.waiting);
             return;
         }
+        Harvest(target); // the handler may have finished since the first look
         if (state.running) {
             Arm(target, 0);
             return;

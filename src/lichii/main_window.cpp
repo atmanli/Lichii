@@ -1047,7 +1047,7 @@ void MainWindow::AmiiboSettingsRequestExit() {
 
 void MainWindow::ControllerSelectorReconfigureControllers(
     const Core::Frontend::ControllerParameters& parameters,
-    const std::function<void(bool)>& callback) {
+    const Core::Frontend::ControllerApplet::ReconfigureCallback& callback) {
     // A game that replaces the applet can open the next dialog from this one's event loop.
     auto* const dialog =
         new QtControllerSelectorDialog(this, parameters, input_subsystem.get(), *QtCommon::system);
@@ -1071,7 +1071,8 @@ void MainWindow::ControllerSelectorReconfigureControllers(
 
     UpdateStatusButtons();
 
-    callback(is_success);
+    callback(is_success ? Core::Frontend::ControllerSupportResult::Success
+                        : Core::Frontend::ControllerSupportResult::Cancel);
 }
 
 void MainWindow::ControllerSelectorRequestExit() {

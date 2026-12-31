@@ -6,6 +6,7 @@
 #include <array>
 #include <cstddef>
 #include <cstring>
+#include <filesystem>
 #include <limits>
 #include <optional>
 #include <string>
@@ -15,6 +16,8 @@
 #include "common/alignment.h"
 #include "common/common_funcs.h"
 #include "common/common_types.h"
+#include "common/fs/fs_util.h"
+#include "common/fs/path_util.h"
 #include "common/logging.h"
 #include "common/settings.h"
 #include "common/random.h"
@@ -253,8 +256,35 @@ std::optional<NroLayout> ValidateNroLayout(std::span<const u8> data, std::string
     return layout;
 }
 
+std::string MakeNroArgv(const std::filesystem::path& nro, const std::filesystem::path& sdmc,
+                        std::string_view program_args) {
+    // Only the folders are resolved: an NRO that is itself a link still has its path on the card.
+    std::error_code ec;
+    const auto folder = std::filesystem::weakly_canonical(nro.parent_path(), ec);
+    const auto root = ec ? std::filesystem::path{} : std::filesystem::weakly_canonical(sdmc, ec);
+    const auto relative =
+        ec ? std::filesystem::path{} : (folder / nro.filename()).lexically_relative(root);
+
+    std::string argv;
+    if (!relative.empty() && *relative.begin() != "..") {
+        argv = "sdmc:/" + Common::FS::ToUTF8String(relative.generic_u8string());
+        // libnx splits the arguments at spaces, except inside quotes.
+        if (argv.find(' ') != std::string::npos) {
+            argv = '"' + argv + '"';
+        }
+    } else if (!program_args.empty()) {
+        // Not a file it can open, but still a path: some programs take their folder from it.
+        argv = "sdmc:/switch/homebrew.nro";
+    }
+    if (!program_args.empty()) {
+        argv += ' ';
+        argv += program_args;
+    }
+    return argv;
+}
+
 static bool LoadNroImpl(Core::System& system, Kernel::KProcess& process,
-                        const std::vector<u8>& data) {
+                        const std::vector<u8>& data, const std::filesystem::path& nro_path) {
     std::string_view reason;
     const auto layout = ValidateNroLayout(data, &reason);
     if (!layout) {
@@ -278,11 +308,11 @@ static bool LoadNroImpl(Core::System& system, Kernel::KProcess& process,
     constexpr size_t kConfigTableSize = kNumEntries * sizeof(ConfigEntry);
     // The arguments follow the image, sized to fit them: one copy of the setting, which the UI
     // thread can assign while this runs.
-    std::string argv_string;
     const std::string program_args = Settings::values.program_args.GetValue();
-    if (!program_args.empty()) {
-        argv_string = "homebrew ";
-        argv_string += program_args;
+    std::string argv_string =
+        MakeNroArgv(nro_path, Common::FS::GetEdenPath(Common::FS::EdenPath::SDMCDir), program_args);
+    if (!argv_string.empty()) {
+        LOG_INFO(Loader, "NRO arguments: {}", argv_string);
         argv_string.push_back('\0');
     }
     const u64 args_offset_in_image = layout->image_size;
@@ -422,7 +452,8 @@ static bool LoadNroImpl(Core::System& system, Kernel::KProcess& process,
 
 bool AppLoader_NRO::LoadNro(Core::System& system, Kernel::KProcess& process,
                             const FileSys::VfsFile& nro_file) {
-    return LoadNroImpl(system, process, nro_file.ReadAllBytes());
+    return LoadNroImpl(system, process, nro_file.ReadAllBytes(),
+                       Common::FS::ToU8String(nro_file.GetFullPath()));
 }
 
 AppLoader_NRO::LoadResult AppLoader_NRO::Load(Kernel::KProcess& process, Core::System& system) {

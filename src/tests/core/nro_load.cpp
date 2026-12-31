@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -125,9 +126,10 @@ TEST_CASE("NRO loads with program arguments after its image", "[core][loader]") 
     // The image is 0x3000 bytes and .bss 0x1000; the configuration's four 0x18 byte entries
     // come next, then argv.
     constexpr std::size_t argv_offset = 0x4000 + 4 * 0x18;
-    const auto image = Load(MakeNro(0x1000), argv_offset + 0x20);
+    const auto image = Load(MakeNro(0x1000), argv_offset + 0x40);
     REQUIRE(!image.empty());
-    CHECK(At(image, argv_offset, 16) == std::string_view("homebrew --flag\0", 16));
+    CHECK(At(image, argv_offset, 33) ==
+          std::string_view("sdmc:/switch/homebrew.nro --flag\0", 33));
 }
 
 TEST_CASE("NRO loader refuses a damaged NRO", "[core][loader]") {
@@ -135,4 +137,22 @@ TEST_CASE("NRO loader refuses a damaged NRO", "[core][loader]") {
     auto nro = MakeNro(0);
     Put32(nro, 0x18, 0x10000); // a size larger than the file
     CHECK(Load(std::move(nro), 0x10).empty());
+}
+
+TEST_CASE("NRO on the emulated SD card gets its path there as argv[0]", "[core][loader]") {
+    const std::filesystem::path sdmc{"/nro-test/sdmc"};
+    const auto game = sdmc / "switch" / "game" / "game.nro";
+    CHECK(Loader::MakeNroArgv(game, sdmc, "") == "sdmc:/switch/game/game.nro");
+    CHECK(Loader::MakeNroArgv(game, sdmc / "", "") == "sdmc:/switch/game/game.nro");
+    CHECK(Loader::MakeNroArgv(game, sdmc, "--flag") == "sdmc:/switch/game/game.nro --flag");
+    CHECK(Loader::MakeNroArgv(sdmc / "my game.nro", sdmc, "--flag") ==
+          "\"sdmc:/my game.nro\" --flag");
+}
+
+TEST_CASE("NRO outside the emulated SD card gets a path only before arguments", "[core][loader]") {
+    const std::filesystem::path sdmc{"/nro-test/sdmc"};
+    for (const char* const nro : {"/nro-test/game.nro", "/nro-test/sdmc2/game.nro", "/game.nro"}) {
+        CHECK(Loader::MakeNroArgv(nro, sdmc, "").empty());
+        CHECK(Loader::MakeNroArgv(nro, sdmc, "--flag") == "sdmc:/switch/homebrew.nro --flag");
+    }
 }

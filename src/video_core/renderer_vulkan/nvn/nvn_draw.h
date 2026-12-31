@@ -1040,7 +1040,7 @@ private:
         VkSampler plain{};
         VkSampler boosted{};
     };
-    std::array<SamplerSlot, 256> sampler_slots{};
+    std::array<SamplerSlot, 512> sampler_slots{};
     [[nodiscard]] VkSampler SamplerOf(u32 id, u64 serial, bool boosted, VkFormat format);
     struct PipelineMemo {
         std::array<u64, GRAPHICS_STAGE_COUNT> programs{};

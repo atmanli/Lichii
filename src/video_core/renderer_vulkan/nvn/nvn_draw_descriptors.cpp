@@ -267,7 +267,9 @@ u64 DrawContext::SamplerSerialOfId(u32 id) const {
 }
 
 VkSampler DrawContext::SamplerOf(u32 id, u64 serial, bool boosted, VkFormat format) {
-    SamplerSlot& slot = sampler_slots[id % sampler_slots.size()];
+    // Games share one sampler between textures of several formats.
+    SamplerSlot& slot =
+        sampler_slots[(id + static_cast<u32>(format) * 37) % sampler_slots.size()];
     if (slot.id != id || slot.format != format || slot.serial != serial ||
         slot.epoch != resources.samplers_epoch) {
         slot = {id, format, serial, resources.samplers_epoch};

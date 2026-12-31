@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Lichii contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <bit>
 #include <memory>
 #include <mutex>
 
@@ -25,6 +26,7 @@
 #include "hid_core/frontend/emulated_controller.h"
 #include "hid_core/frontend/emulated_devices.h"
 #include "hid_core/hid_core.h"
+#include "hid_core/hid_util.h"
 #include "hid_core/resources/applet_resource.h"
 #include "hid_core/resources/mouse/jcms.h"
 #include "hid_core/resources/mouse/nmouse.h"
@@ -216,7 +218,15 @@ TEST_CASE("Single Joy-Con 2 input reaches only its own guest rings", "[hid][npad
         controller->DisableConfiguration();
         REQUIRE(controller->IsConnected());
         CHECK(signaled());
-        CHECK(state.style_tag.raw == (single | legacy));
+        CHECK(state.style_tag.raw == single);
+        CHECK(std::has_single_bit(static_cast<u32>(state.style_tag.raw)));
+        const Core::HID::VibrationDeviceHandle vibration{
+            .npad_type = side,
+            .npad_id = static_cast<u8>(player),
+            .device_index = left ? Core::HID::DeviceIndex::Left : Core::HID::DeviceIndex::Right,
+        };
+        CHECK(IsVibrationHandleValid(vibration).IsSuccess());
+        CHECK(npad->GetVibrationDevice(vibration) != nullptr);
         CHECK(state.assignment_mode == NpadJoyAssignmentMode::Single);
         CHECK(state.applet_footer_type == (left ? AppletFooterUiType::JoyLeftHorizontal
                                                 : AppletFooterUiType::JoyRightHorizontal));
@@ -224,7 +234,9 @@ TEST_CASE("Single Joy-Con 2 input reaches only its own guest rings", "[hid][npad
         REQUIRE(npad->SetSupportedNpadStyleSet(kernel, aruid, static_cast<NpadStyleSet>(0x6000))
                     .IsSuccess());
         CHECK_FALSE(signaled());
-        CHECK(state.style_tag.raw == (single | legacy));
+        CHECK(state.style_tag.raw == single);
+        CHECK(std::has_single_bit(static_cast<u32>(state.style_tag.raw)));
+        CHECK(npad->GetVibrationDevice(vibration) != nullptr);
         NpadStyleSet request{};
         REQUIRE(npad->GetSupportedNpadStyleSet(kernel, aruid, request).IsSuccess());
         CHECK(request == static_cast<NpadStyleSet>(0x6000));
@@ -282,13 +294,18 @@ TEST_CASE("Single Joy-Con 2 input reaches only its own guest rings", "[hid][npad
         REQUIRE(npad->SetSupportedNpadStyleSet(kernel, aruid, legacy).IsSuccess());
         CHECK(signaled());
         CHECK(state.style_tag.raw == legacy);
+        CHECK(std::has_single_bit(static_cast<u32>(state.style_tag.raw)));
+        CHECK(IsVibrationHandleValid(vibration).IsSuccess());
+        CHECK(npad->GetVibrationDevice(vibration) != nullptr);
         CHECK(pad.ReadCurrentEntry().state.npad_buttons.raw == NpadButton::None);
         CHECK_FALSE(hid.IsJoycon2GuestMouseActive());
         CHECK(hid.GetJoycon2SensorsPlaced() == 0);
         REQUIRE(event->Clear(kernel).IsSuccess());
         REQUIRE(npad->SetSupportedNpadStyleSet(kernel, aruid, single).IsSuccess());
         CHECK(signaled());
-        CHECK(state.style_tag.raw == (single | legacy));
+        CHECK(state.style_tag.raw == single);
+        CHECK(std::has_single_bit(static_cast<u32>(state.style_tag.raw)));
+        CHECK(npad->GetVibrationDevice(vibration) != nullptr);
         sample();
         CHECK(pad.ReadCurrentEntry().state.npad_buttons.raw == clicks);
         mouse->ReleaseButton(MouseButton::Left);
@@ -302,8 +319,25 @@ TEST_CASE("Single Joy-Con 2 input reaches only its own guest rings", "[hid][npad
         CHECK(pad.ReadCurrentEntry().state.npad_buttons.raw == NpadButton::None);
         sample();
         CHECK(pad.ReadCurrentEntry().state.npad_buttons.raw == NpadButton::None);
+        REQUIRE(event->Clear(kernel).IsSuccess());
+        REQUIRE(npad->SetSupportedNpadStyleSet(kernel, aruid, legacy).IsSuccess());
+        CHECK(signaled());
+        CHECK(state.style_tag.raw == legacy);
+        CHECK(std::has_single_bit(static_cast<u32>(state.style_tag.raw)));
+        CHECK(npad->GetVibrationDevice(vibration) != nullptr);
+        REQUIRE(event->Clear(kernel).IsSuccess());
+        const auto mixed = static_cast<NpadStyleSet>(
+            static_cast<u32>(legacy) | static_cast<u32>(single));
+        REQUIRE(npad->SetSupportedNpadStyleSet(kernel, aruid, mixed).IsSuccess());
+        CHECK(signaled());
+        CHECK(state.style_tag.raw == single);
+        CHECK(std::has_single_bit(static_cast<u32>(state.style_tag.raw)));
+        CHECK(IsVibrationHandleValid(vibration).IsSuccess());
+        CHECK(npad->GetVibrationDevice(vibration) != nullptr);
         REQUIRE(npad->SetSupportedNpadStyleSet(kernel, aruid, NpadStyleSet::All).IsSuccess());
         CHECK(state.style_tag.raw == legacy);
+        CHECK(std::has_single_bit(static_cast<u32>(state.style_tag.raw)));
+        CHECK(npad->GetVibrationDevice(vibration) != nullptr);
         CHECK_FALSE(hid.IsJoycon2GuestMouseActive());
     }
 
@@ -354,7 +388,7 @@ TEST_CASE("Single Joy-Con 2 input reaches only its own guest rings", "[hid][npad
     REQUIRE(npad->SetSupportedNpadStyleSet(kernel, aruid, NpadStyleSet::JoyDual2).IsSuccess());
     REQUIRE(select(0x1000) == ControllerSupportResult::Success);
     sample();
-    CHECK(state.style_tag.raw == (NpadStyleSet::JoyDual | NpadStyleSet::JoyDual2));
+    CHECK(state.style_tag.raw == NpadStyleSet::JoyDual2);
     CHECK(hid.GetJoycon2SensorsPlaced() == 1);
     CHECK(state.joy_dual_lifo.ReadCurrentEntry().state.npad_buttons.raw == NpadButton::L);
 }

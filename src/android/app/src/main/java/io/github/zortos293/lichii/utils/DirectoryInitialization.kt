@@ -24,6 +24,8 @@ object DirectoryInitialization {
         if (!areDirectoriesReady) {
             initializeInternalStorage()
             NativeConfig.initializeGlobalConfig()
+            // The keys were first read before the app directory was set, which found none.
+            NativeLibrary.reloadKeys()
             NativeLibrary.initializeSystem(false)
             NativeLibrary.reloadProfiles()
             migrateSettings()

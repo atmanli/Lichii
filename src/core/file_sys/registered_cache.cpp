@@ -4,11 +4,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <filesystem>
 #include <limits>
 #include <random>
 #include <regex>
 #include <openssl/evp.h>
 #include "common/assert.h"
+#include "common/fs/fs.h"
 #include "common/fs/path_util.h"
 #include "common/hex_util.h"
 #include "common/logging.h"
@@ -375,12 +377,37 @@ std::optional<u64> ContentProvider::GetParentApplicationId(u64 program_id) const
     return std::nullopt;
 }
 
+namespace {
+
+// The guest picks a placeholder's size, and the file is made that large on the host. Whether
+// a placeholder in dir can grow by growth bytes: when dir is a folder on the host, the growth has
+// to fit in that disk's free space. There is no fixed cap, Switch 2 content files can be large.
+bool PlaceholderFits(const VirtualDir& dir, u64 growth) {
+    if (growth == 0) {
+        return true;
+    }
+    const auto host_path = std::filesystem::path{Common::FS::ToU8String(dir->GetFullPath())};
+    std::error_code ec;
+    if (!std::filesystem::exists(host_path, ec)) {
+        // Not a host folder (an in memory directory), so there is no disk to check.
+        return true;
+    }
+    return growth <= Common::FS::GetFreeSpaceSize(host_path);
+}
+
+} // namespace
+
 PlaceholderCache::PlaceholderCache(VirtualDir dir_) : dir(std::move(dir_)) {}
 
 bool PlaceholderCache::Create(const NcaID& id, u64 size) const {
     const auto path = GetRelativePathFromNcaID(id, false, true, false);
 
     if (dir->GetFileRelative(path) != nullptr) {
+        return false;
+    }
+
+    if (!PlaceholderFits(dir, size)) {
+        LOG_ERROR(Loader, "placeholder size {:#x} is over the free space", size);
         return false;
     }
 
@@ -513,6 +540,12 @@ bool PlaceholderCache::SetSize(const NcaID& id, u64 new_size) const {
 
     if (file == nullptr)
         return false;
+
+    const u64 old_size = file->GetSize();
+    if (!PlaceholderFits(dir, new_size > old_size ? new_size - old_size : 0)) {
+        LOG_ERROR(Loader, "placeholder size {:#x} is over the free space", new_size);
+        return false;
+    }
 
     return file->Resize(new_size);
 }

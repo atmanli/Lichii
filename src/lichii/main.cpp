@@ -17,6 +17,7 @@
 #include "common/fs/path_util.h"
 #include "common/net/broken_pipe.h"
 #include "core/launch_params.h"
+#include "frontend_common/boot.h"
 #include "frontend_common/settings_transfer.h"
 #include "nx2_switches.h"
 #include "startup_checks.h"
@@ -27,10 +28,6 @@
 #endif
 #ifdef __unix__
 #include "qt_common/gui_settings.h"
-#endif
-
-#ifndef _WIN32
-#include <sys/resource.h>
 #endif
 
 #if defined(__APPLE__)
@@ -299,25 +296,7 @@ int main(int argc, char* argv[]) {
     QCoreApplication::setOrganizationName(QStringLiteral("eden"));
     QCoreApplication::setApplicationName(QStringLiteral("Lichii"));
 
-    // Increases the maximum open file limit.
-    // TODO: This should be common to all frontends.
-#ifdef _WIN32
-    // MSVCRT limits this to 2048 for some inexplicable (and likely arcane) reason,
-    // so we have to account for that as well.
-#ifdef __MSVCRT__
-    _setmaxstdio(2048);
-#else
-    _setmaxstdio(8192);
-#endif // __MSVCRT__
-#elif defined(__unix__) || defined(__APPLE__)
-    // Raise the open file limit to at least 8192, or the hard limit.
-    // Most sane systems should not hit the hard limit here.
-    struct rlimit rl;
-    if (getrlimit(RLIMIT_NOFILE, &rl) == 0) {
-        rl.rlim_cur = std::min<rlim_t>(1048576, rl.rlim_max);
-        setrlimit(RLIMIT_NOFILE, &rl);
-    }
-#endif // _WIN32
+    FrontendCommon::RaiseOpenFileLimit();
 
 #ifdef __unix__
     // Set the DISPLAY variable in order to open web browsers

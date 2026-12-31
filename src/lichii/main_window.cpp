@@ -233,6 +233,7 @@ static void KeepOnScreen(QWidget* window) {
 }
 
 // Frontend //
+#include "frontend_common/boot.h"
 #include "frontend_common/play_time_manager.h"
 #include "frontend_common/recommended_settings.h"
 #include "frontend_common/settings_transfer.h"
@@ -789,7 +790,7 @@ MainWindow::MainWindow(bool has_broken_vulkan)
             });
 
     // Setup content providers.
-    QtCommon::SetupContentProviders();
+    FrontendCommon::SetUpContent(*QtCommon::system, *QtCommon::provider);
 
     // Gen keys if necessary
     OnCheckFirmwareDecryption(false);
@@ -3202,8 +3203,6 @@ bool MainWindow::LoadROM(const QString& filename, Service::AM::FrontendAppletPar
     if (!render_window->InitRenderTarget())
         return false;
 
-    QtCommon::system->SetFilesystem(QtCommon::vfs);
-
     if (params.launch_type == Service::AM::LaunchType::FrontendInitiated)
         QtCommon::system->GetUserChannel().clear();
 
@@ -3598,7 +3597,7 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
     }
 
     // The low-RAM check reads the platform from the updates this container brings.
-    QtCommon::Content::configureFilesystemProvider(filename.toStdString());
+    FrontendCommon::AddGameContent(*QtCommon::system, *QtCommon::provider, filename.toStdString());
     if (params.launch_type == Service::AM::LaunchType::FrontendInitiated &&
         !ConfirmLowRamBoot(filename, params)) {
         return;

@@ -55,7 +55,6 @@ extern "C" {
 #include "frontend_common/play_time_manager.h"
 #include "core/constants.h"
 #include "core/core.h"
-#include "core/cpu_manager.h"
 #include "core/crypto/key_manager.h"
 #include "core/file_sys/card_image.h"
 #include "core/file_sys/content_archive.h"
@@ -66,7 +65,6 @@ extern "C" {
 #include "core/file_sys/romfs.h"
 #include "core/file_sys/submission_package.h"
 #include "core/file_sys/vfs/vfs.h"
-#include "core/file_sys/vfs/vfs_real.h"
 #include "core/frontend/applets/cabinet.h"
 #include "core/frontend/applets/controller.h"
 #include "core/frontend/applets/error.h"
@@ -82,6 +80,7 @@ extern "C" {
 #include "core/hle/service/filesystem/filesystem.h"
 #include "core/hle/service/set/system_settings_server.h"
 #include "core/loader/loader.h"
+#include "frontend_common/boot.h"
 #include "frontend_common/config.h"
 #include "frontend_common/firmware_manager.h"
 #ifdef ENABLE_UPDATE_CHECKER
@@ -118,10 +117,6 @@ std::atomic<bool> g_has_battery = {true};
 
 // playtime
 std::unique_ptr<PlayTime::PlayTimeManager> play_time_manager;
-
-EmulationSession::EmulationSession() {
-    m_vfs = std::make_shared<FileSys::RealVfsFilesystem>();
-}
 
 EmulationSession& EmulationSession::GetInstance() {
     return s_instance;
@@ -223,33 +218,7 @@ std::string EmulationSession::GetGpuDriver() {
 }
 
 void EmulationSession::ConfigureFilesystemProvider(const std::string& filepath) {
-    const auto file = m_system.GetFilesystem()->OpenFile(filepath, FileSys::OpenMode::Read);
-    if (!file) {
-        return;
-    }
-
-    if (m_manual_provider->AddEntriesFromContainer(file)) {
-        return;
-    }
-
-    auto loader = Loader::GetLoader(m_system, file);
-    if (!loader) {
-        return;
-    }
-
-    const auto file_type = loader->GetFileType();
-    if (file_type == Loader::FileType::Unknown || file_type == Loader::FileType::Error) {
-        return;
-    }
-
-    u64 program_id = 0;
-    const auto res2 = loader->ReadProgramId(program_id);
-    if (res2 == Loader::ResultStatus::Success && file_type == Loader::FileType::NCA &&
-        FileSys::IsBaseApplicationTitleID(program_id)) {
-        m_manual_provider->AddEntry(FileSys::TitleType::Application,
-                                    FileSys::GetCRTypeFromNCAType(FileSys::NCA{file}.GetType()),
-                                    program_id, file);
-    }
+    FrontendCommon::AddGameContent(m_system, *m_manual_provider, filepath);
 }
 
 void EmulationSession::ConfigureFilesystemProviderFromGameFolder(const std::string& filepath) {
@@ -270,13 +239,9 @@ void EmulationSession::InitializeSystem(bool reload) {
     }
 
     // Initialize filesystem.
-    m_system.SetFilesystem(m_vfs);
     m_system.GetUserChannel().clear();
     m_manual_provider = std::make_unique<FileSys::ManualContentProvider>();
-    m_system.SetContentProvider(std::make_unique<FileSys::ContentProviderUnion>());
-    m_system.RegisterContentProvider(FileSys::ContentProviderUnionSlot::FrontendManual,
-                                     m_manual_provider.get());
-    m_system.GetFileSystemController().CreateFactories(*m_vfs);
+    FrontendCommon::SetUpContent(m_system, *m_manual_provider);
 }
 
 void EmulationSession::SetAppletId(int applet_id) {
@@ -343,8 +308,7 @@ Core::SystemResultStatus EmulationSession::InitializeEmulation(const std::string
     }
 
     // Complete initialization.
-    m_system.GPU().Start();
-    m_system.GetCpuManager().OnGpuReady();
+    m_stop_loading = {};
     m_system.RegisterExitCallback([&] {
         if (m_system.GPU().HasSyncRequestFailed()) {
             m_is_running = false;
@@ -427,17 +391,12 @@ void EmulationSession::UnPauseEmulation() {
 void EmulationSession::HaltEmulation() {
     std::scoped_lock lock(m_mutex);
     m_is_running = false;
+    m_stop_loading.request_stop();
     m_cv.notify_one();
 }
 
 void EmulationSession::RunEmulation() {
-    // Load the disk shader cache.
-    if (Settings::values.use_disk_shader_cache.GetValue()) {
-        LoadDiskCacheProgress(VideoCore::LoadCallbackStage::Prepare, 0, 0);
-        m_system.Renderer().ReadRasterizer()->LoadDiskResources(
-            m_system.GetApplicationProcessProgramID(), std::stop_token{}, LoadDiskCacheProgress);
-        LoadDiskCacheProgress(VideoCore::LoadCallbackStage::Complete, 0, 0);
-    }
+    FrontendCommon::StartLoadedGame(m_system, m_stop_loading.get_token(), LoadDiskCacheProgress);
 
     {
         std::scoped_lock lock(m_mutex);
@@ -482,27 +441,12 @@ void EmulationSession::RequestDiskShaderCacheReload(u64 program_id) {
 }
 
 void EmulationSession::ReloadDiskShaderCache(u64 program_id) {
-    if (!Settings::values.use_disk_shader_cache.GetValue())
-        return;
-
-    LOG_INFO(Frontend, "Reloading disk shader cache for {:016X}", program_id);
-
     {
         std::scoped_lock lock(m_mutex);
         m_ready_to_run = false;
-        m_system.Pause();
     }
-    if (!m_system.GPU().WaitForIdle()) {
-        return;
-    }
-    m_system.GPU().ObtainContext();
-
-    LoadDiskCacheProgress(VideoCore::LoadCallbackStage::Prepare, 0, 0);
-    m_system.Renderer().ReadRasterizer()->LoadDiskResources(program_id, std::stop_token{},
-                                                            LoadDiskCacheProgress);
-    LoadDiskCacheProgress(VideoCore::LoadCallbackStage::Complete, 0, 0);
-
-    m_system.GPU().ReleaseContext();
+    FrontendCommon::ReloadDiskShaderCache(m_system, program_id, m_stop_loading.get_token(),
+                                          LoadDiskCacheProgress);
 
     std::scoped_lock lock(m_mutex);
     m_ready_to_run = true;

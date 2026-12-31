@@ -58,6 +58,16 @@ public:
         framebuffers.clear();
         zeta_clears = 0;
         no_framebuffers = false;
+        framebuffers_left = Plenty;
+        views_left = Plenty;
+        dispatch.vkCreateImageView = [](VkDevice logical, const VkImageViewCreateInfo* info,
+                                        const VkAllocationCallbacks* callbacks, VkImageView* view) {
+            if (views_left == 0) {
+                return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+            }
+            --views_left;
+            return original.vkCreateImageView(logical, info, callbacks, view);
+        };
         dispatch.vkCmdPipelineBarrier = [](VkCommandBuffer cmdbuf, VkPipelineStageFlags src,
                                            VkPipelineStageFlags dst, VkDependencyFlags flags,
                                            u32 num_memory, const VkMemoryBarrier* memory,
@@ -80,6 +90,10 @@ public:
             if (no_framebuffers) {
                 throw std::bad_alloc{};
             }
+            if (framebuffers_left == 0) {
+                throw Vulkan::vk::Exception(framebuffer_error);
+            }
+            --framebuffers_left;
             {
                 std::scoped_lock lock{mutex};
                 framebuffers.emplace_back(info->width, info->height);
@@ -124,6 +138,11 @@ public:
 
     static inline std::atomic<u32> zeta_clears;
     static inline std::atomic<bool> no_framebuffers;
+    /// How many more can be made.
+    static constexpr u32 Plenty = 0xFFFFFFFF;
+    static inline std::atomic<u32> framebuffers_left;
+    static inline std::atomic<u32> views_left;
+    static inline VkResult framebuffer_error = VK_ERROR_OUT_OF_DEVICE_MEMORY;
 
 private:
     template <typename Barrier>
@@ -544,4 +563,48 @@ TEST_CASE("Images are scaled into framebuffers of their size", "[video_core][vul
     REQUIRE(sizes.size() == 2);
     CHECK(sizes[0] == std::pair{scaled, scaled});
     CHECK(sizes[1] == std::pair{Size / 2, Size / 2});
+}
+
+TEST_CASE("An image with layers that can't all be scaled stays at its size",
+          "[video_core][vulkan][scale_draw][scale_layers]") {
+    const PixelFormat format = GENERATE(PixelFormat::A8B8G8R8_UNORM, PixelFormat::D32_FLOAT);
+    const VkResult error = GENERATE(VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_ERROR_DEVICE_LOST);
+    const bool fails_views = GENERATE(false, true);
+    if (fails_views && error == VK_ERROR_DEVICE_LOST) {
+        return; // The view is null then too.
+    }
+    CAPTURE(static_cast<int>(format), static_cast<int>(error), fails_views);
+    const ScopedResolution resolution{Settings::ResolutionSetup::Res2X};
+    Harness h;
+    VideoCommon::ImageInfo info = MultisampledInfo(format);
+    info.resources = {1, 3};
+    Vulkan::Image image(h.runtime, info, 0x10000000, 0);
+    REQUIRE_FALSE(image.OutOfMemory());
+    h.runtime.TransitionImageLayout(image);
+    const VkImage original = image.Handle();
+    h.watch.framebuffer_error = error;
+    // Enough for the first layer.
+    (fails_views ? h.watch.views_left : h.watch.framebuffers_left) = fails_views ? 5 : 3;
+    if (error == VK_ERROR_DEVICE_LOST) {
+        CHECK_THROWS_AS(image.ScaleUp(), Vulkan::vk::Exception);
+    } else {
+        CHECK_FALSE(image.ScaleUp());
+        // It is not tried for each draw, and what it is bound with stays at its size too.
+        CHECK(image.RefusesScale());
+    }
+    CHECK_FALSE(image.IsRescaled());
+    CHECK(image.Handle() == original);
+    h.Finish();
+    const size_t made = h.watch.Framebuffers().size();
+    h.watch.views_left = DeviceWatch::Plenty;
+    h.watch.framebuffers_left = DeviceWatch::Plenty;
+    // With memory, everything is made at once, for both directions, and kept.
+    CHECK(image.ScaleUp());
+    CHECK(image.IsRescaled());
+    CHECK(h.watch.Framebuffers().size() == made + 6);
+    CHECK(image.ScaleDown());
+    CHECK(image.Handle() == original);
+    CHECK(image.ScaleUp());
+    CHECK(h.watch.Framebuffers().size() == made + 6);
+    h.Finish();
 }

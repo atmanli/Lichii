@@ -34,6 +34,10 @@ namespace Control {
 struct ChannelState {
     explicit ChannelState(s32 bind_id);
 
+    /// Gives the channel its address space, which it keeps from then on. Returns false, and
+    /// changes nothing, if it has one already.
+    bool BindAddressSpace(std::shared_ptr<MemoryManager> memory);
+
     void Init(Core::System& system, u64 program_id);
 
     /// Whether the channel's command streams are Switch 2's.
@@ -58,6 +62,8 @@ struct ChannelState {
         Engines::Nv01Timer nv01_timer;
         DmaPusher dma_pusher;
     };
+    /// Keeps memory_manager alive for the engines, which refer to it: so it goes after them.
+    std::shared_ptr<MemoryManager> address_space;
     std::optional<Payload> payload;
     MemoryManager* memory_manager = nullptr;
 

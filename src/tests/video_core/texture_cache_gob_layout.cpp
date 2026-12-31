@@ -3743,6 +3743,148 @@ TEST_CASE("A game on no GOB order list whose headers ask for the Switch 1 order 
     CHECK(lines("") == 2);
 }
 
+TEST_CASE("An image isn't written back through a closed address space",
+          "[video_core][texture_cache][closed_address_space]") {
+    using namespace Tegra::Texture;
+    const auto fixture = std::make_unique<Fixture>();
+    Fixture& f = *fixture;
+    f.runtime.allow_cpu_uploads = true;
+    f.runtime.immediate_downloads = true;
+    f.runtime.separate_downloads = true;
+    f.runtime.allow_finish = true;
+    constexpr GPUVAddr gpu_addr = 0x200000;
+    constexpr DAddr cpu_addr = 0x10000;
+    constexpr u32 size = 64;
+    f.memory->Map(gpu_addr, cpu_addr, 0x20000, Tegra::PTEKind::PITCH, true);
+    TICEntry tic{};
+    tic.address_low = static_cast<u32>(gpu_addr);
+    tic.format.Assign(TextureFormat::A8B8G8R8);
+    tic.r_type.Assign(ComponentType::UNORM);
+    tic.g_type.Assign(ComponentType::UNORM);
+    tic.b_type.Assign(ComponentType::UNORM);
+    tic.a_type.Assign(ComponentType::UNORM);
+    tic.texture_type.Assign(TextureType::Texture2D);
+    tic.header_version.Assign(TICHeaderVersion::BlockLinear);
+    tic.width_minus_one.Assign(size - 1);
+    tic.height_minus_1.Assign(size - 1);
+    bool retry = false;
+    const auto target =
+        Access::FindOrInsert(*f.cache, VideoCommon::ImageInfo{tic}, gpu_addr, retry);
+    REQUIRE(target);
+    Access::WriteGpu(*f.cache, target, std::vector<u8>(size_t{size} * size * 4, u8{0x5a}));
+
+    // A channel bound to it keeps the memory manager, whose mappings may be others' by now
+    const bool closed = GENERATE(false, true);
+    CAPTURE(closed);
+    if (closed) {
+        f.memory->MarkClosed();
+    }
+    const size_t guest_size = Access::Image(*f.cache, target).guest_size_bytes;
+    f.cache->DownloadMemory(cpu_addr, guest_size);
+    CHECK(std::ranges::all_of(std::span<const u8>{f.bytes, guest_size},
+                              [&](u8 byte) { return byte == (closed ? 0 : 0x5a); }));
+}
+
+TEST_CASE("A buffer download isn't written through an address space closed meanwhile",
+          "[video_core][texture_cache][closed_address_space]") {
+    const auto fixture = std::make_unique<Fixture>();
+    Fixture& f = *fixture;
+    auto info = MakeInfo();
+    info.type = VideoCommon::ImageType::e2D;
+    info.format = VideoCore::Surface::PixelFormat::A8B8G8R8_UNORM;
+    info.size = {64, 4, 1};
+    info.block = {0, 0, 0};
+    info.resources = {1, 1};
+    info.native_tiling = false;
+    const auto id = Access::Insert(*f.cache, info, 0x100000, 0x10000);
+    REQUIRE(id != VideoCommon::NULL_IMAGE_ID);
+
+    constexpr size_t offset = 0x8000;
+    constexpr size_t row = 64 * 4;
+    constexpr size_t size = row * 4;
+    Access::WriteGpu(*f.cache, id, std::vector<u8>(size, 0x44));
+    std::memset(f.bytes + offset, 0x5A, size * 2);
+    // Whole, and row by row
+    const u32 row_length = GENERATE(64U, 128U);
+    const bool closed = GENERATE(false, true);
+    CAPTURE(row_length, closed);
+    VideoCommon::BufferImageCopy copy{};
+    copy.buffer_size = size_t{row_length} * 4 * 4;
+    copy.buffer_row_length = row_length;
+    copy.buffer_image_height = 4;
+    copy.image_subresource = {.base_level = 0, .base_layer = 0, .num_layers = 1};
+    copy.image_extent = {64, 4, 1};
+    f.cache->DownloadImageIntoBuffer(&Access::Image(*f.cache, id), TestBufferType{}, 0,
+                                     std::array{copy}, 0x100000 + offset, copy.buffer_size);
+    f.cache->CommitAsyncFlushes();
+    if (closed) {
+        f.memory->MarkClosed();
+    }
+    f.cache->PopAsyncFlushes();
+    CHECK(f.bytes[offset] == (closed ? 0x5A : 0x44));
+    CHECK(f.bytes[offset + size_t{row_length} * 4 * 3 + row - 1] == (closed ? 0x5A : 0x44));
+}
+
+TEST_CASE("A buffer download is written through the address space it was queued in",
+          "[video_core][texture_cache][closed_address_space]") {
+    const auto fixture = std::make_unique<Fixture>();
+    Fixture& f = *fixture;
+    auto info = MakeInfo();
+    info.type = VideoCommon::ImageType::e2D;
+    info.format = VideoCore::Surface::PixelFormat::A8B8G8R8_UNORM;
+    info.size = {64, 4, 1};
+    info.block = {0, 0, 0};
+    info.resources = {1, 1};
+    info.native_tiling = false;
+    const auto id = Access::Insert(*f.cache, info, 0x100000, 0x10000);
+    REQUIRE(id != VideoCommon::NULL_IMAGE_ID);
+
+    // Another address space, which has other memory at the same address
+    constexpr size_t offset = 0x8000;
+    constexpr size_t other_offset = 0x20000;
+    const auto other =
+        std::make_shared<Tegra::MemoryManager>(f.system, f.device, 32, 1ULL << 31, 16);
+    other->BindRasterizer(&f.rasterizer);
+    other->Map(0x100000, 0x10000 + other_offset, 0x10000, Tegra::PTEKind::PITCH, true);
+    const auto channel = std::make_unique<Tegra::Control::ChannelState>(1);
+    channel->memory_manager = other.get();
+    channel->payload.emplace(f.system, *other, *channel);
+    f.cache->CreateChannel(*channel);
+    SCOPE_EXIT {
+        f.cache->BindToChannel(0);
+        f.cache->EraseChannel(channel->bind_id);
+    };
+
+    constexpr size_t size = 64 * 4 * 4;
+    Access::WriteGpu(*f.cache, id, std::vector<u8>(size, 0x44));
+    std::memset(f.bytes + offset, 0x5A, size);
+    std::memset(f.bytes + other_offset + offset, 0x5A, size);
+    VideoCommon::BufferImageCopy copy{};
+    copy.buffer_size = size;
+    copy.buffer_row_length = 64;
+    copy.buffer_image_height = 4;
+    copy.image_subresource = {.base_level = 0, .base_layer = 0, .num_layers = 1};
+    copy.image_extent = {64, 4, 1};
+    f.cache->DownloadImageIntoBuffer(&Access::Image(*f.cache, id), TestBufferType{}, 0,
+                                     std::array{copy}, 0x100000 + offset, size);
+    f.cache->CommitAsyncFlushes();
+    f.cache->BindToChannel(channel->bind_id);
+    u8 expected = 0x44;
+    SECTION("while another is bound") {}
+    SECTION("while another is bound that was closed") {
+        other->MarkClosed();
+    }
+    SECTION("not once it was closed, though another is bound") {
+        f.memory->MarkClosed();
+        expected = 0x5A;
+    }
+    f.cache->PopAsyncFlushes();
+    CHECK(f.bytes[offset] == expected);
+    CHECK(f.bytes[offset + size - 1] == expected);
+    CHECK(f.bytes[other_offset + offset] == 0x5A);
+    CHECK(f.bytes[other_offset + offset + size - 1] == 0x5A);
+}
+
 TEST_CASE("A Xenoblade Switch 2 render target reads back in the order its saves are read in",
           "[video_core][texture_cache][gob_layout]") {
     using namespace Tegra::Texture;

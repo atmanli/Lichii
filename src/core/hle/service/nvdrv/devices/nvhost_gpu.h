@@ -24,6 +24,7 @@ namespace Tegra {
 namespace Control {
 struct ChannelState;
 }
+class MemoryManager;
 } // namespace Tegra
 
 namespace Service::Nvidia {
@@ -39,7 +40,6 @@ class EventInterface;
 
 namespace Service::Nvidia::Devices {
 
-class nvhost_as_gpu;
 class nvmap;
 class nvhost_gpu final : public nvdevice {
 public:
@@ -57,10 +57,16 @@ public:
     void OnOpen(NvCore::SessionId session_id, DeviceFD fd) override;
     void OnClose(DeviceFD fd) override;
 
+    [[nodiscard]] const void* GetTag() const noexcept override {
+        return &device_tag<nvhost_gpu>;
+    }
+
     Kernel::KEvent* QueryEvent(u32 event_id) override;
 
+    /// Gives the channel its address space. Returns false if it has one already.
+    bool BindAddressSpace(std::shared_ptr<Tegra::MemoryManager> memory);
+
 private:
-    friend class nvhost_as_gpu;
     enum class CtxClasses : u32_le {
         Ctx2D = 0x902D,
         Ctx3D = 0xB197,
@@ -222,7 +228,10 @@ private:
     std::shared_ptr<Tegra::Control::ChannelState> channel_state;
     ::Common::unordered_map<DeviceFD, NvCore::SessionId> sessions;
     u32 channel_syncpoint;
+    /// Also guards channel_state's address space and set-up.
     std::mutex channel_mutex;
+    /// A submit was refused, and logged, because the guest had closed the address space.
+    bool closed_submit_reported{};
 
     // Events
     Kernel::KEvent* sm_exception_breakpoint_int_report_event;

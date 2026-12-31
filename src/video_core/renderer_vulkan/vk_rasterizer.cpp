@@ -7443,15 +7443,21 @@ void RasterizerVulkan::UpdateDynamicStates(const GraphicsPipeline* pipeline) {
         flags[Dirty::DepthBiasEnable] = true;
         flags[Dirty::PrimitiveRestartEnable] = true;
     }
-    const bool far_plane = pipeline != nullptr && pipeline->OnFarPlane() &&
-                           !PolygonOffsetEnabled(regs, topology) &&
-                           SwizzleKeepsDepth(regs.viewport_transform[0].swizzle.raw);
+    const bool on_far_plane = pipeline != nullptr && pipeline->OnFarPlane();
+    const bool polygon_offset = on_far_plane && PolygonOffsetEnabled(regs, topology);
+    const u32 swizzle = regs.viewport_transform[0].swizzle.raw;
+    const bool far_plane = on_far_plane && !polygon_offset && SwizzleKeepsDepth(swizzle);
+    const bool far_plane_clamp = ClampsFarPlaneDraw(on_far_plane, swizzle, polygon_offset,
+                                                    device.IsExtDepthClipEnableSupported());
     if (far_plane || far_plane != far_plane_draw) {
         flags[Dirty::DepthBias] = true;
     }
     if (far_plane != far_plane_draw) {
         far_plane_draw = far_plane;
         flags[Dirty::DepthBiasEnable] = true;
+    }
+    if (far_plane_clamp != far_plane_clamp_draw) {
+        far_plane_clamp_draw = far_plane_clamp;
         flags[Dirty::DepthClampEnable] = true;
     }
 
@@ -8081,7 +8087,8 @@ void RasterizerVulkan::UpdateDepthClampEnable(Tegra::Engines::Maxwell3D::Regs& r
         return;
     }
     const bool is_enabled =
-        far_plane_draw || MaxwellDepthClampClip(regs, device.IsExtDepthClipEnableSupported()).clamp;
+        far_plane_clamp_draw ||
+        MaxwellDepthClampClip(regs, device.IsExtDepthClipEnableSupported()).clamp;
     RecordDynamic(
         [is_enabled](vk::CommandBuffer cmdbuf) { cmdbuf.SetDepthClampEnableEXT(is_enabled); });
 }

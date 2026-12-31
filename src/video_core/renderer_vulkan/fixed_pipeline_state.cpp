@@ -138,9 +138,11 @@ DepthClampClip MaxwellDepthClampClip(const Maxwell& regs, bool has_depth_clip_en
     if (!has_depth_clip_enable) {
         return {.clamp = !clip, .clip = clip};
     }
-    // With depth_0_to_1 the range is 0 to 1, not the viewport's, which Vulkan's clamp uses.
-    const bool clamp =
-        control.depth_0_to_1 == 0 && (control.pixel_min_z != 0 || control.pixel_max_z != 0);
+    // Geometry that isn't clipped is always clamped, whatever the pixel bits say: outside the
+    // range its depth would be undefined. Clipped geometry is clamped where the guest clamps to
+    // the viewport's range, as Vulkan does; with depth_0_to_1 the guest's range is 0 to 1.
+    const bool clamp = !clip || (control.depth_0_to_1 == 0 &&
+                                 (control.pixel_min_z != 0 || control.pixel_max_z != 0));
     return {.clamp = clamp, .clip = clip};
 }
 
@@ -152,6 +154,11 @@ bool SwizzleKeepsDepth(u32 swizzle) noexcept {
 
 bool PipelineClipsDepth(bool guest_clips, bool on_far_plane, u32 swizzle) noexcept {
     return guest_clips && !(on_far_plane && SwizzleKeepsDepth(swizzle));
+}
+
+bool ClampsFarPlaneDraw(bool on_far_plane, u32 swizzle, bool polygon_offset,
+                        bool has_depth_clip_enable) noexcept {
+    return on_far_plane && SwizzleKeepsDepth(swizzle) && (has_depth_clip_enable || !polygon_offset);
 }
 
 void FixedPipelineState::Refresh(Tegra::Engines::Maxwell3D& maxwell3d, DynamicFeatures& features) {

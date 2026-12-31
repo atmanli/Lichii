@@ -791,9 +791,10 @@ private:
     /// the vertex input recorded last with what the registers give now.
     bool verify_vertex_input{};
     /// The draw's pipeline puts every vertex on the far plane and the game set no polygon offset
-    /// for it: it gets a depth bias towards the far value and depth clamping (see
-    /// UpdateDynamicStates).
+    /// for it: it gets a depth bias towards the far value (see UpdateDynamicStates).
     bool far_plane_draw{};
+    /// The draw is clamped to the depth range for being on the far plane (ClampsFarPlaneDraw).
+    bool far_plane_clamp_draw{};
     /// EDEN_NX2_RENDER_UNLEND: the view GPURender records an unlent draw from (DrawEngine).
     Tegra::Engines::Maxwell3D* render_engine{};
     /// Set in a lent gather that reached GPURender's caches (images, queries, shaders).

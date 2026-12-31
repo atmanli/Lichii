@@ -34,7 +34,7 @@ void ForEachClipControl(Check&& check) {
             control.pixel_min_z.Assign(bits & 1);
             control.pixel_max_z.Assign((bits >> 1) & 1);
             CAPTURE(mode, bits);
-            check(*regs, clips, pixels && !zero_to_one);
+            check(*regs, clips, !clips || (pixels && !zero_to_one));
         }
     }
 }
@@ -124,6 +124,29 @@ TEST_CASE("Only a far plane draw that the viewport leaves there goes unclipped",
             CHECK(Vulkan::PipelineClipsDepth(true, false, swizzle.raw));
             CHECK_FALSE(Vulkan::PipelineClipsDepth(false, true, swizzle.raw));
             CHECK_FALSE(Vulkan::PipelineClipsDepth(false, false, swizzle.raw));
+        }
+    }
+}
+
+TEST_CASE("A far plane draw that goes unclipped is clamped", "[video_core][depth_clip]") {
+    using Swizzle = Maxwell::ViewportSwizzle;
+    for (u32 z = 0; z < 8; ++z) {
+        for (u32 w = 0; w < 8; ++w) {
+            decltype(Maxwell::ViewportTransform::swizzle) swizzle{.raw = 0};
+            swizzle.z.Assign(static_cast<Swizzle>(z));
+            swizzle.w.Assign(static_cast<Swizzle>(w));
+            const bool keeps = Vulkan::SwizzleKeepsDepth(swizzle.raw);
+            for (const bool offset : {false, true}) {
+                CAPTURE(z, w, offset);
+                // The pipeline doesn't clip it, whether the game has a polygon offset or not.
+                CHECK(Vulkan::ClampsFarPlaneDraw(true, swizzle.raw, offset, true) ==
+                      !Vulkan::PipelineClipsDepth(true, true, swizzle.raw));
+                // Where clamping stops the clipping, the game's own offset leaves it clipped.
+                CHECK(Vulkan::ClampsFarPlaneDraw(true, swizzle.raw, offset, false) ==
+                      (keeps && !offset));
+                CHECK_FALSE(Vulkan::ClampsFarPlaneDraw(false, swizzle.raw, offset, true));
+                CHECK_FALSE(Vulkan::ClampsFarPlaneDraw(false, swizzle.raw, offset, false));
+            }
         }
     }
 }

@@ -58,6 +58,14 @@ struct DepthClampClip {
 /// swizzle of its viewport takes them somewhere else.
 [[nodiscard]] bool PipelineClipsDepth(bool guest_clips, bool on_far_plane, u32 swizzle) noexcept;
 
+/// Whether a draw is clamped to the depth range because its pipeline puts every vertex on the far
+/// plane, whatever the guest says. With VK_EXT_depth_clip_enable such a pipeline doesn't clip
+/// (PipelineClipsDepth), so its draws are clamped with the game's own polygon offset too. Without
+/// it, clamping would stop the clipping, so with the game's own offset the draw stays as the guest
+/// has it.
+[[nodiscard]] bool ClampsFarPlaneDraw(bool on_far_plane, u32 swizzle, bool polygon_offset,
+                                      bool has_depth_clip_enable) noexcept;
+
 struct FixedPipelineState {
     static u32 PackComparisonOp(Maxwell::ComparisonOp op) noexcept;
     static Maxwell::ComparisonOp UnpackComparisonOp(u32 packed) noexcept;

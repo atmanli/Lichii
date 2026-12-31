@@ -19,7 +19,8 @@ TEST_CASE("Page table block ids do not wrap", "[common]") {
             Entry::INVALID_BLOCK_ID);
 }
 
-TEST_CASE("Page table sign bit matches the JIT pointer decode", "[common]") {
+// The ARM64 emitter and the x64 emitter for A32 guests sign extend an entry this way.
+TEST_CASE("Page table sign bit is the top bit of a packed pointer", "[common]") {
     using PageTable = Common::PageTable;
     PageTable::PageEntryData entry;
     const u64 pointer = 0xFFFF'FF80'1234'5000ULL;
@@ -27,9 +28,9 @@ TEST_CASE("Page table sign bit matches the JIT pointer decode", "[common]") {
 
     const u64 raw = std::bit_cast<u64>(entry.Raw());
     const u64 shift = 63 - PageTable::SIGN_BIT;
-    const u64 jit_pointer =
+    const u64 sign_extended =
         static_cast<u64>(static_cast<s64>((raw & PageTable::ATTRIBUTE_MASK) << shift) >> shift);
 
     REQUIRE(entry.Pointer() == pointer);
-    REQUIRE(jit_pointer == pointer);
+    REQUIRE(sign_extended == pointer);
 }

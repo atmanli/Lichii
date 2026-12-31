@@ -18,6 +18,8 @@ struct HostTranslateInfo;
 
 namespace VtxShader::Optimization {
 
+/// Refuses a program with a constant buffer read whose bank is known and past the last one
+void CheckConstantBufferBindings(const IR::Program& program);
 void CollectShaderInfoPass(Environment& env, IR::Program& program);
 void ApplyNvnBufferWindow(Environment& env, IR::Program& program);
 void ConditionalBarrierPass(IR::Program& program);

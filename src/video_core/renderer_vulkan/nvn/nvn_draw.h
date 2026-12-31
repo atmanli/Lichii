@@ -1128,6 +1128,8 @@ private:
     }
     void DecideTargetScale();
     void RevertTargetScale();
+    /// Without one of its images a set of targets isn't scaled.
+    void EnsureScaledTargets();
     [[nodiscard]] VkRect2D HostRect(VkRect2D guest) const;
     [[nodiscard]] std::shared_ptr<Texture> ScaledTextureFor(Texture& texture, bool graphics,
                                                             bool is_image, bool written);

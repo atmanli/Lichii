@@ -990,15 +990,19 @@ void DrawContext::DecideTargetScale() {
         return;
     }
     std::array<std::shared_ptr<Texture>, MAX_COLOR_TARGETS + 1> twins;
+    // One that couldn't be made isn't asked for again.
+    const auto usable = [](const std::shared_ptr<Texture>& twin) {
+        return twin && !twin->storage->image_failed;
+    };
     for (size_t i = 0; i < color_count; ++i) {
         twins[i] = impl.ScaledTextureOf(*color_bindings[i]->texture);
-        if (!twins[i]) {
+        if (!usable(twins[i])) {
             return;
         }
     }
     if (has_depth) {
         twins[MAX_COLOR_TARGETS] = impl.ScaledTextureOf(*depth_target.texture);
-        if (!twins[MAX_COLOR_TARGETS]) {
+        if (!usable(twins[MAX_COLOR_TARGETS])) {
             return;
         }
     }
@@ -1059,6 +1063,14 @@ bool DrawContext::NamesNoTarget() const {
     return depth_target.ref.texture.serial == 0;
 }
 
+/// The guest's or the scaled one: without the scaled one the set is drawn at the guest's size.
+static bool HasUsableImage(const TargetBinding& target) {
+    const auto usable = [](const std::shared_ptr<Texture>& texture) {
+        return texture && texture->storage && !texture->storage->image_failed;
+    };
+    return usable(target.texture) || usable(target.native);
+}
+
 bool DrawContext::TargetsUsable() const {
     bool any = false;
     for (u32 i = 0; i < color_target_count; ++i) {
@@ -1066,13 +1078,13 @@ bool DrawContext::TargetsUsable() const {
         if (!target.texture) {
             continue;
         }
-        if (!target.texture->storage || target.texture->storage->image_failed) {
+        if (!HasUsableImage(target)) {
             return false;
         }
         any = true;
     }
     if (depth_target.texture) {
-        if (!depth_target.texture->storage || depth_target.texture->storage->image_failed) {
+        if (!HasUsableImage(depth_target)) {
             return false;
         }
         any = true;
@@ -1089,11 +1101,11 @@ std::string DrawContext::DescribeUnusableTargets() const {
         if (!target.texture) {
             return fmt::format("{} texture {:#x} unknown; ", slot, serial);
         }
-        const Texture& texture = *target.texture;
-        const VC::TextureDesc& d = texture.desc;
-        if (texture.storage && !texture.storage->image_failed) {
+        if (HasUsableImage(target)) {
             return {};
         }
+        const Texture& texture = target.native ? *target.native : *target.texture;
+        const VC::TextureDesc& d = texture.desc;
         std::string why;
         if (texture.storage) {
             why = "its image failed";
@@ -1216,6 +1228,24 @@ void DrawContext::RevertTargetScale() {
     pass_key_valid = false;
 }
 
+void DrawContext::EnsureScaledTargets() {
+    if (!targets_scaled || pass_open) {
+        return;
+    }
+    bool made = true;
+    for (u32 i = 0; i < color_target_count; ++i) {
+        made = made &&
+               (!color_targets[i].native || impl.EnsureImage(*color_targets[i].texture->storage));
+    }
+    made = made && (!depth_target.native || impl.EnsureImage(*depth_target.texture->storage));
+    if (!made) {
+        RevertTargetScale();
+        LOG_WARNING(Render_Vulkan,
+                    "[nvn] resolution scale: a scaled render target image could not be created; "
+                    "this target set draws at the guest size");
+    }
+}
+
 bool DrawContext::BeginPass(bool read_only_depth) {
     movie_network_input.reset();
     movie_network_skip = 0;
@@ -1230,21 +1260,7 @@ bool DrawContext::BeginPass(bool read_only_depth) {
     }
     const PendingClears clears = pending_clears;
     pending_clears.Reset();
-    if (targets_scaled) {
-        bool made = true;
-        for (u32 i = 0; i < color_target_count; ++i) {
-            made = made && (!color_targets[i].native ||
-                            impl.EnsureImage(*color_targets[i].texture->storage));
-        }
-        made = made && (!depth_target.native || impl.EnsureImage(*depth_target.texture->storage));
-        if (!made) {
-            RevertTargetScale();
-            LOG_WARNING(
-                Render_Vulkan,
-                "[nvn] resolution scale: a scaled render target image could not be created; "
-                "this target set draws at the guest size");
-        }
-    }
+    EnsureScaledTargets();
     RenderPassKey key{};
     struct Attachment {
         Texture* texture;
@@ -3643,6 +3659,8 @@ bool DrawContext::PrepareDraw(u32 mode, u32 element_count, const IndexRange* ind
         ++counters.depth_passes_left_out;
         return false;
     }
+    // Before the descriptors, which take the scaled images if the targets are scaled
+    EnsureScaledTargets();
     bool awaiting_async = false;
     std::shared_ptr<GraphicsPipeline> active = ResolvePipeline(mode, element_count, awaiting_async);
     if (!active) {

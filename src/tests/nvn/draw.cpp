@@ -4,21 +4,27 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "common/literals.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "shader_recompiler/vtx/shader_info.h"
+#include "tests/nvn/ampere_exec.h"
+#include "tests/nvn/vulkan_fixture.h"
 #include "video_core/nvn/guest_memory.h"
 #include "video_core/nvn/record.h"
 #include "video_core/nvn/shader/nvn_program_map.h"
@@ -30,8 +36,6 @@
 #include "video_core/renderer_vulkan/nvn/nvn_viewport.h"
 #include "video_core/vulkan_common/vulkan_device.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
-#include "tests/nvn/ampere_exec.h"
-#include "tests/nvn/vulkan_fixture.h"
 
 namespace {
 
@@ -1200,4 +1204,327 @@ TEST_CASE("NVN draw: rendering through a block view of a 3D texture writes its s
     const auto stats = rig.context.Stats();
     CHECK(stats.ops_failed == 0);
     CHECK(stats.ops_unsupported == 0);
+}
+
+/// A big triangle whose corners come from a storage buffer: a position and two pairs of numbers
+static VC::ProgramDesc SlopeVertexProgram(u64 serial) {
+    using namespace AmpereExec;
+    constexpr u32 storage = VC::StorageBufferBase(VC::ShaderStage::Vertex);
+    // ALD of the vertex's number, AST of four components
+    constexpr Inst number{{0x7321U | 4U << 16 | 255U << 24, 255U | 0x2fcU << 8, 0, Sched}};
+    const auto store = [](u32 address, u32 from) {
+        return Inst{{0x7322U | 255U << 24, from | address << 8, 255U | 3U << 10, Sched}};
+    };
+    std::vector<Inst> code{MovC0(2, storage), MovC0(3, storage + 4), number};
+    for (u32 i = 0; i < 5; ++i) {
+        code.push_back(Add(4, 4, 4));
+    }
+    code.push_back(Add(2, 2, 4));
+    for (u32 i = 0; i < 8; ++i) {
+        code.push_back(Ldg(8 + i, 2, i * 4));
+    }
+    code.insert(code.end(), {store(0x70, 8), store(0x80, 12), Exit});
+    VtxShader::ProgramHeader header{};
+    header.common0.sph_type.Assign(1);
+    header.common0.shader_type.Assign(1);
+    header.vtg.omap_systemb.raw = 0xF0;
+    header.vtg.omap_generic_vector[0] = 0xF;
+    VC::ProgramDesc program{.serial = serial, .stage_mask = 1};
+    program.control[0].resize(0x100);
+    program.code[0].resize(0x400);
+    const auto put = [&](u32 offset, u32 word) {
+        std::memcpy(program.control[0].data() + offset, &word, sizeof(word));
+    };
+    put(0, VC::ControlMagic);
+    put(4, VC::ControlVersion);
+    put(0x38, static_cast<u32>(VC::GraphicsHeaderBytes + code.size() * sizeof(code[0])));
+    put(0x40, 0x400);
+    put(0x44, 0x400);
+    program.control[0][0x4c] = 24;
+    std::memcpy(program.code[0].data(), &header, sizeof(header));
+    std::memcpy(program.code[0].data() + VC::GraphicsHeaderBytes, code.data(),
+                code.size() * sizeof(code[0]));
+    return program;
+}
+
+/// Samples texture 0 at the first pair of numbers.
+static VC::ProgramDesc SampleProgram(u64 serial) {
+    using namespace AmpereExec;
+    const auto input = [](u32 rd, u32 address) {
+        return Inst{{0x7326U | rd << 16 | 255U << 24, 255U, address / 4 | 7U << 17, Sched}};
+    };
+    // The last one is TEX.LZ with the handle of the first texture.
+    const std::array code{input(4, 0x80), input(5, 0x84),
+                          Inst{{0x7b60U | 4U << 24, 255U | 8U << 8 | 2U << 22 | 1U << 29,
+                                2U | 0xFU << 8 | 7U << 17 | 1U << 23, Sched}},
+                          Exit};
+    VtxShader::ProgramHeader header{};
+    header.common0.sph_type.Assign(2);
+    header.common0.shader_type.Assign(5);
+    header.ps.imap_generic_vector[0].raw = 0xFF;
+    header.ps.imap_systemb.raw = 0x30;
+    header.ps.omap.target = 0xF;
+    VC::ProgramDesc program{.serial = serial, .stage_mask = 2};
+    program.control[1].resize(0x100);
+    program.code[1].resize(0x400);
+    const auto put = [&](u32 offset, u32 word) {
+        std::memcpy(program.control[1].data() + offset, &word, sizeof(word));
+    };
+    put(0, VC::ControlMagic);
+    put(4, VC::ControlVersion);
+    put(0x38, static_cast<u32>(VC::GraphicsHeaderBytes + code.size() * sizeof(code[0])));
+    put(0x40, 0x400);
+    put(0x44, 0x400);
+    program.control[1][0x4c] = 24;
+    program.control[1][0x56] = 4;
+    put(0x58, 8);
+    std::memcpy(program.code[1].data(), &header, sizeof(header));
+    std::memcpy(program.code[1].data() + VC::GraphicsHeaderBytes, code.data(),
+                code.size() * sizeof(code[0]));
+    return program;
+}
+
+/// Settings under which a device is made for NVN draws. Another one can lack commands they record.
+struct NvnDeviceSettings {
+    NvnDeviceSettings() {
+        Settings::SetCurrentProgramIsSwitch2(true);
+        Settings::SetNvnFallbackReason({});
+        Settings::values.graphics_path.SetValue(Settings::GraphicsPath::Hle);
+    }
+    ~NvnDeviceSettings() {
+        Settings::SetCurrentProgramIsSwitch2(switch2);
+        Settings::SetNvnFallbackReason(fallback);
+        Settings::values.graphics_path.SetValue(path);
+    }
+
+    const bool switch2 = Settings::CurrentProgramIsSwitch2();
+    const std::string fallback = Settings::GetNvnFallbackReason();
+    const Settings::GraphicsPath path = Settings::values.graphics_path.GetValue();
+};
+
+/// Its images for a colour target can't be made at one of the two sizes.
+struct RefusingVulkan : HeadlessVulkan {
+    static constexpr s32 WIDTH = 64; ///< Of the target, for the guest
+    static constexpr s32 HEIGHT = 384;
+
+    RefusingVulkan() {
+        auto& dispatch = const_cast<Vulkan::vk::DeviceDispatch&>(device->GetDispatchLoader());
+        original = dispatch;
+        refusals = 0;
+        refused_scale = 2;
+        refuses_unbacked = true;
+        create = [](VkDevice logical, const VkImageCreateInfo* info,
+                    const VkAllocationCallbacks* callbacks, VkImage* image) {
+            if (info->extent.width == refused_scale * WIDTH &&
+                info->extent.height == refused_scale * HEIGHT &&
+                (info->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0 &&
+                (refuses_unbacked || (info->flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) == 0)) {
+                ++refusals;
+                return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+            }
+            return original.vkCreateImage(logical, info, callbacks, image);
+        };
+        // The allocator gets it by its name, and calls this one for an image without memory.
+        dispatch.vkCreateImage = create;
+        dispatch.vkGetDeviceProcAddr = [](VkDevice logical, const char* name) {
+            return std::string_view{name} == "vkCreateImage"
+                       ? reinterpret_cast<PFN_vkVoidFunction>(create)
+                       : original.vkGetDeviceProcAddr(logical, name);
+        };
+    }
+
+    static inline Vulkan::vk::DeviceDispatch original;
+    static inline PFN_vkCreateImage create;
+    static inline std::atomic<u32> refusals;
+    static inline std::atomic<u32> refused_scale; ///< Of the guest's size; 0 refuses none
+    static inline std::atomic<bool> refuses_unbacked; ///< Or only the ones that need memory
+};
+
+TEST_CASE("NVN scaled: a target without a scaled image is drawn at the guest's size",
+          "[nvn][refused_target]") {
+    const NvnDeviceSettings settings;
+    const auto previous = Settings::values.resolution_setup.GetValue();
+    const bool asynchronous = Settings::values.use_asynchronous_shaders.GetValue();
+    Settings::values.use_asynchronous_shaders.SetValue(false);
+    Settings::values.resolution_setup.SetValue(Settings::ResolutionSetup::Res2X);
+    Settings::values.UpdateRescalingInfo(0);
+    SCOPE_EXIT {
+        Settings::values.use_asynchronous_shaders.SetValue(asynchronous);
+        Settings::values.resolution_setup.SetValue(previous);
+        Settings::values.UpdateRescalingInfo(0);
+    };
+    constexpr u64 COLOR = 10;
+    constexpr u64 SAMPLER = 11;
+    constexpr u64 VERTEX = 12;
+    constexpr u64 FRAGMENT = 13;
+    constexpr u64 CORNERS = 3_MiB;
+    constexpr s32 WIDTH = RefusingVulkan::WIDTH;
+    constexpr s32 HEIGHT = RefusingVulkan::HEIGHT;
+    // Whether the target is already bound when a clear asks for its scaled image
+    const bool bound = GENERATE(false, true);
+    // Some devices can make an image without memory instead, and what's drawn there is lost.
+    const bool refuses_unbacked = GENERATE(false, true);
+    CAPTURE(bound, refuses_unbacked);
+    RefusingVulkan vulkan;
+    RefusingVulkan::refuses_unbacked = refuses_unbacked;
+    FakeMemory memory;
+    memory.Add(TEXTURE_POOL_VA, 4_MiB);
+    u8* const buffer = memory.Add(BUFFER_POOL_VA, 4_MiB);
+    Vulkan::Nvn::Context context{*vulkan.device, vulkan.submit_mutex, nullptr, {}};
+    context.SetGuestMemory(&memory);
+    context.CreatePool({.serial = 1,
+                        .guest_address = TEXTURE_POOL_VA,
+                        .size = 4_MiB,
+                        .flags = POOL_CPU_NO_ACCESS});
+    context.CreatePool(
+        {.serial = 2, .guest_address = BUFFER_POOL_VA, .size = 4_MiB, .flags = POOL_CPU_CACHED});
+    VC::TextureDesc desc = MakeTexture(COLOR, 0x25, 0);
+    desc.width = WIDTH;
+    desc.height = HEIGHT;
+    context.CreateTexture(desc);
+    VC::SamplerDesc sampler{};
+    sampler.wrap_s = sampler.wrap_t = sampler.wrap_r = 7;
+    sampler.serial = SAMPLER;
+    context.CreateSampler(sampler);
+    context.CreateProgram(SlopeVertexProgram(VERTEX));
+    context.CreateProgram(SampleProgram(FRAGMENT));
+    // All of the target, with the left and the right of what it samples exchanged
+    const std::array<float, 24> corners{-1, -1, 0.5f, 1, 1,  0, 0, 0, //
+                                        3,  -1, 0.5f, 1, -1, 0, 0, 0, //
+                                        -1, 3,  0.5f, 1, 1,  2, 0, 0};
+    std::memcpy(buffer + CORNERS, corners.data(), sizeof(corners));
+    u64 seq = 0;
+    for (u32 frame = 0; frame < 3; ++frame) {
+        CAPTURE(frame);
+        std::vector<u64> list;
+        SetTargets(list, {}); // The same ones again would change nothing.
+        Push(list, VC::Op::SetScissors, VC::SetScissorsPayload{0, 1},
+             Bytes(VC::ScissorRect{0, 0, WIDTH, HEIGHT}));
+        Push(list, VC::Op::SetViewports, VC::SetViewportsPayload{0, 1},
+             Bytes(VC::ViewportRect{0, 0, static_cast<f32>(WIDTH), static_cast<f32>(HEIGHT)}));
+        if (bound) {
+            SetTargets(list, {Target(COLOR)});
+        }
+        VC::ClearTexturePayload clear{.texture = {.serial = COLOR}};
+        Push(list, VC::Op::ClearTexture, clear, {}, 0xF);
+        const std::array white{1.0f, 1.0f, 1.0f, 1.0f};
+        std::memcpy(clear.color, white.data(), sizeof(clear.color));
+        clear.region = {0, 0, 0, WIDTH / 2, HEIGHT, 1};
+        Push(list, VC::Op::ClearTexture, clear, {}, 0xF);
+        // The draw samples the target that it draws to.
+        SetTargets(list, {Target(COLOR)});
+        Push(list, VC::Op::BindProgram, VC::BindProgramPayload{VERTEX, 1});
+        Push(list, VC::Op::BindProgram, VC::BindProgramPayload{FRAGMENT, 2});
+        Push(list, VC::Op::BindTextures, VC::BindHandlesPayload{1, 0, 1},
+             Bytes(u64{1} | 1ULL << 20));
+        Push(list, VC::Op::BindStorageBuffers, VC::BindBuffersPayload{.stage = 0, .count = 1},
+             Bytes(VC::BufferRange{BUFFER_POOL_VA + CORNERS, 256}));
+        Push(list, VC::Op::Draw, VC::DrawPayload{.mode = 4, .count = 3, .instance_count = 1});
+        VC::CopyBufferTexturePayload copy{};
+        copy.buffer = BUFFER_POOL_VA;
+        copy.texture = {.serial = COLOR, .level = 0, .layer = 0};
+        copy.region = {0, 0, 0, WIDTH, HEIGHT, 1};
+        Push(list, VC::Op::CopyTextureToBuffer, copy);
+        PushEnd(list);
+        auto submission =
+            MakeSubmission(++seq, std::move(list), {2, COLOR, SAMPLER, VERTEX, FRAGMENT});
+        submission.texture_pool_snapshot =
+            VC::IdSnapshot{std::make_shared<const std::vector<u64>>(std::vector<u64>{0, COLOR})};
+        submission.sampler_pool_snapshot =
+            VC::IdSnapshot{std::make_shared<const std::vector<u64>>(std::vector<u64>{0, SAMPLER})};
+        context.Submit(std::move(submission));
+        context.Present({.seq = ++seq});
+        REQUIRE(context.Wait(seq, 20s));
+        s32 wrong = 0;
+        for (s32 i = 0; i < WIDTH * HEIGHT; ++i) {
+            wrong += buffer[i * 4] != (i % WIDTH < WIDTH / 2 ? 0 : 255);
+        }
+        CHECK(wrong == 0);
+    }
+    CHECK(RefusingVulkan::refusals != 0);
+    CHECK(context.Stats().ops_failed == 0);
+    CHECK(context.Stats().ops_unsupported == 0);
+}
+
+TEST_CASE("NVN scaled: a target is drawn when only its scaled image is left",
+          "[nvn][refused_target]") {
+    const auto previous = Settings::values.resolution_setup.GetValue();
+    Settings::values.resolution_setup.SetValue(Settings::ResolutionSetup::Res2X);
+    Settings::values.UpdateRescalingInfo(0);
+    SCOPE_EXIT {
+        Settings::values.resolution_setup.SetValue(previous);
+        Settings::values.UpdateRescalingInfo(0);
+    };
+    constexpr u64 COLOR = 10;
+    constexpr u64 OTHER = 11;
+    constexpr s32 WIDTH = RefusingVulkan::WIDTH;
+    constexpr s32 HEIGHT = RefusingVulkan::HEIGHT;
+    RefusingVulkan vulkan;
+    RefusingVulkan::refused_scale = 0;
+    FakeMemory memory;
+    memory.Add(TEXTURE_POOL_VA, 4_MiB);
+    memory.Add(BUFFER_POOL_VA, 1_MiB);
+    Vulkan::Nvn::Context context{*vulkan.device, vulkan.submit_mutex, nullptr, {}};
+    context.SetGuestMemory(&memory);
+    context.CreatePool({.serial = 1,
+                        .guest_address = TEXTURE_POOL_VA,
+                        .size = 4_MiB,
+                        .flags = POOL_CPU_NO_ACCESS});
+    context.CreatePool(
+        {.serial = 2, .guest_address = BUFFER_POOL_VA, .size = 1_MiB, .flags = POOL_CPU_CACHED});
+    for (const u64 serial : {COLOR, OTHER}) {
+        VC::TextureDesc desc = MakeTexture(serial, 0x25, (serial - COLOR) * 1_MiB);
+        desc.width = WIDTH;
+        desc.height = HEIGHT;
+        context.CreateTexture(desc);
+    }
+    u64 seq = 0;
+    std::vector<u64> list;
+    const auto run = [&] {
+        PushEnd(list);
+        context.Submit(MakeSubmission(++seq, std::exchange(list, {}), {2, COLOR, OTHER}));
+        context.Present({.seq = ++seq});
+        REQUIRE(context.Wait(seq, 20s));
+    };
+    // Its picture could only be seen in a present: anything else that reads it asks for the
+    // guest's image. So this counts the passes, and gives how many were scaled.
+    const auto clear = [&](std::vector<VC::RenderTargetRef> targets) {
+        const auto scaled_passes = [&] {
+            std::vector<VC::SinkStat> rows;
+            context.CollectStats(rows);
+            const auto row = std::ranges::find_if(rows, [](const VC::SinkStat& stat) {
+                return stat.reason.find("passes drawn at the scaled size") != std::string::npos;
+            });
+            return row != rows.end() ? row->count : 0;
+        };
+        const u64 before = scaled_passes();
+        SetTargets(list, {}); // The same ones again would change nothing.
+        SetTargets(list, std::move(targets));
+        Push(list, VC::Op::SetScissors, VC::SetScissorsPayload{0, 1},
+             Bytes(VC::ScissorRect{0, 0, WIDTH, HEIGHT}));
+        ClearColor(list, {1, 0, 0, 1});
+        run();
+        return scaled_passes() - before;
+    };
+
+    REQUIRE(clear({Target(COLOR)}) == 1);
+    // It only gets the guest's image when it's read.
+    RefusingVulkan::refused_scale = 1;
+    VC::CopyBufferTexturePayload copy{};
+    copy.buffer = BUFFER_POOL_VA;
+    copy.texture = {.serial = COLOR, .level = 0, .layer = 0};
+    copy.region = {0, 0, 0, WIDTH, HEIGHT, 1};
+    Push(list, VC::Op::CopyTextureToBuffer, copy);
+    run();
+    REQUIRE(RefusingVulkan::refusals != 0);
+    RefusingVulkan::refused_scale = 0;
+    CHECK(clear({Target(COLOR)}) == 1);
+    // A set where each target lacks another image isn't drawn.
+    RefusingVulkan::refused_scale = 2;
+    const u32 before = RefusingVulkan::refusals;
+    CHECK(clear({Target(COLOR), Target(OTHER)}) == 0);
+    CHECK(RefusingVulkan::refusals != before);
+    RefusingVulkan::refused_scale = 0;
+    CHECK(clear({Target(COLOR)}) == 1);
+    CHECK(clear({Target(OTHER)}) == 0);
 }

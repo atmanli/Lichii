@@ -10,6 +10,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include "common/common_types.h"
 #include "core/file_sys/fs_directory.h"
 #include "core/file_sys/fs_filesystem.h"
@@ -151,6 +152,8 @@ public:
 
 private:
     std::shared_ptr<FileSys::SaveDataFactory> CreateSaveDataFactory(ProgramId program_id);
+    std::shared_ptr<FileSys::BISFactory> SnapshotBISFactory() const;
+    std::shared_ptr<FileSys::SDMCFactory> SnapshotSDMCFactory() const;
 
     struct Registration {
         ProgramId program_id;
@@ -166,10 +169,15 @@ private:
     std::map<ProgramId, u64> missing_system_data;
     std::atomic<u64> failed_ncz_cache_size{};
 
-    std::unique_ptr<FileSys::SDMCFactory> sdmc_factory;
-    std::unique_ptr<FileSys::BISFactory> bis_factory;
+    // Serializes CreateFactories commit + missing_system_data reset + ContentProviderUnion::SetSlots
+    // publication. Lock order: factories_publish_lock -> missing_system_data_lock / factories_lock
+    // -> ContentProviderUnion::mutex (never hold factories_lock while calling SetSlots).
+    std::mutex factories_publish_lock;
+    mutable std::shared_mutex factories_lock;
+    std::shared_ptr<FileSys::SDMCFactory> sdmc_factory;
+    std::shared_ptr<FileSys::BISFactory> bis_factory;
 
-    std::unique_ptr<FileSys::ExternalContentProvider> external_provider;
+    std::shared_ptr<FileSys::ExternalContentProvider> external_provider;
 
     std::unique_ptr<FileSys::XCI> gamecard;
     std::unique_ptr<FileSys::RegisteredCache> gamecard_registered;

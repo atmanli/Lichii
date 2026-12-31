@@ -441,6 +441,16 @@ public:
         depth_feedback = feedback;
     }
 
+    /// Whether the SPIR-V of every stage was kept after the build: compressing it can fail.
+    [[nodiscard]] bool KeptEveryStage() const noexcept {
+        for (size_t stage = 0; stage < NUM_STAGES; ++stage) {
+            if (stages_present[stage] && kept_spirv[stage].empty()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /// Moves out the SPIR-V kept after the build, with the stage infos: for a built pipeline being
     /// evicted
     [[nodiscard]] KeptGraphicsStages TakeKeptStages();
@@ -646,6 +656,9 @@ private:
 
     /// The library route failed: per-stage sets kept, with a layout a monolithic pipeline takes.
     void FallBackToMonolithic(VkRenderPass render_pass);
+
+    /// Frees what a failed build had made. Only at the end of the build, before it counts as built.
+    void ReleaseFailedBuild() noexcept;
 
     void Validate();
 

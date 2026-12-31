@@ -834,8 +834,15 @@ public:
         return *(this->*current_image);
     }
 
+    /// The aspects of the guest format: what copies, clears and views name.
     [[nodiscard]] VkImageAspectFlags AspectMask() const noexcept {
         return aspect_mask;
+    }
+
+    /// The aspects of the host format: what barriers name. It has depth too where the host has no
+    /// format with stencil alone.
+    [[nodiscard]] VkImageAspectFlags BarrierAspectMask() const noexcept {
+        return barrier_aspect_mask;
     }
 
     [[nodiscard]] VkImageUsageFlags UsageFlags() const noexcept {
@@ -1055,6 +1062,7 @@ private:
     std::vector<vk::ImageView> raw_storage_image_views;
     std::vector<vk::ImageView> storage_layer_views; ///< By host level * layers + layer
     VkImageAspectFlags aspect_mask = 0;
+    VkImageAspectFlags barrier_aspect_mask = 0;
     bool initialized = false;
     /// Whether scaled_image was given its layout for BlitScaleHelper.
     bool scaled_has_layout = false;
@@ -1159,6 +1167,9 @@ public:
     [[nodiscard]] VkFormat ViewVkFormat() const noexcept {
         return view_vk_format;
     }
+
+    /// The aspects that a barrier for the viewed image names (Image::BarrierAspectMask).
+    [[nodiscard]] VkImageAspectFlags BarrierAspectMask() const;
 
     [[nodiscard]] bool HasIdentitySwizzle() const noexcept {
         return has_identity_swizzle;

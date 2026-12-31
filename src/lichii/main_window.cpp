@@ -1076,39 +1076,6 @@ void MainWindow::ControllerSelectorRequestExit() {
     }
 }
 
-void MainWindow::ProfileSelectorSelectProfile(
-    const Core::Frontend::ProfileSelectParameters& parameters) {
-    profile_select_applet = new QtProfileSelectionDialog(*QtCommon::system, this, parameters);
-    SCOPE_EXIT {
-        profile_select_applet->deleteLater();
-        profile_select_applet = nullptr;
-    };
-
-    profile_select_applet->setWindowFlags(Qt::Dialog | Qt::CustomizeWindowHint |
-                                          Qt::WindowStaysOnTopHint | Qt::WindowTitleHint |
-                                          Qt::WindowSystemMenuHint | Qt::WindowCloseButtonHint);
-    profile_select_applet->setWindowModality(Qt::WindowModal);
-    if (profile_select_applet->exec() == QDialog::Rejected) {
-        emit ProfileSelectorFinishedSelection(std::nullopt);
-        return;
-    }
-
-    const auto uuid = QtCommon::system->GetProfileManager().GetUser(
-        static_cast<std::size_t>(profile_select_applet->GetIndex()));
-    if (!uuid.has_value()) {
-        emit ProfileSelectorFinishedSelection(std::nullopt);
-        return;
-    }
-
-    emit ProfileSelectorFinishedSelection(uuid);
-}
-
-void MainWindow::ProfileSelectorRequestExit() {
-    if (profile_select_applet) {
-        profile_select_applet->reject();
-    }
-}
-
 void MainWindow::SoftwareKeyboardInitialize(
     bool is_inline, Core::Frontend::KeyboardInitializeParameters initialize_parameters) {
     if (software_keyboard) {
@@ -3196,6 +3163,8 @@ bool MainWindow::LoadROM(const QString& filename, Service::AM::FrontendAppletPar
     if (params.launch_type == Service::AM::LaunchType::FrontendInitiated)
         QtCommon::system->GetUserChannel().clear();
 
+    auto profile_selector = std::make_unique<QtProfileSelector>(*this, *QtCommon::system);
+    connect(this, &MainWindow::EmulationStopping, profile_selector.get(), &QtProfileSelector::Stop);
     QtCommon::system->SetFrontendAppletSet({
         std::make_unique<QtAmiiboSettings>(*this), // Amiibo Settings
         (Settings::values.controller_applet_mode.GetValue() == Settings::AppletMode::Disabled)
@@ -3205,7 +3174,7 @@ bool MainWindow::LoadROM(const QString& filename, Service::AM::FrontendAppletPar
         nullptr,                                             // Mii Editor
         nullptr,                                             // Parental Controls
         nullptr,                                             // Photo Viewer
-        std::make_unique<QtProfileSelector>(*this),          // Profile Selector
+        std::move(profile_selector),                         // Profile Selector
         std::make_unique<QtSoftwareKeyboard>(*this),         // Software Keyboard
         std::make_unique<QtWebBrowser>(*this),               // Web Browser
         nullptr,                                             // Net Connect
@@ -4010,6 +3979,7 @@ bool MainWindow::OnShutdownBegin() {
         status_bar_update_timer.stop();
         connect(QtCommon::emu_thread.get(), &QThread::finished, this,
                 &MainWindow::OnEmulationStopped, Qt::UniqueConnection);
+        emit EmulationStopping();
         return false;
     }
 

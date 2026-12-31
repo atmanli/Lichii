@@ -724,6 +724,18 @@ RasterizerVulkan::RasterizerVulkan(Core::Frontend::EmuWindow& emu_window_, Tegra
         // FixedPipelineState::Refresh (unconditional fields)
         set_regs(MAXWELL3D_REG_INDEX(transform_feedback_enabled), 1);
         set_regs(MAXWELL3D_REG_INDEX(depth_mode), 1);
+        if (!features.has_unrestricted_depth_range) {
+            set_regs(MAXWELL3D_REG_INDEX(viewport_scale_offset_enabled), 1);
+            constexpr u32 base = MAXWELL3D_REG_INDEX(viewport_transform);
+            set_regs(base + offsetof(Maxwell::ViewportTransform, scale_z) / sizeof(u32), 1);
+            set_regs(base + offsetof(Maxwell::ViewportTransform, translate_z) / sizeof(u32), 1);
+        }
+        if (!features.has_unrestricted_depth_range && !features.has_unorm_d24_bias) {
+            set_regs(MAXWELL3D_REG_INDEX(polygon_offset_point_enable), 1);
+            set_regs(MAXWELL3D_REG_INDEX(polygon_offset_line_enable), 1);
+            set_regs(MAXWELL3D_REG_INDEX(polygon_offset_fill_enable), 1);
+            set_regs(MAXWELL3D_REG_INDEX(depth_bias), 1);
+        }
         set_regs(MAXWELL3D_REG_INDEX(polygon_mode_front), 1);
         set_regs(MAXWELL3D_REG_INDEX(tessellation.params), 1);
         set_regs(MAXWELL3D_REG_INDEX(patch_vertices), 1);
@@ -906,6 +918,11 @@ GraphicsPipeline* RasterizerVulkan::TakeReusableDraw(bool is_indexed, bool is_in
     if (maxwell3d->dirty.flags[Dirty::Blending] &&
         FixedPipelineState::Attachment0DualSourceBlend(maxwell3d->regs) !=
             (draw.pipeline->Key().state.attachment0_dual_source_blend != 0)) {
+        return full(FullDraw::StateChanged);
+    }
+    const auto& features = pipeline_cache.Features();
+    if (!features.has_unrestricted_depth_range &&
+        !draw.pipeline->Key().state.MatchesSignedDepth(maxwell3d->regs, features)) {
         return full(FullDraw::StateChanged);
     }
     const auto& handles = draw.pipeline->HandleConstantBuffers();
@@ -7452,6 +7469,11 @@ void RasterizerVulkan::UpdateDynamicStates(const GraphicsPipeline* pipeline) {
     }
     const bool far_plane = pipeline != nullptr && pipeline->OnFarPlane() &&
                            !PolygonOffsetEnabled(regs, topology) && ViewportKeepsDepth(regs);
+    const bool signed_depth = pipeline != nullptr && pipeline->RestoresSignedDepth();
+    if (signed_depth != signed_depth_draw) {
+        signed_depth_draw = signed_depth;
+        flags[Dirty::DepthBias] = true;
+    }
     if (far_plane || far_plane != far_plane_draw) {
         flags[Dirty::DepthBias] = true;
     }
@@ -7756,6 +7778,10 @@ void RasterizerVulkan::UpdateDepthBias(Tegra::Engines::Maxwell3D::Regs& regs) {
     }
     float clamp = regs.depth_bias_clamp;
     float factor = regs.slope_scale_depth_bias * slope_scale;
+    if (signed_depth_draw) {
+        units *= 0.5f;
+        clamp *= 0.5f;
+    }
     if (far_plane_draw) {
         const bool reversed =
             regs.viewport_scale_offset_enabled && regs.viewport_transform[0].scale_z < 0.0f;

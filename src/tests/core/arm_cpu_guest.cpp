@@ -14,6 +14,7 @@
 #include <thread>
 #include <unistd.h>
 
+#include "common/atomic_ref.h"
 #include "common/cpu_features.h"
 #include "common/fs/fs_paths.h"
 #include "common/fs/path_util.h"
@@ -212,7 +213,7 @@ int RunGuest(Core::System& system, const fs::path& image, std::string_view backe
 
     if (mode == ARM_GUEST_REVOKE_FAULT) {
         auto* report = reinterpret_cast<u32*>(memory.GetPointer(data));
-        auto entered = std::atomic_ref{report[ARM_GUEST_FAULT_ENTERED / sizeof(u32)]};
+        Common::AtomicRef<u32> entered{report[ARM_GUEST_FAULT_ENTERED / sizeof(u32)]};
         const auto deadline = std::chrono::steady_clock::now() + 5s;
         while (entered.load(std::memory_order_acquire) == 0 &&
                std::chrono::steady_clock::now() < deadline) {
@@ -229,7 +230,7 @@ int RunGuest(Core::System& system, const fs::path& image, std::string_view backe
                          revoked.raw);
             return EXIT_FAILURE;
         }
-        std::atomic_ref{report[ARM_GUEST_REVOKE_READY / sizeof(u32)]}.store(
+        Common::AtomicRef<u32>{report[ARM_GUEST_REVOKE_READY / sizeof(u32)]}.store(
             1, std::memory_order_release);
         const auto fault_deadline = std::chrono::steady_clock::now() + 5s;
         while (!fault_worker_suspended() && std::chrono::steady_clock::now() < fault_deadline) {
@@ -239,7 +240,7 @@ int RunGuest(Core::System& system, const fs::path& image, std::string_view backe
             std::fputs("The worker continued after revoking its warm mapping\n", stderr);
             return EXIT_FAILURE;
         }
-        std::atomic_ref{report[ARM_GUEST_REVOKE_FINISHED / sizeof(u32)]}.store(
+        Common::AtomicRef<u32>{report[ARM_GUEST_REVOKE_FINISHED / sizeof(u32)]}.store(
             1, std::memory_order_release);
     }
 

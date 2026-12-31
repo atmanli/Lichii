@@ -19,6 +19,7 @@
 #include "core/hle/service/am/am_results.h"
 #include "core/hle/service/am/applet.h"
 #include "core/hle/service/am/service/application_functions.h"
+#include "core/hle/service/am/service/movie_writer.h"
 #include "core/hle/service/am/service/storage.h"
 #include "core/hle/service/cmif_serialization.h"
 #include "core/hle/service/filesystem/filesystem.h"
@@ -126,7 +127,7 @@ IApplicationFunctions::IApplicationFunctions(Core::System& system_, std::shared_
         {210, D<&IApplicationFunctions::GetOperationModeRefreshEvent>, "GetOperationModeRefreshEvent (guessed)"},
         {220, &IApplicationFunctions::StubReplyZeroed, "Unknown220"}, // [20.0.0+]
         {230, &IApplicationFunctions::StubReplyZeroed, "Unknown230"},
-        {300, &IApplicationFunctions::StubReplyInterface, "CreateMovieWriter"}, // [19.0.0+]
+        {300, D<&IApplicationFunctions::CreateMovieWriter>, "CreateMovieWriter"}, // [19.0.0+]
         {310, &IApplicationFunctions::StubReplyZeroed, "Unknown310"}, // [20.0.0+]
         {320, D<&IApplicationFunctions::Unknown320>, "Unknown320"}, // [20.0.0+]
         {321, D<&IApplicationFunctions::Unknown321>, "Unknown321"}, // Switch 2
@@ -578,6 +579,14 @@ Result IApplicationFunctions::GetOperationModeRefreshEvent(
     } else {
         *out_event = m_applet->unknown_event.GetHandle();
     }
+    R_SUCCEED();
+}
+
+Result IApplicationFunctions::CreateMovieWriter(
+    Out<SharedPointer<IMovieWriter>> out_movie_writer) {
+    // The title also passes its work memory and the size of it, which nothing here uses.
+    LOG_WARNING(Service_AM, "(STUBBED) called");
+    *out_movie_writer = std::make_shared<IMovieWriter>(system);
     R_SUCCEED();
 }
 

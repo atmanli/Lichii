@@ -286,7 +286,12 @@ TEST_CASE("Fibers::StartRace", "[common]") {
 
 namespace {
 
+/// As in fiber.cpp
+#ifdef __OPENORBIS__
+constexpr size_t StackSize = 128 * 4096;
+#else
 constexpr size_t StackSize = 512 * 4096;
+#endif
 
 /// Whether the byte can be read, asked to the system so that nothing faults here
 bool IsReadable(const volatile u8* address) {

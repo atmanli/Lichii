@@ -3,14 +3,11 @@
 
 #include <qdebug.h>
 #include "common/nx2_activity.h"
-#include "common/settings.h"
 #include "core/core.h"
-#include "core/cpu_manager.h"
 #include "emu_thread.h"
+#include "frontend_common/boot.h"
 #include "qt_common/qt_common.h"
-#include "video_core/gpu.h"
 #include "video_core/rasterizer_interface.h"
-#include "video_core/renderer_base.h"
 
 namespace {
 
@@ -40,37 +37,16 @@ EmuThread::~EmuThread() = default;
 void EmuThread::run() {
     Common::SetCurrentThreadName("EmuControlThread");
 
-    auto& gpu = QtCommon::system->GPU();
     auto stop_token = m_stop_source.get_token();
 
     QtCommon::system->RegisterHostThread();
 
-    // Main process has been loaded. Make the context current to this thread and begin GPU and CPU
-    // execution.
-    gpu.ObtainContext();
-
-    NoteLoadStage(VideoCore::LoadCallbackStage::Prepare, 0, 0);
-    emit LoadProgress(VideoCore::LoadCallbackStage::Prepare, 0, 0);
-    if (Settings::values.use_disk_shader_cache.GetValue()) {
-        QtCommon::system->Renderer().ReadRasterizer()->LoadDiskResources(
-            QtCommon::system->GetApplicationProcessProgramID(), stop_token,
-            [this](VideoCore::LoadCallbackStage stage, std::size_t value, std::size_t total) {
-                NoteLoadStage(stage, value, total);
-                emit LoadProgress(stage, value, total);
-            });
-    }
-    NoteLoadStage(VideoCore::LoadCallbackStage::Complete, 0, 0);
-    emit LoadProgress(VideoCore::LoadCallbackStage::Complete, 0, 0);
-
-    gpu.ReleaseContext();
-    gpu.Start();
-
-    // After a close during the shader cache load, the guest cores never start: starting them
-    // then started the services just as they were closed, and a service left halfway (AM, with
-    // its applet manager locked) blocked the next boot. Stopped, the core threads just leave.
-    if (!stop_token.stop_requested()) {
-        QtCommon::system->GetCpuManager().OnGpuReady();
-    }
+    FrontendCommon::StartLoadedGame(
+        *QtCommon::system, stop_token,
+        [this](VideoCore::LoadCallbackStage stage, std::size_t value, std::size_t total) {
+            NoteLoadStage(stage, value, total);
+            emit LoadProgress(stage, value, total);
+        });
 
     if (QtCommon::system->DebuggerEnabled()) {
         QtCommon::system->InitializeDebugger();
@@ -116,34 +92,18 @@ void EmuThread::run() {
 }
 
 void EmuThread::ReloadDiskShaderCache(u64 program_id) {
-    if (!Settings::values.use_disk_shader_cache.GetValue()) {
-        return;
-    }
-
-    LOG_INFO(Frontend, "Reloading disk shader cache for {:016X}", program_id);
-
-    auto& system = *QtCommon::system;
-    auto& gpu = system.GPU();
-
-    system.Pause();
-    if (!gpu.WaitForIdle()) {
-        return;
-    }
-    gpu.ObtainContext();
-
-    emit ShaderCacheReloadStarted();
-    NoteLoadStage(VideoCore::LoadCallbackStage::Prepare, 0, 0);
-    emit LoadProgress(VideoCore::LoadCallbackStage::Prepare, 0, 0);
-    system.Renderer().ReadRasterizer()->LoadDiskResources(program_id, m_stop_source.get_token(),
+    FrontendCommon::ReloadDiskShaderCache(
+        *QtCommon::system, program_id, m_stop_source.get_token(),
         [this](VideoCore::LoadCallbackStage stage, std::size_t value, std::size_t total) {
+            if (stage == VideoCore::LoadCallbackStage::Prepare) {
+                emit ShaderCacheReloadStarted();
+            }
             NoteLoadStage(stage, value, total);
             emit LoadProgress(stage, value, total);
+            if (stage == VideoCore::LoadCallbackStage::Complete) {
+                emit ShaderCacheReloadFinished();
+            }
         });
-    NoteLoadStage(VideoCore::LoadCallbackStage::Complete, 0, 0);
-    emit LoadProgress(VideoCore::LoadCallbackStage::Complete, 0, 0);
-    emit ShaderCacheReloadFinished();
-
-    gpu.ReleaseContext();
 }
 
 // Unlock while emitting signals so that the main thread can

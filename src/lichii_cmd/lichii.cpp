@@ -47,7 +47,6 @@
 #include "common/string_util.h"
 #include "core/core.h"
 #include "core/core_timing.h"
-#include "core/cpu_manager.h"
 #include "core/crypto/key_manager.h"
 #include "core/file_sys/common_funcs.h"
 #include "core/file_sys/nup_writer.h"
@@ -57,8 +56,8 @@
 #include "core/hle/service/acc/profile_manager.h"
 #include "core/hle/service/am/applet_manager.h"
 #include "core/hle/service/bcat/backend/nextendo.h"
-#include "core/hle/service/filesystem/filesystem.h"
 #include "core/loader/loader.h"
+#include "frontend_common/boot.h"
 #include "frontend_common/config.h"
 #include "frontend_common/profile_import.h"
 #include "input_common/drivers/keyboard.h"
@@ -68,17 +67,11 @@
 #include "video_core/gpu.h"
 #include "video_core/gpu_trace/replay.h"
 #include "video_core/gpu_trace/sample.h"
-#include "video_core/rasterizer_interface.h"
-#include "video_core/renderer_base.h"
 #include "video_core/shader_warm/shader_warm_builder.h"
 #include "lichii_cmd/emu_window/emu_window_sdl3.h"
 #include "lichii_cmd/key_script.h"
 #include "lichii_cmd/emu_window/emu_window_sdl3_null.h"
 #include "lichii_cmd/emu_window/emu_window_sdl3_vk.h"
-
-#if defined(__unix__) || defined(__APPLE__)
-#include <sys/resource.h>
-#endif
 
 #ifdef _WIN32
 // windows.h needs to be included before shellapi.h
@@ -572,16 +565,8 @@ extern "C" SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
         freopen("CONOUT$", "wb", stdout);
         freopen("CONOUT$", "wb", stderr);
     }
-    // Raise the CRT's open-file limit like the Qt frontend: loose RomFS folders keep thousands of
-    // files open through the VFS cache.
-    _setmaxstdio(8192);
-#elif defined(__unix__) || defined(__APPLE__)
-    // Same for the open file limit (macOS shells default to 256).
-    if (struct rlimit rl; getrlimit(RLIMIT_NOFILE, &rl) == 0) {
-        rl.rlim_cur = std::min<rlim_t>(8192, rl.rlim_max);
-        setrlimit(RLIMIT_NOFILE, &rl);
-    }
 #endif
+    FrontendCommon::RaiseOpenFileLimit();
 
     try {
         FrontendCommon::CheckLegacyProfileBeforeConfig();
@@ -691,28 +676,9 @@ extern "C" SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
     state->system.CoreTiming().SetTimerResolutionNs(Common::Windows::GetCurrentTimerResolution());
 #endif
 
-    state->system.SetContentProvider(std::make_unique<FileSys::ContentProviderUnion>());
-    // Holds the updates and DLC an NX archive brings, as the Qt frontend does.
     static FileSys::ManualContentProvider manual_provider;
-    state->system.RegisterContentProvider(FileSys::ContentProviderUnionSlot::FrontendManual,
-                                          &manual_provider);
-    state->system.SetFilesystem(std::make_shared<FileSys::RealVfsFilesystem>());
-    state->system.GetFileSystemController().CreateFactories(*state->system.GetFilesystem());
-    // The booted NSP's or XCI's control data (NACP) comes from this provider, which the Qt game
-    // list fills; without it the game reads an empty NACP.
-    if (const auto file =
-            state->system.GetFilesystem()->OpenFile(lp.filepath, FileSys::OpenMode::Read)) {
-        switch (Loader::IdentifyFile(file)) {
-        case Loader::FileType::NSP:
-        case Loader::FileType::NSZ:
-        case Loader::FileType::XCI:
-        case Loader::FileType::XCZ:
-            void(manual_provider.AddEntriesFromContainer(file));
-            break;
-        default:
-            break;
-        }
-    }
+    FrontendCommon::SetUpContent(state->system, manual_provider);
+    FrontendCommon::AddGameContent(state->system, manual_provider, lp.filepath);
     state->system.GetUserChannel().clear();
 
     Service::AM::FrontendAppletParameters load_parameters{
@@ -836,15 +802,7 @@ extern "C" SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
         }
     }
 
-    // Core is loaded, start the GPU (makes the GPU contexts current to this thread)
-    state->system.GPU().Start();
-    state->system.GetCpuManager().OnGpuReady();
-
-    if (Settings::values.use_disk_shader_cache.GetValue()) {
-        state->system.Renderer().ReadRasterizer()->LoadDiskResources(
-            state->system.GetApplicationProcessProgramID(), join_failure.get_token(),
-            [](VideoCore::LoadCallbackStage, size_t value, size_t total) {});
-    }
+    FrontendCommon::StartLoadedGame(state->system, join_failure.get_token());
     if (join_failure.stop_requested()) {
         return SDL_APP_FAILURE;
     }
@@ -880,26 +838,10 @@ extern "C" SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
     // QLaunch launched applications (should) now reload shader cache.
     static std::mutex shader_cache_reload_mutex;
     state->system.RegisterApplicationChangedCallback([&state](u64 changed_program_id) {
-        if (!Settings::values.use_disk_shader_cache.GetValue()) {
-            return;
-        }
-
         std::scoped_lock lk{shader_cache_reload_mutex};
-
-        LOG_INFO(Frontend, "Reloading disk shader cache for {:016X}", changed_program_id);
-
-        state->system.Pause();
-        if (!state->system.GPU().WaitForIdle()) {
-            return;
+        if (FrontendCommon::ReloadDiskShaderCache(state->system, changed_program_id)) {
+            state->system.Run();
         }
-        state->system.GPU().ObtainContext();
-
-        state->system.Renderer().ReadRasterizer()->LoadDiskResources(
-            changed_program_id, std::stop_token{},
-            [](VideoCore::LoadCallbackStage, size_t, size_t) {});
-
-        state->system.GPU().ReleaseContext();
-        state->system.Run();
     });
 
     void(state->system.Run());

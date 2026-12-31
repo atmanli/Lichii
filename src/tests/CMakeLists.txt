@@ -960,8 +960,14 @@ if (NOT ANDROID)
                                  input_common/dualsense_haptics.cpp
                                  input_common/joycon_subcommand_response.cpp
                                  input_common/rumble_mapping.cpp
+                                 input_common/steam_input_gyro.cpp
                                  input_common/switch2_protocol.cpp)
     target_link_libraries(tests PRIVATE SDL3::SDL3)
+
+    add_executable(steam_input_gyro_tests input_common/steam_input_gyro.cpp)
+    target_link_libraries(steam_input_gyro_tests PRIVATE input_common common SDL3::SDL3
+                                                         Catch2::Catch2WithMain)
+    add_test(NAME steam_input_gyro_tests COMMAND steam_input_gyro_tests)
 
     if (ENABLE_CUBEB AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_sources(tests PRIVATE audio_core/cubeb_alsa.cpp)

@@ -14,6 +14,7 @@
 #include <unistd.h>
 #endif
 
+#include <algorithm>
 #include <atomic>
 
 #include "common/host_memory.h"
@@ -88,7 +89,7 @@ std::array<std::optional<u64>, Count> ReadProc(const char* path,
 
 #endif
 
-void ReadPc(Numbers& numbers) {
+void ReadPc(Numbers& numbers, [[maybe_unused]] bool reuse) {
 #ifdef _WIN32
     MEMORYSTATUSEX status{};
     status.dwLength = sizeof(status);
@@ -119,11 +120,13 @@ void ReadPc(Numbers& numbers) {
         numbers.pc_left = (u64{pages.free_count} + pages.external_page_count) * vm_kernel_page_size;
     }
     mach_port_deallocate(mach_task_self(), host);
-    task_vm_info_data_t task{};
-    count = TASK_VM_INFO_COUNT;
-    if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&task), &count) ==
-        KERN_SUCCESS) {
-        numbers.pc_lichii = task.phys_footprint;
+    if (const auto footprint = HostMemory::ReadFootprint(reuse)) {
+        // It has the game's memory once for each mapping it was used through.
+        if (footprint->twice) {
+            numbers.pc_lichii = footprint->bytes - (std::min)(*footprint->twice, footprint->bytes);
+        } else {
+            numbers.pc_lichii_most = footprint->bytes;
+        }
     }
 #elif defined(__linux__)
     const auto [ram, available, swap, swap_free] = ReadProc<4>(
@@ -144,11 +147,9 @@ void ReadPc(Numbers& numbers) {
 #endif
 }
 
-} // Anonymous namespace
-
-Numbers Now(const Refused& refused) noexcept {
+Numbers ReadAll(const Refused& refused, bool reuse) {
     Numbers numbers;
-    ReadPc(numbers);
+    ReadPc(numbers, reuse);
     numbers.graphics_used = Read(graphics_used);
     numbers.graphics_available = Read(graphics_available);
     numbers.refused_pc = Read(refused_guest);
@@ -158,6 +159,12 @@ Numbers Now(const Refused& refused) noexcept {
         numbers.refused_graphics = refused.bytes;
     }
     return numbers;
+}
+
+} // Anonymous namespace
+
+Numbers Now(const Refused& refused) noexcept {
+    return ReadAll(refused, false);
 }
 
 void NoteGraphics(u64 used, u64 available) noexcept {
@@ -170,7 +177,7 @@ void ForgetGraphics() noexcept {
 }
 
 void NoteRefused(const Refused& refused) noexcept {
-    const Numbers numbers = Now(refused);
+    const Numbers numbers = ReadAll(refused, true);
     for (size_t i = 0; i < Names.size(); ++i) {
         last_refusal[i].store((numbers.*Names[i].second).value_or(Missing),
                               std::memory_order_relaxed);

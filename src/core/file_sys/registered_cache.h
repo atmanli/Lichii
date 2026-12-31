@@ -6,11 +6,16 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <shared_mutex>
+#include <span>
 #include <string>
+#include <utility>
 #include <vector>
 #include "common/container/unordered_map.h"
 #include <boost/container/flat_map.hpp>
@@ -225,6 +230,7 @@ private:
     VirtualDir dir;
     ContentProviderParsingFunction parser;
 
+    mutable std::shared_mutex meta_mutex;
     // maps tid -> NcaID of meta
     ::Common::unordered_map<u64, NcaID> meta_id;
     // maps tid -> meta
@@ -245,13 +251,19 @@ enum class ContentProviderUnionSlot {
 // Combines multiple ContentProvider(s) (i.e. SysNAND, UserNAND, SDMC) into one interface.
 class ContentProviderUnion : public ContentProvider {
 public:
+    ContentProviderUnion();
     ~ContentProviderUnion() override;
 
     const ContentProviderUnion* AsUnion() const override {
         return this;
     }
 
+    using SlotProvider = std::pair<ContentProviderUnionSlot, std::shared_ptr<ContentProvider>>;
+
+    void SetSlot(ContentProviderUnionSlot slot, std::shared_ptr<ContentProvider> provider);
     void SetSlot(ContentProviderUnionSlot slot, ContentProvider* provider);
+    void SetSlot(ContentProviderUnionSlot slot, std::nullptr_t);
+    void SetSlots(std::span<const SlotProvider> slots);
     void Refresh() override;
     bool HasEntry(u64 title_id, ContentRecordType type) const override;
     std::optional<u32> GetEntryVersion(u64 title_id) const override;
@@ -262,10 +274,9 @@ public:
         std::optional<TitleType> title_type, std::optional<ContentRecordType> record_type,
         std::optional<u64> title_id) const override;
 
-    const ExternalContentProvider* GetExternalProvider() const;
-    [[nodiscard]] inline const ContentProvider* GetSlotProvider(ContentProviderUnionSlot slot) const {
-        return providers[size_t(slot)];
-    }
+    std::shared_ptr<const ExternalContentProvider> GetExternalProvider() const;
+    [[nodiscard]] std::shared_ptr<const ContentProvider> GetSlotProvider(
+        ContentProviderUnionSlot slot) const;
 
     std::vector<std::pair<ContentProviderUnionSlot, ContentProviderEntry>> ListEntriesFilterOrigin(
         std::optional<ContentProviderUnionSlot> origin = {},
@@ -274,7 +285,9 @@ public:
 
     std::optional<ContentProviderUnionSlot> GetSlotForEntry(u64 title_id, ContentRecordType type) const;
 private:
-    std::array<ContentProvider*, size_t(ContentProviderUnionSlot::Count)> providers;
+    mutable std::shared_mutex mutex;
+    std::array<std::shared_ptr<ContentProvider>, size_t(ContentProviderUnionSlot::Count)>
+        providers{};
 };
 
 class ManualContentProvider : public ContentProvider {
@@ -321,6 +334,7 @@ public:
     VirtualFile GetEntryForVersion(u64 title_id, ContentRecordType type, u32 version) const;
 
 private:
+    mutable std::shared_mutex mutex;
     std::map<std::tuple<TitleType, ContentRecordType, u64>, VirtualFile> entries;
     std::vector<ExternalUpdateEntry> multi_version_entries;
     GameListApplicationPaths application_paths;
@@ -353,6 +367,7 @@ private:
     void ProcessNSP(const VirtualFile& file);
     void ProcessXCI(const VirtualFile& file);
 
+    mutable std::shared_mutex mutex;
     std::vector<VirtualDir> load_dirs;
     ::Common::unordered_map<std::tuple<u64, ContentRecordType, TitleType>, VirtualFile> entries;
     ::Common::unordered_map<u64, u32> versions;

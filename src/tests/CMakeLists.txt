@@ -988,7 +988,8 @@ if (NOT ANDROID)
     add_executable(two_controllers_tests
         core/scoped_system_test_context.cpp
         input_common/two_controllers.cpp
-        ../lichii/util/controller_auto_assign.cpp)
+        ../lichii/util/controller_auto_assign.cpp
+        ../lichii/util/controller_disconnect_watcher.cpp)
     target_link_libraries(two_controllers_tests PRIVATE common core frontend_common hid_core
         input_common video_core
         SDL3::SDL3 Catch2::Catch2WithMain ${PLATFORM_LIBRARIES})

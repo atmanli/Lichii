@@ -6,14 +6,11 @@
 #include <string>
 
 #include "common/common_types.h"
+#include "common/host_memory.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
 struct VmaAllocator_T;
 using VmaAllocator = VmaAllocator_T*;
-
-namespace Common {
-class HostMemory;
-}
 
 namespace Vulkan {
 class Device;
@@ -32,12 +29,24 @@ constexpr VkBufferUsageFlags POOL_BUFFER_USAGE_ADDRESSABLE =
     POOL_BUFFER_USAGE | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
 
 struct ImportedBuffer {
+    ImportedBuffer() = default;
+    ImportedBuffer(ImportedBuffer&&) = default;
+    /// It would unmap the old view before the memory imported through it goes.
+    ImportedBuffer& operator=(ImportedBuffer&&) = delete;
+
+    Common::ImportView view; ///< First, so that it goes after that memory.
     vk::DeviceMemory memory;
     vk::Buffer buffer;
     VkDeviceSize size{};
 };
 
 struct ImportedChunk {
+    ImportedChunk() = default;
+    ImportedChunk(ImportedChunk&&) = default;
+    /// It would unmap the old view before the memory imported through it goes.
+    ImportedChunk& operator=(ImportedChunk&&) = delete;
+
+    Common::ImportView view; ///< First, so that it goes after that memory.
     vk::DeviceMemory memory;
     u8* host{};
     VkDeviceSize size{};
@@ -65,13 +74,20 @@ public:
 
     [[nodiscard]] bool IsAligned(const void* ptr, u64 size) const noexcept;
 
-    VkResult Import(void* ptr, VkDeviceSize size, VkBufferUsageFlags usage, ImportedBuffer& out,
-                    std::string& error) const;
+    /// backing: the guest memory that ptr is in, or null when it is in none.
+    VkResult Import(void* ptr, VkDeviceSize size, const Common::HostMemory* backing,
+                    VkBufferUsageFlags usage, ImportedBuffer& out, std::string& error) const;
 
     [[nodiscard]] bool ProbeSharedMapping(VkBufferUsageFlags usage, std::string& error,
                                           VkResult& out_result) const;
 
-    static void MakeResident(const u8* ptr, VkDeviceSize size);
+    /// backing: the guest memory that ptr may be in, or null.
+    static void MakeResident(const u8* ptr, VkDeviceSize size, const Common::HostMemory* backing);
+
+    /// Maps the view to import [ptr, ptr + size) through and makes its pages resident there. With
+    /// no view, does what MakeResident does. Every page has to be committed.
+    [[nodiscard]] static Common::ImportView MapResident(const u8* ptr, VkDeviceSize size,
+                                                        const Common::HostMemory* backing);
 
     struct ImportTiming {
         u64 resident_ns{};

@@ -34,6 +34,7 @@
 #include "common/range_sets.h"
 #include "common/scope_exit.h"
 #include "common/slot_vector.h"
+#include "core/memory.h"
 #include "shader_recompiler/shader_info.h"
 #include "video_core/buffer_cache/buffer_base.h"
 #include "video_core/buffer_cache/read_trap_tracker.h"
@@ -491,8 +492,9 @@ public:
 
     std::optional<VideoCore::RasterizerDownloadArea> GetFlushArea(DAddr device_addr, u64 size);
 
-    /// The core consumed the read traps of these pages for a read the texture cache answered:
-    /// the next GPU write here must arm them again (GetFlushArea forgets them otherwise).
+    /// The core has no read traps on these pages any more: a read that this cache didn't answer
+    /// took them (GetFlushArea forgets them otherwise), or the memory was unmapped from the GPU,
+    /// and its traps may go with it. The next GPU write here must arm them again.
     void ForgetReadTraps(DAddr device_addr, u64 size) {
         read_trapped_ranges.Subtract(
             Common::AlignDown(device_addr, Core::DEVICE_PAGESIZE),
@@ -504,6 +506,19 @@ public:
     /// data reaches guest memory, so reads must ask the buffer cache (GetFlushArea).
     bool FlushesOnCpuRead() const {
         return !AsyncBufferDownloads();
+    }
+
+    /// Whether a guest CPU read of this range has to take `mutex`: to flush GPU writes, or to
+    /// forget the read traps it took. Neither on a Switch 2 page the GPU never wrote: ArmReadTraps
+    /// marks pages as written before it arms them. Nor where every fence downloads the GPU writes:
+    /// the guest's reads don't need the traps then.
+    bool ReadNeedsLock(DAddr device_addr, u64 size) const {
+        if (!Tegra::g_nx2_ampere.load(std::memory_order_relaxed)) {
+            return FlushesOnCpuRead();
+        }
+        // The download mode depends on the bound channel, so written pages always count.
+        return Tegra::Nx2MayBeGpuWritten(device_addr, size) &&
+               (FlushesOnCpuRead() || Core::Memory::Memory::SoftwareReadTraps());
     }
 
     bool InlineMemory(DAddr dest_address, size_t copy_size, std::span<const u8> inlined_buffer);
@@ -1782,6 +1797,11 @@ private:
         // Only the parts not armed yet: the core visits each page it is given, and a buffer the
         // GPU rewrites every frame is mostly still armed (the guest read a few of its pages).
         read_trapped_ranges.Arm(begin, end - begin, [this](DAddr part, u64 part_size) {
+            if (Tegra::g_nx2_ampere.load(std::memory_order_relaxed)) {
+                // A read that takes one of these traps must make this cache forget it, and it only
+                // takes the lock for that on pages with the mark (ReadNeedsLock).
+                Tegra::Nx2MarkGpuWritten(part, part_size);
+            }
             device_memory.ArmReadTraps(part, part_size);
         });
     }

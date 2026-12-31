@@ -5195,9 +5195,10 @@ VideoCore::RasterizerDownloadArea RasterizerVulkan::GetFlushArea(DAddr addr, u64
         return owed_area;
     }
     std::optional<VideoCore::RasterizerDownloadArea> texture_area;
+    VideoCore::ReadAreaLimits limits;
     if (texture_cache.page_filter.Any(addr, size)) {
         std::scoped_lock lock{texture_cache.mutex};
-        texture_area = texture_cache.GetFlushArea(addr, size);
+        texture_area = texture_cache.GetFlushArea(addr, size, &limits);
     }
     if (texture_area) {
         // The core disarmed the read's pages before asking, and skips later reads in this area,
@@ -5208,19 +5209,25 @@ VideoCore::RasterizerDownloadArea RasterizerVulkan::GetFlushArea(DAddr addr, u64
                                      texture_area->end_address - texture_area->start_address);
         return *texture_area;
     }
-    if (buffer_cache.FlushesOnCpuRead() &&
-        (!Tegra::g_nx2_ampere.load(std::memory_order_relaxed) ||
-         Tegra::Nx2MayBeGpuWritten(addr, size))) {
+    if (buffer_cache.ReadNeedsLock(addr, size)) {
+        // Deciding under the lock orders this against the back's writes: one before it is flushed
+        // here, one after it arms the core again.
         std::scoped_lock lock{buffer_cache.mutex};
-        auto area = buffer_cache.GetFlushArea(addr, size);
-        if (area) {
-            return *area;
+        if (buffer_cache.FlushesOnCpuRead()) {
+            if (auto area = buffer_cache.GetFlushArea(addr, size)) {
+                area->limits = limits;
+                return *area;
+            }
         }
+        // The core consumed the read's traps: counted as armed, the next GPU write here would not
+        // arm it.
+        buffer_cache.ForgetReadTraps(addr, size);
     }
     VideoCore::RasterizerDownloadArea new_area{
         .start_address = Common::AlignDown(addr, Core::DEVICE_PAGESIZE),
         .end_address = Common::AlignUp(addr + size, Core::DEVICE_PAGESIZE),
         .preemtive = true,
+        .limits = limits,
     };
     return new_area;
 }

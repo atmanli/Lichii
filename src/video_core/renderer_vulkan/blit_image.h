@@ -98,10 +98,11 @@ public:
                              StateTracker& state_tracker, DescriptorPool& descriptor_pool);
     ~BlitImageHelper();
 
+    /// With `clamp_to_edge`, a linear filter doesn't mix in what is outside of the source.
     void BlitColor(const Framebuffer* dst_framebuffer, const ImageView& src_image_view,
                    const Region2D& dst_region, const Region2D& src_region,
                    Tegra::Engines::Fermi2D::Filter filter,
-                   Tegra::Engines::Fermi2D::Operation operation);
+                   Tegra::Engines::Fermi2D::Operation operation, bool clamp_to_edge = false);
 
     void BlitColor(const Framebuffer* dst_framebuffer, VkImageView src_image_view,
                    VkImage src_image, VkSampler src_sampler, const Region2D& dst_region,
@@ -302,6 +303,7 @@ private:
     vk::ShaderModule convert_non_msaa_to_msaa_depth_frag;
     vk::ShaderModule convert_non_msaa_to_msaa_depth_stencil_frag;
     vk::Sampler linear_sampler;
+    vk::Sampler linear_edge_sampler;
     vk::Sampler nearest_sampler;
 
     std::vector<BlitImagePipelineKey> blit_color_keys;

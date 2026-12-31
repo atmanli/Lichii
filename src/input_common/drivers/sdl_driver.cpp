@@ -31,6 +31,9 @@
 #include "input_common/drivers/sdl_driver.h"
 #include "input_common/helpers/dualsense_haptics.h"
 #include "input_common/helpers/rumble_mapping.h"
+#ifdef _WIN32
+#include "input_common/helpers/switch_pro_motion_start.h"
+#endif
 #ifdef HAVE_RENHDRUM
 #include "input_common/drivers/renhdrum_api.h"
 #include "input_common/drivers/renhdrum_pad.h"
@@ -281,6 +284,9 @@ public:
 #ifdef HAVE_RENHDRUM
         renhdrum.Connect(game_controller);
 #endif
+#ifdef _WIN32
+        PrepareMotion();
+#endif
         EnableMotion();
     }
 
@@ -294,7 +300,54 @@ public:
         return reversed_axes;
     }
 
+#ifdef _WIN32
+    void PrepareMotion() {
+        waiting_for_neutral = false;
+        motion_start = {};
+        auto* const joystick = sdl_joystick.get();
+        auto* const pad = sdl_controller.get();
+        if (!joystick || !pad || SDL_GetJoystickVendor(joystick) != 0x057e ||
+            SDL_GetJoystickProduct(joystick) != 0x2009 ||
+            SDL_GetJoystickConnectionState(joystick) != SDL_JOYSTICK_CONNECTION_WIRELESS ||
+            GetJoystickBackend(SDL_GetJoystickGUID(joystick)) != "HIDAPI" ||
+            !SwitchProMotionStart::HasExpectedLayout(joystick)) {
+            return;
+        }
+        // Only auto leaves the pad in ordinary report mode until the first sensor request.
+        const char* const reports = SDL_GetHint(SDL_HINT_JOYSTICK_ENHANCED_REPORTS);
+        if (!reports || SDL_strcasecmp(reports, "auto") != 0) {
+            return;
+        }
+        // The binding UI must still see both sensors while activation is pending.
+        has_accel = SDL_GamepadHasSensor(pad, SDL_SENSOR_ACCEL);
+        has_gyro = SDL_GamepadHasSensor(pad, SDL_SENSOR_GYRO);
+        waiting_for_neutral = HasMotion();
+    }
+
+    bool WaitingForNeutral() const {
+        return waiting_for_neutral;
+    }
+
+    bool TryStartMotion() {
+        if (!waiting_for_neutral || !sdl_joystick || !SDL_JoystickConnected(sdl_joystick.get())) {
+            return true;
+        }
+        if (!motion_start.Ready(std::chrono::steady_clock::now(),
+                                SwitchProMotionStart::IsNeutral(sdl_joystick.get()))) {
+            return false;
+        }
+        waiting_for_neutral = false;
+        EnableMotion();
+        return true;
+    }
+#endif
+
     void EnableMotion() {
+#ifdef _WIN32
+        if (waiting_for_neutral) {
+            return;
+        }
+#endif
         if (!sdl_controller) {
             return;
         }
@@ -338,6 +391,11 @@ public:
     /// MaxMotionStallRetry while they stay silent.
     bool IsMotionStalled(std::chrono::steady_clock::time_point now) {
         std::scoped_lock lock{mutex};
+#ifdef _WIN32
+        if (waiting_for_neutral) {
+            return false;
+        }
+#endif
         if (!sdl_controller || !HasMotion() || now - last_motion_report < motion_stall_retry) {
             return false;
         }
@@ -679,6 +737,9 @@ public:
         sdl_joystick.reset(joystick);
         sdl_controller.reset(controller);
         reversed_axes = GetReversedStickAxes(GetBindings(controller));
+#ifdef _WIN32
+        PrepareMotion();
+#endif
     }
 
 #ifdef HAVE_RENHDRUM
@@ -890,6 +951,10 @@ private:
     bool motion_capabilities_logged{false};
     bool logged_accel{false};
     bool logged_gyro{false};
+#ifdef _WIN32
+    SwitchProMotionStart motion_start;
+    std::atomic_bool waiting_for_neutral{};
+#endif
     bool has_gyro{false};
     bool has_accel{false};
     bool has_vibration{false};
@@ -1128,6 +1193,11 @@ void SDLDriver::InitJoystick(SDL_JoystickID joystick_id) {
     }
     LabelJoystick(*joystick);
     joystick->EnableMotion();
+#ifdef _WIN32
+    if (joystick->WaitingForNeutral()) {
+        motion_waiters_changed = true;
+    }
+#endif
     SetBattery(joystick->GetPadIdentifier(),
                joystick->GetBatteryLevel(battery_state, battery_percent));
     LOG_INFO(Input, "{} connected on port {} (instance {}, {}), listed as \"{}\"",
@@ -1173,6 +1243,30 @@ void SDLDriver::PumpEvents() {
     switch2_ble->Pump();
 #endif
     SDL_PumpEvents();
+#ifdef _WIN32
+    if (motion_waiters_changed.exchange(false)) {
+        motion_waiters.clear();
+        std::scoped_lock lock{joystick_map_mutex};
+        for (const auto& [guid, joysticks] : joystick_map) {
+            for (const auto& joystick : joysticks) {
+                if (joystick->WaitingForNeutral()) {
+                    motion_waiters.emplace_back(joystick);
+                }
+            }
+        }
+    }
+    if (!motion_waiters.empty()) {
+        // Keep the SDL handles alive across the read and sensor request without holding the map.
+        SDL_LockJoysticks();
+        SCOPE_EXIT {
+            SDL_UnlockJoysticks();
+        };
+        std::erase_if(motion_waiters, [](const auto& entry) {
+            const auto joystick = entry.lock();
+            return !joystick || joystick->TryStartMotion();
+        });
+    }
+#endif
 #ifdef HAVE_RENHDRUM
     const bool enabled = Settings::values.enable_renhdrum.GetValue() &&
                          Settings::values.vibration_enabled.GetValue() && RenHDrum().Available();

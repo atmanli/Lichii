@@ -1109,14 +1109,7 @@ InstallResult RegisteredCache::InstallMeta(const NSP& nsp, const NCA& meta_nca,
         return result;
     };
 
-    // Install Metadata File
-    const auto meta_result = install_nca(meta_nca, meta_id_data);
-    if (meta_result != InstallResult::Success) {
-        rollback();
-        return meta_result;
-    }
-
-    // Install all the other NCAs
+    // Install the NCAs that the metadata names
     for (const auto& record : cnmt.GetContentRecords()) {
         // Ignore DeltaFragments, they are not useful to us
         if (record.type == ContentRecordType::DeltaFragment) {
@@ -1186,6 +1179,14 @@ InstallResult RegisteredCache::InstallMeta(const NSP& nsp, const NCA& meta_nca,
             rollback();
             return nca_result;
         }
+    }
+
+    // Install the metadata file last: if the process ends before that, a new start doesn't list
+    // this version without its content.
+    const auto meta_result = install_nca(meta_nca, meta_id_data);
+    if (meta_result != InstallResult::Success) {
+        rollback();
+        return meta_result;
     }
 
     if (const auto it = meta_ids.find(title_id); it != meta_ids.end()) {

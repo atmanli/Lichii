@@ -184,13 +184,20 @@ void State::ProcessData(std::span<const u8> read_buffer) {
             static_cast<u32>((std::min)(u64{regs.line_count}, u64{regs.dest.height - regs.dest.y} *
                                                                   (regs.dest.depth - origin_z)));
         const u32 bytes_per_pixel = 1U << bpp_shift;
-        const std::size_t dst_size = Tegra::Texture::CalculateSize(
-            true, bytes_per_pixel, width, regs.dest.height, regs.dest.depth,
-            regs.dest.BlockHeight(), regs.dest.BlockDepth());
+        const auto dst_size = Tegra::Texture::BlockLinearSize(
+            bytes_per_pixel, width, regs.dest.height, regs.dest.depth, regs.dest.BlockHeight(),
+            regs.dest.BlockDepth());
+        if (!dst_size) {
+            if (static std::atomic<u32> logged{};
+                logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+                LOG_WARNING(HW_GPU, "Skipping an inline upload to a surface of 4 GiB or more");
+            }
+            return;
+        }
 
         Tegra::Memory::GpuGuestMemoryScoped<u8,
                                             Tegra::Memory::GuestMemoryFlags::SafeReadCachedWrite>
-            tmp(memory_manager, address, dst_size, &tmp_buffer);
+            tmp(memory_manager, address, *dst_size, &tmp_buffer);
 
         Tegra::Texture::SwizzleSubrect(
             tmp, read_buffer, bytes_per_pixel, width, regs.dest.height, regs.dest.depth, x_offset,

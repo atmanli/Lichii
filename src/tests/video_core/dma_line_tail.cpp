@@ -125,6 +125,16 @@ struct DmaFixture {
     u32 origin_x = OriginX;
     u32 line_bytes = LineBytes;
 
+    /// The rest of the size of the block linear surfaces
+    struct Blocks {
+        u32 height = Height;
+        u32 depth = Depth;
+        u32 block_height = BlockHeight;
+        u32 block_depth = BlockDepth;
+    };
+    Blocks source_blocks;
+    Blocks destination_blocks;
+
     /// A copy of lines, at (origin_x, origin_y) of the block linear sides. A remap makes the units
     /// of 4 bytes.
     void CopyLines(const Side& source, const Side& destination, u32 lines = Lines, u32 remap = 0,
@@ -134,11 +144,11 @@ struct DmaFixture {
         const auto set = [&](u32 byte_offset, u32 value) {
             dma.CallMethod(system, byte_offset / 4, value, true);
         };
-        const auto surface = [&](u32 byte_offset, u32 layer) {
-            set(byte_offset, (BlockHeight << 4) | (BlockDepth << 8));
+        const auto surface = [&](u32 byte_offset, u32 layer, const Blocks& blocks) {
+            set(byte_offset, (blocks.block_height << 4) | (blocks.block_depth << 8));
             set(byte_offset + 0x4, width);
-            set(byte_offset + 0x8, Height);
-            set(byte_offset + 0xc, Depth);
+            set(byte_offset + 0x8, blocks.height);
+            set(byte_offset + 0xc, blocks.depth);
             set(byte_offset + 0x10, layer);
             set(byte_offset + 0x14, origin_x | (origin_y << 16));
         };
@@ -151,8 +161,8 @@ struct DmaFixture {
         set(0x418, line_bytes);
         set(0x41c, lines);
         set(0x708, remap);
-        surface(0x70c, destination.layer);
-        surface(0x728, source.layer);
+        surface(0x70c, destination.layer, destination_blocks);
+        surface(0x728, source.layer, source_blocks);
         // Non-pipelined, many lines, each side's layout
         const u32 launch =
             static_cast<u32>(MaxwellDMA::LaunchDMA::DataTransferType::NON_PIPELINED) |
@@ -193,11 +203,11 @@ struct DmaFixture {
         regs.line_length_in = line_bytes;
         regs.line_count = lines;
         regs.dest.address_low = static_cast<u32>(BlockLinear);
-        regs.dest.block_height.Assign(BlockHeight);
-        regs.dest.block_depth.Assign(BlockDepth);
+        regs.dest.block_height.Assign(destination_blocks.block_height);
+        regs.dest.block_depth.Assign(destination_blocks.block_depth);
         regs.dest.width = width;
-        regs.dest.height = Height;
-        regs.dest.depth = Depth;
+        regs.dest.height = destination_blocks.height;
+        regs.dest.depth = destination_blocks.depth;
         regs.dest.layer = layer;
         regs.dest.x = origin_x;
         regs.dest.y = origin_y;
@@ -598,6 +608,56 @@ TEST_CASE("Rows of a copy end with the surface", "[video_core][dma][dma_rows]") 
                     origin_y);
         CHECK(std::ranges::equal(std::span{f.Bytes(F::Pitch), expected.size()}, expected));
     }
+}
+
+TEST_CASE("The size of a block linear surface doesn't wrap", "[video_core][dma][dma_sizes]") {
+    using Tegra::Texture::BlockLinearSize;
+    CHECK(BlockLinearSize(4, 100, 20, 5, 1, 1) ==
+          Tegra::Texture::CalculateSize(true, 4, 100, 20, 5, 1, 1));
+    CHECK(BlockLinearSize(1, 64, 8, 0, 0, 0) == 0U);
+    // The largest one, and the next by each extent
+    CHECK(BlockLinearSize(1, 0x10000, 0xfff8, 1, 0, 0) == 0xfff80000U);
+    CHECK_FALSE(BlockLinearSize(1, 0x10000, 0xfff9, 1, 0, 0));
+    CHECK_FALSE(BlockLinearSize(16, 0x1001, 0xfff8, 1, 0, 0));
+    CHECK_FALSE(BlockLinearSize(1, 0x10000, 0xfff8, 2, 0, 0));
+    CHECK_FALSE(BlockLinearSize(1, 64, 8, 1, 15, 15));
+    CHECK_FALSE(BlockLinearSize(16, 0xffffffff, 0xffffffff, 0xffffffff, 15, 15));
+}
+
+TEST_CASE("Copies with a surface of 4 GiB or more write nothing", "[video_core][dma][dma_sizes]") {
+    DmaFixture f;
+    using F = DmaFixture;
+    // In 32 bits the size of the first one wraps to a small one, and that of the second one to
+    // nothing: its blocks alone are larger.
+    const bool by_blocks = GENERATE(false, true);
+    const u32 origin_y = by_blocks ? 0 : GENERATE(0U, 8U);
+    CAPTURE(by_blocks, origin_y);
+    f.width = by_blocks ? 64 : 0x10000;
+    f.origin_x = 0;
+    f.line_bytes = 16;
+    const F::Blocks huge = by_blocks ? F::Blocks{8, 1, 15, 15} : F::Blocks{0x10008, 1, 0, 0};
+    const F::Blocks small{16, 1, 0, 0};
+    const std::vector<u8> memory = Pattern(0x20000);
+    std::ranges::copy(memory, f.bytes);
+    f.source_blocks = f.destination_blocks = huge;
+    SECTION("inline upload") {
+        f.UploadLines(std::vector<u8>(16, 0xee), 0, 1, origin_y);
+    }
+    SECTION("pitch to block linear") {
+        f.CopyLines({F::Pitch, 64, 0}, {F::BlockLinear, 0, 0}, 1, 0, origin_y);
+    }
+    SECTION("block linear to pitch") {
+        f.CopyLines({F::BlockLinear, 0, 0}, {F::Pitch, 64, 0}, 1, 0, origin_y);
+    }
+    SECTION("block linear to block linear, from it") {
+        f.destination_blocks = small;
+        f.CopyLines({F::BlockLinear, 0, 0}, {F::BlockLinear + 0x8000, 0, 0}, 1, 0, origin_y);
+    }
+    SECTION("block linear to block linear, to it") {
+        f.source_blocks = small;
+        f.CopyLines({F::BlockLinear, 0, 0}, {F::BlockLinear + 0x8000, 0, 0}, 1, 0, origin_y);
+    }
+    CHECK(std::ranges::equal(std::span{f.bytes, memory.size()}, memory));
 }
 
 TEST_CASE("Lines from below a surface write nothing", "[video_core][dma][dma_limits]") {

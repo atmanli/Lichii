@@ -361,7 +361,7 @@ template <class P>
 void BufferCache<P>::WriteMemory(DAddr device_addr, u64 size, bool keep_page_gpu_data,
                                  bool engine_write, bool already_claimed) {
     Nx2NoteListHostWrite(device_addr, size);
-    NoteUniformWrite(device_addr, size);
+    NoteUniformWrite(device_addr, size, !engine_write);
     // EDEN_NX2_READ_CHECK: a newer value where an early download landed, as ClearDownload
     // forgets one over GPU-modified bytes: without early downloads the write had taken the bytes
     // out of the GPU-modified ones, and the read's synchronous flush leaves them. Landed bytes

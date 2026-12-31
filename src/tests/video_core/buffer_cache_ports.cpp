@@ -1958,6 +1958,31 @@ TEST_CASE("Uniform keep ends where the CPU may have synchronised and at memory m
     REQUIRE(f.Counts().kept == 7);
 }
 
+TEST_CASE("Uniform keep ends when the CPU untracked its page and an upload tracked it again",
+          "[buffer_ports]") {
+    KeepFixture f{nullptr};
+    const VideoCommon::Nx2FastDraw::Delta unchanged{};
+    f.Draw(nullptr);
+    f.Draw(&unchanged);
+    REQUIRE(f.Counts().kept == 1);
+
+    // The CPU writes other bytes of the page: noticed, and the page is no longer watched.
+    f.cache->WriteMemory(0x10000, 8);
+    // In the same sync the keep holds.
+    f.Draw(&unchanged);
+    REQUIRE(f.Counts().kept == 2);
+
+    // It then rewrites the uniforms, which nothing notices.
+    f.UboBytes()[0x10] = 5;
+    VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::Fence);
+    // A dispatch uploads other data of the page, which is watched again before the next draw.
+    Access::Upload(*f.cache, f.id, 0x10000, 0x100);
+    f.Draw(&unchanged);
+    REQUIRE(f.Counts().kept == 2);
+    f.Draw(&unchanged);
+    REQUIRE(f.Counts().kept == 3);
+}
+
 TEST_CASE("RemapSerial advances when a big page overrides a non-zero small page",
           "[buffer_ports]") {
     Fixture f;

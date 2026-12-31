@@ -102,6 +102,19 @@ TEST_CASE("NVN pending write index: every overlapping write is visited", "[nvn]"
     CHECK(dead == 0);
 }
 
+TEST_CASE("NVN word blocks: neighbours take slots of their own", "[nvn]") {
+    using Vulkan::Nvn::WordBlock;
+    for (const u64 slots : {4096, 16384, 65536}) {
+        std::set<u64> taken;
+        for (u64 i = 0; i < slots / 2; ++i) {
+            const u64 slot = WordBlock::Slot(0x200000 + i, slots);
+            REQUIRE(slot < slots);
+            taken.insert(slot);
+        }
+        CHECK(taken.size() == slots / 2);
+    }
+}
+
 TEST_CASE("NVN written words: covered only after every word was noted", "[nvn]") {
     using Vulkan::Nvn::WordBlock;
     auto words = std::make_unique<Vulkan::Nvn::WrittenWords>();

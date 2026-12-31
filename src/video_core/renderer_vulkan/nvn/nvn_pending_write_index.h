@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <bitset>
 #include <cstddef>
 #include <unordered_map>
@@ -153,7 +154,8 @@ struct WordBlock {
     }
 
     [[nodiscard]] static u64 Slot(u64 block, u64 slots) noexcept {
-        return ((block * 0x9e3779b97f4a7c15ULL) >> 32) & (slots - 1);
+        // The top bits: those in the middle put neighbours on one slot at any table size.
+        return (block * 0x9e3779b97f4a7c15ULL) >> (65 - std::bit_width(slots));
     }
 };
 

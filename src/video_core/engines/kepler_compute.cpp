@@ -1722,9 +1722,12 @@ void KeplerCompute::CaptureFireEmblemJitter() {
     if (!ValidInput(color, dlss_chain.spatial_only)) {
         return;
     }
+    const auto number = [&](u32 offset) {
+        return std::bit_cast<f32>(memory_manager.Read<u32>(address + offset));
+    };
     fe_upscale_jitter.Capture(color.Address(), color.Width(), color.Height(),
-        {std::bit_cast<f32>(memory_manager.Read<u32>(address + jitter_offset)),
-         std::bit_cast<f32>(memory_manager.Read<u32>(address + jitter_offset + sizeof(f32)))});
+                              PrepassJitter(dlss_chain.adjacent_handles, number(jitter_offset),
+                                            number(jitter_offset + 4)));
     if (!dlss_chain.spatial_only) {
         RememberDlssMotionVectors();
     }
@@ -2341,7 +2344,7 @@ bool KeplerCompute::TryFireEmblemUpscale(bool allow_history) {
             UpscaleSurface(*input, input_format), UpscaleSurface(*output, output_format),
             history ? UpscaleSurface(*motion, Tegra::RenderTargetFormat::R16G16_FLOAT) : Fermi2D::Surface{},
             history && depth ? &*depth : nullptr, jitter->offset,
-            history ? std::array{1.0f, 1.0f} : std::array{0.0f, 0.0f}, history);
+            history ? MotionScale(dlss_chain.adjacent_handles) : std::array{0.0f, 0.0f}, history);
     };
     bool done = upscale(use_history);
     if (!done && use_history) {

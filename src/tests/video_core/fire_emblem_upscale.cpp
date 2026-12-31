@@ -145,6 +145,22 @@ TEST_CASE("FE substitute completion is not a cached shader rejection", "[fe_upsc
     REQUIRE(completed);
 }
 
+TEST_CASE("Fast Fusion stores the jitter as y, x and its motion vectors in clip space",
+          "[fe_upscale]") {
+    const auto fast_fusion = FE::CapturedPasses(FE::FastFusionProgramId);
+    const auto fire_emblem = FE::CapturedPasses(FE::ProgramId);
+    REQUIRE(fast_fusion);
+    REQUIRE(fire_emblem);
+    // A captured frame: the prepass has 1/6, -0.25 where the output pass has x, y as -0.75, -1/3
+    // (the jitter less 0.5).
+    CHECK(FE::PrepassJitter(fast_fusion->adjacent_handles, 1.0f / 6, -0.25f) ==
+          std::array{-0.25f, 1.0f / 6});
+    CHECK(FE::MotionScale(fast_fusion->adjacent_handles) == std::array{0.5f, 0.5f});
+    CHECK(FE::PrepassJitter(fire_emblem->adjacent_handles, 0.25f, -0.125f) ==
+          std::array{0.25f, -0.125f});
+    CHECK(FE::MotionScale(fire_emblem->adjacent_handles) == std::array{1.0f, 1.0f});
+}
+
 TEST_CASE("FE camera jitter belongs to one output attempt", "[fe_upscale]") {
     FE::FrameJitter state;
     REQUIRE_FALSE(state.Take());

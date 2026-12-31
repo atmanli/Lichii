@@ -761,6 +761,11 @@ StagingBufferRef BufferCacheRuntime::DownloadStagingBuffer(size_t size, bool def
     return staging_pool.Request(size, MemoryUsage::Download, deferred);
 }
 
+std::optional<StagingBufferRef> BufferCacheRuntime::TryDownloadStagingBuffer(size_t size,
+                                                                             bool deferred) {
+    return staging_pool.TryRequest(size, MemoryUsage::Download, deferred);
+}
+
 void BufferCacheRuntime::BindTexelBuffer(const TexelSource& buffer, u32 offset, u32 size,
                                          VideoCore::Surface::PixelFormat format, bool is_image) {
     const bool is_null = buffer.is_null;

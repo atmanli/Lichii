@@ -129,6 +129,7 @@ protected:
     void ReadDebuggingValues();
     void ReadServiceValues();
     void ReadDisabledAddOnValues();
+    void ReadModSetValues();
     void ReadMiscellaneousValues();
     void ReadCpuValues();
     void ReadRendererValues();
@@ -161,6 +162,7 @@ protected:
     void SaveDebuggingValues();
     void SaveNetworkValues();
     void SaveDisabledAddOnValues();
+    void SaveModSetValues();
     void SaveMiscellaneousValues();
     void SaveCpuValues();
     void SaveRendererValues();

@@ -5,8 +5,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
-#include <iterator>
+#include <cstddef>
 #include <memory>
+#include <span>
 #include <utility>
 
 #include <fmt/format.h>
@@ -14,6 +15,8 @@
 #include <QDesktopServices>
 #include <QHash>
 #include <QHeaderView>
+#include <QInputDialog>
+#include <QLineEdit>
 #include <QMenu>
 #include <QMessageBox>
 #include <QSignalBlocker>
@@ -40,6 +43,34 @@
 #include "ui_configure_per_game_addons.h"
 #include "lichii/configuration/configure_input.h"
 #include "lichii/configuration/configure_per_game_addons.h"
+#include "lichii/spotlight/big_picture.h"
+#include "lichii/spotlight/theme.h"
+
+namespace {
+
+template <typename KeyFn>
+std::vector<Common::ModSetAddon> BuildModSetAddons(
+    const std::vector<QList<QStandardItem*>>& list_items, int patch_type_role,
+    int off_by_default_role, KeyFn&& addon_key) {
+    std::vector<Common::ModSetAddon> addons;
+    addons.reserve(list_items.size());
+    for (const auto& row : list_items) {
+        auto* const item = row.front();
+        const std::string key = addon_key(*item).toStdString();
+        const bool off_by_default = item->data(off_by_default_role).toBool();
+        addons.push_back(Common::ModSetAddon{
+            .key = key,
+            .enabled = item->checkState() == Qt::Checked,
+            .is_update =
+                item->data(patch_type_role).toInt() == static_cast<int>(FileSys::PatchType::Update),
+            .off_by_default = off_by_default,
+            .enabled_key = off_by_default ? FileSys::EnabledAddonKey(key) : std::string{},
+        });
+    }
+    return addons;
+}
+
+} // namespace
 
 ConfigurePerGameAddons::ConfigurePerGameAddons(Core::System& system_, QWidget* parent)
     : QWidget(parent), ui{std::make_unique<Ui::ConfigurePerGameAddons>()}, system{system_} {
@@ -78,9 +109,28 @@ ConfigurePerGameAddons::ConfigurePerGameAddons(Core::System& system_, QWidget* p
     ui->scrollArea->setLayout(layout);
 
     ui->scrollArea->setEnabled(!system.IsPoweredOn());
+    tree_view->setFocusPolicy(Qt::StrongFocus);
+    ui->mod_set_combo->setFocusPolicy(Qt::StrongFocus);
+    ui->save_mod_set->setFocusPolicy(Qt::StrongFocus);
+    ui->delete_mod_set->setFocusPolicy(Qt::StrongFocus);
+    ui->folder->setFocusPolicy(Qt::StrongFocus);
+    ui->zip->setFocusPolicy(Qt::StrongFocus);
+    ui->browse_mods->setFocusPolicy(Qt::StrongFocus);
+    const bool editable =
+        addons_loaded && mod_sets_loaded && title_id != 0 && !system.IsPoweredOn();
+    ui->mod_set_combo->setEnabled(editable);
+    ui->save_mod_set->setEnabled(editable);
+    ui->delete_mod_set->setEnabled(false);
 
     connect(item_model, &QStandardItemModel::itemChanged, this,
             &ConfigurePerGameAddons::OnItemChanged);
+
+    connect(ui->mod_set_combo, &QComboBox::activated, this,
+            &ConfigurePerGameAddons::OnModSetSelected);
+    connect(ui->save_mod_set, &QAbstractButton::clicked, this,
+            &ConfigurePerGameAddons::OnSaveModSet);
+    connect(ui->delete_mod_set, &QAbstractButton::clicked, this,
+            &ConfigurePerGameAddons::OnDeleteModSet);
 
     connect(ui->folder, &QAbstractButton::clicked, this, &ConfigurePerGameAddons::InstallModFolder);
     connect(ui->zip, &QAbstractButton::clicked, this, &ConfigurePerGameAddons::InstallModZip);
@@ -94,6 +144,9 @@ ConfigurePerGameAddons::ConfigurePerGameAddons(Core::System& system_, QWidget* p
 ConfigurePerGameAddons::~ConfigurePerGameAddons() = default;
 
 void ConfigurePerGameAddons::OnItemChanged(QStandardItem* item) {
+    if (applying_mod_set) {
+        return;
+    }
     if (update_items.size() > 1 && item->checkState() == Qt::Checked) {
         auto it = std::find(update_items.begin(), update_items.end(), item);
         if (it != update_items.end()) {
@@ -108,6 +161,19 @@ void ConfigurePerGameAddons::OnItemChanged(QStandardItem* item) {
             }
         }
     }
+    RefreshModSetControls();
+}
+
+QComboBox* ConfigurePerGameAddons::ModSetComboBox() const {
+    return ui->mod_set_combo;
+}
+
+QAbstractButton* ConfigurePerGameAddons::SaveModSetButton() const {
+    return ui->save_mod_set;
+}
+
+QAbstractButton* ConfigurePerGameAddons::DeleteModSetButton() const {
+    return ui->delete_mod_set;
 }
 
 QString ConfigurePerGameAddons::AddonKey(const QStandardItem& item) {
@@ -119,62 +185,130 @@ QString ConfigurePerGameAddons::AddonKey(const QStandardItem& item) {
     return item.text();
 }
 
+std::vector<Common::ModSetAddon> ConfigurePerGameAddons::CurrentModSetAddons() const {
+    return BuildModSetAddons(list_items, PATCH_TYPE, OFF_BY_DEFAULT, AddonKey);
+}
+
+void ConfigurePerGameAddons::RefreshModSetControls(std::string_view preferred_name) {
+    const std::string active_name =
+        preferred_name.empty() && ui->mod_set_combo->currentIndex() > 0
+            ? ui->mod_set_combo->currentText().toStdString()
+            : std::string{preferred_name};
+    ui->mod_set_combo->clear();
+    ui->mod_set_combo->addItem(tr("Custom"));
+    for (const auto& mod_set : pending_mod_sets) {
+        ui->mod_set_combo->addItem(QString::fromStdString(mod_set.name));
+    }
+
+    const auto addons = CurrentModSetAddons();
+    const auto match = Common::ResolveActiveModSet(pending_mod_sets, addons, active_name);
+    ui->mod_set_combo->setCurrentIndex(match ? static_cast<int>(*match) + 1 : 0);
+
+    const bool editable =
+        addons_loaded && mod_sets_loaded && title_id != 0 && !system.IsPoweredOn();
+    ui->mod_set_combo->setEnabled(editable);
+    ui->save_mod_set->setEnabled(editable);
+    ui->delete_mod_set->setEnabled(editable && match.has_value());
+}
+
+void ConfigurePerGameAddons::OnModSetSelected(int index) {
+    if (!addons_loaded || !mod_sets_loaded || title_id == 0 || system.IsPoweredOn()) {
+        return;
+    }
+    if (index <= 0) {
+        RefreshModSetControls();
+        return;
+    }
+    const auto set_index = static_cast<std::size_t>(index - 1);
+    if (set_index >= pending_mod_sets.size()) {
+        return;
+    }
+
+    const auto& mod_set = pending_mod_sets[set_index];
+    const auto addons = CurrentModSetAddons();
+    const auto states = Common::ResolveModSetAddonStates(addons, mod_set);
+    applying_mod_set = true;
+    for (std::size_t i = 0; i < list_items.size(); ++i) {
+        list_items[i].front()->setCheckState(states[i] ? Qt::Checked : Qt::Unchecked);
+    }
+    applying_mod_set = false;
+    tree_view->viewport()->update();
+    RefreshModSetControls(mod_set.name);
+}
+
+void ConfigurePerGameAddons::OnSaveModSet() {
+    if (!addons_loaded || !mod_sets_loaded || title_id == 0 || system.IsPoweredOn()) {
+        return;
+    }
+    const QString initial =
+        ui->mod_set_combo->currentIndex() > 0 ? ui->mod_set_combo->currentText() : QString{};
+    QWidget* const dialog_parent = window();
+    QInputDialog dialog(dialog_parent);
+    dialog.setWindowTitle(tr("Save Mod Set"));
+    dialog.setLabelText(tr("Mod set name:"));
+    dialog.setTextValue(initial);
+    if (auto* field = dialog.findChild<QLineEdit*>()) {
+        if (!Spotlight::IsBigPictureActive()) {
+            field->setMinimumWidth(302);
+        }
+    }
+    dialog.setProperty("spotlightIcon", QStringLiteral("text-aa"));
+    dialog.setProperty("spotlightIconTint", Spotlight::Color::Accent());
+    if (dialog.exec() != QDialog::Accepted) {
+        return;
+    }
+    const std::string saved_name = Common::TrimModSetName(dialog.textValue().toStdString());
+    if (!Common::CaptureModSet(pending_mod_sets, saved_name, CurrentModSetAddons())) {
+        QMessageBox::warning(dialog_parent, tr("Save Mod Set"),
+                             tr("Please enter a non-empty mod set name."));
+        return;
+    }
+    RefreshModSetControls(saved_name);
+}
+
+void ConfigurePerGameAddons::OnDeleteModSet() {
+    if (!addons_loaded || !mod_sets_loaded || title_id == 0 || system.IsPoweredOn()) {
+        return;
+    }
+    const int combo_index = ui->mod_set_combo->currentIndex();
+    if (combo_index <= 0) {
+        return;
+    }
+    Common::DeleteModSet(pending_mod_sets, ui->mod_set_combo->currentText().toStdString());
+    RefreshModSetControls();
+}
+
 void ConfigurePerGameAddons::ApplyConfiguration() {
-    std::vector<std::string> disabled_addons;
-
-    for (const auto& item : list_items) {
-        if (item.front()->checkState() == Qt::Unchecked) {
-            disabled_addons.push_back(AddonKey(*item.front()).toStdString());
+    if (addons_loaded) {
+        auto& stored = Settings::values.disabled_addons;
+        const auto previous = stored.find(title_id);
+        const std::span<const std::string> previous_disabled =
+            previous != stored.end() ? std::span<const std::string>{previous->second}
+                                     : std::span<const std::string>{};
+        std::vector<std::string> disabled_addons = Common::MergeAppliedDisabledAddons(
+            CurrentModSetAddons(), previous_disabled, show_installed_updates,
+            container_update_versions);
+        if (previous == stored.end() ? !disabled_addons.empty()
+                                     : previous->second != disabled_addons) {
+            if (disabled_addons.empty()) {
+                stored.erase(previous);
+            } else {
+                stored[title_id] = std::move(disabled_addons);
+            }
+            UISettings::values.is_game_list_reload_pending = true;
+        }
+        const QSignalBlocker block(item_model);
+        for (const auto& row : list_items) {
+            auto* const item = row.front();
+            item->setData(static_cast<int>(item->checkState()), LOADED_CHECK_STATE);
         }
     }
-
-    disabled_addons = FileSys::StoredDisabledAddons(title_id, std::move(disabled_addons));
-
-    auto& stored = Settings::values.disabled_addons;
-    const auto previous = stored.find(title_id);
-    if (!show_installed_updates && previous != stored.end()) {
-        // Checkable container update rows own their Update@<version> keys, and a stored Update
-        // once one of them is switched back on.
-        const auto own = [this](std::string_view key) {
-            return std::ranges::any_of(container_update_versions, [key](u32 version) {
-                return key == fmt::format("Update@{}", version);
-            });
-        };
-        const bool keep_update =
-            container_update_versions.empty() ||
-            (std::ranges::find(previous->second, "Update") != previous->second.end() &&
-             std::ranges::count_if(disabled_addons, own) ==
-                 std::ssize(container_update_versions));
-        if (keep_update) {
-            std::erase_if(disabled_addons, own);
-        }
-        std::ranges::copy_if(previous->second, std::back_inserter(disabled_addons),
-                             [&](std::string_view key) {
-                                 if (key == "Update (NAND)" || key == "Update (SDMC)") {
-                                     return true;
-                                 }
-                                 if (keep_update) {
-                                     return key == "Update" || key.starts_with("Update@");
-                                 }
-                                 return key.starts_with("Update@") && !own(key);
-                             });
-    }
-    std::ranges::sort(disabled_addons);
-    disabled_addons.erase(std::unique(disabled_addons.begin(), disabled_addons.end()),
-                          disabled_addons.end());
-    if (previous == stored.end() ? !disabled_addons.empty()
-                                 : previous->second != disabled_addons) {
-        if (disabled_addons.empty()) {
-            stored.erase(previous);
+    if (mod_sets_loaded && title_id != 0) {
+        if (pending_mod_sets.empty()) {
+            Settings::values.mod_sets.erase(title_id);
         } else {
-            stored[title_id] = std::move(disabled_addons);
+            Settings::values.mod_sets[title_id] = pending_mod_sets;
         }
-        UISettings::values.is_game_list_reload_pending = true;
-    }
-    const QSignalBlocker block(item_model);
-    for (const auto& row : list_items) {
-        auto* const item = row.front();
-        item->setData(static_cast<int>(item->checkState()), LOADED_CHECK_STATE);
     }
 }
 
@@ -184,15 +318,29 @@ void ConfigurePerGameAddons::LoadFromFile(FileSys::VirtualFile file_) {
 }
 
 void ConfigurePerGameAddons::SetFile(FileSys::VirtualFile file_) {
+    const bool changed = file != file_;
     file = std::move(file_);
+    if (changed && addons_loaded) {
+        addons_loaded = false;
+        RefreshModSetControls();
+    }
 }
 
 void ConfigurePerGameAddons::SetTitleId(u64 id) {
-    title_id = id;
+    if (title_id != id) {
+        title_id = id;
+        addons_loaded = false;
+        mod_sets_loaded = false;
+        pending_mod_sets.clear();
+    }
     ui->browse_mods->setEnabled(id != 0 && !system.IsPoweredOn());
+    RefreshModSetControls();
 }
 
 void ConfigurePerGameAddons::ReloadAfterModStore(const QSet<QString>& store_toggled) {
+    const std::string preferred_name = ui->mod_set_combo->currentIndex() > 0
+                                           ? ui->mod_set_combo->currentText().toStdString()
+                                           : std::string{};
     QHash<QString, Qt::CheckState> pending;
     for (const auto& row : list_items) {
         const auto& item = *row.front();
@@ -212,6 +360,7 @@ void ConfigurePerGameAddons::ReloadAfterModStore(const QSet<QString>& store_togg
             item->setCheckState(*it);
         }
     }
+    RefreshModSetControls(preferred_name);
 }
 
 void ConfigurePerGameAddons::InstallMods(const QStringList& mods, const QString& name) {
@@ -228,9 +377,7 @@ void ConfigurePerGameAddons::InstallMods(const QStringList& mods, const QString&
         QtCommon::Frontend::Success(tr("Mod Install Succeeded"),
                                     tr("Successfully installed all mods."));
 
-        item_model->removeRows(0, item_model->rowCount());
-        list_items.clear();
-        LoadConfiguration();
+        ReloadAfterModStore({});
 
         UISettings::values.is_game_list_reload_pending.exchange(true);
     } else {
@@ -310,8 +457,11 @@ void ConfigurePerGameAddons::AddonDeleteRequested(QList<QModelIndex> selected) {
                     .arg(line.toHtmlEscaped());
     }
     QMessageBox prompt(QMessageBox::Warning, tr("Delete add-on(s)?"), text,
-                       QMessageBox::Yes | QMessageBox::No, this);
+                       QMessageBox::Yes | QMessageBox::No, window());
     prompt.setTextFormat(Qt::RichText);
+    if (Spotlight::IsBigPictureActive()) {
+        prompt.setDefaultButton(QMessageBox::No);
+    }
     auto* yes = prompt.button(QMessageBox::Yes);
     yes->setProperty("kind", QStringLiteral("destructive"));
     yes->style()->unpolish(yes);
@@ -333,9 +483,7 @@ void ConfigurePerGameAddons::AddonDeleteRequested(QList<QModelIndex> selected) {
             tr("Failed to delete the following add-ons:\n%1\n\nCheck that no other program is "
                "using them and try again.")
                 .arg(failed.join(QStringLiteral("\n"))));
-        item_model->removeRows(0, item_model->rowCount());
-        list_items.clear();
-        LoadConfiguration();
+        ReloadAfterModStore({});
         UISettings::values.is_game_list_reload_pending.exchange(true);
         return;
     }
@@ -343,9 +491,7 @@ void ConfigurePerGameAddons::AddonDeleteRequested(QList<QModelIndex> selected) {
     QtCommon::Frontend::Success(tr("Successfully deleted"),
                                 tr("Successfully deleted all selected mods."));
 
-    item_model->removeRows(0, item_model->rowCount());
-    list_items.clear();
-    LoadConfiguration();
+    ReloadAfterModStore({});
 
     UISettings::values.is_game_list_reload_pending.exchange(true);
 }
@@ -376,7 +522,7 @@ void ConfigurePerGameAddons::showContextMenu(const QPoint& pos) {
         if (QFileInfo::exists(loc)) {
             QAction* open = menu.addAction(tr("&Open in File Manager"));
             connect(open, &QAction::triggered, this,
-                    [selected, loc]() { QDesktopServices::openUrl(QUrl::fromLocalFile(loc)); });
+                    [loc]() { QDesktopServices::openUrl(QUrl::fromLocalFile(loc)); });
         }
     }
 
@@ -393,10 +539,16 @@ void ConfigurePerGameAddons::changeEvent(QEvent* event) {
 
 void ConfigurePerGameAddons::RetranslateUI() {
     ui->retranslateUi(this);
+    RefreshModSetControls();
 }
 
 void ConfigurePerGameAddons::LoadConfiguration() {
+    addons_loaded = false;
+    update_items.clear();
+    list_items.clear();
+    item_model->removeRows(0, item_model->rowCount());
     if (file == nullptr) {
+        RefreshModSetControls();
         return;
     }
 
@@ -404,6 +556,7 @@ void ConfigurePerGameAddons::LoadConfiguration() {
                                    system.GetContentProvider()};
     const auto loader = Loader::GetLoader(system, file, title_id);
     if (!loader) {
+        RefreshModSetControls();
         return;
     }
     show_installed_updates = loader->BootsInstalledUpdate();
@@ -411,9 +564,15 @@ void ConfigurePerGameAddons::LoadConfiguration() {
     FileSys::VirtualFile update_raw;
     loader->ReadUpdateRaw(update_raw);
 
-    update_items.clear();
-    list_items.clear();
-    item_model->removeRows(0, item_model->rowCount());
+    if (!mod_sets_loaded) {
+        if (const auto it = Settings::values.mod_sets.find(title_id);
+            it != Settings::values.mod_sets.end()) {
+            pending_mod_sets = it->second;
+        } else {
+            pending_mod_sets.clear();
+        }
+        mod_sets_loaded = true;
+    }
 
     std::vector<FileSys::Patch> patches = pm.GetPatches(update_raw);
 
@@ -460,6 +619,7 @@ void ConfigurePerGameAddons::LoadConfiguration() {
         first_item->setText(name);
         first_item->setCheckable(true);
         first_item->setData(static_cast<int>(patch.type), PATCH_TYPE);
+        first_item->setData(patch.off_by_default, OFF_BY_DEFAULT);
         if (!patch.description.empty()) {
             first_item->setToolTip(QString::fromStdString(patch.description));
         }
@@ -498,5 +658,7 @@ void ConfigurePerGameAddons::LoadConfiguration() {
         item_model->appendRow(list_items.back());
     }
 
+    addons_loaded = true;
     tree_view->resizeColumnToContents(1);
+    RefreshModSetControls();
 }

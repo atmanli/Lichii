@@ -131,8 +131,10 @@ add_executable(tests
     audio_core/nx2_input_service.cpp
     audio_core/audio_in.cpp
     audio_core/mix_buffer_index.cpp
+    audio_core/mix_buffer_bounds.cpp
     audio_core/sysmix_sink.cpp
     audio_core/renderer_stalled_stream.cpp
+    audio_core/performance_history.cpp
     audio_core/sysmix_test_context.h
     video_core/ampere_starfox_test10.cpp
     video_core/ampere_yoshi_title.cpp
@@ -145,6 +147,7 @@ add_executable(tests
     video_core/join_whole_copy.cpp
     video_core/padded_square.cpp
     audio_core/command_generator_bounds.cpp
+    audio_core/effect_counts.cpp
     audio_core/batch_decoder.cpp
     audio_core/memory_pool_contains.cpp
     audio_core/adpcm_decode.cpp

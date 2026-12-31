@@ -842,6 +842,10 @@ u64 BufferCacheRuntime::GetMaxStorageBufferRange() const {
     return device.GetMaxStorageBufferRange();
 }
 
+u64 BufferCacheRuntime::GetMaxTransformFeedbackBufferSize() const {
+    return device.GetMaxTransformFeedbackBufferSize();
+}
+
 void BufferCacheRuntime::TickFrame([[maybe_unused]] Common::SlotVector<Buffer>& slot_buffers) noexcept {
     const u64 tick = scheduler.CurrentTick();
     const u64 completed_tick = master_semaphore.KnownGpuTick();

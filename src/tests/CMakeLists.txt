@@ -954,6 +954,7 @@ target_sources(shader_translation_tests PRIVATE video_core/shader_goto_statement
 target_compile_definitions(shader_translation_tests PRIVATE
     SHADER_SWEEP_FIXTURES="${PROJECT_SOURCE_DIR}/tools/shader-sweep/fixtures")
 target_sources(shader_translation_tests PRIVATE video_core/isberd_unhandled_fields.cpp)
+target_sources(shader_translation_tests PRIVATE video_core/integer_target_alpha_test.cpp)
 add_test(NAME shader_translation_tests COMMAND shader_translation_tests)
 
 if (TARGET vtx_shader_recompiler)

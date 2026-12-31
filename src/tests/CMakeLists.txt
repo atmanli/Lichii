@@ -597,6 +597,8 @@ add_executable(tests
     video_core/indirect_reset.cpp
     video_core/stale_pages.cpp
     input_common/amiibo_files.cpp
+    qt_common/loose_dump_rows.cpp
+    ../qt_common/game_list/loose_dump_rows.cpp
     input_common/calibration_configuration_job.cpp
     input_common/keyboard_bound_key.cpp
     input_common/motion_from_buttons.cpp

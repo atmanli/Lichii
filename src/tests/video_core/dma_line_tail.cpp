@@ -68,6 +68,9 @@ struct DmaFixture {
         asid = device.RegisterProcess(&process->GetMemory());
         device.BindInterface(&rasterizer);
         device.Map(0x10000, 0x10000, 0x40000, asid);
+        // The host memory after Split's first page is known to follow it, as in a mapping of a
+        // game. Only the GPU's mapping says that its second page is another one.
+        device.TrackContinuity(0x33000, 0x33000, 2 * PageSize, asid);
         memory.emplace(system, device, 32, 1ULL << 31, 16);
         memory->BindRasterizer(&rasterizer);
         memory->Map(Pitch, 0x10000, 0x10000, Tegra::PTEKind::PITCH, true);
@@ -117,8 +120,13 @@ struct DmaFixture {
         u32 layer;
     };
 
-    /// A copy of lines of LineBytes, at (OriginX, OriginY) of the block linear sides. A remap
-    /// makes the units of 4 bytes.
+    /// The rows of the copies below. They can go past the surface, or start past it.
+    u32 width = Width;
+    u32 origin_x = OriginX;
+    u32 line_bytes = LineBytes;
+
+    /// A copy of lines, at (origin_x, origin_y) of the block linear sides. A remap makes the units
+    /// of 4 bytes.
     void CopyLines(const Side& source, const Side& destination, u32 lines = Lines, u32 remap = 0,
                    u32 origin_y = OriginY) {
         MaxwellDMA dma{*memory};
@@ -128,11 +136,11 @@ struct DmaFixture {
         };
         const auto surface = [&](u32 byte_offset, u32 layer) {
             set(byte_offset, (BlockHeight << 4) | (BlockDepth << 8));
-            set(byte_offset + 0x4, Width);
+            set(byte_offset + 0x4, width);
             set(byte_offset + 0x8, Height);
             set(byte_offset + 0xc, Depth);
             set(byte_offset + 0x10, layer);
-            set(byte_offset + 0x14, OriginX | (origin_y << 16));
+            set(byte_offset + 0x14, origin_x | (origin_y << 16));
         };
         set(0x400, static_cast<u32>(source.address >> 32));
         set(0x404, static_cast<u32>(source.address));
@@ -140,7 +148,7 @@ struct DmaFixture {
         set(0x40c, static_cast<u32>(destination.address));
         set(0x410, static_cast<u32>(source.pitch));
         set(0x414, static_cast<u32>(destination.pitch));
-        set(0x418, LineBytes);
+        set(0x418, line_bytes);
         set(0x41c, lines);
         set(0x708, remap);
         surface(0x70c, destination.layer);
@@ -178,24 +186,25 @@ struct DmaFixture {
     /// The GOB order that the volumes above are in
     bool native_gob_order{};
 
-    /// An inline upload of lines of LineBytes to (OriginX, OriginY) of the Volume at BlockLinear.
-    void UploadLines(std::span<const u8> source, u32 layer) {
+    /// An inline upload of lines to (origin_x, origin_y) of the volume at BlockLinear.
+    void UploadLines(std::span<const u8> source, u32 layer, u32 lines = Lines,
+                     u32 origin_y = OriginY) {
         Tegra::Engines::Upload::Registers regs{};
-        regs.line_length_in = LineBytes;
-        regs.line_count = Lines;
+        regs.line_length_in = line_bytes;
+        regs.line_count = lines;
         regs.dest.address_low = static_cast<u32>(BlockLinear);
         regs.dest.block_height.Assign(BlockHeight);
         regs.dest.block_depth.Assign(BlockDepth);
-        regs.dest.width = Width;
+        regs.dest.width = width;
         regs.dest.height = Height;
         regs.dest.depth = Depth;
         regs.dest.layer = layer;
-        regs.dest.x = OriginX;
-        regs.dest.y = OriginY;
+        regs.dest.x = origin_x;
+        regs.dest.y = origin_y;
         Tegra::Engines::Upload::State upload{*memory, regs};
         upload.BindRasterizer(&rasterizer);
         upload.ProcessExec(false);
-        std::vector<u32> words(source.size() / sizeof(u32));
+        std::vector<u32> words((source.size() + 3) / sizeof(u32));
         std::memcpy(words.data(), source.data(), source.size());
         upload.ProcessData(words.data(), words.size());
     }
@@ -390,8 +399,8 @@ TEST_CASE("A DMA copy of lines goes on into the next slice", "[video_core][dma][
     const s32 pitch = GENERATE(64, -64);
     CAPTURE(pitch);
     constexpr u32 size = 64 * lines;
-    // The last line ends with the second page.
-    constexpr GPUVAddr lowest = F::Split + 2 * F::PageSize - size;
+    // Half of the lines in each page.
+    constexpr GPUVAddr lowest = F::Split + F::PageSize - size / 2;
     const GPUVAddr first = pitch < 0 ? lowest + size - 64 : lowest;
     const auto offset = [&](u32 line) { return 64 * (pitch < 0 ? lines - 1 - line : line); };
     SECTION("pitch to block linear") {
@@ -514,6 +523,81 @@ TEST_CASE("A DMA copy that swaps components does so in every slice and row",
     const GPUVAddr first = pitch < 0 ? F::Pitch + step * (lines - 1) : F::Pitch;
     f.CopyLines({F::BlockLinear, 0, 1}, {first, pitch, 0}, lines, remap);
     CHECK(std::ranges::equal(std::span{f.Bytes(F::Pitch), expected.size()}, expected));
+}
+
+TEST_CASE("Rows of a copy end with the surface", "[video_core][dma][dma_rows]") {
+    DmaFixture f;
+    using F = DmaFixture;
+    struct Rows {
+        u32 width, origin_x, bytes;
+    };
+    // The surface has 80 bytes a row in two GOBs, or 70, which no unit of 4 bytes or more fits.
+    const Rows rows = GENERATE(Rows{80, 80, 16},  // starts right past the surface, in its last GOB
+                               Rows{80, 336, 48}, // starts GOBs past it
+                               Rows{80, 16, 65},  // ends a byte past it
+                               Rows{80, 64, 32},  // ends a unit of 16 bytes past it
+                               Rows{80, 0, 336},  // GOBs longer than it
+                               Rows{70, 6, 66},   // ends two bytes past it
+                               Rows{70, 0, 336}, Rows{0, 0, 48});
+    // The last slice from its last row of blocks on: a longer row would end past the volume.
+    const auto [layer, origin_y] =
+        GENERATE(std::array<u32, 2>{0, 3}, std::array<u32, 2>{F::Depth - 1, 16});
+    CAPTURE(rows.width, rows.origin_x, rows.bytes, layer, origin_y);
+    constexpr u32 lines = 4;
+    constexpr size_t memory_size = 0x10000;
+    f.width = rows.width;
+    f.origin_x = rows.origin_x;
+    f.line_bytes = rows.bytes;
+    const u32 pitch = rows.bytes;
+    const u32 copied =
+        rows.origin_x < rows.width ? (std::min)(rows.bytes, rows.width - rows.origin_x) : 0;
+    const size_t volume_bytes = Tegra::Texture::CalculateSize(
+        true, 1, rows.width, F::Height, F::Depth, F::BlockHeight, F::BlockDepth);
+    const auto offset = [&](u32 line) {
+        return (size_t{layer} * F::Height + origin_y + line) * rows.width + rows.origin_x;
+    };
+    const std::vector<u8> source = Pattern(pitch * lines);
+    std::vector<u8> volume = Pattern(size_t{rows.width} * F::Height * F::Depth);
+    // The volume, and what is after it, which stays
+    std::vector<u8> memory(memory_size, 0xee);
+    const auto swizzle = [&] {
+        if (!volume.empty()) {
+            Tegra::Texture::SwizzleTexture(std::span{memory}.first(volume_bytes), volume, 1,
+                                           rows.width, F::Height, F::Depth, F::BlockHeight,
+                                           F::BlockDepth);
+        }
+    };
+    swizzle();
+    std::ranges::copy(memory, f.Bytes(F::BlockLinear));
+    if (copied != 0) {
+        for (u32 line = 0; line < lines; ++line) {
+            std::memcpy(&volume[offset(line)], &source[line * pitch], copied);
+        }
+        swizzle();
+    }
+    const std::span<const u8> result{f.Bytes(F::BlockLinear), memory_size};
+    SECTION("inline upload") {
+        f.UploadLines(source, layer, lines, origin_y);
+        CHECK(std::ranges::equal(result, memory));
+    }
+    SECTION("pitch to block linear") {
+        std::ranges::copy(source, f.Bytes(F::Pitch));
+        f.CopyLines({F::Pitch, static_cast<s32>(pitch), 0}, {F::BlockLinear, 0, layer}, lines, 0,
+                    origin_y);
+        CHECK(std::ranges::equal(result, memory));
+    }
+    SECTION("block linear to pitch") {
+        // The volume already holds the lines, so what comes back is their part in the surface.
+        std::ranges::copy(memory, f.Bytes(F::BlockLinear));
+        std::vector<u8> expected(pitch * lines + 64, 0xee);
+        std::ranges::copy(expected, f.Bytes(F::Pitch));
+        for (u32 line = 0; line < lines; ++line) {
+            std::copy_n(&source[line * pitch], copied, &expected[line * pitch]);
+        }
+        f.CopyLines({F::BlockLinear, 0, layer}, {F::Pitch, static_cast<s32>(pitch), 0}, lines, 0,
+                    origin_y);
+        CHECK(std::ranges::equal(std::span{f.Bytes(F::Pitch), expected.size()}, expected));
+    }
 }
 
 TEST_CASE("Lines from below a surface write nothing", "[video_core][dma][dma_limits]") {

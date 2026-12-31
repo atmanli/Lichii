@@ -4531,6 +4531,7 @@ void BufferCache<P>::DoUpdateComputeBuffers() {
         UpdateComputeUniformBuffers();
         UpdateComputeStorageBuffers();
         UpdateComputeTextureBuffers();
+        UpdateDispatchIndirect();
         RefreshMultiRangeSegments(compute_segments);
     });
 }
@@ -4739,6 +4740,16 @@ void BufferCache<P>::UpdateDrawIndirect() {
     }
     update(current_draw_indirect->indirect_start_address, current_draw_indirect->buffer_size,
            channel_state->indirect_buffer_binding);
+}
+
+template <class P>
+void BufferCache<P>::UpdateDispatchIndirect() {
+    if (const auto address = kepler_compute->GetIndirectComputeAddress()) {
+        // Three words. ObtainIndirectBuffer finds the same buffer once the others are bound
+        static_cast<void>(ObtainBuffer(*address, 3 * sizeof(u32),
+                                       ObtainBufferSynchronize::NoSynchronize,
+                                       ObtainBufferOperation::DoNothing));
+    }
 }
 
 template <class P>

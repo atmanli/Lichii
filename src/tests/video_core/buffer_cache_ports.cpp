@@ -634,6 +634,7 @@ struct BufferCacheTestAccess {
     static void UseChannel(C& cache, BufferCacheChannelInfo& channel) {
         cache.channel_state = &channel;
         cache.maxwell3d = &channel.maxwell3d;
+        cache.kepler_compute = &channel.kepler_compute;
         cache.gpu_memory = &channel.gpu_memory;
     }
     /// A dispatch binds `binding` as compute storage buffer `index`; a native one marks only

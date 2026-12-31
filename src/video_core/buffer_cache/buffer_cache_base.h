@@ -1105,6 +1105,10 @@ private:
 
     void UpdateDrawIndirect();
 
+    /// Gives the arguments of an indirect dispatch their buffer along with the dispatch's own.
+    /// Finding it later could join a buffer that is already bound into a new one.
+    void UpdateDispatchIndirect();
+
     void UpdateUniformBuffers(size_t stage);
 
     void UpdateStorageBuffers(size_t stage);

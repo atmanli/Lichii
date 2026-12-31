@@ -743,8 +743,34 @@ struct Values {
     SwitchableSetting<bool> skip_unbuilt_mesh_draws{linkage, false, "skip_unbuilt_mesh_draws",
                                                     Category::RendererAdvanced};
 
-    // Precache shaders before the game starts: the compute programs in the game files are built on
-    // the loading screen, so the driver's cache holds them before the game first uses them.
+    // Threads that build the graphics programs of the game files in the shader precache on the
+    // loading screen (graphics pipeline libraries), 0 for every CPU thread. The cached pipelines
+    // and compute programs before them use the shader job workers.
+    SwitchableSetting<u32, true> shader_warm_threads{linkage,
+                                                     0,
+                                                     0,
+                                                     64,
+                                                     "shader_warm_threads",
+                                                     Category::RendererAdvanced,
+                                                     Specialization::Countable,
+                                                     true,
+                                                     true};
+
+    // Draw-state variants per graphics program the precache builds from the title's own pipeline
+    // cache. More variants cover more pipeline states, at more disk space and driver compile time.
+    SwitchableSetting<u32, true> shader_warm_states{linkage,
+                                                    4,
+                                                    1,
+                                                    32,
+                                                    "shader_warm_states",
+                                                    Category::RendererAdvanced,
+                                                    Specialization::Countable,
+                                                    true,
+                                                    true};
+
+    // Precache shaders before the game starts: the compute programs in the game files and the
+    // graphics programs of the game files (with graphics pipeline libraries) are built on the
+    // loading screen, so the driver's cache holds them before the game first uses them.
     // Ask: the desktop app asks at launch while the game has no finished precache; where nothing
     // asks, as Off.
     SwitchableSetting<PrecacheShaders> precache_shaders{linkage,
@@ -909,7 +935,7 @@ struct Values {
     Setting<bool> renderer_shader_feedback{linkage, false, "shader_feedback",
                                            Category::RendererDebug};
     Setting<bool> use_graphics_pipeline_library{linkage, true, "use_graphics_pipeline_library",
-                                               Category::RendererDebug};
+                                               Category::RendererAdvanced};
     Setting<bool> enable_nsight_aftermath{linkage, false, "nsight_aftermath",
                                           Category::RendererDebug};
     Setting<bool> disable_shader_loop_safety_checks{

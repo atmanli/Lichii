@@ -197,7 +197,14 @@ public:
     /// Traps the next guest CPU read of these pages, to learn which GPU writes the CPU reads.
     void ArmReadTraps(DAddr addr, size_t size);
 
+    /// Sets again the software read traps a read took, without ending the cores' read areas.
+    void KeepReadTraps(DAddr addr, size_t size);
+
 private:
+    /// Calls `func(process memory, vaddr, size)` for each run of guest pages behind the range.
+    template <typename Func>
+    void ForEachGuestRun(DAddr addr, size_t size, Func&& func);
+
     struct TranslationEntry {
         DAddr guest_page{};
         u8* host_ptr{};

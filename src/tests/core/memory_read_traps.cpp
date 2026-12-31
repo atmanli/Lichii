@@ -1,7 +1,14 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
+#include <cstring>
+#include <functional>
+#include <optional>
+#include <thread>
+#include <vector>
 #include <catch2/catch_test_macros.hpp>
+#include "common/alignment.h"
 #include "common/page_table.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
@@ -14,6 +21,8 @@
 #include "core/memory/page_tracker.h"
 #endif
 #include "tests/core/system_test_context.h"
+#include "video_core/host1x/gpu_device_memory_manager.h"
+#include "video_core/rasterizer_download_area.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -314,4 +323,233 @@ TEST_CASE("Memory preserves armed hardware read traps and page protection across
     memory.UnmapRegion(table, base, page_size * 2, false);
     REQUIRE_FALSE(memory.IsReadTrapArmed(base + page_size, page_size));
     REQUIRE(memory.CanBridgeCachedProtection());
+}
+
+namespace {
+
+constexpr u64 GuestPage = 0x4000;
+constexpr u64 NextGuestPage = 0x5000;
+constexpr DAddr DevicePage = 0x10000;
+
+/// Two cached guest pages with the software read traps (reactive flushing, a non-NCE backend) and
+/// a fastmem arena.
+/// Guest reads the traps send to the GPU are recorded in `reads` instead, by device address, and
+/// get an area over both pages, as a texture covering them would.
+struct ReadTrapFixture {
+    ReadTrapFixture() {
+        Settings::values.use_reactive_flushing.SetValue(true);
+        Settings::values.force_reactive_flushing = false;
+        Settings::values.cpu_backend.SetValue(Settings::CpuBackend::Dynarmic);
+        system.Initialize();
+        process.emplace(system.Kernel());
+        auto& table = process->GetPageTable().GetImpl();
+        table.Resize(20, 12);
+        bytes = physical.GetPointerFromRaw<u8>(0x20000);
+        std::memset(bytes, 0, 0x2000);
+        for (const u64 page : {GuestPage, NextGuestPage}) {
+            table.entries.GetAndFault(page >> 12)
+                .Store(false, Common::PageType::Memory, 1,
+                       reinterpret_cast<uintptr_t>(bytes) - GuestPage);
+        }
+        Memory().SetCurrentPageTable(*process);
+        // As for an application process with fastmem. Pages keep their read traps when they are
+        // uncached: only a read of them, a map or an unmap takes those.
+        table.fastmem_arena = system.DeviceMemory().buffer.VirtualBasePointer();
+        asid = device.RegisterProcess(&Memory());
+        device.Map(DevicePage, GuestPage, 0x2000, asid);
+        Memory().SetGpuReadsForTest(&device, [this](DAddr address, u64) {
+            reads.push_back(address);
+            if (during_read) {
+                during_read();
+            }
+            const DAddr start = Common::AlignDown(address, 0x2000);
+            return VideoCore::RasterizerDownloadArea{
+                .start_address = start,
+                .end_address = start + 0x2000,
+                .preemtive = true,
+                .limits = limits,
+            };
+        });
+        Memory().RasterizerMarkRegionCached(GuestPage, 0x2000, true);
+    }
+    ~ReadTrapFixture() {
+        Memory().RasterizerMarkRegionCached(GuestPage, 0x2000, false);
+        Memory().SetGpuReadsForTest(nullptr, {});
+        device.UnregisterProcess(asid);
+        system.Kernel().UnregisterKernelObject(&*process);
+        Settings::values.use_reactive_flushing.SetValue(reactive);
+        Settings::values.force_reactive_flushing = force;
+        Settings::values.cpu_backend.SetValue(backend);
+    }
+
+    Core::Memory::Memory& Memory() {
+        return process->GetMemory();
+    }
+
+    /// Runs `body` on a thread the kernel counts as core 0, which keeps a read area.
+    template <typename Func>
+    void OnCore(Func&& body) {
+        std::jthread core{[&] {
+            system.Kernel().RegisterCoreThread(0);
+            body();
+        }};
+    }
+
+    bool reactive = Settings::values.use_reactive_flushing.GetValue();
+    bool force = Settings::values.force_reactive_flushing;
+    Settings::CpuBackend backend = Settings::values.cpu_backend.GetValue();
+    ScopedSystemTestContext context;
+    Core::System system;
+    Core::DeviceMemory physical;
+    Tegra::MaxwellDeviceMemoryManager device{physical};
+    std::optional<Kernel::KProcess> process;
+    Core::Asid asid{};
+    u8* bytes{};
+    std::vector<DAddr> reads;
+    VideoCore::ReadAreaLimits limits{};
+    std::function<void()> during_read;
+};
+
+} // Anonymous namespace
+
+TEST_CASE("A GPU write to a page still armed ends the read areas over it", "[core][read_traps]") {
+    ReadTrapFixture f;
+    std::vector<size_t> counts;
+    f.OnCore([&] {
+        f.Memory().RasterizerArmReadTraps(GuestPage, 0x2000);
+        (void)f.Memory().Read32(GuestPage);
+        counts.push_back(f.reads.size());
+        // Core 0's area covers the next page too, whose trap is still set: reads there return
+        // inside the area.
+        (void)f.Memory().Read32(NextGuestPage);
+        counts.push_back(f.reads.size());
+        // The GPU writes it again: the next read there must reach the GPU.
+        f.Memory().RasterizerArmReadTraps(NextGuestPage, 0x1000);
+        (void)f.Memory().Read32(NextGuestPage);
+    });
+    REQUIRE(counts == std::vector<size_t>{1, 1});
+    REQUIRE(f.reads == std::vector<DAddr>{DevicePage, DevicePage + 0x1000});
+}
+
+TEST_CASE("Reads beside a GPU write that no read flushed ask the GPU once", "[core][read_traps]") {
+    ReadTrapFixture f;
+    // Another image in the second half of the page keeps its GPU write.
+    f.limits.Exclude(DevicePage + 0x800, DevicePage + 0xc00, DevicePage, 4);
+    f.during_read = [&f] { f.Memory().RasterizerKeepReadTraps(GuestPage, 0x1000); };
+    std::vector<size_t> counts;
+    f.OnCore([&] {
+        f.Memory().RasterizerArmReadTraps(GuestPage, 0x1000);
+        for (u64 offset = 0; offset < 0x800; offset += 4) {
+            (void)f.Memory().Read32(GuestPage + offset);
+        }
+        counts.push_back(f.reads.size());
+        // The other image's bytes are not in the area.
+        (void)f.Memory().Read32(GuestPage + 0x800);
+        counts.push_back(f.reads.size());
+        // Any new GPU write to the page ends the area.
+        (void)f.Memory().Read32(GuestPage);
+        f.Memory().RasterizerArmReadTraps(GuestPage, 0x1000);
+        f.reads.clear();
+        (void)f.Memory().Read32(GuestPage);
+        counts.push_back(f.reads.size());
+    });
+    REQUIRE(counts == std::vector<size_t>{1, 2, 1});
+}
+
+TEST_CASE("A read of a page with two device addresses keeps the trap one of them set again",
+          "[core][read_traps]") {
+    constexpr DAddr OtherDevicePage = 0x18000;
+    ReadTrapFixture f;
+    f.device.Map(OtherDevicePage, GuestPage, 0x1000, f.asid);
+    // An image nobody read is in the second half of the page, and only one device address leads to
+    // it.
+    bool unread_image = true;
+    f.during_read = [&] {
+        f.limits = {};
+        if (unread_image && f.reads.back() < OtherDevicePage) {
+            f.Memory().RasterizerKeepReadTraps(GuestPage, 0x1000);
+            f.limits.Exclude(DevicePage + 0x800, DevicePage + 0xc00, DevicePage, 4);
+        }
+    };
+    /// The device addresses a read asks at.
+    const auto read = [&](u64 offset) {
+        f.reads.clear();
+        (void)f.Memory().Read32(GuestPage + offset);
+        std::ranges::sort(f.reads);
+        return f.reads;
+    };
+    const auto both = [](u64 offset) {
+        return std::vector<DAddr>{DevicePage + offset, OtherDevicePage + offset};
+    };
+    f.Memory().RasterizerArmReadTraps(GuestPage, 0x1000);
+    std::vector<DAddr> first;
+    std::vector<DAddr> beside;
+    std::vector<DAddr> image;
+    std::vector<DAddr> last;
+    bool kept = false;
+    const auto run = [&] {
+        first = read(0);
+        kept = f.Memory().IsReadTrapArmed(GuestPage, 4);
+        beside = read(4);
+        unread_image = false;
+        image = read(0x800);
+        last = read(0x804);
+    };
+    SECTION("On a core") {
+        f.OnCore(run);
+        // It has an area for each address. The image is in one of them only.
+        CHECK(beside.empty());
+    }
+    SECTION("On another thread") {
+        run();
+        // It keeps no area.
+        CHECK(beside == both(4));
+    }
+    CHECK(first == both(0));
+    CHECK(kept);
+    CHECK(image == both(0x800));
+    // Nothing set the trap again: that read took it.
+    CHECK(last.empty());
+    CHECK_FALSE(f.Memory().IsReadTrapArmed(GuestPage, 4));
+}
+
+TEST_CASE("A read of a page with more device addresses than a core keeps areas for asks at each",
+          "[core][read_traps]") {
+    ReadTrapFixture f;
+    constexpr size_t Addresses = 6;
+    for (DAddr i = 1; i < Addresses; ++i) {
+        f.device.Map(0x18000 + i * 0x4000, GuestPage, 0x1000, f.asid);
+    }
+    f.during_read = [&] { f.Memory().RasterizerKeepReadTraps(GuestPage, 0x1000); };
+    std::vector<size_t> counts;
+    f.OnCore([&] {
+        f.Memory().RasterizerArmReadTraps(GuestPage, 0x1000);
+        for (int i = 0; i < 2; ++i) {
+            f.reads.clear();
+            (void)f.Memory().Read32(GuestPage);
+            counts.push_back(f.reads.size());
+        }
+    });
+    CHECK(counts == std::vector<size_t>{Addresses, Addresses});
+}
+
+TEST_CASE("A core keeps the read area of its last read, whatever it read before",
+          "[core][read_traps]") {
+    ReadTrapFixture f;
+    f.during_read = [&] {
+        // Unread images all around: the area is the word read, and the trap stays.
+        f.Memory().RasterizerKeepReadTraps(GuestPage, 0x1000);
+        f.limits = {.begin = f.reads.back(), .end = f.reads.back() + 4};
+    };
+    std::vector<size_t> counts;
+    f.OnCore([&] {
+        f.Memory().RasterizerArmReadTraps(GuestPage, 0x1000);
+        for (u64 word = 0; word < 8; ++word) {
+            f.reads.clear();
+            (void)f.Memory().Read32(GuestPage + word * 4);
+            (void)f.Memory().Read32(GuestPage + word * 4);
+            counts.push_back(f.reads.size());
+        }
+    });
+    CHECK(counts == std::vector<size_t>(8, 1));
 }

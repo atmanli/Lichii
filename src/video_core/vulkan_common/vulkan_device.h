@@ -670,6 +670,7 @@ public:
     FN_MAX_LIMIT_ELEM(ComputeSharedMemorySize) \
     FN_MAX_LIMIT_ELEM(PerStageDescriptorSampledImages) \
     FN_MAX_LIMIT_ELEM(PerStageDescriptorStorageBuffers) \
+    FN_MAX_LIMIT_ELEM(PerStageDescriptorStorageImages) \
     FN_MAX_LIMIT_ELEM(PerStageResources) \
     FN_MAX_LIMIT_ELEM(PerStageDescriptorSamplers) \
     FN_MAX_LIMIT_ELEM(SamplerAllocationCount) \
@@ -790,6 +791,11 @@ FN_MAX_LIMIT_LIST
     /// Returns true if the device supports reading 16-bit values from a storage buffer.
     bool IsStorageBuffer16BitAccessSupported() const {
         return features.bit16_storage.storageBuffer16BitAccess;
+    }
+
+    /// Returns true if shaders can index storage image arrays with a value found at run time.
+    bool IsStorageImageArrayDynamicIndexingSupported() const {
+        return features.features.shaderStorageImageArrayDynamicIndexing;
     }
 
     /// Returns true if the device supports binding multisample images as storage images.

@@ -788,7 +788,7 @@ struct InterruptedInstall {
 };
 
 VirtualFile MakeContainer(u64 title_id, TitleType type, u32 version, char meta_digit,
-                          char first_digit, char second_digit) {
+                          char first_digit, char second_digit, bool two_programs = false) {
     CNMTHeader header{};
     header.title_id = title_id;
     header.title_version = version;
@@ -804,6 +804,16 @@ VirtualFile MakeContainer(u64 title_id, TitleType type, u32 version, char meta_d
         record.type = program                ? ContentRecordType::Program
                       : digit == first_digit ? ContentRecordType::Data
                                              : ContentRecordType::HtmlDocument;
+        if (two_programs && digit == second_digit) {
+            // A patch for the second program of the game
+            record.type = ContentRecordType::Program;
+            record.id_offset = 1;
+            records.push_back(record);
+            files.emplace_back(std::string(32, digit) + ".nca",
+                               MakeSubPatchNca(title_id + 1, NcaHeader::ContentType::Program,
+                                               static_cast<u8>(digit)));
+            continue;
+        }
         records.push_back(record);
         files.emplace_back(
             std::string(32, digit) + ".nca",
@@ -835,6 +845,7 @@ std::pair<std::optional<u32>, std::vector<std::vector<u8>>> ShownOf(const Regist
 TEST_CASE("A container install that ends during a copy keeps showing the installed version",
           "[core][file_sys][nand_install]") {
     constexpr u64 Update = 0x0100ABCD00010800ULL;
+    constexpr u64 SubTitle = Update + 1;
     constexpr u64 AddOn = 0x0100ABCD00011001ULL;
     const std::vector<InterruptedInstall> installs{
         {"first install",
@@ -849,6 +860,10 @@ TEST_CASE("A container install that ends during a copy keeps showing the install
          MakeContainer(AddOn, TitleType::AOC, 1, 'b', '2', '3'),
          MakeContainer(AddOn, TitleType::AOC, 2, 'd', '4', '5'),
          {AddOn}},
+        {"newer version for two programs",
+         MakeContainer(Update, TitleType::Update, 0x10000, 'b', '2', '3', true),
+         MakeContainer(Update, TitleType::Update, 0x20000, 'd', '4', '5', true),
+         {Update, SubTitle}},
     };
     constexpr int NumCopies = 3;
     for (const auto& install : installs) {
@@ -896,7 +911,10 @@ TEST_CASE("A container install that ends during a copy keeps showing the install
                 next.cache.Refresh();
                 for (std::size_t i = 0; i < install.shown_ids.size(); ++i) {
                     CHECK(ShownOf(test.cache, install.shown_ids[i]) == before[i]);
-                    CHECK(ShownOf(next.cache, install.shown_ids[i]) == before[i]);
+                    // The records of other programs are written just before the metadata.
+                    if (at < NumCopies || i == 0) {
+                        CHECK(ShownOf(next.cache, install.shown_ids[i]) == before[i]);
+                    }
                 }
 
                 // Installing it again leaves nothing of the first try.
@@ -1014,7 +1032,7 @@ TEST_CASE("Multiprogram update upgrade replaces the sub-patch record and restore
     }
 }
 
-TEST_CASE("A failed multiprogram update restores the sub-patch record when later content fails",
+TEST_CASE("A failed multiprogram update restores the sub-patch record when its metadata fails",
           "[core][file_sys][nand_install]") {
     constexpr u64 Base = 0x0100ABCD00010000ULL;
     constexpr u64 Update = Base | 0x800;
@@ -1118,7 +1136,7 @@ TEST_CASE("Two patch NCAs of one sub-title keep both records and restore the old
         CHECK(test.root->GetFileRelative(data_path) != nullptr);
         CheckNoTemporaryEntries(test.root);
     }
-    SECTION("a later content failure restores the old file") {
+    SECTION("a metadata failure restores the old file") {
         int copies = 0;
         const auto fail_fourth_copy = [&copies](const VirtualFile& src, const VirtualFile& dest,
                                                 std::size_t block_size) {
@@ -1151,7 +1169,20 @@ TEST_CASE("Two patch NCAs of one sub-title keep both records and restore the old
         CHECK(test.root->GetFileRelative(extra_path) == nullptr);
         CheckNoTemporaryEntries(test.root);
     }
-    SECTION("a failure on the second patch restores the old file") {
+    SECTION("a failure to write the second record restores the old file") {
+        const auto files_before = SnapshotFiles(test.root);
+        // The first record is moved to this name before the two are written as one file.
+        const auto blocked = new_update.record_name + ".meta.bak";
+        REQUIRE(meta_dir->CreateSubdirectory(blocked) != nullptr);
+        CHECK(ContentManager::InstallContainer(test.cache, new_update.container, &VfsRawCopy) ==
+              ContentManager::InstallResult::Failure);
+        CHECK(SnapshotFiles(test.root) == files_before);
+        const auto program = test.cache.GetEntryRaw(SubTitle, ContentRecordType::Program);
+        REQUIRE(program != nullptr);
+        CHECK(program->ReadAllBytes() == old_update.sub_nca);
+        REQUIRE(meta_dir->DeleteSubdirectory(blocked));
+    }
+    SECTION("a failure on later content keeps the old file") {
         int copies = 0;
         const auto fail_third_copy = [&copies](const VirtualFile& src, const VirtualFile& dest,
                                                std::size_t block_size) {

@@ -3255,7 +3255,7 @@ GraphicsPipeline* PipelineCache::CurrentGraphicsPipelineSlowPath() {
                     async_it->second->wait_timed_out = true;
                 }
             } else {
-                shader_jobs->RunOrWait(job);
+                VideoCommon::WaitForPipeline([&] { shader_jobs->RunOrWait(job); });
             }
             async_it->second->translate_wait += std::chrono::steady_clock::now() - begin;
             return ready;

@@ -80,7 +80,7 @@ public:
     void TakeWritten(u64 id, u64 va, u64 size, std::vector<std::pair<u64, u64>>& runs) override {
         std::scoped_lock lock{mutex};
         std::erase_if(owners[id].written, [&](u64 page) {
-            const bool inside = page * PAGE >= va && page * PAGE < va + size;
+            const bool inside = (page + 1) * PAGE > va && page * PAGE < va + size;
             if (inside) {
                 runs.emplace_back(page * PAGE, (page + 1) * PAGE);
                 owners[id].armed.insert(page);

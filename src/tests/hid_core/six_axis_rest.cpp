@@ -406,6 +406,58 @@ TEST_CASE("A slot remapped to another pad of the same engine reports six-axis at
     CHECK(at_rest);
 }
 
+TEST_CASE("A temporary controller and the saved one's return start the motion slot at rest",
+          "[hid][six_axis]") {
+    // The saved pad drops out, another one stands in for it, and the saved one comes back.
+    SixAxisHarness harness{TestMotion};
+    bool at_rest{true};
+    const auto state = SampleOnce(at_rest, [](Core::HID::EmulatedController& controller) {
+        const auto check_rests = [&controller] {
+            const auto values = controller.GetMotionValues();
+            CHECK_FALSE(values[0].has_sample);
+            CHECK(values[0].emulated.GetGyroBias()[0] == 0.0f);
+            const auto motion = controller.GetMotions()[0];
+            CheckAccelGyro(motion.accel, motion.gyro);
+            CHECK(motion.is_at_rest);
+        };
+        const auto report = [&controller] {
+            REQUIRE(motions[0] != nullptr);
+            motions[0]->TriggerOnChange(StillSample());
+            motions[0]->TriggerOnChange(TiltedSample());
+            CHECK(controller.GetMotionValues()[0].has_sample);
+        };
+        report();
+
+        Core::HID::ControllerMotionParams replacement;
+        for (std::size_t slot = 0; slot < replacement.size(); ++slot) {
+            replacement[slot] =
+                Common::ParamPackage{fmt::format("{},port:1,slot:{}", TestMotion, slot)};
+        }
+        controller.SetTemporaryInputParams({}, {}, replacement);
+        check_rests();
+        report();
+        // Saving the configuration leaves the saved pad's mapping and this one's sample alone.
+        controller.SaveCurrentConfig();
+        CHECK(controller.GetMotionValues()[0].has_sample);
+
+        controller.RestoreSavedInputParams();
+        check_rests();
+        // The saved pad reports again: its state is not what it was before it dropped out.
+        REQUIRE(motions[0] != nullptr);
+        motions[0]->TriggerOnChange(TiltedSample());
+        CHECK(controller.GetMotionValues()[0].emulated.GetGyroBias()[0] == 0.0f);
+
+        // A replacement without a motion sensor leaves the slot at rest too.
+        controller.SetTemporaryInputParams({}, {}, {});
+        check_rests();
+        controller.RestoreSavedInputParams();
+        check_rests();
+        motions[0]->TriggerOnChange(TiltedSample());
+    });
+    CheckTilted(state.accel, state.gyro);
+    CHECK_FALSE(at_rest);
+}
+
 TEST_CASE("A slot the virtual motion feeds keeps its sample when remapped to another device",
           "[hid][six_axis]") {
     // The virtual motion feeds the slot whatever its mapping, so a remap leaves its sample.

@@ -791,17 +791,7 @@ struct Memory::Impl {
             lock.lock();
             const u64 begin = vaddr & ~LICHII_PAGEMASK;
             const u64 end = Common::AlignUp(vaddr + size, LICHII_PAGESIZE);
-            UpdateNceProtection<CollectStats>(begin, end - begin, [&](u32 state) {
-                if (!cached) {
-                    return (state & NceCached) != 0
-                               ? (state & ~(NceCached | NceReadReady)) + NceCacheGeneration
-                               : state;
-                }
-                if ((state & NceCached) == 0) {
-                    return (state | NceCached) + NceCacheGeneration;
-                }
-                return state;
-            }, &host_call_count);
+            UpdateNceCached<CollectStats>(begin, end - begin, cached, &host_call_count);
         } else
 #endif
         if (current_page_table->fastmem_arena) {
@@ -2108,6 +2098,17 @@ struct Memory::Impl {
         finish_run(end);
     }
 
+    template <bool CollectStats = false>
+    void UpdateNceCached(u64 address, u64 size, bool cached, u64* host_call_count = nullptr) {
+        UpdateNceProtection<CollectStats>(address, size, [cached](u32 state) {
+            if (((state & NceCached) != 0) == cached) {
+                return state;
+            }
+            return (cached ? state | NceCached : state & ~(NceCached | NceReadReady)) +
+                   NceCacheGeneration;
+        }, host_call_count);
+    }
+
     std::optional<u64> RecoverNceAccess(u64 fault_address, bool write,
                                         std::optional<u64> prior_trap, bool* guest_unmapped) {
         const u64 address = fault_address & ~LICHII_PAGEMASK;
@@ -2156,10 +2157,23 @@ struct Memory::Impl {
         if (type != Common::PageType::RasterizerCachedMemory) {
             return refuse("the host protection does not follow the guest's permission");
         }
+        auto& device_memory = system.Host1x().MemoryManager();
         for (u32 attempt = 0;; ++attempt) {
             lock.unlock();
+            u32 tracked{};
+            bool settled{};
             if (write) {
+                tracked = device_memory.TrackGeneration(address);
                 InvalidateGPUMemory(reinterpret_cast<u8*>(ptr + address), LICHII_PAGESIZE);
+                // With none in flight at any moment after that, the page's late counts are off.
+                // Other pages' writes have them too: don't wait for long.
+                settled = !device_memory.HasDeferredCachedUpdates();
+                for (u32 i = 0; attempt != 0 && !settled && i < 256 &&
+                                device_memory.TrackGeneration(address) == tracked;
+                     ++i) {
+                    std::this_thread::yield();
+                    settled = !device_memory.HasDeferredCachedUpdates();
+                }
             } else {
                 DownloadFromRasterizer(address, LICHII_PAGESIZE);
             }
@@ -2188,16 +2202,20 @@ struct Memory::Impl {
                 // A cache-marked page is never host-writable, and stage 1 cannot express write
                 // without read, so a guest write needs the page back. A page the GPU re-tracked
                 // after the invalidation must not be taken: its new buffer would keep the data
-                // the store changes.
-                if (rearmed) {
-                    if (attempt == 3) {
-                        return refuse("the GPU kept re-tracking the page");
+                // the store changes. Its state doesn't show that when the count that another
+                // thread's write takes off late (OnCPUWrite) comes after the GPU's.
+                if (rearmed || !settled || device_memory.TrackGeneration(address) != tracked) {
+                    if (attempt < 3) {
+                        continue;
                     }
-                    continue;
+                    // The guest may write here: the store faults again and starts anew.
+                    return trap_key(current_block, current);
                 }
-                lock.unlock();
-                RasterizerMarkRegionCached(address, LICHII_PAGESIZE, false);
-                lock.lock();
+                // No guest write will take off the count that is left, if there is one. Taken with
+                // the page still locked, or the GPU could track it before that.
+                write_area_generation.fetch_add(1, std::memory_order_release);
+                UpdateNceCached(address, LICHII_PAGESIZE, false);
+                UpdatePageTypes(address, LICHII_PAGESIZE, false);
             }
             const auto resolved = (*nce_pages)[page];
             if (!True(NceHostPermission(resolved) & access)) {

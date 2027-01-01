@@ -78,6 +78,9 @@ public:
             std::scoped_lock lk(guard);
             front_buffer.swap(back_buffer);
             for (auto& slot : current) {
+                if (!IsValid(slot.load(std::memory_order_acquire).address)) {
+                    continue;
+                }
                 const TransformAddress t =
                     slot.exchange(default_transform, std::memory_order_acq_rel);
                 if (IsValid(t.address)) {
@@ -144,7 +147,7 @@ private:
         u32 mask;
     };
 
-    static constexpr size_t NumCurrentSlots = 8;
+    static constexpr size_t NumCurrentSlots = 16;
 
     void CollectMultiPage(PAddr address, size_t size) {
         // A transform covers one page: a write past its page goes in a page at a time. Its mask

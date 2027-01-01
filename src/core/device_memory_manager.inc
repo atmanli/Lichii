@@ -344,6 +344,10 @@ void DeviceMemoryManager<Traits>::Map(DAddr address, VAddr virtual_address, size
     size_t start_page_d = address >> Memory::LICHII_PAGEBITS;
     size_t num_pages = Common::AlignUp(size, Memory::LICHII_PAGESIZE) >> Memory::LICHII_PAGEBITS;
     std::scoped_lock lk(kept_mutex, mapping_guard);
+    translation_generation.fetch_add(1, std::memory_order_acq_rel);
+    SCOPE_EXIT {
+        translation_generation.fetch_add(1, std::memory_order_release);
+    };
 
     tracked_entries.CommitRegion(start_page_d, start_page_d + num_pages);
     CutContinuityAt(start_page_d);
@@ -385,7 +389,6 @@ void DeviceMemoryManager<Traits>::Map(DAddr address, VAddr virtual_address, size
         }
         impl->multi_dev_address.Register(new_dev, start_id);
     }
-    translation_generation.fetch_add(1, std::memory_order_release);
     if (track) {
         TrackContinuityImpl(address, virtual_address, size, asid);
     }
@@ -400,6 +403,10 @@ void DeviceMemoryManager<Traits>::Unmap(DAddr address, size_t size) {
         std::this_thread::yield();
     }
     std::scoped_lock lk(kept_mutex, mapping_guard);
+    translation_generation.fetch_add(1, std::memory_order_acq_rel);
+    SCOPE_EXIT {
+        translation_generation.fetch_add(1, std::memory_order_release);
+    };
     if (!kept_pages.empty()) {
         for (size_t i = 0; i < num_pages; i++) {
             kept_pages.erase(start_page_d + i);
@@ -431,7 +438,6 @@ void DeviceMemoryManager<Traits>::Unmap(DAddr address, size_t size) {
             base_dev = new_start | MULTI_FLAG;
         }
     }
-    translation_generation.fetch_add(1, std::memory_order_release);
 }
 
 template <typename Traits>

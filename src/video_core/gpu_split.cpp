@@ -1837,6 +1837,10 @@ void GpuSplit::RaisePlayed() {
     // count, GPURender stores its count and then reads "consumed". Without the fence both could
     // read the other's old value and raise "played" short, and the front waits for good.
     std::atomic_thread_fence(std::memory_order_seq_cst);
+    RaisePlayedAfterPacket();
+}
+
+void GpuSplit::RaisePlayedAfterPacket() {
     const u64 target = std::min(consumed.load(std::memory_order_acquire), render_follower->Floor());
     u64 current = played.load(std::memory_order_relaxed);
     while (current < target &&
@@ -2110,7 +2114,7 @@ void GpuSplit::RenderLoop() {
             break;
         }
         if (two_positions) {
-            RaisePlayed();
+            RaisePlayedAfterPacket();
         }
         ++packets;
         Nx2Profile::Report("GPU render thread");

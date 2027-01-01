@@ -1855,8 +1855,33 @@ bool WaitForFlag(const std::atomic<bool>& flag, std::chrono::steady_clock::time_
         }
     }
 #endif
-    while (!flag.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::yield();
+    if (flag.load(std::memory_order_acquire)) {
+        return true;
+    }
+    u32 batches = 0;
+    while (std::chrono::steady_clock::now() < deadline) {
+        for (u32 outer = 0; outer < 4; ++outer) {
+            for (u32 i = 0; i < 4; ++i) {
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+                _mm_pause();
+#elif defined(__x86_64__) || defined(__i386__)
+                __builtin_ia32_pause();
+#elif defined(__aarch64__)
+                asm volatile("yield");
+#else
+                std::this_thread::yield();
+#endif
+            }
+            if (flag.load(std::memory_order_acquire)) {
+                return true;
+            }
+        }
+        if ((++batches & 7U) == 0) {
+            std::this_thread::yield();
+            if (flag.load(std::memory_order_acquire)) {
+                return true;
+            }
+        }
     }
     return flag.load(std::memory_order_acquire);
 }

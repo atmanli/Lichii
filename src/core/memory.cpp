@@ -1913,6 +1913,7 @@ struct Memory::Impl {
         if (const u64 generation = write_area_generation.load(std::memory_order_acquire);
             state.write_area_generation != generation) {
             state.write_area.Clear();
+            state.write_pages.Clear();
             state.write_area_generation = generation;
         }
         gpu_device_memory->ApplyOpOnPointer(p, state.scratch_buffer, [&](DAddr address) {
@@ -1929,36 +1930,83 @@ struct Memory::Impl {
 
     void WriteToRasterizerForCore(const u8* p, VAddr v_address, size_t size, size_t core) {
         const size_t sys_core = gpu_dirty_managers.size() - 1;
-        if (core >= sys_core || !gpu_device_memory ||
-            !gpu_device_memory->IsPhysicalPointer(p)) [[unlikely]] {
+        if (core >= sys_core || !gpu_device_memory) [[unlikely]] {
             WriteToRasterizerSlow(p, v_address, size, core);
             return;
         }
         auto& state = core_memory_states[core];
-        if (const u64 generation = write_area_generation.load(std::memory_order_acquire);
-            state.write_area_generation != generation) [[unlikely]] {
+        const u64 wgen = write_area_generation.load(std::memory_order_acquire);
+        const u64 tgen = gpu_device_memory->TranslationGeneration();
+        if (state.write_area_generation != wgen) [[unlikely]] {
             state.write_area.Clear();
-            state.write_area_generation = generation;
+            state.write_pages.Clear();
+            state.write_area_generation = wgen;
+            state.translation_generation = tgen;
+        } else if (state.translation_generation != tgen) [[unlikely]] {
+            state.write_pages.Clear();
+            state.translation_generation = tgen;
         }
+        const uintptr_t p_int = reinterpret_cast<uintptr_t>(p);
+        const uintptr_t page_off = p_int & LICHII_PAGEMASK;
+        const uintptr_t host_page = p_int - page_off;
+        const size_t page_idx = (host_page >> LICHII_PAGEBITS) & (WritePageCache::CacheSize - 1);
+        if ((tgen & 1ULL) == 0 && page_off + size <= LICHII_PAGESIZE) [[likely]] {
+            const auto& cached = state.write_pages.slots[page_idx];
+            if (cached.host_page == host_page) [[likely]] {
+                const DAddr address = cached.device_page | page_off;
+                gpu_dirty_managers[core].Collect(address, size);
+                VideoCore::DownloadLanding::Await(address, size);
+                return;
+            }
+        }
+        if (!gpu_device_memory->IsPhysicalPointer(p)) [[unlikely]] {
+            WriteToRasterizerSlow(p, v_address, size, core);
+            return;
+        }
+        size_t hits = 0;
+        bool all_collected = true;
+        DAddr single_device_page = 0;
         gpu_device_memory->ApplyOpOnPointer(p, state.scratch_buffer, [&](DAddr address) {
+            ++hits;
             auto& current_area = state.write_area;
             const PAddr subaddress = address >> LICHII_PAGEBITS;
             auto& slot = current_area.pages[subaddress & (GPUDirtyState::CacheSize - 1)];
             if (slot != subaddress) [[unlikely]] {
                 if (!HandleWriteAreaMiss(address, size, subaddress, slot)) {
+                    all_collected = false;
                     return;
                 }
             }
+            single_device_page = address & ~DAddr{LICHII_PAGEMASK};
             gpu_dirty_managers[core].Collect(address, size);
             // A download writing to guest memory here may have looked at the collected writes
             // before this one: its bytes would land over the ones stored after this returns.
             VideoCore::DownloadLanding::Await(address, size);
         });
+        if (hits == 1 && all_collected && single_device_page != 0 && (tgen & 1ULL) == 0 &&
+            page_off + size <= LICHII_PAGESIZE &&
+            gpu_device_memory->TranslationGeneration() == tgen &&
+            write_area_generation.load(std::memory_order_acquire) == wgen) {
+            state.write_pages.slots[page_idx] = {host_page, single_device_page};
+        }
     }
 
     void WriteToRasterizer(const u8* p, VAddr v_address, size_t size) {
         WriteToRasterizerForCore(p, v_address, size, system.GetCurrentHostThreadID());
     }
+
+    struct WritePageCache {
+        static constexpr size_t CacheSize = 64;
+        static constexpr uintptr_t InvalidHostPage = ~uintptr_t{0};
+        struct Slot {
+            uintptr_t host_page{InvalidHostPage};
+            DAddr device_page{};
+        };
+        std::array<Slot, CacheSize> slots{};
+        void Clear() {
+            slots.fill({});
+        }
+    };
 
     struct GPUDirtyState {
         static constexpr size_t CacheSize = 64;
@@ -2170,8 +2218,10 @@ struct Memory::Impl {
     struct alignas(64) CoreMemoryState {
         VideoCore::RasterizerDownloadArea read_area{};
         u64 read_area_generation{};
+        WritePageCache write_pages{};
         GPUDirtyState write_area{};
         u64 write_area_generation{};
+        u64 translation_generation{};
         Common::ScratchBuffer<u32> scratch_buffer{};
     };
     std::array<CoreMemoryState, Core::Hardware::NUM_CPU_CORES + 1> core_memory_states{};

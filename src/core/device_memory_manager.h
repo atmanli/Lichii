@@ -319,8 +319,9 @@ private:
 
     /// Starts past every earlier manager's: one built where a destroyed one was must not match
     /// the translations a thread kept for that one (Translations compares owner and generation).
-    static inline std::atomic<u64> next_generation_base{1};
-    /// Bumped by Map and Unmap
+    /// Even base so translation_generation is even when stable and odd while Map/Unmap mutates.
+    static inline std::atomic<u64> next_generation_base{2};
+    /// Seqlock-bumped by Map and Unmap (odd while mutating, even when stable).
     std::atomic<u64> translation_generation{next_generation_base.fetch_add(1ULL << 32)};
     /// Bumped whenever UpdatePagesCached* decrements page counts (delta < 0).
     std::atomic<u64> uncache_generation{1};

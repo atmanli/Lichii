@@ -4948,7 +4948,9 @@ void RasterizerVulkan::FlushRegion(DAddr addr, u64 size, VideoCommon::CacheType 
             }
             if (clean && True(which & CacheType::QueryCache)) {
                 split.GuardPendingPayload(addr, size);
-                clean = !query_cache.page_filter.Any(addr, size);
+                clean = !query_cache.page_filter.Any(addr, size) ||
+                        (GpuSplit::QueryFlushesOnBack() &&
+                         !query_cache.HasPendingReports(addr, size));
             }
         }
         split.NoteFlushOnBack(GpuSplit::FlushSite::Flush, clean);

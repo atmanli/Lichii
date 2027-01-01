@@ -1841,6 +1841,8 @@ private:
     }
     /// The back after storing "consumed", GPURender after each packet: raises "played".
     void RaisePlayed();
+    /// Variant called on GPURender immediately after PlayNext's seq_cst store to follower->played.
+    void RaisePlayedAfterPacket();
     /// Variant called on the back immediately after a seq_cst store of `pos` to `consumed`.
     bool RaisePlayedAfterConsumed(u64 pos);
 

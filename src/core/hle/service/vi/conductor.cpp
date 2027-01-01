@@ -53,7 +53,11 @@ Conductor::Conductor(Core::System& system, Container& container, DisplayList& di
 }
 
 Conductor::~Conductor() {
-    m_system.CoreTiming().UnscheduleEvent(m_event);
+    {
+        std::scoped_lock lk{m_activity_mutex};
+        m_destroyed = true;
+        m_system.CoreTiming().UnscheduleEvent(m_event);
+    }
 
     if (m_system.IsMulticore()) {
         m_thread.request_stop();
@@ -79,7 +83,8 @@ void Conductor::UnlinkVsyncEvent(u64 display_id, Event* event) {
 }
 
 void Conductor::OnActivityChanged() {
-    if (!m_event) {
+    std::scoped_lock lk{m_activity_mutex};
+    if (m_destroyed || !m_event) {
         return;
     }
     const auto next = std::chrono::nanoseconds{this->GetNextTicks()};

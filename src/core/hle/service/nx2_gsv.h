@@ -5207,6 +5207,10 @@ private:
         auto rw = ctx.GetObjectFromHandle<Kernel::KTransferMemory>(ctx.GetCopyHandle(0));
         auto ro = ctx.GetObjectFromHandle<Kernel::KTransferMemory>(ctx.GetCopyHandle(1));
         if (rw.IsNotNull() && ro.IsNotNull() && ro->GetSize() >= 0x2000) {
+            if (m_syncpt_poll) {
+                system.CoreTiming().UnscheduleEvent(m_syncpt_poll,
+                                                    Core::Timing::UnscheduleEventType::Wait);
+            }
             m_syncpt_memory = &ro->GetOwner()->GetMemory();
             m_syncpt_rw = GetInteger(rw->GetSourceAddress());
             m_syncpt_ro = GetInteger(ro->GetSourceAddress());
@@ -5248,9 +5252,9 @@ private:
                         PollSyncpts();
                         return std::nullopt;
                     });
-                system.CoreTiming().ScheduleLoopingEvent(SyncptPollInterval, SyncptPollInterval,
-                                                         m_syncpt_poll);
             }
+            system.CoreTiming().ScheduleLoopingEvent(SyncptPollInterval, SyncptPollInterval,
+                                                     m_syncpt_poll);
         } else {
             LOG_ERROR(Service, "nx2:gsv TIPC 204: missing syncpt transfer memory");
         }
@@ -5301,7 +5305,7 @@ private:
         const u64 rw_summary = m_syncpt_memory->Read64(m_syncpt_rw + SyncptRwSummaryOffset);
         // SetGuestMirror already writes every guest increment into the RO value page and sets
         // its bit here, avoiding a SyncpointManager lock and 192 guest reads on every 500 us tick.
-        std::array<u64, 3> changed_ids{};
+        std::array<u64, SyncptDirtyWords> changed_ids{};
         for (size_t i = 0; i < changed_ids.size(); ++i) {
             changed_ids[i] = m_syncpt_mirror->dirty_bits[i].exchange(0, std::memory_order_acquire);
         }
@@ -6022,8 +6026,9 @@ private:
     u64 m_syncpt_rw{};
     u64 m_syncpt_ro{};
     u32 m_syncpt_count{};
+    static constexpr size_t SyncptDirtyWords = (HostSyncpoints + 63) / 64;
     struct SyncptMirrorState {
-        std::array<std::atomic<u64>, 3> dirty_bits{};
+        std::array<std::atomic<u64>, SyncptDirtyWords> dirty_bits{};
     };
     std::shared_ptr<SyncptMirrorState> m_syncpt_mirror;
     std::array<u64, 0x40> m_syncpt_ro_bits{};

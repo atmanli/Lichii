@@ -2139,7 +2139,7 @@ private:
     static constexpr u32 PendingPayloadShift = 4; // 16-byte query/semaphore granule
     static constexpr size_t PendingPayloadSlots = 8192;
     static constexpr u64 PendingPayloadMask = PendingPayloadSlots - 1;
-    static constexpr size_t PendingPayloadRanges = 256;
+    static constexpr size_t PendingPayloadRanges = 64;
     struct PendingPayloadSlot {
         u64 granule{};
         u64 packet{};

@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include "common/container/unordered_map.h"
 
 #include "common/common_types.h"
@@ -59,6 +60,8 @@ private:
     s32 m_swap_interval = 1;
     f32 m_compose_speed_scale = 1.0f;
     std::atomic<u32> m_linked_vsync_events{0};
+    std::mutex m_activity_mutex;
+    bool m_destroyed{false};
 };
 
 } // namespace Service::VI

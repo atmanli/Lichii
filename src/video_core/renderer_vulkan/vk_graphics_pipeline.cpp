@@ -1259,7 +1259,7 @@ void GraphicsPipeline::ConfigureBack(bool is_indexed, BackHalf& half,
         const bool no_cb_writes = saved_cb == cb_write_serial;
         const bool no_tracked_writes = saved_tracked == tracked_write_serial;
         const bool check_writes = !no_cb_writes || !no_tracked_writes;
-        const bool uncache_unchanged = saved_uncache_gen == uncache_gen;
+        const bool uncache_unchanged = uncache_gen != 0 && saved_uncache_gen == uncache_gen;
         const bool consecutive_delta =
             saved_draw_gen + 1 == draw_gen && delta != nullptr && !delta->no_uniform_keeps;
         for (BackCacheCbuf& snap : saved_cbufs) {

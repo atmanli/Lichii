@@ -2521,12 +2521,12 @@ void BufferCache<P>::BeginGraphicsUniforms(const Nx2FastDraw::Delta* delta) {
                 const bool single_page = (begin & Core::DEVICE_PAGEMASK) + size <= Core::DEVICE_PAGESIZE;
                 auto& memo_slot = ubo_fast_memo.At(pg);
                 const bool cached = [&] {
-                    if (single_page && memo_slot.cached_page == pg &&
+                    if (single_page && uncache_gen != 0 && memo_slot.cached_page == pg &&
                         memo_slot.cached_uncache_gen == uncache_gen) [[likely]] {
                         return true;
                     }
                     const bool ok = device_memory.IsRangeCached(begin, size);
-                    if (ok && single_page) {
+                    if (ok && single_page && uncache_gen != 0) {
                         memo_slot.cached_page = pg;
                         memo_slot.cached_uncache_gen = uncache_gen;
                     }
@@ -3646,12 +3646,12 @@ void BufferCache<P>::BindHostGraphicsUniformBuffers(size_t stage) {
             const u64 uncache_gen = device_memory.UncacheGeneration();
             const auto is_range_cached = [&](DAddr addr, u32 sz, DAddr pg, bool is_single,
                                              auto& memo_slot) {
-                if (is_single && memo_slot.cached_page == pg &&
+                if (is_single && uncache_gen != 0 && memo_slot.cached_page == pg &&
                     memo_slot.cached_uncache_gen == uncache_gen) [[likely]] {
                     return true;
                 }
                 const bool cached = device_memory.IsRangeCached(addr, sz);
-                if (cached && is_single) {
+                if (cached && is_single && uncache_gen != 0) {
                     memo_slot.cached_page = pg;
                     memo_slot.cached_uncache_gen = uncache_gen;
                 }
@@ -4708,13 +4708,13 @@ void BufferCache<P>::BindHostComputeUniformBuffers() {
                         bool range_cached = false;
                         if (can_keep &&
                             memory_tracker.IsRegionTrackedClean(binding.device_addr, size)) {
-                            if (single_page && memo_slot.cached_page == page &&
+                            if (single_page && uncache_gen != 0 && memo_slot.cached_page == page &&
                                 memo_slot.cached_uncache_gen == uncache_gen) [[likely]] {
                                 range_cached = true;
                             } else {
                                 range_cached =
                                     device_memory.IsRangeCached(binding.device_addr, size);
-                                if (range_cached && single_page) {
+                                if (range_cached && single_page && uncache_gen != 0) {
                                     memo_slot.cached_page = page;
                                     memo_slot.cached_uncache_gen = uncache_gen;
                                 }

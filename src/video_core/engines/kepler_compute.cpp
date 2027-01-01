@@ -1448,9 +1448,10 @@ bool KeplerCompute::BypassOotBaseNetwork() {
     const u64 inv_serial = g_code_invalidation_serial.load(std::memory_order_acquire);
     const u64 uncache_gen = memory_manager.DeviceUncacheGeneration();
     const u64 gpu_written_gen = Tegra::Nx2GpuWrittenGeneration();
-    if (cached.verdict_valid && cached.program == program && cached.host_serial == host_serial &&
-        cached.inv_serial == inv_serial && cached.uncache_gen == uncache_gen &&
-        cached.gpu_written_gen == gpu_written_gen && cached.first_word == first_word) [[likely]] {
+    if (cached.verdict_valid && uncache_gen != 0 && cached.program == program &&
+        cached.host_serial == host_serial && cached.inv_serial == inv_serial &&
+        cached.uncache_gen == uncache_gen && cached.gpu_written_gen == gpu_written_gen &&
+        cached.first_word == first_word) [[likely]] {
         return cached.matched_key != 0 ? BypassOotNetwork(program_id, cached.matched_key) : false;
     }
     // Several output programs start with the same instruction; validate the full program bytes
@@ -1493,7 +1494,8 @@ bool KeplerCompute::BypassOotBaseNetwork() {
         max_mapped_size == max_candidate_size && rasterizer != nullptr) {
         const auto device_addr = memory_manager.GpuToCpuAddress(program);
         const bool safe_to_cache =
-            device_addr && memory_manager.IsContinuousRange(program, max_candidate_size) &&
+            uncache_gen != 0 && device_addr &&
+            memory_manager.IsContinuousRange(program, max_candidate_size) &&
             rasterizer->IsShaderRangeTracked(*device_addr, max_candidate_size) &&
             memory_manager.IsDeviceRangeCached(*device_addr, max_candidate_size) &&
             !Tegra::Nx2MayBeGpuWritten(*device_addr, max_candidate_size) &&

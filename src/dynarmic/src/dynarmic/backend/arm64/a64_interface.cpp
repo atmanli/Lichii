@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: 0BSD
  */
 
+#include <cstring>
 #include <memory>
 #include <mutex>
 

@@ -911,8 +911,15 @@ void DeviceMemoryManager<Traits>::UpdatePagesCachedRangesNoLock(
         return;
     }
     if (delta < 0) {
+        uncache_in_flight.fetch_add(1, std::memory_order_acq_rel);
         uncache_generation.fetch_add(1, std::memory_order_acq_rel);
     }
+    SCOPE_EXIT {
+        if (delta < 0) {
+            uncache_generation.fetch_add(1, std::memory_order_release);
+            uncache_in_flight.fetch_sub(1, std::memory_order_release);
+        }
+    };
     const auto MarkRegionCaching = &DeviceMemoryManager<Traits>::DeviceMethods::MarkRegionCaching;
     const auto can_bridge_for = [](Memory::Memory* inter) noexcept -> bool {
         if constexpr (requires {
@@ -1063,9 +1070,6 @@ void DeviceMemoryManager<Traits>::UpdatePagesCachedRangesNoLock(
         prev_page_end = page_end;
     }
     release_pending();
-    if (delta < 0) {
-        uncache_generation.fetch_add(1, std::memory_order_release);
-    }
 }
 
 template <typename Traits>

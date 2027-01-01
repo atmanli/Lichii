@@ -1794,12 +1794,12 @@ bool Maxwell3D::WriteBoundConstantBuffer(u32 offset, const void* data, u32 bytes
         }
         if (!may_be_gpu_written) {
             const u64 uncache_gen = memory_manager.DeviceUncacheGeneration();
-            if (single_page && bound.cached_dev_page == dev_page &&
+            if (single_page && uncache_gen != 0 && bound.cached_dev_page == dev_page &&
                 bound.cached_uncache_gen == uncache_gen) [[likely]] {
                 cached_unchanged = true;
             } else if (memory_manager.IsDeviceRangeCached(device, bytes)) {
                 cached_unchanged = true;
-                if (single_page) {
+                if (single_page && uncache_gen != 0) {
                     bound.cached_dev_page = dev_page;
                     bound.cached_uncache_gen = uncache_gen;
                 }

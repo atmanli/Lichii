@@ -1345,6 +1345,8 @@ private:
         size_t row_bytes{};
         size_t row_pitch{};
         u32 rows{};
+        /// Of the channel that queued it. Another may be bound when it is written.
+        size_t address_space{};
     };
 
     using PendingDownload = PendingImageDownload<Image>;

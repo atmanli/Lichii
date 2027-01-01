@@ -121,6 +121,10 @@ nvhost_as_gpu::nvhost_as_gpu(Core::System& system_, Module& module_, NvCore::Con
 
 nvhost_as_gpu::~nvhost_as_gpu() {
     Nx2GpuMemoryRegistry::Get().RemoveListener(this);
+    if (gmmu) {
+        gmmu->MarkClosed();
+        LOG_INFO(Service_NVDRV, "GPU address space {} closed", gmmu->GetID());
+    }
     // Leave shared ranges to the process's other address spaces; like this address space's own
     // ranges, one nobody else maps stays allocated.
     for (const auto& [key, range] : nx2_device_ranges) {
@@ -848,10 +852,28 @@ NvResult nvhost_as_gpu::UnmapBuffer(IoctlUnmapBuffer& params) {
 NvResult nvhost_as_gpu::BindChannel(IoctlBindChannel& params) {
     LOG_DEBUG(Service_NVDRV, "called, fd={:X}", params.fd);
 
-    auto gpu_channel_device = module.GetDevice<nvhost_gpu>(params.fd);
-    gpu_channel_device->channel_state->memory_manager = gmmu.get();
-    LOG_INFO(Service_NVDRV, "Channel fd {} bound to GPU address space {}", static_cast<s32>(params.fd),
-             gmmu ? static_cast<s64>(gmmu->GetID()) : s64{-1});
+    const auto gpu_channel_device = module.GetDevice<nvhost_gpu>(params.fd);
+    if (!gpu_channel_device) {
+        LOG_ERROR(Service_NVDRV, "fd {} is no GPU channel", static_cast<s32>(params.fd));
+        return NvResult::BadValue;
+    }
+    // Not held while the channel is locked: a submit holds that lock, and may run GPU work
+    const auto memory = [this] {
+        std::scoped_lock lock(mutex);
+        return gmmu;
+    }();
+    if (!memory) {
+        LOG_ERROR(Service_NVDRV, "Channel fd {}: the address space isn't set up",
+                  static_cast<s32>(params.fd));
+        return NvResult::BadValue;
+    }
+    if (!gpu_channel_device->BindAddressSpace(memory)) {
+        LOG_ERROR(Service_NVDRV, "Channel fd {} already has an address space",
+                  static_cast<s32>(params.fd));
+        return NvResult::BadValue;
+    }
+    LOG_INFO(Service_NVDRV, "Channel fd {} bound to GPU address space {}",
+             static_cast<s32>(params.fd), memory->GetID());
     return NvResult::Success;
 }
 

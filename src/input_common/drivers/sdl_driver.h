@@ -95,6 +95,10 @@ private:
     /// Needs to be called before SDL_QuitSubSystem.
     void CloseJoysticks();
 
+    /// Synchronizes passive Steam Input sideband IMU readers for all open gamepads.
+    void SyncSteamInputMotion();
+    void SyncSteamInputMotionFor(const std::shared_ptr<SDLJoystick>& joystick);
+
     /// Takes all vibrations from the queue and sends the command to the controller
     void SendVibrations();
 
@@ -147,6 +151,7 @@ private:
     /// does not reopen them on every pass. Cleared when the device is removed.
     std::unordered_set<SDL_JoystickID> ignored_joysticks;
 
+    std::atomic<bool> steam_gyro_dirty{false};
     std::atomic<bool> initialized = false;
     bool start_thread;
 #ifdef HAVE_SWITCH2_BLE

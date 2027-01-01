@@ -124,8 +124,8 @@ public:
         const Id words = TypeVector(u32_, 4);
         const Id image = TypeImage(scalar, use.dimension.dim, false, use.dimension.arrayed, false,
                                    storage ? 2 : 1, use.declared);
-        const Id bound = storage ? image : TypeSampledImage(image);
-        const Id source = AddGlobalVariable(TypePointer(spv::StorageClass::UniformConstant, bound),
+        const Id whole = storage ? image : TypeSampledImage(image);
+        const Id source = AddGlobalVariable(TypePointer(spv::StorageClass::UniformConstant, whole),
                                             spv::StorageClass::UniformConstant);
         Decorate(source, spv::Decoration::DescriptorSet, 0U);
         Decorate(source, spv::Decoration::Binding, 0U);
@@ -157,7 +157,7 @@ public:
         const Id main =
             OpFunction(void_type, spv::FunctionControlMask::MaskNone, TypeFunction(void_type));
         AddLabel();
-        const Id loaded = OpLoad(bound, source);
+        const Id loaded = OpLoad(whole, source);
         Id value{};
         switch (use.access) {
         case Access::Sample:

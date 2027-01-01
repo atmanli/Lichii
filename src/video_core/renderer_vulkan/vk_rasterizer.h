@@ -60,6 +60,10 @@ class Maxwell3D;
 
 } // namespace Tegra
 
+namespace VideoCommon {
+struct RasterizerTestAccess;
+}
+
 namespace Vulkan {
 
 struct FramebufferTextureInfo;
@@ -113,6 +117,8 @@ private:
 
 class RasterizerVulkan final : public VideoCore::RasterizerInterface,
                                protected VideoCommon::ChannelSetupCaches<VideoCommon::ChannelInfo> {
+    friend struct VideoCommon::RasterizerTestAccess;
+
 public:
     explicit RasterizerVulkan(Core::Frontend::EmuWindow& emu_window_, Tegra::GPU& gpu_,
                               Tegra::MaxwellDeviceMemoryManager& device_memory_,

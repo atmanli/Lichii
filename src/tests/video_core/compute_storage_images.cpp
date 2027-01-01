@@ -49,6 +49,34 @@
 #include "video_core/renderer_vulkan/vk_state_tracker.h"
 #include "video_core/vulkan_common/vulkan_memory_allocator.h"
 
+namespace VideoCommon {
+
+struct RasterizerTestAccess {
+    static Vulkan::BufferCache& Buffers(Vulkan::RasterizerVulkan& rasterizer) {
+        return rasterizer.buffer_cache;
+    }
+    static Vulkan::PipelineCache& Pipelines(Vulkan::RasterizerVulkan& rasterizer) {
+        return rasterizer.pipeline_cache;
+    }
+    static auto& ReadDownloads(Vulkan::BufferCache& buffer_cache) {
+        return buffer_cache.read_downloads;
+    }
+    static u64& EarlyBytes(Vulkan::BufferCache& buffer_cache) {
+        return buffer_cache.early_bytes_this_frame;
+    }
+    static u32& DescriptorEntries(Vulkan::ComputePipeline& pipeline) {
+        return pipeline.num_descriptor_entries;
+    }
+    static std::optional<GPUVAddr>& IndirectAddress(Tegra::Engines::KeplerCompute& compute) {
+        return compute.indirect_compute;
+    }
+    static std::optional<u32>& ListSlot(Tegra::Engines::KeplerCompute& compute) {
+        return compute.indirect_list_slot;
+    }
+};
+
+} // namespace VideoCommon
+
 namespace {
 
 using Tegra::Engines::Fermi2D;
@@ -1191,6 +1219,181 @@ TEST_CASE("A dispatch recorded for the render thread adds to what a DMA fill or 
     }
     // The buffer may have lost a fill before the write: the image's old words are left
     CHECK(Count(words, order == Order::FillWrite && strays ? 7 : 4) == ImageWords);
+}
+
+namespace {
+
+/// A guest CPU read of a page, as the core does it (GPU::OnCPURead). Returns its first word.
+u32 GuestRead(Fixture& f, GPUVAddr address) {
+    const DAddr device_addr = DeviceBase + (address - GpuBase);
+    auto& rasterizer = *f.rasterizer;
+    const auto area = rasterizer.GetFlushArea(device_addr, sizeof(u32));
+    if (!area.preemtive) {
+        const u64 size = area.end_address - area.start_address;
+        if (!area.in_flight) {
+            VideoCommon::GpuSplit::Get().Run(
+                [&] { rasterizer.FlushRegionForRead(area.start_address, size); });
+        }
+        rasterizer.FinishRead(area.start_address, size);
+    }
+    u32 word;
+    std::memcpy(&word, f.Bytes(address), sizeof(word));
+    return word;
+}
+
+} // Anonymous namespace
+
+TEST_CASE("A dispatch the render thread skips still brings the bytes a later read counts on",
+          "[video_core][vulkan][compute_storage_images][gpu_split][render_follower]"
+          "[skipped_dispatch]") {
+    using Access = VideoCommon::RasterizerTestAccess;
+    enum class Skip {
+        Nothing,          ///< The dispatch runs
+        Unmapped,         ///< Its indirect arguments aren't mapped
+        SlotReleased,     ///< Its list slot is released before the render thread plays it
+        SlotAndNewBuffer, ///< The same, with a copy to the buffer it made still to be recorded
+        Configure,        ///< Its descriptors can't be set
+    };
+    const Skip skip = GENERATE(Skip::Nothing, Skip::Unmapped, Skip::SlotReleased,
+                               Skip::SlotAndNewBuffer, Skip::Configure);
+    CAPTURE(static_cast<int>(skip));
+    const ScopedRenderThread render_thread;
+    const auto fixture = std::make_unique<Fixture>();
+    auto& f = *fixture;
+    if (!f.scheduler.RenderRecordersEnabled()) {
+        SKIP("The render thread is off in the environment or for this driver");
+    }
+    if (skip == Skip::Unmapped && !f.vulkan.device->HasNullDescriptor()) {
+        SKIP("The device has no null descriptors: the dispatch reads its arguments from a buffer");
+    }
+    // As in the cases above
+    Tegra::g_nx2_ampere.store(true);
+    // Only a Switch 2 channel's buffers come back when the guest reads them, others at each fence
+    f.memory->EnableNativeTiling();
+    auto& split = VideoCommon::GpuSplit::Get();
+    split.MaybeStart(f.system);
+    SCOPE_EXIT {
+        split.Stop();
+    };
+    if (!split.Active()) {
+        SKIP("The split is off in the environment");
+    }
+    auto& compute = f.channel.payload->kepler_compute;
+    auto& buffer_cache = Access::Buffers(*f.rasterizer);
+    auto& read_downloads = Access::ReadDownloads(buffer_cache);
+    auto& indirect_address = Access::IndirectAddress(compute);
+    auto& list_slot = Access::ListSlot(compute);
+    constexpr DAddr Page = DeviceBase + (Storage - GpuBase);
+    constexpr GPUVAddr NotMapped = GpuBase + 0x4000000;
+    const auto drain = [&] { split.Run([&] { split.LendRender([&] { f.scheduler.Finish(); }); }); };
+
+    bool records = false;
+    split.Run([&] {
+        records = split.CanPostRenderCallback() && VideoCommon::GpuSplit::UnlendsDispatch();
+        if (records) {
+            f.Dispatch(Other); // Builds the pipeline: until then dispatches are handed over whole
+        }
+    });
+    if (!records) {
+        SKIP("Dispatches aren't recorded for the render thread in this environment");
+    }
+    drain();
+    // Two GPU writes the guest reads: the next ones are downloaded early. A fill isn't one, as it
+    // writes guest memory too.
+    split.Run([&] { f.Fill(0xf); });
+    for (const u32 value : {0x10u, 0x11u}) {
+        split.Run([&] { f.Dispatch(); });
+        REQUIRE(GuestRead(f, Storage) == value);
+    }
+    split.Run([&] {
+        // Past what a frame downloads early, only the buffer has the write: guest memory is behind
+        const auto set_early_bytes = [&](u64 bytes) {
+            std::scoped_lock lock{buffer_cache.mutex};
+            Access::EarlyBytes(buffer_cache) = bytes;
+        };
+        set_early_bytes(u64{1} << 40);
+        f.Dispatch();
+        set_early_bytes(0);
+    });
+    drain();
+    u32 stale;
+    std::memcpy(&stale, f.Bytes(Storage), sizeof(stale));
+    REQUIRE(stale == 0x11);
+    REQUIRE(read_downloads.empty());
+
+    struct Hold {
+        std::binary_semaphore go{0};
+        std::binary_semaphore done{0};
+        bool timed_out{};
+    };
+    const auto hold = std::make_shared<Hold>();
+    std::optional<u32> slot;
+    if (skip == Skip::SlotReleased || skip == Skip::SlotAndNewBuffer) {
+        slot = f.rasterizer->Nx2AcquireListSlot();
+        REQUIRE(slot);
+    }
+    size_t downloads = 0;
+    size_t copies = 0;
+    Vulkan::ComputePipeline* pipeline{};
+    decltype(read_downloads.front().pending) pending;
+    split.Run([&] {
+        // A larger binding than any before makes a buffer that takes the old one's bytes
+        f.SetStorage(Storage, skip == Skip::SlotAndNewBuffer ? 0x11000 / sizeof(u32) : ImageWords);
+        split.PostOp(VideoCommon::GpuSplit::PostedOp::IdleHook, [hold] {
+            hold->timed_out = !hold->go.try_acquire_for(std::chrono::seconds{10});
+            hold->done.release();
+        });
+        if (skip == Skip::Unmapped) {
+            indirect_address = NotMapped;
+        }
+        list_slot = slot;
+        f.LaunchCompute();
+        indirect_address.reset();
+        list_slot.reset();
+        downloads = read_downloads.size();
+        if (downloads != 0) {
+            pending = read_downloads.back().pending;
+            copies = read_downloads.back().copies.size();
+        }
+        if (slot) {
+            f.rasterizer->Nx2ReleaseListSlot(*slot);
+        }
+        if (skip == Skip::Configure) {
+            u64 key{};
+            pipeline = Access::Pipelines(*f.rasterizer).UnlentComputePipeline(key);
+            if (pipeline) {
+                ++Access::DescriptorEntries(*pipeline);
+            }
+        }
+        hold->go.release();
+        hold->done.acquire();
+    });
+    drain();
+    if (pipeline) {
+        --Access::DescriptorEntries(*pipeline);
+    }
+    // Recorded, not handed over, and with the page's download: or nothing below says anything
+    REQUIRE_FALSE(hold->timed_out);
+    REQUIRE(downloads == 1);
+    REQUIRE(copies != 0);
+    REQUIRE(pending);
+    REQUIRE((pipeline != nullptr) == (skip == Skip::Configure));
+
+    const u64 tick = pending->tick.load();
+    CHECK(tick != 0);
+    CHECK(tick != ~u64{0});
+    const u32 expected = skip == Skip::Nothing ? 0x13 : 0x12;
+    CHECK(GuestRead(f, Storage) == expected);
+    bool modified = true;
+    split.Run([&] {
+        std::scoped_lock lock{buffer_cache.mutex};
+        modified = buffer_cache.IsRegionGpuModified(Page, ImageBytes);
+    });
+    CHECK_FALSE(modified);
+    // The next dispatch finds the same bytes
+    split.Run([&] { f.Dispatch(); });
+    CHECK(GuestRead(f, Storage) == expected + 1);
+    CHECK(Count(f.Read(Storage), expected + 1) == ImageWords);
 }
 
 TEST_CASE("A Switch 2 clear of a colour target to zero reaches the buffers under it",

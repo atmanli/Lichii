@@ -6,9 +6,11 @@
 
 #pragma once
 
+#include <algorithm>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include "common/container/unordered_map.h"
 #include <utility>
@@ -434,9 +436,57 @@ public:
                                     [[maybe_unused]] MifareRequest& out_data) {
         return NfcState::NotSupported;
     }
+    virtual NfcState ReadMifareData(std::span<const MifareData> requests,
+                                    std::span<MifareData> out_data) {
+        if (out_data.size() < requests.size()) {
+            return NfcState::Unknown;
+        }
+        if (requests.empty()) {
+            MifareRequest empty_out{};
+            return ReadMifareData(MifareRequest{}, empty_out);
+        }
+        constexpr std::size_t BatchSize = std::tuple_size_v<decltype(MifareRequest::data)>;
+        for (std::size_t offset = 0; offset < requests.size(); offset += BatchSize) {
+            MifareRequest batch_req{};
+            MifareRequest batch_out{};
+            const std::size_t count = std::min(BatchSize, requests.size() - offset);
+            for (std::size_t i = 0; i < count; ++i) {
+                batch_req.data[i] = requests[offset + i];
+            }
+            const auto state = ReadMifareData(batch_req, batch_out);
+            if (state != NfcState::Success) {
+                return state;
+            }
+            for (std::size_t i = 0; i < count; ++i) {
+                out_data[offset + i] = batch_out.data[i];
+            }
+        }
+        return NfcState::Success;
+    }
 
     virtual NfcState WriteMifareData([[maybe_unused]] const MifareRequest& request) {
         return NfcState::NotSupported;
+    }
+
+    // Physical Joy-Con MCU packets carry at most 16 commands; virtual backends override this to
+    // commit larger requests atomically in a single transaction.
+    virtual NfcState WriteMifareData(std::span<const MifareData> commands) {
+        if (commands.empty()) {
+            return WriteMifareData(MifareRequest{});
+        }
+        constexpr std::size_t BatchSize = std::tuple_size_v<decltype(MifareRequest::data)>;
+        for (std::size_t offset = 0; offset < commands.size(); offset += BatchSize) {
+            MifareRequest request{};
+            const std::size_t count = std::min(BatchSize, commands.size() - offset);
+            for (std::size_t i = 0; i < count; ++i) {
+                request.data[i] = commands[offset + i];
+            }
+            const auto state = WriteMifareData(request);
+            if (state != NfcState::Success) {
+                return state;
+            }
+        }
+        return NfcState::Success;
     }
 };
 

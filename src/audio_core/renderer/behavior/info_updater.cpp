@@ -183,9 +183,28 @@ Result InfoUpdater::UpdateVoices(VoiceContext& voice_context,
             continue;
         }
 
+        // The guest supplies the voice id, the channel count and the channel resource ids,
+        // and each one indexes a renderer array: the context holds its own voices and states,
+        // and voice_states above holds only MaxChannels entries. Reject an update that steps
+        // outside them instead of reading or writing out of bounds.
+        // A voice in use needs a channel to hold its wave buffer state, and flushing indexes
+        // the wave buffers from the guest's current index.
+        if (in_param.id >= voice_count || in_param.channel_count == 0 ||
+            in_param.channel_count > MaxChannels || in_param.wave_buffer_index >= MaxWaveBuffers) {
+            LOG_ERROR(Service_Audio,
+                      "Invalid voice update: voice id={}, channel count={}, wave buffer index={}",
+                      in_param.id, in_param.channel_count, in_param.wave_buffer_index);
+            return Service::Audio::ResultInvalidUpdateInfo;
+        }
+
         auto& voice_info{voice_context.GetInfo(in_param.id)};
 
         for (u32 channel = 0; channel < in_param.channel_count; channel++) {
+            if (in_param.channel_resource_ids[channel] >= voice_context.GetStateCount()) {
+                LOG_ERROR(Service_Audio, "Invalid voice update: channel resource id={}",
+                          in_param.channel_resource_ids[channel]);
+                return Service::Audio::ResultInvalidUpdateInfo;
+            }
             voice_states[channel] = &voice_context.GetState(in_param.channel_resource_ids[channel]);
         }
 

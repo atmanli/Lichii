@@ -354,13 +354,6 @@ bool PolygonOffsetEnabled(const Maxwell& regs, Maxwell::PrimitiveTopology topolo
     return enabled_lut[POLYGON_OFFSET_ENABLE_LUT[static_cast<u32>(topology)]] != 0;
 }
 
-/// Viewport 0 passes position z and w through unswizzled
-bool ViewportKeepsDepth(const Maxwell& regs) {
-    const auto& swizzle = regs.viewport_transform[0].swizzle;
-    return swizzle.z == Maxwell::ViewportSwizzle::PositiveZ &&
-           swizzle.w == Maxwell::ViewportSwizzle::PositiveW;
-}
-
 /// Depth bias, in units of the depth format, that pushes far plane draws past the far value so
 /// that depth clamping puts them exactly on it. A vertex shader that stores one value to position
 /// z and w puts every vertex on the far plane, the usual way to draw a sky. NVIDIA fills such a
@@ -821,7 +814,7 @@ RasterizerVulkan::RasterizerVulkan(Core::Frontend::EmuWindow& emu_window_, Tegra
         if (!features.has_dynamic_state3_logic_op_enable) {
             set_regs(MAXWELL3D_REG_INDEX(logic_op.enable), 1);
         }
-        if (!features.has_dynamic_state3_depth_clamp_enable) {
+        if (!features.has_dynamic_state3_depth_clamp_enable || features.has_depth_clip_enable) {
             set_regs(MAXWELL3D_REG_INDEX(viewport_clip_control), 1);
         }
         if (!features.has_dynamic_state3_line_stipple_enable) {
@@ -7519,14 +7512,21 @@ void RasterizerVulkan::UpdateDynamicStates(const GraphicsPipeline* pipeline) {
         flags[Dirty::DepthBiasEnable] = true;
         flags[Dirty::PrimitiveRestartEnable] = true;
     }
-    const bool far_plane = pipeline != nullptr && pipeline->OnFarPlane() &&
-                           !PolygonOffsetEnabled(regs, topology) && ViewportKeepsDepth(regs);
+    const bool on_far_plane = pipeline != nullptr && pipeline->OnFarPlane();
+    const bool polygon_offset = on_far_plane && PolygonOffsetEnabled(regs, topology);
+    const u32 swizzle = regs.viewport_transform[0].swizzle.raw;
+    const bool far_plane = on_far_plane && !polygon_offset && SwizzleKeepsDepth(swizzle);
+    const bool far_plane_clamp = ClampsFarPlaneDraw(on_far_plane, swizzle, polygon_offset,
+                                                    device.IsExtDepthClipEnableSupported());
     if (far_plane || far_plane != far_plane_draw) {
         flags[Dirty::DepthBias] = true;
     }
     if (far_plane != far_plane_draw) {
         far_plane_draw = far_plane;
         flags[Dirty::DepthBiasEnable] = true;
+    }
+    if (far_plane_clamp != far_plane_clamp_draw) {
+        far_plane_clamp_draw = far_plane_clamp;
         flags[Dirty::DepthClampEnable] = true;
     }
 
@@ -8155,13 +8155,9 @@ void RasterizerVulkan::UpdateDepthClampEnable(Tegra::Engines::Maxwell3D::Regs& r
     if (!device.SupportsDynamicState3DepthClampEnable()) {
         return;
     }
-    bool is_enabled = far_plane_draw ||
-                      !(regs.viewport_clip_control.geometry_clip ==
-                            Maxwell::ViewportClipControl::GeometryClip::Passthrough ||
-                        regs.viewport_clip_control.geometry_clip ==
-                            Maxwell::ViewportClipControl::GeometryClip::FrustumXYZ ||
-                        regs.viewport_clip_control.geometry_clip ==
-                            Maxwell::ViewportClipControl::GeometryClip::FrustumZ);
+    const bool is_enabled =
+        far_plane_clamp_draw ||
+        MaxwellDepthClampClip(regs, device.IsExtDepthClipEnableSupported()).clamp;
     RecordDynamic(
         [is_enabled](vk::CommandBuffer cmdbuf) { cmdbuf.SetDepthClampEnableEXT(is_enabled); });
 }

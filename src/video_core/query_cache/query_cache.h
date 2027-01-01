@@ -193,6 +193,39 @@ struct QueryCacheBase<Traits>::QueryCacheBaseImpl {
         return streamer->GetQuery(location.query_id.Value());
     }
 
+    struct ReportOp {
+        QueryBase* query;
+        u64 timestamp;
+        GPUVAddr addr;
+        QueryCacheBase<Traits>::QueryLocation location;
+        u32 asid;
+        u8 counter_type;
+        bool mirrored;
+        bool wide;
+        bool noted;
+        bool timestamp_captured;
+    };
+
+    u64 AllocReportOp(const ReportOp& op) {
+        std::scoped_lock lk{report_ops_mutex};
+        if (!free_report_ops.empty()) {
+            const u64 idx = free_report_ops.back();
+            free_report_ops.pop_back();
+            report_ops[idx] = op;
+            return idx;
+        }
+        const u64 idx = report_ops.size();
+        report_ops.push_back(op);
+        return idx;
+    }
+
+    ReportOp TakeReportOp(u64 idx) {
+        std::scoped_lock lk{report_ops_mutex};
+        const ReportOp op = report_ops[idx];
+        free_report_ops.push_back(idx);
+        return op;
+    }
+
     QueryCacheBase<Traits>* owner;
     VideoCore::RasterizerInterface& rasterizer;
     Tegra::MaxwellDeviceMemoryManager& device_memory;
@@ -201,6 +234,9 @@ struct QueryCacheBase<Traits>::QueryCacheBaseImpl {
     std::array<StreamerInterface*, static_cast<size_t>(QueryType::MaxQueryTypes)> streamers;
     u64 streamer_mask;
     std::mutex flush_guard;
+    std::mutex report_ops_mutex;
+    std::vector<ReportOp> report_ops;
+    std::vector<u64> free_report_ops;
     std::deque<u64> flushes_pending;
     std::vector<QueryCacheBase<Traits>::QueryLocation> pending_unregister;
     /// UnregisterPending's ids to free, by streamer, kept with their capacity.
@@ -351,30 +387,31 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
     }
     const bool report_noted =
         posted ? posted->noted : impl->rasterizer.NoteReportPending(cpu_addr, report_size);
-    // What the operation needs: a report per draw (Ocarina of Time's occlusion counts) allocated
-    // one each. Host pointers are looked up when it runs.
-    const QueryReport report{
+    // Keep the std::function capture <= 16 bytes so libstdc++ (16-byte SBO) and MSVC both store
+    // the report callback inline without a heap allocation per occlusion query.
+    using ReportOp = typename QueryCacheBaseImpl::ReportOp;
+    const u64 op_id = impl->AllocReportOp(ReportOp{
+        .query = query,
         .timestamp = report_timestamp,
         .addr = addr,
-        .stream_id = static_cast<u32>(streamer_id),
-        .query_id = static_cast<u32>(new_query_id),
+        .location = query_location,
         .asid = static_cast<u32>(gpu_memory->GetID()),
         .counter_type = static_cast<u8>(counter_type),
         .mirrored = mirrored,
         .wide = has_timestamp,
         .noted = report_noted,
         .timestamp_captured = sync_timestamp,
-    };
-    const auto land = [this](QueryBase* const query_base, const QueryReport op) {
-        const DAddr op_cpu_addr = query_base->guest_address;
+    });
+    const auto operation_body = [this, op_id] {
+        const ReportOp op = impl->TakeReportOp(op_id);
+        const DAddr op_cpu_addr = op.query->guest_address;
         const GPUVAddr op_addr = op.addr;
         const size_t asid = op.asid;
         const QueryType op_counter_type = static_cast<QueryType>(op.counter_type);
         const bool op_mirrored = op.mirrored;
         const u64 op_report_size = op.wide ? 16 : 4;
-        QueryLocation op_location{};
-        op_location.stream_id.Assign(op.stream_id);
-        op_location.query_id.Assign(op.query_id);
+        const QueryLocation op_location = op.location;
+        QueryBase* const query_base = op.query;
         auto* const op_streamer = impl->streamers[op_location.stream_id.Value()];
         SCOPE_EXIT {
             if (op.noted) {
@@ -450,10 +487,8 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
         }
         impl->pending_unregister.push_back(op_location);
     };
-    // Two pointers, which every std::function holds without allocating.
-    query->report = report;
-    const auto operation_body = [land, query] { land(query, query->report); };
-    static_assert(sizeof(operation_body) <= 2 * sizeof(void*));
+    static_assert(sizeof(operation_body) <= 16,
+                  "the report operation must fit in libstdc++ and MSVC std::function SBO");
     std::function<void()> operation(operation_body);
     if (is_fence) {
         VideoCore::g_signaling_query_report_fence = true;

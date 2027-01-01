@@ -19,8 +19,6 @@
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "shader_recompiler/vtx/shader_info.h"
-#include "tests/nvn/ampere_exec.h"
-#include "tests/nvn/vulkan_fixture.h"
 #include "video_core/nvn/guest_memory.h"
 #include "video_core/nvn/nvn_types.h"
 #include "video_core/nvn/record.h"
@@ -34,6 +32,8 @@
 #include "video_core/renderer_vulkan/nvn/nvn_viewport.h"
 #include "video_core/vulkan_common/vulkan_device.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
+#include "tests/nvn/ampere_exec.h"
+#include "tests/nvn/vulkan_fixture.h"
 
 namespace {
 

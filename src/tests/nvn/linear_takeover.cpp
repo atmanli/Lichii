@@ -83,6 +83,7 @@ public:
             const bool inside = page * PAGE >= va && page * PAGE < va + size;
             if (inside) {
                 runs.emplace_back(page * PAGE, (page + 1) * PAGE);
+                owners[id].armed.insert(page);
             }
             return inside;
         });
@@ -142,7 +143,7 @@ struct LinearRig {
         CreateTexture(3, 64);
     }
 
-    void CreateTexture(u64 serial, u32 height) {
+    void CreateTexture(u64 serial, u32 height, u64 offset = 0) {
         VC::TextureDesc desc{};
         desc.target = 1;
         desc.format = 0x25;
@@ -154,6 +155,7 @@ struct LinearRig {
         desc.stride = STRIDE;
         desc.serial = serial;
         desc.pool_serial = 1;
+        desc.pool_offset = offset;
         context->CreateTexture(desc);
     }
 
@@ -169,11 +171,11 @@ struct LinearRig {
         REQUIRE(context->Wait(seq, 20s));
     }
 
-    void ClearOnGpu() {
+    void ClearOnGpu(u64 serial = 3, s32 height = 64) {
         std::vector<u64> list;
         VC::ClearTexturePayload clear{};
-        clear.texture.serial = 3;
-        clear.region = {0, 0, 0, WIDTH, 64, 1};
+        clear.texture.serial = serial;
+        clear.region = {0, 0, 0, WIDTH, height, 1};
         clear.layer_count = 1;
         clear.color[0] = clear.color[3] = 0x3F800000;
         AmpereExec::PushRecord(list, VC::Op::ClearTexture, clear, {}, 0xF);
@@ -187,12 +189,12 @@ struct LinearRig {
     }
 
     /// The first texel that the GPU sees in the texture.
-    u32 ReadOnGpu(u64 serial) {
+    u32 ReadOnGpu(u64 serial, s32 height = 32) {
         std::vector<u64> list;
         VC::CopyBufferTexturePayload copy{};
         copy.buffer = RESULT;
         copy.texture.serial = serial;
-        copy.region = {0, 0, 0, WIDTH, 32, 1};
+        copy.region = {0, 0, 0, WIDTH, height, 1};
         copy.row_stride = STRIDE;
         AmpereExec::PushRecord(list, VC::Op::CopyTextureToBuffer, copy);
         Submit(std::move(list));
@@ -236,5 +238,22 @@ TEST_CASE("NVN linear texture: a GPU image that the CPU leaves alone is kept",
     CHECK(rig.ReadOnGpu(3) == GPU_COLOR);
     rig.CreateTexture(4, 32);
     CHECK(rig.ReadOnGpu(4) == GPU_COLOR);
+    CHECK(rig.context->Stats().ops_failed == 0);
+}
+
+TEST_CASE("NVN linear texture: a GPU write next to it doesn't hide a CPU write",
+          "[nvn][linear_takeover]") {
+    LinearRig rig;
+    // Two textures on one page
+    rig.CreateTexture(4, 8, 32 * 1024);
+    rig.CreateTexture(5, 8, 32 * 1024 + 8 * STRIDE);
+    rig.ClearOnGpu(4, 8);
+    REQUIRE(rig.memory.Word(IMAGE + 32 * 1024) == GPU_COLOR);
+    for (u64 at = 0; at < STRIDE * 8; at += 4) {
+        rig.memory.SetWord(IMAGE + 32 * 1024 + at, CPU_COLOR);
+    }
+    rig.ClearOnGpu(5, 8);
+    CHECK(rig.ReadOnGpu(4, 8) == CPU_COLOR);
+    CHECK(rig.ReadOnGpu(5, 8) == GPU_COLOR);
     CHECK(rig.context->Stats().ops_failed == 0);
 }

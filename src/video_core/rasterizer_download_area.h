@@ -42,7 +42,7 @@ inline std::atomic<u32> g_read_downloads{};
 }
 
 /// What DownloadLanding publishes.
-struct DownloadLandingState {
+struct alignas(64) DownloadLandingState {
     /// Odd while a landing is published.
     std::atomic<u64> sequence{};
     std::atomic<DAddr> begin{};

@@ -2174,43 +2174,119 @@ static void EmitRSqrtEstimate(BlockOfCode& code, EmitContext& ctx, IR::Inst* ins
         }
 
         if (code.HasHostFeature(HostFeature::AVX)) {
+            alignas(64) static const std::array<u8, 512> rsqrt_estimate_lut = [] {
+                std::array<u8, 512> lut{};
+                for (size_t key = 0; key < lut.size(); ++key) {
+                    const u64 exp_odd = (key >> 8) & 1;
+                    const u64 significand = 256 | (key & 0xFF);
+                    lut[key] = Common::RecipSqrtEstimate(significand >> exp_odd);
+                }
+                return lut;
+            }();
+
             auto args = ctx.reg_alloc.GetArgumentInfo(inst);
             const bool fpcr_controlled = args[1].GetImmediateU1();
 
             const Xbyak::Xmm operand = ctx.reg_alloc.UseXmm(code, args[0]);
             const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm(code);
-            const Xbyak::Xmm value = ctx.reg_alloc.ScratchXmm(code);
+            const Xbyak::Xmm exp = ctx.reg_alloc.ScratchXmm(code);
+            const Xbyak::Xmm vtmp = ctx.reg_alloc.ScratchXmm(code);
+            const Xbyak::Reg64 idx = ctx.reg_alloc.ScratchGpr(code);
+            const Xbyak::Reg64 lut = ctx.reg_alloc.ScratchGpr(code);
+            const Xbyak::Reg64 out = ctx.reg_alloc.ScratchGpr(code);
+            const Xbyak::Reg64 key_tmp = ctx.reg_alloc.ScratchGpr(code);
 
             SharedLabel bad_values = ctx.GenSharedLabel(), end = ctx.GenSharedLabel();
 
-            code.movaps(value, operand);
+            if constexpr (fsize == 32) {
+                code.vpsrld(exp, operand, 23);
+                code.vmovdqa(vtmp, GetVectorOf<32, 1>(code));
+                code.vpcmpgtd(vtmp, vtmp, exp);
+                code.vpcmpgtd(xmm0, exp, GetVectorOf<32, 254>(code));
+                code.vpor(vtmp, vtmp, xmm0);
+                code.vptest(vtmp, vtmp);
+                code.jnz(*bad_values, code.T_NEAR);
 
-            code.movaps(xmm0, GetVectorOf<fsize, (fsize == 32 ? 0xFFFF8000 : 0xFFFF'F000'0000'0000)>(code));
-            code.pand(value, xmm0);
-            code.por(value, GetVectorOf<fsize, (fsize == 32 ? 0x00008000 : 0x0000'1000'0000'0000)>(code));
+                code.vmovdqa(result, GetVectorOf<32, 3 * 127 - 1>(code));
+                code.vpsubd(result, result, exp);
+                code.vpsrld(result, result, 1);
+                code.vpslld(result, result, 23);
 
-            // The host operations used to form the estimate can raise flags that FRSQRTE does not.
-            code.lea(rsp, ptr[rsp - 8]);
-            code.stmxcsr(dword[rsp]);
-            // Detect NaNs, negatives, zeros, denormals and infinities
-            FCODE(vcmpnge_uqp)(result, value, GetVectorOf<fsize, (FPT(1) << FP::FPInfo<FPT>::explicit_mantissa_width)>(code));
-            code.vptest(result, result);
-            code.jnz(*bad_values, code.T_NEAR);
+                code.vpsrld(vtmp, operand, 15);
+                code.vpand(vtmp, vtmp, GetVectorOf<32, 0x1FF>(code));
+                code.vpackusdw(vtmp, vtmp, vtmp);
+                code.vmovq(idx, vtmp);
+                code.mov(lut, reinterpret_cast<u64>(rsqrt_estimate_lut.data()));
 
-            FCODE(sqrtp)(value, value);
-            code.vmovaps(result, GetVectorOf<fsize, FP::FPValue<FPT, false, 0, 1>()>(code));
-            FCODE(divp)(result, value);
-            code.ldmxcsr(dword[rsp]);
-            code.lea(rsp, ptr[rsp + 8]);
+                code.mov(key_tmp, idx);
+                code.shr(key_tmp, 48);
+                code.movzx(out.cvt32(), byte[lut + key_tmp]);
 
-            ICODE(padd)(result, GetVectorOf<fsize, (fsize == 32 ? 0x00004000 : 0x0000'0800'0000'0000)>(code));
-            code.pand(result, xmm0);
+                code.mov(key_tmp, idx);
+                code.shr(key_tmp, 32);
+                code.and_(key_tmp.cvt32(), 0x1FF);
+                code.movzx(key_tmp.cvt32(), byte[lut + key_tmp]);
+                code.shl(out.cvt32(), 8);
+                code.or_(out.cvt32(), key_tmp.cvt32());
+
+                code.mov(key_tmp.cvt32(), idx.cvt32());
+                code.shr(key_tmp.cvt32(), 16);
+                code.and_(key_tmp.cvt32(), 0x1FF);
+                code.movzx(key_tmp.cvt32(), byte[lut + key_tmp]);
+                code.shl(out.cvt32(), 8);
+                code.or_(out.cvt32(), key_tmp.cvt32());
+
+                code.and_(idx.cvt32(), 0x1FF);
+                code.movzx(key_tmp.cvt32(), byte[lut + idx]);
+                code.shl(out.cvt32(), 8);
+                code.or_(out.cvt32(), key_tmp.cvt32());
+
+                code.vmovd(vtmp, out.cvt32());
+                code.vpmovzxbd(vtmp, vtmp);
+                code.vpslld(vtmp, vtmp, 15);
+                code.vpor(result, result, vtmp);
+            } else {
+                code.vpsrld(exp, operand, 20);
+                code.vpand(exp, exp, GetVectorOf<64, 0x00000FFF'00000000ull>(code));
+                code.vpor(vtmp, exp, GetVectorOf<64, 0x00000000'00000001ull>(code));
+                code.vmovdqa(xmm0, GetVectorOf<32, 1>(code));
+                code.vpcmpgtd(xmm0, xmm0, vtmp);
+                code.vpcmpgtd(vtmp, vtmp, GetVectorOf<32, 2046>(code));
+                code.vpor(vtmp, vtmp, xmm0);
+                code.vptest(vtmp, vtmp);
+                code.jnz(*bad_values, code.T_NEAR);
+
+                code.vmovdqa(result, GetVectorOf<64, u64{3 * 1023 - 1} << 32>(code));
+                code.vpsubd(result, result, exp);
+                code.vpsrld(result, result, 1);
+                code.vpslld(result, result, 20);
+
+                code.vpsrlq(vtmp, operand, 44);
+                code.vpand(vtmp, vtmp, GetVectorOf<64, 0x1FF>(code));
+                code.vpshufd(vtmp, vtmp, 0x08);
+                code.vmovq(idx, vtmp);
+                code.mov(lut, reinterpret_cast<u64>(rsqrt_estimate_lut.data()));
+
+                code.mov(key_tmp, idx);
+                code.shr(key_tmp, 32);
+                code.movzx(out.cvt32(), byte[lut + key_tmp]);
+
+                code.mov(idx.cvt32(), idx.cvt32());
+                code.movzx(key_tmp.cvt32(), byte[lut + idx]);
+                code.shl(out.cvt32(), 8);
+                code.or_(out.cvt32(), key_tmp.cvt32());
+
+                code.vmovd(vtmp, out.cvt32());
+                code.vpmovzxbq(vtmp, vtmp);
+                code.vpsllq(vtmp, vtmp, 44);
+                code.vpor(result, result, vtmp);
+            }
 
             code.L(*end);
 
-            ctx.deferred_emits.emplace_back([=, &code, &ctx] {
+            ColdDeferredEmits(code, ctx).emplace_back([=, &code, &ctx] {
                 code.L(*bad_values);
-                code.ldmxcsr(dword[rsp]);
+                code.lea(rsp, ptr[rsp - 8]);
                 ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLocXmmIdx(result.getIdx()));
                 EmitTwoOpFallbackWithoutRegAlloc(code, ctx, result, operand, fallback_fn, fpcr_controlled);
                 ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLocXmmIdx(result.getIdx()));

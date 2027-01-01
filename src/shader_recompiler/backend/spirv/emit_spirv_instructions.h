@@ -598,6 +598,7 @@ Id EmitBindlessImageAtomicSMin32(EmitContext&);
 Id EmitBindlessImageAtomicUMin32(EmitContext&);
 Id EmitBindlessImageAtomicSMax32(EmitContext&);
 Id EmitBindlessImageAtomicUMax32(EmitContext&);
+Id EmitBindlessImageAtomicUMax64(EmitContext&);
 Id EmitBindlessImageAtomicInc32(EmitContext&);
 Id EmitBindlessImageAtomicDec32(EmitContext&);
 Id EmitBindlessImageAtomicAnd32(EmitContext&);
@@ -609,6 +610,7 @@ Id EmitBoundImageAtomicSMin32(EmitContext&);
 Id EmitBoundImageAtomicUMin32(EmitContext&);
 Id EmitBoundImageAtomicSMax32(EmitContext&);
 Id EmitBoundImageAtomicUMax32(EmitContext&);
+Id EmitBoundImageAtomicUMax64(EmitContext&);
 Id EmitBoundImageAtomicInc32(EmitContext&);
 Id EmitBoundImageAtomicDec32(EmitContext&);
 Id EmitBoundImageAtomicAnd32(EmitContext&);
@@ -624,6 +626,8 @@ Id EmitImageAtomicUMin32(EmitContext& ctx, IR::Inst* inst, const IR::Value& inde
 Id EmitImageAtomicSMax32(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id coords,
                          Id value);
 Id EmitImageAtomicUMax32(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id coords,
+                         Id value);
+Id EmitImageAtomicUMax64(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id coords,
                          Id value);
 Id EmitImageAtomicInc32(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id coords,
                         Id value);

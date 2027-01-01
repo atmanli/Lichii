@@ -135,7 +135,12 @@ public:
     /// MarkUsage without its shortcut of the whole buffer, for uses whose exact range (in steps of
     /// 64 bytes) is enough, so that uploads elsewhere in the buffer don't end the render pass.
     void MarkUsageExact(u64 offset, u64 size) noexcept {
-        MarkUsageRange(offset, size, arena->Now());
+        const u64 now = arena->Now();
+        // Marks of finished work would otherwise stay until the arena's next look at the GPU.
+        if (last_usage_tick != 0 && last_usage_tick != now && arena->IsFree(last_usage_tick)) {
+            ResetUsageTracking();
+        }
+        MarkUsageRange(offset, size, now);
     }
 
     void MarkUsageWhole(u64 now) noexcept;

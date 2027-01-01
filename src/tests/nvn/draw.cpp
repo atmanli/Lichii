@@ -19,6 +19,8 @@
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "shader_recompiler/vtx/shader_info.h"
+#include "tests/nvn/ampere_exec.h"
+#include "tests/nvn/vulkan_fixture.h"
 #include "video_core/nvn/guest_memory.h"
 #include "video_core/nvn/nvn_types.h"
 #include "video_core/nvn/record.h"
@@ -27,12 +29,11 @@
 #include "video_core/renderer_vulkan/nvn/nvn_context.h"
 #include "video_core/renderer_vulkan/nvn/nvn_draw.h"
 #include "video_core/renderer_vulkan/nvn/nvn_impl.h"
+#include "video_core/renderer_vulkan/nvn/nvn_scaled_copy.h"
 #include "video_core/renderer_vulkan/nvn/nvn_texture_layout.h"
 #include "video_core/renderer_vulkan/nvn/nvn_viewport.h"
 #include "video_core/vulkan_common/vulkan_device.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
-#include "tests/nvn/ampere_exec.h"
-#include "tests/nvn/vulkan_fixture.h"
 
 namespace {
 
@@ -1256,9 +1257,10 @@ public:
         before = Rows();
     }
 
-    void Create(u64 serial, s32 format, std::array<s32, 2> size, s32 layers = 1) {
-        VC::TextureDesc desc =
-            MakeTexture(first + serial, format, (serial - ResizeCase::FROM) * 16_MiB);
+    /// In the memory of another one if it says so
+    void Create(u64 serial, s32 format, std::array<s32, 2> size, s32 layers = 1, u64 place = 0) {
+        VC::TextureDesc desc = MakeTexture(
+            first + serial, format, ((place != 0 ? place : serial) - ResizeCase::FROM) * 16_MiB);
         desc.pool_serial = pool;
         desc.width = size[0];
         desc.height = size[1];
@@ -1470,5 +1472,100 @@ TEST_CASE("NVN scaled: a copy that changes the size takes all of its source",
             CAPTURE(static_cast<u32>(resolution), test.name);
             CheckResizingCopy(*rig, test, resolution != Settings::ResolutionSetup::Res1X);
         }
+    }
+}
+
+TEST_CASE("NVN scaled: a copy between formats converts, and leaves its source scaled",
+          "[nvn][resize_copy]") {
+    const auto previous = Settings::values.resolution_setup.GetValue();
+    SCOPE_EXIT {
+        Settings::values.resolution_setup.SetValue(previous);
+        Settings::values.UpdateRescalingInfo(0);
+    };
+    constexpr u64 FROM = ResizeCase::FROM;
+    constexpr u64 TO = ResizeCase::TO;
+    constexpr u64 SAME = ResizeCase::COLOR;
+    constexpr s32 RGB10A2 = 0x3D;
+    constexpr std::array<s32, 2> SIZE{64, 384};
+    HeadlessVulkan vulkan;
+    if (!Vulkan::Nvn::ScaledCopyGpu::Supported(*vulkan.device, VK_FORMAT_A8B8G8R8_UNORM_PACK32,
+                                               VK_FORMAT_A2B10G10R10_UNORM_PACK32)) {
+        SKIP("the device can't convert in a copy");
+    }
+    for (const Settings::ResolutionSetup resolution :
+         {Settings::ResolutionSetup::Res1X, Settings::ResolutionSetup::Res3_2X,
+          Settings::ResolutionSetup::Res2X}) {
+        const bool scaled = resolution != Settings::ResolutionSetup::Res1X;
+        Settings::values.resolution_setup.SetValue(resolution);
+        Settings::values.UpdateRescalingInfo(0);
+        const auto rig = std::make_unique<ResizeRig>(vulkan);
+        // All of it, a half of it over all of the target, and a part
+        for (const auto& [source, target] :
+             {std::pair{VC::CopyRegion{}, VC::CopyRegion{}},
+              std::pair{VC::CopyRegion{0, 0, 0, SIZE[0] / 2, SIZE[1], 1}, VC::CopyRegion{}},
+              std::pair{VC::CopyRegion{8, 64, 0, 32, 96, 1},
+                        VC::CopyRegion{16, 128, 0, 32, 96, 1}}}) {
+            CAPTURE(static_cast<u32>(resolution), source.width, target.width);
+            rig->Restart();
+            rig->Create(FROM, ResizeCase::RGBA8, SIZE);
+            rig->Create(TO, RGB10A2, SIZE);
+            rig->Create(SAME, ResizeCase::RGBA8, SIZE);
+            rig->Clear(FROM, {0, 0, SIZE[0], SIZE[1]}, 1, 0);
+            rig->Clear(TO, {0, 0, SIZE[0], SIZE[1]}, 0, 1);
+            rig->Copy(FROM, TO, source, target);
+            rig->Copy(FROM, SAME, {}, {});
+            rig->Read(TO, SIZE);
+            rig->Run();
+            const VC::ScissorRect copied{target.x, target.y,
+                                         target.width > 0 ? target.width : SIZE[0],
+                                         target.height > 0 ? target.height : SIZE[1]};
+            s32 wrong = 0;
+            for (s32 i = 0; i < SIZE[0] * SIZE[1]; ++i) {
+                u32 texel{};
+                std::memcpy(&texel, rig->buffer + i * 4, sizeof(texel));
+                // Red or green, with all of the alpha
+                wrong +=
+                    texel != (Holds(copied, i % SIZE[0], i / SIZE[0]) ? 0xC00003FF : 0xC00FFC00);
+            }
+            CHECK(wrong == 0);
+            CHECK(rig->Stat("copies done on twins") == (scaled ? 1 : 0));
+        }
+    }
+}
+
+TEST_CASE("NVN scaled: a copy in one format stays scaled if its image was made with another",
+          "[nvn][resize_copy]") {
+    const auto previous = Settings::values.resolution_setup.GetValue();
+    SCOPE_EXIT {
+        Settings::values.resolution_setup.SetValue(previous);
+        Settings::values.UpdateRescalingInfo(0);
+    };
+    constexpr u64 FROM = ResizeCase::FROM;
+    constexpr u64 TO = ResizeCase::TO;
+    constexpr u64 BEFORE = ResizeCase::COLOR;
+    constexpr s32 RGB10A2 = 0x3D;
+    constexpr std::array<s32, 2> SIZE{64, 384};
+    HeadlessVulkan vulkan;
+    for (const bool scaled : {false, true}) {
+        CAPTURE(scaled);
+        Settings::values.resolution_setup.SetValue(scaled ? Settings::ResolutionSetup::Res2X
+                                                          : Settings::ResolutionSetup::Res1X);
+        Settings::values.UpdateRescalingInfo(0);
+        ResizeRig rig{vulkan};
+        rig.Create(BEFORE, RGB10A2, SIZE, 1, FROM);
+        rig.Clear(BEFORE, {0, 0, SIZE[0], SIZE[1]}, 0, 1);
+        rig.Create(FROM, ResizeCase::RGBA8, SIZE);
+        rig.Create(TO, ResizeCase::RGBA8, SIZE);
+        rig.Clear(FROM, {0, 0, SIZE[0], SIZE[1]}, 1, 0.5f);
+        rig.Copy(FROM, TO, {}, {});
+        rig.Read(TO, SIZE);
+        rig.Run();
+        s32 wrong = 0;
+        for (s32 i = 0; i < SIZE[0] * SIZE[1]; ++i) {
+            const u8* const texel = rig.buffer + i * 4;
+            wrong += texel[0] != 255 || !Near(texel[1], 128) || texel[2] != 0 || texel[3] != 255;
+        }
+        CHECK(wrong == 0);
+        CHECK(rig.Stat("copies done on twins") == (scaled ? 1 : 0));
     }
 }

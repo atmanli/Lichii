@@ -6763,7 +6763,10 @@ void Recorder::CopyTextureToTexture(const VC::CopyTextureToTexturePayload& p) {
     const bool dst_covered = !same && !dst_3d && dx == 0 && dy == 0 && width == dst_extent.width &&
                              height == dst_extent.height && dst->levels == 1 &&
                              layers == dst->layers && dst->samples == VK_SAMPLE_COUNT_1_BIT;
-    if (!mirror && !resolve && !same && !src_3d && src_level == 0 && dst_level == 0 &&
+    // One that converts between formats is made at the guest's size. Two textures of one format can
+    // have storages of others, and then the bytes are the same.
+    const bool converts = scaled_compute && (resized || src_view.format != dst_view.format);
+    if (!mirror && !resolve && !same && !src_3d && src_level == 0 && dst_level == 0 && !converts &&
         CopyTextureScaled(*src, *dst, src_first, dst_first, layers,
                           {static_cast<s32>(sx), static_cast<s32>(sy), resized ? sw : width,
                            resized ? sh : height, static_cast<s32>(dx), static_cast<s32>(dy), width,
@@ -6785,7 +6788,13 @@ void Recorder::CopyTextureToTexture(const VC::CopyTextureToTexturePayload& p) {
             Failed("CopyTextureToTexture", "scaled copy pipeline is unavailable");
             return;
         }
+        // The source is only read, whatever its layout says: it keeps its scaled image.
+        if (track_writes) {
+            NoteGpuWrite(*dst);
+        }
+        const bool saved = std::exchange(track_writes, false);
         PrepareImages({{src, VK_IMAGE_LAYOUT_GENERAL}, {dst, VK_IMAGE_LAYOUT_GENERAL}});
+        track_writes = saved;
         auto views = std::make_shared<std::vector<vk::ImageView>>();
         views->reserve(2);
         const auto view = [&](const Storage& storage, VkFormat format, u32 level, u32 first) {

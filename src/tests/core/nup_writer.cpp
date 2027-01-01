@@ -389,6 +389,35 @@ TEST_CASE("NUP add-ons are readable through the manual content provider", "[nup]
     CHECK(provider.ListEntriesFilter({}, {}, {}).empty());
 }
 
+TEST_CASE("A NUP next to a game adds its DLC and not its updates",
+          "[nup][nup-content][game_folder]") {
+    TempDir tmp;
+    const auto pack = [&tmp](const fs::path& archive, const std::string& addon) {
+        const auto root = tmp.path / addon;
+        Put(root / "base/exefs/main", "main");
+        Put(root / "base/exefs/main.npdm", Npdm(TitleId));
+        Put(root / "base/romfs/base.bin", "base");
+        Put(root / "updates/65536/exefs/main", "update main");
+        Put(root / "updates/65536/exefs/main.npdm", Npdm(TitleId));
+        Put(root / "dlc" / addon / "0/romfs/addon.bin", "addon");
+        fs::create_directories(archive.parent_path());
+        REQUIRE(FileSys::Nup::PackDump(root, archive) == FileSys::Nup::PackResult::Success);
+    };
+    const auto folder = tmp.path / "games";
+    pack(folder / "game.nup", "0400ABCD00011001");
+    pack(folder / "content.nup", "0400ABCD00011002");
+    pack(folder / "subfolder/content.nup", "0400ABCD00011003");
+
+    FileSys::RealVfsFilesystem vfs;
+    FileSys::ManualContentProvider provider;
+    provider.AddEntriesFromGameFolder(
+        vfs.OpenFile((folder / "game.nup").string(), FileSys::OpenMode::Read));
+    // Neither the game's own DLC, which its loader registers, nor the subfolder's.
+    CHECK(provider.HasEntry(TitleId + 0x1002, FileSys::ContentRecordType::Data));
+    CHECK(provider.ListEntriesFilter({}, {}, {}).size() == 1);
+    CHECK(provider.ListUpdateVersions(FileSys::GetUpdateTitleID(TitleId)).empty());
+}
+
 TEST_CASE("NUP loader registers a Switch 2 Edition's add-ons kept under the Switch 1 ID",
           "[nup][nup-content]") {
     // As Kirby and the Forgotten Land - Nintendo Switch 2 Edition: program 04004D300C5AE001,

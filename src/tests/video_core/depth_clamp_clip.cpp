@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eglantine Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <array>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -57,7 +58,8 @@ std::string LibraryKey(VkBool32 depth_clip) {
     whole.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
     whole.stageCount = 1;
     whole.pStages = &stage;
-    return Vulkan::Detail::MakePreRasterLibraryKey(whole, raster, u128{});
+    const std::array<u128, 1> hashes{};
+    return Vulkan::Detail::MakePreRasterLibraryKey(whole, raster, 1, hashes);
 }
 
 } // Anonymous namespace

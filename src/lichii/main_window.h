@@ -30,6 +30,7 @@
 #include "common/nextendo_game_catalog.h"
 #include "common/settings_enums.h"
 #include "core/file_sys/nup_writer.h"
+#include "core/frontend/applets/controller.h"
 #include "frontend_common/content_manager.h"
 #include "input_common/drivers/tas_input.h"
 #include "qt_common/config/qt_config.h"
@@ -80,6 +81,8 @@ class QMenu;
 class QHBoxLayout;
 class WaitTreeWidget;
 class PerformanceOverlay;
+class SaveManager;
+class SaveSyncManager;
 namespace Spotlight {
 class FullscreenHint;
 class InGameBar;
@@ -109,7 +112,6 @@ enum class SystemResultStatus : u32;
 
 namespace Core::Frontend {
 struct CabinetParameters;
-struct ControllerParameters;
 struct InlineAppearParameters;
 struct InlineTextParameters;
 struct KeyboardInitializeParameters;
@@ -270,7 +272,7 @@ public slots:
     void AmiiboSettingsRequestExit();
     void ControllerSelectorReconfigureControllers(
         const Core::Frontend::ControllerParameters& parameters,
-        const std::function<void(bool)>& callback);
+        const Core::Frontend::ControllerApplet::ReconfigureCallback& callback);
     void ControllerSelectorRequestExit();
     void SoftwareKeyboardInitialize(
         bool is_inline, Core::Frontend::KeyboardInitializeParameters initialize_parameters);
@@ -599,8 +601,19 @@ private:
     void ShowMouseCursor();
     void OpenURL(const QUrl& url);
     void LoadTranslation();
-    void OpenPerGameConfiguration(u64 title_id, const std::string& file_name);
-    void OpenGlobalConfiguration(bool profiles, bool get_started = false, bool bug_reports = false);
+    void OpenPerGameConfiguration(u64 title_id, const std::string& file_name, bool saves = false);
+    enum class SavesView { None, Games, Folders };
+    void OpenGlobalConfiguration(bool profiles, bool get_started = false, bool bug_reports = false,
+                                 SavesView saves = SavesView::None);
+    void OpenGameSaves(u64 title_id, const std::string& file);
+    void PlayFromSettings(quint64 title_id);
+    QModelIndex FindInLibrary(u64 title_id) const;
+    /// Asks what to do while the player's save folder is missing. Returns whether to play.
+    bool CheckSaveFolder();
+    /// Reads the save of the selected game again, once nothing changes for a moment.
+    void RefreshSaveLine();
+    /// Says next to Play when the selected game's save was last backed up.
+    void UpdateSaveLine();
     bool OpenModStore(QWidget* parent, u64 initial_title_id, const std::string& file_name,
                       QSet<QString>& store_toggled);
     bool CheckFirmwarePresence();
@@ -700,6 +713,18 @@ private:
     BugReporter* bug_reporter{};
     PerformanceOverlay* perf_overlay = nullptr;
     Spotlight::FullscreenHint* screenshot_notice = nullptr;
+    Spotlight::FullscreenHint* save_notice = nullptr;
+    SaveManager* save_manager = nullptr;
+    SaveSyncManager* save_sync = nullptr;
+    bool save_sync_after_game = false;
+    /// Lichii waited long enough for the sync and closes without it.
+    bool save_sync_given_up = false;
+    /// Shown when the loading screen is gone.
+    QString save_warning;
+    QTimer save_line_timer;
+    /// The game and the profile that the line is about.
+    std::pair<u64, std::string> save_line_shows;
+    int save_line_request = 0;
 #ifdef HAS_RESHADE
     ConfigurePostProcessing* post_processing_dialog = nullptr;
 #endif

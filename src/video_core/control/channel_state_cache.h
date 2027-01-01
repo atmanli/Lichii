@@ -100,7 +100,8 @@ protected:
         size_t ref_count;
         size_t storage_id;
         Tegra::MemoryManager* gpu_memory;
-        /// nvdrv owns the memory manager and destroys it when the address space is closed.
+        /// nvdrv and the channels bound to it own the memory manager. A closed address space may
+        /// still have one (MemoryManager::IsClosed).
         std::weak_ptr<Tegra::MemoryManager> owner;
     };
     ::Common::unordered_map<size_t, AddressSpaceRef> address_spaces;

@@ -1052,10 +1052,17 @@ bool Context::Impl::EnsureImage(Storage& s) {
             const Common::FrameStats::Scope create_stall{Common::FrameStats::Cause::ImageCreate};
             s.image = allocator->CreateImage(image_info, false, AllocationKind::StorageImage);
             stats.images_allocated.fetch_add(1, std::memory_order_relaxed);
+            if (s.scale_owner != nullptr && s.image.IsUnbacked()) {
+                // What's drawn in one without memory is lost, and the guest's size is still there.
+                s.image = vk::Image{};
+                throw vk::Exception(VK_ERROR_OUT_OF_DEVICE_MEMORY);
+            }
         }
         ++s.image_gen;
     } catch (const vk::Exception& exception) {
-        if (limited_amd_vram && exception.GetResult() == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+        // A scaled image isn't asked for again: the guest's size takes its place.
+        if (limited_amd_vram && s.scale_owner == nullptr &&
+            exception.GetResult() == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
             s.retry_image_present = stats.presents.load(std::memory_order_relaxed) + 1;
             ClearRecycledImages();
             trim_next_present = 0;

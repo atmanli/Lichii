@@ -873,6 +873,7 @@ private:
     [[nodiscard]] bool IsCpuReadablePool(const Storage& s) const;
     void MakeNativeCurrent(Storage& s);
     bool PrepareScaledTarget(Storage& native);
+    void PrepareScaledSource(Storage& native);
     [[nodiscard]] Storage& PresentSource(Storage& guest);
     bool CopyTextureScaled(Storage& src, Storage& dst, u32 src_layer, u32 dst_layer, u32 layers,
                            const Rescale::CopyRegion& region, bool dst_covered);
@@ -2791,6 +2792,15 @@ bool Recorder::PrepareScaledTarget(Storage& native) {
         impl.stats.rescale_upscales.fetch_add(1, std::memory_order_relaxed);
     }
     return true;
+}
+
+void Recorder::PrepareScaledSource(Storage& native) {
+    if (Rescale::Classify(impl.RescaleFactor(), impl.RescaleShapeOf(native, false)) ==
+            Rescale::Reason::Eligible &&
+        impl.ScaledTwinOf(native) != nullptr &&
+        EnsureContentsAs("PrepareScaledSource", native, false, true)) {
+        PrepareScaledTarget(native);
+    }
 }
 
 Storage& Recorder::PresentSource(Storage& guest) {
@@ -6774,12 +6784,32 @@ void Recorder::CopyTextureToTexture(const VC::CopyTextureToTexturePayload& p) {
     const bool dst_covered = !same && !dst_3d && dx == 0 && dy == 0 && width == dst_extent.width &&
                              height == dst_extent.height && dst->levels == 1 &&
                              layers == dst->layers && dst->samples == VK_SAMPLE_COUNT_1_BIT;
+    // The copy of a depth has the size of what it copies, or of the rest of the target.
+    const bool drawn_depth =
+        impl.RescaleFactor().Active() && src->host.depth && dst->host.depth && !same;
+    const Rescale::DrawnSize drawn =
+        drawn_depth ? dst->DepthCopySize(*src, dst_covered, impl.recorded_frame)
+                    : Rescale::DrawnSize::None;
+    if (drawn == Rescale::DrawnSize::Scaled && src->depth_drawn == Rescale::DrawnSize::None &&
+        src_level == 0 && dst_level == 0 && !resized) {
+        // Nothing was drawn there since a clear, so it's the same at both sizes. A copy at the
+        // guest's one would take what the frame drew in the target with it. For one that changes
+        // the size, the scaled image isn't brought up to date.
+        PrepareScaledSource(*src);
+    }
     if (!mirror && !resolve && !same && !src_3d && src_level == 0 && dst_level == 0 &&
+        drawn != Rescale::DrawnSize::Native &&
         CopyTextureScaled(*src, *dst, src_first, dst_first, layers,
                           {static_cast<s32>(sx), static_cast<s32>(sy), static_cast<s32>(dx),
                            static_cast<s32>(dy), width, height},
                           dst_covered)) {
+        if (drawn_depth) {
+            dst->NoteDepthCopy(*src, dst_covered, true);
+        }
         return;
+    }
+    if (drawn_depth) {
+        dst->NoteDepthCopy(*src, dst_covered, false);
     }
     EnsureContentsAs("CopyTextureToTexture", *src, false);
     if (scaled_compute) {
@@ -8947,6 +8977,7 @@ public:
             LOG_ERROR(Render_Vulkan, "[nvn] present {} failed: {}", request.seq, exception.what());
             impl.FailFlight(*flight);
         }
+        ++impl.recorded_frame;
         return {.done = true, .progressed = true};
     }
 

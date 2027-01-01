@@ -905,6 +905,10 @@ private:
     u32 pass_color_attachments{0};
     VkSampleCountFlagBits pass_samples{VK_SAMPLE_COUNT_1_BIT};
     bool pass_read_only_depth{};
+    /// The depth of the open pass at the guest's size, while its scaled image has the same in it
+    std::shared_ptr<Storage> pass_depth_unwritten;
+    bool draw_writes_depth{}; ///< Or stencil
+    bool draw_sets_depth_size{};
     bool pass_has_color{false};
     bool pass_has_depth{false};
     void NoteFlipTarget(const std::shared_ptr<Storage>& storage, VkImageLayout sampled_layout);
@@ -1127,7 +1131,26 @@ private:
         return targets_scaled ? target_scale : Rescale::Factor{};
     }
     void DecideTargetScale();
+    /// Before a draw: one that shades the depth of an earlier pass only finds it at the size that
+    /// it was drawn at. The copy to the other size has the depth of other places.
+    void KeepDepthSize();
+    /// Some colour targets can't be scaled. A depth that was drawn with one of them, or that is
+    /// shaded with one, has to be drawn at the guest's size by all, or some don't find it.
+    [[nodiscard]] bool TargetsUnscalable() const;
+    /// A clear of a part, or of the stencil, leaves the rest of the depth at the pass's size.
+    void NoteDepthRewritten(Storage& depth);
+    /// The clear covers the pass. That isn't all of a depth with more layers or a bigger size.
+    void NoteDepthClear(Storage& depth);
+    /// Once the pass has begun, for its images can be missing
+    void NoteDepthDrawn();
     void RevertTargetScale();
+    void RevertScaleForDepth();
+    /// The same as KeepDepthSize, for targets that have just been set
+    void KeepBoundDepthSize();
+    /// Without one of its images a set of targets isn't scaled.
+    void EnsureScaledTargets();
+    bool targets_reverted{}; ///< By KeepDepthSize
+    u64 reverted_frame{};
     [[nodiscard]] VkRect2D HostRect(VkRect2D guest) const;
     [[nodiscard]] std::shared_ptr<Texture> ScaledTextureFor(Texture& texture, bool graphics,
                                                             bool is_image, bool written);

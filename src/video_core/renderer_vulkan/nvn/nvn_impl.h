@@ -379,6 +379,71 @@ struct Storage : std::enable_shared_from_this<Storage> {
     Storage* scale_owner{};
     Rescale::State scale_state{Rescale::State::Native};
 
+    void ForgetDrawnDepth() {
+        depth_drawn = Rescale::DrawnSize::None;
+        depth_drawn_frame = 0;
+        unscalable_depth_frame = 0;
+        depth_copied_from.clear();
+    }
+    void NoteDrawnDepth(Rescale::DrawnSize size, u64 frame) {
+        depth_drawn = size;
+        depth_drawn_frame = frame;
+    }
+    /// Its content has to be drawn at the guest's size, also where it was copied from.
+    void NoteUnscaledShading(u64 frame) {
+        unscaled_shading_frame = frame;
+        std::vector<std::shared_ptr<Storage>> sources;
+        const auto add = [&sources](const Storage& copy) {
+            for (const std::weak_ptr<Storage>& from : copy.depth_copied_from) {
+                std::shared_ptr<Storage> source = from.lock();
+                if (source && std::ranges::find(sources, source) == sources.end()) {
+                    sources.push_back(std::move(source));
+                }
+            }
+        };
+        add(*this);
+        for (size_t i = 0; i < sources.size(); ++i) {
+            const std::shared_ptr<Storage> source = sources[i];
+            source->unscaled_shading_frame = frame;
+            add(*source);
+        }
+    }
+    /// The size of a copy of a depth: that of what it copies, or of what else this frame left here
+    [[nodiscard]] Rescale::DrawnSize DepthCopySize(const Storage& source, bool whole,
+                                                   u64 frame) const {
+        const bool keeps =
+            !whole && depth_drawn != Rescale::DrawnSize::None && depth_drawn_frame == frame;
+        return keeps ? depth_drawn : source.depth_drawn;
+    }
+    /// One of a part leaves the rest as it is.
+    void NoteDepthCopy(Storage& source, bool whole, bool scaled_copy) {
+        const bool uniform = source.depth_drawn == Rescale::DrawnSize::None &&
+                             (whole || depth_drawn == Rescale::DrawnSize::None);
+        // What an earlier frame drew isn't of this one for being copied.
+        const u64 drawn_frame = whole ? source.depth_drawn_frame
+                                      : (std::max)(depth_drawn_frame, source.depth_drawn_frame);
+        NoteDrawnDepth(uniform       ? Rescale::DrawnSize::None
+                       : scaled_copy ? Rescale::DrawnSize::Scaled
+                                     : Rescale::DrawnSize::Native,
+                       drawn_frame);
+        unscalable_depth_frame =
+            whole ? source.unscalable_depth_frame
+                  : (std::max)(unscalable_depth_frame, source.unscalable_depth_frame);
+        // If one of them is still drawn at the guest's size, so is the other, or they don't mix.
+        unscaled_shading_frame = (std::max)(unscaled_shading_frame, source.unscaled_shading_frame);
+        if (!whole) {
+            source.unscaled_shading_frame = unscaled_shading_frame;
+        }
+        const std::shared_ptr<Storage> from = source.shared_from_this();
+        std::erase_if(depth_copied_from, [&](const std::weak_ptr<Storage>& other) {
+            return whole || other.expired() || other.lock() == from;
+        });
+        // Without the oldest one what's left of it can be missing, as if it hadn't been noted.
+        if (depth_copied_from.size() == MAX_DEPTH_SOURCES) {
+            depth_copied_from.erase(depth_copied_from.begin());
+        }
+        depth_copied_from.push_back(from);
+    }
     [[nodiscard]] bool HasNewerTwin() const {
         return Rescale::NativeIsStale(scale_state) && scaled && scaled->image;
     }
@@ -426,6 +491,12 @@ struct Storage : std::enable_shared_from_this<Storage> {
     u32 consecutive_rt_frames{0};
     bool redrawn_view{false};
     u64 last_full_clear_frame{0};
+    Rescale::DrawnSize depth_drawn{Rescale::DrawnSize::None};
+    u64 depth_drawn_frame{0};
+    u64 unscalable_depth_frame{0}; ///< The last time that it was drawn with a target of that kind
+    u64 unscaled_shading_frame{0}; ///< The last time that it had to be drawn at the guest's size
+    static constexpr size_t MAX_DEPTH_SOURCES = 8;
+    std::vector<std::weak_ptr<Storage>> depth_copied_from; ///< Since the last whole copy
     u64 trim_checked_gen{~u64{0}};
     u64 superseded_gen{~u64{0}};
     u64 superseded_seq{0};
@@ -954,6 +1025,9 @@ struct Context::Impl {
         std::atomic<u64> mesh_task_draws{};
         std::atomic<u64> draw_records{};
     } stats;
+    /// The presents that have been recorded, and one more. Those in stats are counted as they
+    /// arrive, when what comes before them can still be waiting for an event.
+    u64 recorded_frame{1};
 
     std::mutex state_mutex;
     std::condition_variable work_cv;

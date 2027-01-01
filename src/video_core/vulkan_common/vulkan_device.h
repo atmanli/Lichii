@@ -388,6 +388,10 @@ public:
         return dld;
     }
 
+    bool IsKhrDrawIndirectCountSupported() const {
+        return extensions.draw_indirect_count;
+    }
+
 #ifdef LICHII_ENABLE_VTX_HLE
     [[nodiscard]] bool VtxRequested() const {
         return vtx_requested;
@@ -413,10 +417,6 @@ public:
 
     bool IsMultiDrawIndirectSupported() const {
         return features.features.multiDrawIndirect;
-    }
-
-    bool IsKhrDrawIndirectCountSupported() const {
-        return extensions.draw_indirect_count;
     }
 
     bool IsExtGraphicsPipelineLibrarySupported() const {

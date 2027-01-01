@@ -213,6 +213,17 @@ void Jit::SetRegisters(const std::array<u64, 31>& value) {
     impl->SetRegisters(value);
 }
 
+void Jit::GetFirstRegisters(std::span<std::uint64_t, 8> out) const {
+    const auto regs = impl->GetRegisters();
+    std::memcpy(out.data(), regs.data(), out.size_bytes());
+}
+
+void Jit::SetFirstRegisters(std::span<const std::uint64_t, 8> in) {
+    for (size_t i = 0; i < 8; ++i) {
+        impl->SetRegister(i, in[i]);
+    }
+}
+
 Vector Jit::GetVector(std::size_t index) const {
     return impl->GetVector(index);
 }

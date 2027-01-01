@@ -2460,6 +2460,23 @@ void Maxwell3D::FrontWrite(VideoCommon::GpuSplit& split, FrontState& fs, u32 met
             fs.sink_pending = false;
             return;
         }
+        if (flags.fast_cb_data) {
+            if (fs.pending_instances != 0) [[unlikely]] {
+                FrontFlushInstances(split, fs);
+            }
+            fs.instance_coalesce_ready = false;
+            fs.shadow[method] = argument;
+            fs.regs[method] = argument;
+            const u32 offset = fs.regs[MAXWELL3D_REG_INDEX(const_buffer.offset)];
+            fs.regs[MAXWELL3D_REG_INDEX(const_buffer.offset)] = offset + sizeof(u32);
+            const GPUVAddr cb_base =
+                (GPUVAddr{fs.regs[MAXWELL3D_REG_INDEX(const_buffer.address_high)]} << 32) |
+                fs.regs[MAXWELL3D_REG_INDEX(const_buffer.address_low)];
+            split.CbDataWrite(this, memory_manager, method - FrontState::CbDataBase,
+                              cb_base + offset, argument, fs.draw_pending);
+            fs.sink_pending = false;
+            return;
+        }
         if (flags.fast_cb_bind) {
             FrontCbBind(split, fs, method, argument);
             return;
@@ -2682,6 +2699,23 @@ void Maxwell3D::FrontCallIncreasing(Core::System& system, VideoCommon::GpuSplit&
                 fregs[method] = argument;
                 split.StateWrite(this, method, argument, {flags.dirty0, flags.dirty1},
                                  !flags.fast_draw_param, fs.draw_pending);
+                fs.sink_pending = false;
+                continue;
+            }
+            if (flags.fast_cb_data) {
+                if (fs.pending_instances != 0) [[unlikely]] {
+                    FrontFlushInstances(split, fs);
+                }
+                fs.instance_coalesce_ready = false;
+                fshadow[method] = argument;
+                fregs[method] = argument;
+                const u32 offset = fregs[MAXWELL3D_REG_INDEX(const_buffer.offset)];
+                fregs[MAXWELL3D_REG_INDEX(const_buffer.offset)] = offset + sizeof(u32);
+                const GPUVAddr cb_base =
+                    (GPUVAddr{fregs[MAXWELL3D_REG_INDEX(const_buffer.address_high)]} << 32) |
+                    fregs[MAXWELL3D_REG_INDEX(const_buffer.address_low)];
+                split.CbDataWrite(this, memory_manager, method - FrontState::CbDataBase,
+                                  cb_base + offset, argument, fs.draw_pending);
                 fs.sink_pending = false;
                 continue;
             }

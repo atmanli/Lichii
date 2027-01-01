@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: 0BSD
  */
 
+#include <array>
 #include <optional>
 #include <type_traits>
 #include <utility>
@@ -25,6 +26,7 @@
 #include "dynarmic/common/fp/info.h"
 #include "dynarmic/common/fp/op.h"
 #include "dynarmic/common/fp/rounding_mode.h"
+#include "dynarmic/common/math_util.h"
 #include "dynarmic/interface/optimization_flags.h"
 #include "dynarmic/ir/basic_block.h"
 #include "dynarmic/ir/microinstruction.h"
@@ -983,6 +985,99 @@ static void EmitFPRecipEstimate(BlockOfCode& code, EmitContext& ctx, IR::Inst* i
             ctx.reg_alloc.DefineValue(code, inst, result);
             return;
         }
+
+        // Exact integer LUT fast path for normal inputs with normal estimates (0 < exp < 2*bias-1):
+        // no FPCR mode affects the result and no exception flag is raised.
+        alignas(64) static const std::array<u8, 256> recip_estimate_lut = [] {
+            std::array<u8, 256> lut{};
+            for (size_t i = 0; i < lut.size(); ++i) {
+                lut[i] = Common::RecipEstimate(256 + i);
+            }
+            return lut;
+        }();
+
+        auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+        const Xbyak::Xmm operand = ctx.reg_alloc.UseXmm(code, args[0]);
+        const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm(code);
+        const Xbyak::Reg64 val = ctx.reg_alloc.ScratchGpr(code);
+        const Xbyak::Reg64 exp = ctx.reg_alloc.ScratchGpr(code);
+        const Xbyak::Reg64 tmp = ctx.reg_alloc.ScratchGpr(code);
+
+        SharedLabel fallback = ctx.GenSharedLabel(), end = ctx.GenSharedLabel();
+
+        if constexpr (fsize == 32) {
+            code.movd(val.cvt32(), operand);
+            code.mov(exp.cvt32(), val.cvt32());
+            code.shr(exp.cvt32(), 23);
+            code.and_(exp.cvt32(), 0xFF);
+            code.lea(tmp.cvt32(), ptr[exp - 1]);
+            code.cmp(tmp.cvt32(), 252);
+            code.jae(*fallback, code.T_NEAR);
+
+            code.mov(tmp.cvt32(), val.cvt32());
+            code.shr(tmp.cvt32(), 15);
+            code.and_(tmp.cvt32(), 0xFF);
+            code.and_(val.cvt32(), 0x80000000u);
+            code.neg(exp.cvt32());
+            code.add(exp.cvt32(), 253);
+            code.shl(exp.cvt32(), 23);
+            code.or_(val.cvt32(), exp.cvt32());
+            code.mov(exp, reinterpret_cast<u64>(recip_estimate_lut.data()));
+            code.movzx(tmp.cvt32(), byte[exp + tmp]);
+            code.shl(tmp.cvt32(), 15);
+            code.or_(val.cvt32(), tmp.cvt32());
+            code.movd(result, val.cvt32());
+        } else {
+            code.movq(val, operand);
+            code.mov(exp, val);
+            code.shr(exp, 52);
+            code.and_(exp.cvt32(), 0x7FF);
+            code.lea(tmp.cvt32(), ptr[exp - 1]);
+            code.cmp(tmp.cvt32(), 2044);
+            code.jae(*fallback, code.T_NEAR);
+
+            code.mov(tmp, val);
+            code.shr(tmp, 44);
+            code.and_(tmp.cvt32(), 0xFF);
+            code.shr(val, 63);
+            code.shl(val, 63);
+            code.neg(exp.cvt32());
+            code.add(exp.cvt32(), 2045);
+            code.shl(exp, 52);
+            code.or_(val, exp);
+            code.mov(exp, reinterpret_cast<u64>(recip_estimate_lut.data()));
+            code.movzx(tmp.cvt32(), byte[exp + tmp]);
+            code.shl(tmp, 44);
+            code.or_(val, tmp);
+            code.movq(result, val);
+        }
+        code.L(*end);
+
+        ColdDeferredEmits(code, ctx).emplace_back([=, &code, &ctx] {
+            code.L(*fallback);
+            code.lea(rsp, ptr[rsp - 8]);
+            ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLocXmmIdx(result.getIdx()));
+            if constexpr (fsize == 32) {
+                code.movd(code.ABI_PARAM1.cvt32(), operand);
+            } else {
+                code.movq(code.ABI_PARAM1, operand);
+            }
+            code.mov(code.ABI_PARAM2.cvt32(), ctx.FPCR().Value());
+            code.lea(code.ABI_PARAM3,
+                     code.ptr[code.JIT_STATE + code.GetJitStateInfo().offsetof_fpsr_exc]);
+            code.CallFunction(&FP::FPRecipEstimate<FPT>);
+            if constexpr (fsize == 32) {
+                code.movd(result, code.ABI_RETURN.cvt32());
+            } else {
+                code.movq(result, code.ABI_RETURN);
+            }
+            ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLocXmmIdx(result.getIdx()));
+            code.add(rsp, 8);
+            code.jmp(*end, code.T_NEAR);
+        });
+
+        ctx.reg_alloc.DefineValue(code, inst, result);
+        return;
     }
 
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);

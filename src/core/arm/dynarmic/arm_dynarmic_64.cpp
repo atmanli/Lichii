@@ -734,15 +734,11 @@ u32 ArmDynarmic64::GetSvcNumber() const {
 }
 
 void ArmDynarmic64::GetSvcArguments(std::span<uint64_t, 8> args) const {
-    Dynarmic::A64::Jit const& j = *m_jit;
-    for (size_t i = 0; i < 8; i++)
-        args[i] = j.GetRegister(i);
+    m_jit->GetFirstRegisters(args);
 }
 
 void ArmDynarmic64::SetSvcArguments(std::span<const uint64_t, 8> args) {
-    Dynarmic::A64::Jit& j = *m_jit;
-    for (size_t i = 0; i < 8; i++)
-        j.SetRegister(i, args[i]);
+    m_jit->SetFirstRegisters(args);
 }
 
 const Kernel::DebugWatchpoint* ArmDynarmic64::HaltedWatchpoint() const {

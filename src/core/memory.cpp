@@ -1949,7 +1949,9 @@ struct Memory::Impl {
         const uintptr_t p_int = reinterpret_cast<uintptr_t>(p);
         const uintptr_t page_off = p_int & LICHII_PAGEMASK;
         const uintptr_t host_page = p_int - page_off;
-        const size_t page_idx = (host_page >> LICHII_PAGEBITS) & (WritePageCache::CacheSize - 1);
+        const size_t page_idx =
+            ((host_page >> LICHII_PAGEBITS) ^ (host_page >> (LICHII_PAGEBITS + 8))) &
+            (WritePageCache::CacheSize - 1);
         if ((tgen & 1ULL) == 0 && page_off + size <= LICHII_PAGESIZE) [[likely]] {
             const auto& cached = state.write_pages.slots[page_idx];
             if (cached.host_page == host_page) [[likely]] {
@@ -1996,7 +1998,7 @@ struct Memory::Impl {
     }
 
     struct WritePageCache {
-        static constexpr size_t CacheSize = 64;
+        static constexpr size_t CacheSize = 256;
         static constexpr uintptr_t InvalidHostPage = ~uintptr_t{0};
         struct Slot {
             uintptr_t host_page{InvalidHostPage};

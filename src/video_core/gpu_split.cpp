@@ -410,13 +410,17 @@ void GpuSplit::MaybeStart(Core::System& system_) {
             hot_stream_written_pages = std::make_unique<FastPageBitmap>();
             deferred_read_pkt = std::make_unique<u64[]>(DeferredReadSlots);
             pending_payload_pkt = std::make_unique<PendingPayloadSlot[]>(PendingPayloadSlots);
+            pending_payload_ranges = {};
+            pending_payload_range_count = 0;
+            pending_payload_min = ~DAddr{0};
+            pending_payload_max = 0;
+            pending_payload_exact_overflow_pkt = 0;
             pending_payload_overflow_pkt = 0;
             large_deferred_ranges = {};
             large_deferred_min = ~DAddr{0};
             large_deferred_max = 0;
             max_large_deferred_pkt = 0;
             max_pending_payload_pkt = 0;
-        pending_payload_overflow_pkt = 0;
             cached_played_pkt = 0;
             last_stamp_page = ~u64{0};
             // Fast draws' delta reads GPURender's scheduler state at the back's draw, and the
@@ -2457,26 +2461,104 @@ void GpuSplit::LogUnlend() const {
              unlend.frees_ahead.load(std::memory_order_relaxed), unlend.owed_table_reads);
 }
 
+void GpuSplit::NotePendingPayloadWriteOverflow(DAddr device_addr, DAddr end, u64 seq) noexcept {
+    cached_played_pkt = render_follower->Played();
+    u32 kept = 0;
+    bool merged = false;
+    DAddr new_min = device_addr;
+    DAddr new_max = end;
+    for (u32 i = 0; i < pending_payload_range_count; ++i) {
+        auto r = pending_payload_ranges[i];
+        if (r.packet <= cached_played_pkt) {
+            continue;
+        }
+        if (r.begin == device_addr && r.end == end) {
+            r.packet = seq;
+            merged = true;
+        }
+        if (r.begin < new_min) {
+            new_min = r.begin;
+        }
+        if (r.end > new_max) {
+            new_max = r.end;
+        }
+        pending_payload_ranges[kept++] = r;
+    }
+    pending_payload_range_count = kept;
+    if (pending_payload_exact_overflow_pkt <= cached_played_pkt) {
+        pending_payload_min = new_min;
+        pending_payload_max = new_max;
+    }
+    if (merged) {
+        return;
+    }
+    if (pending_payload_range_count < PendingPayloadRanges) {
+        pending_payload_ranges[pending_payload_range_count++] = {device_addr, end, seq};
+        return;
+    }
+    // More than PendingPayloadRanges simultaneously unplayed payload writes: fall back to the
+    // 8192-slot granule hash table for overflowed writes until they retire.
+    pending_payload_exact_overflow_pkt = seq;
+    const u64 first = device_addr >> PendingPayloadShift;
+    const u64 last = (end - 1) >> PendingPayloadShift;
+    const u64 count = last - first + 1;
+    if (count >= PendingPayloadSlots) [[unlikely]] {
+        pending_payload_overflow_pkt = seq;
+        return;
+    }
+    PendingPayloadSlot* const slots = pending_payload_pkt.get();
+    for (u64 g = first; g <= last; ++g) {
+        auto& slot = slots[g & PendingPayloadMask];
+        if (slot.granule != g && slot.packet > cached_played_pkt) {
+            slot.granule = ~u64{0};
+        } else {
+            slot.granule = g;
+        }
+        slot.packet = seq;
+    }
+}
+
 void GpuSplit::GuardPendingPayloadSlow(DAddr device_addr, u64 size) {
     cached_played_pkt = render_follower->Played();
     if (max_pending_payload_pkt <= cached_played_pkt) [[likely]] {
+        pending_payload_range_count = 0;
+        pending_payload_min = ~DAddr{0};
+        pending_payload_max = 0;
         return;
     }
-    u64 max_req = pending_payload_overflow_pkt > cached_played_pkt ? pending_payload_overflow_pkt
-                                                                   : 0;
-    const u64 first = device_addr >> PendingPayloadShift;
-    const u64 last = (device_addr + size - 1) >> PendingPayloadShift;
-    if (last - first >= PendingPayloadSlots) {
-        WaitRenderUntil(max_pending_payload_pkt, std::source_location::current(),
-                        Nx2LendStats::WaitKind::Guard);
-        cached_played_pkt = render_follower->Played();
+    const DAddr end = size > (~DAddr{0} - device_addr) ? ~DAddr{0} : device_addr + size;
+    if (device_addr >= pending_payload_max || end <= pending_payload_min) [[likely]] {
         return;
     }
-    const PendingPayloadSlot* const slots = pending_payload_pkt.get();
-    for (u64 g = first; g <= last; ++g) {
-        const auto& slot = slots[g & PendingPayloadMask];
-        if (slot.packet > max_req && (slot.granule == g || slot.granule == ~u64{0})) {
-            max_req = slot.packet;
+    u64 max_req = 0;
+    for (u32 i = 0; i < pending_payload_range_count; ++i) {
+        const auto& r = pending_payload_ranges[i];
+        if (r.packet > max_req && r.packet > cached_played_pkt && device_addr < r.end &&
+            end > r.begin) {
+            max_req = r.packet;
+        }
+    }
+    if (pending_payload_exact_overflow_pkt > cached_played_pkt &&
+        pending_payload_exact_overflow_pkt > max_req) {
+        if (pending_payload_overflow_pkt > max_req &&
+            pending_payload_overflow_pkt > cached_played_pkt) {
+            max_req = pending_payload_overflow_pkt;
+        }
+        const u64 first = device_addr >> PendingPayloadShift;
+        const u64 last = (end - 1) >> PendingPayloadShift;
+        if (last - first >= PendingPayloadSlots) {
+            if (pending_payload_exact_overflow_pkt > max_req) {
+                max_req = pending_payload_exact_overflow_pkt;
+            }
+        } else {
+            const PendingPayloadSlot* const slots = pending_payload_pkt.get();
+            for (u64 g = first; g <= last; ++g) {
+                const auto& slot = slots[g & PendingPayloadMask];
+                if (slot.packet > max_req && slot.packet > cached_played_pkt &&
+                    (slot.granule == g || slot.granule == ~u64{0})) {
+                    max_req = slot.packet;
+                }
+            }
         }
     }
     if (max_req <= cached_played_pkt) [[likely]] {
@@ -2484,6 +2566,11 @@ void GpuSplit::GuardPendingPayloadSlow(DAddr device_addr, u64 size) {
     }
     WaitRenderUntil(max_req, std::source_location::current(), Nx2LendStats::WaitKind::Guard);
     cached_played_pkt = render_follower->Played();
+    if (max_pending_payload_pkt <= cached_played_pkt) {
+        pending_payload_range_count = 0;
+        pending_payload_min = ~DAddr{0};
+        pending_payload_max = 0;
+    }
 }
 
 void GpuSplit::GuardLargeDeferredSlow(DAddr device_addr, u64 size) {

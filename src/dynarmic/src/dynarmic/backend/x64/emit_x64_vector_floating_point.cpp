@@ -26,6 +26,7 @@
 #include "dynarmic/common/fp/op.h"
 #include "dynarmic/common/fp/rounding_mode.h"
 #include "dynarmic/common/fp/util.h"
+#include "dynarmic/common/math_util.h"
 #include "dynarmic/interface/optimization_flags.h"
 #include "dynarmic/ir/basic_block.h"
 #include "dynarmic/ir/microinstruction.h"
@@ -1757,6 +1758,12 @@ template<size_t fsize>
 static void EmitRecipEstimate(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
     using FPT = mcl::unsigned_integer_of_size<fsize>;
 
+    const auto fallback_fn = [](VectorArray<FPT>& result, const VectorArray<FPT>& operand, FP::FPCR fpcr, FP::FPSR& fpsr) {
+        for (size_t i = 0; i < result.size(); i++) {
+            result[i] = FP::FPRecipEstimate<FPT>(operand[i], fpcr, fpsr);
+        }
+    };
+
     if constexpr (fsize != 16) {
         if (ctx.HasOptimization(OptimizationFlag::Unsafe_ReducedErrorFP)) {
             auto args = ctx.reg_alloc.GetArgumentInfo(inst);
@@ -1778,13 +1785,133 @@ static void EmitRecipEstimate(BlockOfCode& code, EmitContext& ctx, IR::Inst* ins
             ctx.reg_alloc.DefineValue(code, inst, result);
             return;
         }
+
+        if (code.HasHostFeature(HostFeature::AVX)) {
+            alignas(64) static const std::array<u8, 256> recip_estimate_lut = [] {
+                std::array<u8, 256> lut{};
+                for (size_t i = 0; i < lut.size(); ++i) {
+                    lut[i] = Common::RecipEstimate(256 + i);
+                }
+                return lut;
+            }();
+
+            auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+            const bool fpcr_controlled = args[1].GetImmediateU1();
+
+            const Xbyak::Xmm operand = ctx.reg_alloc.UseXmm(code, args[0]);
+            const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm(code);
+            const Xbyak::Xmm exp = ctx.reg_alloc.ScratchXmm(code);
+            const Xbyak::Xmm vtmp = ctx.reg_alloc.ScratchXmm(code);
+            const Xbyak::Reg64 idx = ctx.reg_alloc.ScratchGpr(code);
+            const Xbyak::Reg64 lut = ctx.reg_alloc.ScratchGpr(code);
+            const Xbyak::Reg64 out = ctx.reg_alloc.ScratchGpr(code);
+            const Xbyak::Reg64 byte_tmp = ctx.reg_alloc.ScratchGpr(code);
+
+            SharedLabel bad_values = ctx.GenSharedLabel(), end = ctx.GenSharedLabel();
+
+            if constexpr (fsize == 32) {
+                code.vpsrld(exp, operand, 23);
+                code.vpand(exp, exp, GetVectorOf<32, 0xFF>(code));
+                code.vmovdqa(vtmp, GetVectorOf<32, 1>(code));
+                code.vpcmpgtd(vtmp, vtmp, exp);
+                code.vpcmpgtd(xmm0, exp, GetVectorOf<32, 252>(code));
+                code.vpor(vtmp, vtmp, xmm0);
+                code.vptest(vtmp, vtmp);
+                code.jnz(*bad_values, code.T_NEAR);
+
+                code.vmovdqa(result, GetVectorOf<32, 253>(code));
+                code.vpsubd(result, result, exp);
+                code.vpslld(result, result, 23);
+                code.vpand(vtmp, operand, GetNegativeZeroVector<32>(code));
+                code.vpor(result, result, vtmp);
+
+                code.vpsrld(vtmp, operand, 15);
+                code.vpshufb(vtmp, vtmp, code.Const(xword, 0x808080800C080400ull, 0x8080808080808080ull));
+                code.vmovd(idx.cvt32(), vtmp);
+                code.mov(lut, reinterpret_cast<u64>(recip_estimate_lut.data()));
+
+                code.mov(byte_tmp.cvt32(), idx.cvt32());
+                code.shr(byte_tmp.cvt32(), 24);
+                code.movzx(out.cvt32(), byte[lut + byte_tmp]);
+
+                code.mov(byte_tmp.cvt32(), idx.cvt32());
+                code.shr(byte_tmp.cvt32(), 16);
+                code.and_(byte_tmp.cvt32(), 0xFF);
+                code.movzx(byte_tmp.cvt32(), byte[lut + byte_tmp]);
+                code.shl(out.cvt32(), 8);
+                code.or_(out.cvt32(), byte_tmp.cvt32());
+
+                code.mov(byte_tmp.cvt32(), idx.cvt32());
+                code.shr(byte_tmp.cvt32(), 8);
+                code.and_(byte_tmp.cvt32(), 0xFF);
+                code.movzx(byte_tmp.cvt32(), byte[lut + byte_tmp]);
+                code.shl(out.cvt32(), 8);
+                code.or_(out.cvt32(), byte_tmp.cvt32());
+
+                code.and_(idx.cvt32(), 0xFF);
+                code.movzx(byte_tmp.cvt32(), byte[lut + idx]);
+                code.shl(out.cvt32(), 8);
+                code.or_(out.cvt32(), byte_tmp.cvt32());
+
+                code.vmovd(vtmp, out.cvt32());
+                code.vpmovzxbd(vtmp, vtmp);
+                code.vpslld(vtmp, vtmp, 15);
+                code.vpor(result, result, vtmp);
+            } else {
+                code.vpsrld(exp, operand, 20);
+                code.vpand(exp, exp, GetVectorOf<64, 0x000007FF'00000000ull>(code));
+                code.vpor(vtmp, exp, GetVectorOf<64, 0x00000000'00000001ull>(code));
+                code.vmovdqa(xmm0, GetVectorOf<32, 1>(code));
+                code.vpcmpgtd(xmm0, xmm0, vtmp);
+                code.vpcmpgtd(vtmp, vtmp, GetVectorOf<32, 2044>(code));
+                code.vpor(vtmp, vtmp, xmm0);
+                code.vptest(vtmp, vtmp);
+                code.jnz(*bad_values, code.T_NEAR);
+
+                code.vmovdqa(result, GetVectorOf<64, 0x000007FD'00000000ull>(code));
+                code.vpsubd(result, result, exp);
+                code.vpslld(result, result, 20);
+                code.vpand(vtmp, operand, GetNegativeZeroVector<64>(code));
+                code.vpor(result, result, vtmp);
+
+                code.vpsrlq(vtmp, operand, 44);
+                code.vpshufb(vtmp, vtmp, code.Const(xword, 0x8080808080800800ull, 0x8080808080808080ull));
+                code.vmovd(idx.cvt32(), vtmp);
+                code.mov(lut, reinterpret_cast<u64>(recip_estimate_lut.data()));
+
+                code.mov(byte_tmp.cvt32(), idx.cvt32());
+                code.shr(byte_tmp.cvt32(), 8);
+                code.movzx(out.cvt32(), byte[lut + byte_tmp]);
+
+                code.and_(idx.cvt32(), 0xFF);
+                code.movzx(byte_tmp.cvt32(), byte[lut + idx]);
+                code.shl(out.cvt32(), 8);
+                code.or_(out.cvt32(), byte_tmp.cvt32());
+
+                code.vmovd(vtmp, out.cvt32());
+                code.vpmovzxbq(vtmp, vtmp);
+                code.vpsllq(vtmp, vtmp, 44);
+                code.vpor(result, result, vtmp);
+            }
+
+            code.L(*end);
+
+            ColdDeferredEmits(code, ctx).emplace_back([=, &code, &ctx] {
+                code.L(*bad_values);
+                code.lea(rsp, ptr[rsp - 8]);
+                ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLocXmmIdx(result.getIdx()));
+                EmitTwoOpFallbackWithoutRegAlloc(code, ctx, result, operand, fallback_fn, fpcr_controlled);
+                ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLocXmmIdx(result.getIdx()));
+                code.add(rsp, 8);
+                code.jmp(*end, code.T_NEAR);
+            });
+
+            ctx.reg_alloc.DefineValue(code, inst, result);
+            return;
+        }
     }
 
-    EmitTwoOpFallback(code, ctx, inst, [](VectorArray<FPT>& result, const VectorArray<FPT>& operand, FP::FPCR fpcr, FP::FPSR& fpsr) {
-        for (size_t i = 0; i < result.size(); i++) {
-            result[i] = FP::FPRecipEstimate<FPT>(operand[i], fpcr, fpsr);
-        }
-    });
+    EmitTwoOpFallback(code, ctx, inst, fallback_fn);
 }
 
 void EmitX64::EmitFPVectorRecipEstimate16(EmitContext& ctx, IR::Inst* inst) {
@@ -1905,10 +2032,65 @@ void EmitFPVectorRoundInt(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
     const bool exact = inst->GetArg(2).GetU1();
 
     if constexpr (fsize != 16) {
-        if (code.HasHostFeature(HostFeature::SSE41) && rounding != FP::RoundingMode::ToNearest_TieAwayFromZero && !exact) {
-            const auto round_imm = ConvertRoundingModeToX64Immediate(rounding);
+        if (code.HasHostFeature(HostFeature::SSE41) && !exact) {
+            if (rounding != FP::RoundingMode::ToNearest_TieAwayFromZero) {
+                const auto round_imm = ConvertRoundingModeToX64Immediate(rounding);
+                EmitTwoOpVectorOperation<fsize, DefaultIndexer, 3>(code, ctx, inst, [&](const Xbyak::Xmm& result, const Xbyak::Xmm& xmm_a) {
+                    FCODE(roundp)(result, xmm_a, *round_imm | 8);
+                });
+                return;
+            }
+            constexpr u64 int_threshold_hi = fsize == 32 ? 0x4b000000u : 0x43300000u; // 2^(p-1)
+            constexpr u64 below_half_hi = fsize == 32 ? 0x3effffffu : 0x3fdfffffu;    // prev(0.5)
+            constexpr u64 one_const = fsize == 32 ? 0x3f800000u : 0x3ff0000000000000ull; // 1.0
             EmitTwoOpVectorOperation<fsize, DefaultIndexer, 3>(code, ctx, inst, [&](const Xbyak::Xmm& result, const Xbyak::Xmm& xmm_a) {
-                FCODE(roundp)(result, xmm_a, *round_imm | 8);
+                const Xbyak::Xmm tmp1 = ctx.reg_alloc.ScratchXmm(code);
+                const Xbyak::Xmm tmp2 = ctx.reg_alloc.ScratchXmm(code);
+                if (code.HasHostFeature(HostFeature::AVX)) {
+                    FCODE(vroundp)(result, xmm_a, 3 | 8);
+                    code.vandps(tmp2, xmm_a, GetNonSignMaskVector<fsize>(code));
+                    code.vmovdqa(tmp1, GetVectorOf<32, int_threshold_hi>(code));
+                    code.vpcmpgtd(tmp1, tmp1, tmp2);
+                    if constexpr (fsize == 64) {
+                        code.vpshufd(tmp1, tmp1, 0xF5);
+                    }
+                    code.vandps(tmp2, xmm_a, tmp1);
+                    code.vandps(xmm0, result, tmp1);
+                    FCODE(vsubp)(xmm0, tmp2, xmm0);
+                    code.vandps(xmm0, xmm0, GetNonSignMaskVector<fsize>(code));
+                    code.vpcmpgtd(xmm0, xmm0, GetVectorOf<32, below_half_hi>(code));
+                    if constexpr (fsize == 64) {
+                        code.vpshufd(xmm0, xmm0, 0xF5);
+                    }
+                    code.vandps(xmm0, xmm0, GetVectorOf<fsize, one_const>(code));
+                    code.vandps(tmp2, tmp2, GetNegativeZeroVector<fsize>(code));
+                    code.vorps(xmm0, xmm0, tmp2);
+                    FCODE(vaddp)(result, result, xmm0);
+                } else {
+                    FCODE(roundp)(result, xmm_a, 3 | 8);
+                    code.movaps(tmp2, xmm_a);
+                    code.andps(tmp2, GetNonSignMaskVector<fsize>(code));
+                    code.movdqa(tmp1, GetVectorOf<32, int_threshold_hi>(code));
+                    code.pcmpgtd(tmp1, tmp2);
+                    if constexpr (fsize == 64) {
+                        code.pshufd(tmp1, tmp1, 0xF5);
+                    }
+                    code.movaps(tmp2, xmm_a);
+                    code.andps(tmp2, tmp1);
+                    code.movaps(xmm0, result);
+                    code.andps(xmm0, tmp1);
+                    code.movaps(tmp1, tmp2);
+                    FCODE(subp)(tmp1, xmm0);
+                    code.andps(tmp1, GetNonSignMaskVector<fsize>(code));
+                    code.pcmpgtd(tmp1, GetVectorOf<32, below_half_hi>(code));
+                    if constexpr (fsize == 64) {
+                        code.pshufd(tmp1, tmp1, 0xF5);
+                    }
+                    code.andps(tmp1, GetVectorOf<fsize, one_const>(code));
+                    code.andps(tmp2, GetNegativeZeroVector<fsize>(code));
+                    code.orps(tmp1, tmp2);
+                    FCODE(addp)(result, tmp1);
+                }
             });
             return;
         }

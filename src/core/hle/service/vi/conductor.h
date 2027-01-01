@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <memory>
 #include "common/container/unordered_map.h"
 
@@ -38,6 +39,7 @@ public:
 
     void LinkVsyncEvent(u64 display_id, Event* event);
     void UnlinkVsyncEvent(u64 display_id, Event* event);
+    void OnActivityChanged();
 
 private:
     void ProcessVsync();
@@ -56,6 +58,7 @@ private:
 private:
     s32 m_swap_interval = 1;
     f32 m_compose_speed_scale = 1.0f;
+    std::atomic<u32> m_linked_vsync_events{0};
 };
 
 } // namespace Service::VI

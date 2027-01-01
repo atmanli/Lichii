@@ -1789,14 +1789,10 @@ bool Event::WaitFor(const std::chrono::nanoseconds time) {
     bool expected = true;
     return is_set.compare_exchange_strong(expected, false, std::memory_order_release);
 #else
-    std::unique_lock lk{mutex};
     const auto now = std::chrono::steady_clock::now();
     const auto deadline = std::chrono::steady_clock::time_point{EventWaitDeadline(
         std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()), time)};
-    if (!condvar.wait_until(lk, deadline, [this] { return is_set.load(); }))
-        return false;
-    is_set = false;
-    return true;
+    return WaitUntil(deadline);
 #endif
 }
 #else
@@ -1809,14 +1805,10 @@ bool Event::WaitFor(const std::chrono::nanoseconds time) {
         Reset();
     return true;
 #else
-    std::unique_lock lk{mutex};
     const auto now = std::chrono::steady_clock::now();
     const auto deadline = std::chrono::steady_clock::time_point{EventWaitDeadline(
         std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()), time)};
-    if (!condvar.wait_until(lk, deadline, [this] { return is_set.load(); }))
-        return false;
-    is_set = false;
-    return true;
+    return WaitUntil(deadline);
 #endif
 }
 #endif
@@ -1949,7 +1941,9 @@ bool Event::SleepFor(const std::chrono::nanoseconds time) {
         due.QuadPart = -std::chrono::ceil<TimerTicks>(remaining).count();
         if (!sleep_wake || !timer.handle ||
             !SetWaitableTimerEx(timer.handle, &due, 0, nullptr, nullptr, nullptr, 0)) {
+            ++cv_waiters;
             condvar.wait_until(lk, deadline, [this] { return is_set.load(); });
+            --cv_waiters;
             continue;
         }
         // Set() signals sleep_wake while a sleeper waits; the timeout only backs up the timer.
@@ -1962,7 +1956,9 @@ bool Event::SleepFor(const std::chrono::nanoseconds time) {
         lk.lock();
         --sleepers;
         if (result == WAIT_FAILED) {
+            ++cv_waiters;
             condvar.wait_until(lk, deadline, [this] { return is_set.load(); });
+            --cv_waiters;
         }
     }
     is_set = false;

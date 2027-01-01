@@ -1707,6 +1707,8 @@ private:
         const Tegra::MemoryManager* host_mem{};
         DAddr clean_gpu_page{~DAddr{0}};
         u64 clean_gpu_gen{};
+        DAddr cached_page{~DAddr{0}};
+        u64 cached_uncache_gen{};
     } ubo_fast_memo;
 
     struct EmptyUniformReuse {

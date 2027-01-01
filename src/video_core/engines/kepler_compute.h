@@ -341,9 +341,18 @@ private:
     struct OotBypassCacheEntry {
         GPUVAddr program{};
         u64 host_serial{};
+        u64 inv_serial{};
+        u64 uncache_gen{};
+        u64 gpu_written_gen{};
         const u8* host_ptr{};
+        DAddr device_addr{};
+        u32 first_word{};
+        u32 checked_size{};
+        u64 matched_key{};
+        bool verdict_valid{};
     };
     std::array<OotBypassCacheEntry, 512> oot_bypass_cache{};
+    std::vector<u64> oot_bypass_scratch{};
     void ProcessNativeReportSemaphore(u32 argument);
     void DescribeNativeResources(const NativeQmdScheduler::Descriptor& qmd);
     /// Texture descriptor that the handle at `offset` in constant buffer 0 selects.

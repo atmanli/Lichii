@@ -3628,6 +3628,19 @@ void BufferCache<P>::BindHostGraphicsUniformBuffers(size_t stage) {
             const bool ampere = Tegra::g_nx2_ampere.load(std::memory_order_relaxed);
             const u64 gpu_written_gen = ampere ? Tegra::Nx2GpuWrittenGeneration() : 0;
             const u64 remap_host_serial = gpu_memory != nullptr ? gpu_memory->RemapHostSerial() : 0;
+            const u64 uncache_gen = device_memory.UncacheGeneration();
+            const auto is_range_cached = [&](DAddr addr, u32 sz, DAddr pg, bool is_single) {
+                if (is_single && ubo_fast_memo.cached_page == pg &&
+                    ubo_fast_memo.cached_uncache_gen == uncache_gen) [[likely]] {
+                    return true;
+                }
+                const bool cached = device_memory.IsRangeCached(addr, sz);
+                if (cached && is_single) {
+                    ubo_fast_memo.cached_page = pg;
+                    ubo_fast_memo.cached_uncache_gen = uncache_gen;
+                }
+                return cached;
+            };
             constexpr u32 MaxStream =
                 VideoCommon::UniformStreamReuse<typename Runtime::StreamUniformRef>::MaxBytes;
             constexpr u32 MaxDeferredLarge = 16384;
@@ -3660,10 +3673,18 @@ void BufferCache<P>::BindHostGraphicsUniformBuffers(size_t stage) {
                         (size <= skip_limit || (shader_size == 0x10000 && native_tiling) ||
                          memory_tracker.IsRegionCpuModified(device_addr, size)) &&
                         (!has_owed || !Nx2Owes(device_addr, size))) [[likely]] {
+                        const DAddr page = device_addr & ~Core::DEVICE_PAGEMASK;
+                        const u64 page_off = device_addr & Core::DEVICE_PAGEMASK;
+                        const bool single_page = page_off + size <= Core::DEVICE_PAGESIZE;
                         const bool is_native_bank = shader_size == 0x10000 && native_tiling;
-                        const bool can_keep =
-                            reuse_enabled && size <= MaxDeferredLarge &&
-                            (!is_native_bank || device_memory.IsRangeCached(device_addr, size));
+                        bool range_cached_known = false;
+                        bool range_cached = false;
+                        bool can_keep = reuse_enabled && size <= MaxDeferredLarge;
+                        if (can_keep && is_native_bank) {
+                            range_cached = is_range_cached(device_addr, size, page, single_page);
+                            range_cached_known = true;
+                            can_keep = range_cached;
+                        }
                         const bool range_kept =
                             can_keep && ((uniform_keep.deferred[stage] >> index) & 1) != 0 &&
                             UniformRangeKept(stage, index, device_addr, size);
@@ -3685,9 +3706,6 @@ void BufferCache<P>::BindHostGraphicsUniformBuffers(size_t stage) {
                             });
                             continue;
                         }
-                        const DAddr page = device_addr & ~Core::DEVICE_PAGEMASK;
-                        const u64 page_off = device_addr & Core::DEVICE_PAGEMASK;
-                        const bool single_page = page_off + size <= Core::DEVICE_PAGESIZE;
                         bool may_be_gpu_mod;
                         if (!ampere) {
                             may_be_gpu_mod = true;
@@ -3710,7 +3728,10 @@ void BufferCache<P>::BindHostGraphicsUniformBuffers(size_t stage) {
                                     const bool was_tracked_clean =
                                         can_keep &&
                                         memory_tracker.IsRegionTrackedClean(device_addr, size) &&
-                                        device_memory.IsRangeCached(device_addr, size);
+                                        (range_cached_known
+                                             ? range_cached
+                                             : is_range_cached(device_addr, size, page,
+                                                               single_page));
                                     const u8* direct = nullptr;
                                     if (single_page && gpu_memory != nullptr &&
                                         ubo_fast_memo.host_mem == gpu_memory &&
@@ -4664,10 +4685,23 @@ void BufferCache<P>::BindHostComputeUniformBuffers() {
                     }
                     const auto [dst, ring_off] = runtime.AllocRenderInline(size);
                     if (dst != nullptr) [[likely]] {
-                        const bool was_tracked_clean =
-                            can_keep &&
-                            memory_tracker.IsRegionTrackedClean(binding.device_addr, size) &&
-                            device_memory.IsRangeCached(binding.device_addr, size);
+                        const u64 uncache_gen = device_memory.UncacheGeneration();
+                        bool range_cached = false;
+                        if (can_keep &&
+                            memory_tracker.IsRegionTrackedClean(binding.device_addr, size)) {
+                            if (single_page && ubo_fast_memo.cached_page == page &&
+                                ubo_fast_memo.cached_uncache_gen == uncache_gen) [[likely]] {
+                                range_cached = true;
+                            } else {
+                                range_cached =
+                                    device_memory.IsRangeCached(binding.device_addr, size);
+                                if (range_cached && single_page) {
+                                    ubo_fast_memo.cached_page = page;
+                                    ubo_fast_memo.cached_uncache_gen = uncache_gen;
+                                }
+                            }
+                        }
+                        const bool was_tracked_clean = range_cached;
                         const u8* direct = nullptr;
                         if (single_page && gpu_memory != nullptr &&
                             ubo_fast_memo.host_mem == gpu_memory &&

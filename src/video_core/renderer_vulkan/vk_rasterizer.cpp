@@ -5679,7 +5679,7 @@ void RasterizerVulkan::OnCacheInvalidation(DAddr addr, u64 size) {
     }
     {
         std::scoped_lock lock{buffer_cache.mutex};
-        buffer_cache.WriteMemory(addr, size);
+        buffer_cache.WriteMemory(addr, size, true, true);
     }
     pipeline_cache.InvalidateRegion(addr, size);
 }
@@ -5695,7 +5695,7 @@ bool RasterizerVulkan::TryCacheInvalidation(DAddr addr, u64 size) {
         const DAddr page_end = Common::AlignUp(addr + size, Core::DEVICE_PAGESIZE);
         if (buffer_cache.IsRegionGpuModified(page_begin, page_end - page_begin)) return false;
         texture_cache.WriteMemory(addr, size);
-        buffer_cache.WriteMemory(addr, size);
+        buffer_cache.WriteMemory(addr, size, true, true);
     }
     pipeline_cache.InvalidateRegion(addr, size);
     return true;
@@ -6998,7 +6998,7 @@ bool RasterizerVulkan::InlineBufferHalf(DAddr cpu_addr, size_t copy_size,
         buffer_cache.Nx2NoteListHostWrite(cpu_addr, copy_size);
         uploaded = buffer_cache.InlineMemory(cpu_addr, copy_size, memory);
         if (!uploaded && !defer) {
-            buffer_cache.WriteMemory(cpu_addr, copy_size);
+            buffer_cache.WriteMemory(cpu_addr, copy_size, true, true);
         }
     }
     return uploaded;

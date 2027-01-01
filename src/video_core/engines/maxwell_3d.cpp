@@ -1942,6 +1942,19 @@ struct Maxwell3D::FrontState {
     /// Inline TuringMacroJit byte masks (1 = eligible for x64 inline skip / read).
     std::array<u8, Regs::NUM_REGS> fast_skip_mask{};
     std::array<u8, Regs::NUM_REGS> fast_read_mask{};
+#ifdef ARCHITECTURE_x86_64
+    struct FrontJitCtx {
+        Maxwell3D* self{};
+        FrontState* fs{};
+        VideoCommon::GpuSplit* split{};
+        std::span<const u32> parameters{};
+        u32 macro_method{};
+        bool fast_track{};
+    };
+    TuringMacroJit::State jit_state{};
+    FrontJitCtx jit_ctx{};
+    bool jit_state_ready{};
+#endif
 
     struct MethodFlags {
         u8 dirty0{};
@@ -2845,14 +2858,7 @@ void Maxwell3D::FrontRunMacro(Core::System& system, VideoCommon::GpuSplit& split
                     fs.control == Regs::ShadowRamControl::TrackWithFilter) &&
                    !VideoCommon::Nx2Profile::Enabled() && !VideoCommon::MmeCapture::active;
         };
-        struct FrontJitCtx {
-            Maxwell3D* self;
-            FrontState* fs;
-            VideoCommon::GpuSplit* split;
-            std::span<const u32> parameters;
-            u32 macro_method;
-            bool fast_track;
-        };
+        using FrontJitCtx = FrontState::FrontJitCtx;
         const auto front_jit_read = [](TuringMacroJit::State* st, u32 address) -> u32 {
             auto* const ctx = static_cast<FrontJitCtx*>(st->user);
             if (address >= Regs::NUM_REGS) [[unlikely]] {
@@ -2946,35 +2952,53 @@ void Maxwell3D::FrontRunMacro(Core::System& system, VideoCommon::GpuSplit& split
         }
         engine.native_jit->Prepare(engine.native_code, engine.native_code_generation);
         const auto dram = std::span<u32>{native_data_ram};
-        TuringMacroJit::FastAccess fast_access{};
-        if (trace != nullptr && trace->data_ram) [[unlikely]] {
-            engine.native_interpreter.active_dram = &native_data_ram;
-        } else if (trace == nullptr) {
-            fast_access.regs = fs.regs.data();
-            fast_access.read_mask = fs.fast_read_mask.data();
-            fast_access.regs_limit = Regs::NUM_REGS;
-            fast_access.control_method = MAXWELL3D_REG_INDEX(shadow_ram_control);
+        TuringMacroJit::Result result{};
+        if (trace == nullptr) [[likely]] {
+            auto& st = fs.jit_state;
+            auto& jit_ctx = fs.jit_ctx;
+            if (!fs.jit_state_ready) [[unlikely]] {
+                st.dram = dram.data();
+                st.fifo = &fs.parameters;
+                st.fast_regs = fs.regs.data();
+                st.fast_read_mask = fs.fast_read_mask.data();
+                st.fast_regs_limit = Regs::NUM_REGS;
+                st.control_method = MAXWELL3D_REG_INDEX(shadow_ram_control);
+                st.user = &jit_ctx;
+                st.emit = +front_jit_emit;
+                st.read = +front_jit_read;
+                jit_ctx.self = this;
+                jit_ctx.fs = &fs;
+                fs.jit_state_ready = true;
+            }
             if (!VideoCommon::MmeCapture::active && !VideoCommon::Nx2Profile::Enabled() &&
-                fs.skip_same && fs.control != Regs::ShadowRamControl::Replay) {
-                fast_access.skip_mask = fs.fast_skip_mask.data();
-                if (fs.control == Regs::ShadowRamControl::Track ||
-                    fs.control == Regs::ShadowRamControl::TrackWithFilter) {
-                    fast_access.shadow = fs.shadow.data();
-                }
+                fs.skip_same && fs.control != Regs::ShadowRamControl::Replay) [[likely]] {
+                st.fast_skip_mask = fs.fast_skip_mask.data();
+                st.fast_shadow = (fs.control == Regs::ShadowRamControl::Track ||
+                                  fs.control == Regs::ShadowRamControl::TrackWithFilter)
+                                     ? fs.shadow.data()
+                                     : nullptr;
+            } else {
+                st.fast_skip_mask = nullptr;
+                st.fast_shadow = nullptr;
+            }
+            jit_ctx.split = &split;
+            jit_ctx.parameters = parameters;
+            jit_ctx.macro_method = method;
+            jit_ctx.fast_track = compute_fast_track();
+            result = engine.native_jit->ExecuteRawPrepared(st, start, parameters);
+        } else {
+            if (fs.parameters.data() != parameters.data()) {
+                fs.parameters.assign(parameters.begin(), parameters.end());
+            }
+            if (trace->data_ram) {
+                engine.native_interpreter.active_dram = &native_data_ram;
+                result = engine.native_interpreter.Execute(engine.native_code, start, fs.parameters,
+                                                           traced_read, traced_emit);
+            } else {
+                result = engine.native_jit->Execute(start, fs.parameters, dram, traced_read,
+                                                    traced_emit);
             }
         }
-        if (trace != nullptr && fs.parameters.data() != parameters.data()) [[unlikely]] {
-            fs.parameters.assign(parameters.begin(), parameters.end());
-        }
-        FrontJitCtx jit_ctx{this, &fs, &split, parameters, method, compute_fast_track()};
-        const auto result =
-            trace == nullptr
-                ? engine.native_jit->ExecuteRaw(start, parameters, fs.parameters, dram, &jit_ctx,
-                                                +front_jit_emit, +front_jit_read, fast_access)
-            : trace->data_ram
-                ? engine.native_interpreter.Execute(engine.native_code, start, fs.parameters,
-                                                    traced_read, traced_emit)
-                : engine.native_jit->Execute(start, fs.parameters, dram, traced_read, traced_emit);
 #else
         if (fs.parameters.data() != parameters.data()) {
             fs.parameters.assign(parameters.begin(), parameters.end());

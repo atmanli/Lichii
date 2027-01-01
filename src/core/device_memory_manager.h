@@ -170,6 +170,11 @@ public:
     /// rasterizer (Core::Memory's write paths) instead of landing unseen.
     [[nodiscard]] bool IsRangeCached(DAddr addr, size_t size) const;
 
+    /// Bumped whenever any page's cached count is decremented (potentially dropping to 0).
+    [[nodiscard]] u64 UncacheGeneration() const noexcept {
+        return uncache_generation.load(std::memory_order_acquire);
+    }
+
     /// Whether every page of [addr, addr + size) has no physical backing and no non-zero kept
     /// writes (so reading it yields all zeros without faulting or copying).
     [[nodiscard]] bool IsRangeUnbackedZero(DAddr addr, size_t size) const;
@@ -317,6 +322,8 @@ private:
     static inline std::atomic<u64> next_generation_base{1};
     /// Bumped by Map and Unmap
     std::atomic<u64> translation_generation{next_generation_base.fetch_add(1ULL << 32)};
+    /// Bumped whenever UpdatePagesCached* decrements page counts (delta < 0).
+    std::atomic<u64> uncache_generation{1};
     using CounterType = u8;
     using CounterAtomicType = std::atomic_uint8_t;
     static constexpr size_t subentries = 8 / sizeof(CounterType);

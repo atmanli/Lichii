@@ -625,7 +625,7 @@ void GpuSplit::WaitForSpace(size_t words) {
             Nx2Profile::AddDrain(DrainSite::RingFull, start);
             return;
         }
-        if (spins < 4096) {
+        if (spins < 1024 && target - consumed_cache <= 2048) {
             Pause();
         } else {
             SleepForBack(target);
@@ -681,7 +681,7 @@ void GpuSplit::Drain(DrainSite site) {
                 RequestBackQuiet();
                 hook_asked = true;
             }
-            if (spins < 16384) {
+            if (spins < 1024) {
                 Pause();
             } else {
                 SleepForBack(write_position, true, on_engine);
@@ -1453,7 +1453,7 @@ bool GpuSplit::ReachedOnEngine(u64 target, std::memory_order order) const {
 }
 
 void GpuSplit::Backoff(u32 spins, u64 target, bool on_engine) {
-    if (spins < 16384) {
+    if (spins < 1024 && consumed_cache < target && target - consumed_cache <= 2048) {
         Pause();
         return;
     }

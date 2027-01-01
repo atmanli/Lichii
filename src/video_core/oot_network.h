@@ -19,6 +19,13 @@
 // The update and the base game use different native output programs.
 namespace VideoCommon::OotNetwork {
 
+/// Bumped whenever any cached guest code page may have been invalidated, unmapped, or uncached.
+inline std::atomic<u64> g_code_invalidation_serial{1};
+
+inline void NoteCodeInvalidation() noexcept {
+    g_code_invalidation_serial.fetch_add(1, std::memory_order_release);
+}
+
 constexpr u64 ProgramId = 0x0400486024DEC000ULL;
 
 // Native program keys of the network's compute passes.

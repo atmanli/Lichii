@@ -3,6 +3,7 @@
 #pragma once
 
 #include <array>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <span>
@@ -49,6 +50,14 @@ struct NroLayout {
 /// NRO, and sets `reason`, if given, to the rule it breaks. Logs nothing.
 std::optional<NroLayout> ValidateNroLayout(std::span<const u8> data,
                                            std::string_view* reason = nullptr);
+
+/// The arguments an NRO at the host path `nro` starts with, for libnx to split: argv[0], then
+/// `program_args`. As with a homebrew loader, argv[0] is the NRO's path on the SD card when it is
+/// inside `sdmc`, the host folder of the emulated one. Outside it, or when libnx would split that
+/// path, a made-up one comes before the arguments. Without arguments the result is then empty,
+/// and libnx takes the RomFS from the process instead of from argv[0].
+std::string MakeNroArgv(const std::filesystem::path& nro, const std::filesystem::path& sdmc,
+                        std::string_view program_args);
 
 /// Loads an NRO file
 class AppLoader_NRO final : public AppLoader {

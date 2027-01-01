@@ -320,7 +320,7 @@ bool CheckTrackedWrites(GpuReader& gpu, Core::Memory::Memory& memory, u64 report
 }
 
 #if defined(HAS_NCE) || defined(HAS_HYPERVISOR)
-/// Does in each invalidation what the GPU's thread can do at the same time.
+/// Does in each invalidation or read what the GPU's thread can do at the same time.
 class RacingRenderer final : public VideoCore::RendererBase {
 public:
     explicit RacingRenderer(Core::Frontend::EmuWindow& window)
@@ -341,7 +341,12 @@ public:
         void OnCacheInvalidation(DAddr, u64) override {
             on_invalidation(++invalidations);
         }
+        VideoCore::RasterizerDownloadArea GetFlushArea(DAddr addr, u64 size) override {
+            on_read();
+            return {addr, addr + size, true};
+        }
         std::function<void(u32)> on_invalidation;
+        std::function<void()> on_read = [] {};
         u32 invalidations{};
     } rasterizer;
 };
@@ -423,6 +428,23 @@ bool CheckTrapRaces(Core::System& system, Core::Frontend::EmuWindow& window,
     track(1);
     gpu.on_invalidation = [](u32) {};
     check(store() && store() && gpu.invalidations == 0, "a page with a stale count wasn't opened");
+    track(-1);
+
+    // The load has to fault once more, but another core's load opens the page before that.
+    const auto load = [&](std::optional<u64> prior) {
+        return memory.RecoverNceAccess(address, false, prior);
+    };
+    track(1);
+    gpu.on_read = [&] {
+        track(-1);
+        track(1);
+    };
+    const auto closed = load(std::nullopt);
+    gpu.on_read = [] {};
+    check(closed && load(std::nullopt), "a page tracked again refused the load");
+    const auto opened = load(closed);
+    check(opened.has_value(), "a page that another load opened refused the load");
+    check(!load(opened), "a load that faults on an open page was not refused");
     track(-1);
 
     // Nothing that an invalidation reaches tracks this one.

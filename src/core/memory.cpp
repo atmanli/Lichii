@@ -2127,8 +2127,10 @@ struct Memory::Impl {
         if (guest_unmapped) {
             *guest_unmapped = ptr == 0;
         }
+        // The key tells a page that a load has opened from the same one still closed: the thread
+        // that was sent back to fault again on a closed page can find it open.
         const auto trap_key = [](u16 mapping, u32 page_state) {
-            return (static_cast<u64>(mapping) << 32) | (page_state / NceCacheGeneration);
+            return (static_cast<u64>(mapping) << 32) | (page_state / NceReadReady);
         };
         // A refused fault freezes the guest thread, and the guest's ESR looks the same for a page
         // it never mapped and a stage-1 mapping that went missing, so record what the page held.

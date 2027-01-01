@@ -1420,37 +1420,103 @@ bool KeplerCompute::BypassOotBaseNetwork() {
         }
         if (host_ptr != nullptr) {
             std::memcpy(&first_word, host_ptr, sizeof(first_word));
-            cached = {program, host_serial, host_ptr};
+            cached = OotBypassCacheEntry{
+                .program = program,
+                .host_serial = host_serial,
+                .host_ptr = host_ptr,
+            };
         } else {
             first_word = memory_manager.Read<u32>(program);
+            if (cached.program == program) {
+                cached.verdict_valid = false;
+            }
         }
     }
     static_assert([] {
         for (const auto& candidate : BaseOutputPrograms) {
-            if ((candidate.first_word & 0xffffU) != 0x7919U) {
+            if (candidate.first_word != 0x006b7919U && candidate.first_word != 0x00397919U &&
+                candidate.first_word != 0x003c7919U && candidate.first_word != 0x00017919U) {
                 return false;
             }
         }
         return true;
     }());
-    if ((first_word & 0xffffU) != 0x7919U) [[likely]] {
+    if (first_word != 0x006b7919U && first_word != 0x00397919U && first_word != 0x003c7919U &&
+        first_word != 0x00017919U) [[likely]] {
         return false;
     }
-    // Several output programs start with the same instruction; always validate the full program
-    // bytes so in-place shader rewrites cannot reuse a stale bypass decision.
+    const u64 inv_serial = g_code_invalidation_serial.load(std::memory_order_acquire);
+    const u64 uncache_gen = memory_manager.DeviceUncacheGeneration();
+    const u64 gpu_written_gen = Tegra::Nx2GpuWrittenGeneration();
+    if (cached.verdict_valid && uncache_gen != 0 && cached.program == program &&
+        cached.host_serial == host_serial && cached.inv_serial == inv_serial &&
+        cached.uncache_gen == uncache_gen && cached.gpu_written_gen == gpu_written_gen &&
+        cached.first_word == first_word) [[likely]] {
+        return cached.matched_key != 0 ? BypassOotNetwork(program_id, cached.matched_key) : false;
+    }
+    // Several output programs start with the same instruction; validate the full program bytes
+    // once and reuse the verdict only while the range remains write-protected, shader-tracked,
+    // GPU-unwritten, and un-invalidated.
+    u32 max_candidate_size = 0;
+    u32 max_mapped_size = 0;
     for (const auto& candidate : BaseOutputPrograms) {
-        if (candidate.first_word != first_word ||
-            !memory_manager.IsFullyMappedRange(program, candidate.size)) {
+        if (candidate.first_word != first_word) {
             continue;
         }
-        std::vector<Shader::Ampere::Instruction> code(candidate.size /
-                                                     sizeof(Shader::Ampere::Instruction));
-        memory_manager.ReadBlock(program, code.data(), candidate.size);
-        if (Shader::Ampere::NativeProgramKey(code) == candidate.key) {
-            return BypassOotNetwork(program_id, candidate.key);
+        max_candidate_size = (std::max)(max_candidate_size, candidate.size);
+        if (candidate.size > max_mapped_size &&
+            memory_manager.IsFullyMappedRange(program, candidate.size)) {
+            max_mapped_size = candidate.size;
         }
     }
-    return false;
+    if (max_mapped_size == 0) {
+        return false;
+    }
+    const size_t qwords = max_mapped_size / sizeof(u64);
+    if (oot_bypass_scratch.size() < qwords) {
+        oot_bypass_scratch.resize(qwords);
+    }
+    memory_manager.ReadBlock(program, oot_bypass_scratch.data(), max_mapped_size);
+    u64 matched_key = 0;
+    for (const auto& candidate : BaseOutputPrograms) {
+        if (candidate.first_word != first_word || candidate.size > max_mapped_size) {
+            continue;
+        }
+        const std::span<const Shader::Ampere::Instruction> code{
+            reinterpret_cast<const Shader::Ampere::Instruction*>(oot_bypass_scratch.data()),
+            candidate.size / sizeof(Shader::Ampere::Instruction)};
+        if (Shader::Ampere::NativeProgramKey(code) == candidate.key) {
+            matched_key = candidate.key;
+            break;
+        }
+    }
+    if (cached.program == program && cached.host_serial == host_serial &&
+        max_mapped_size == max_candidate_size && rasterizer != nullptr) {
+        const auto device_addr = memory_manager.GpuToCpuAddress(program);
+        const bool safe_to_cache =
+            uncache_gen != 0 && device_addr &&
+            memory_manager.IsContinuousRange(program, max_candidate_size) &&
+            rasterizer->IsShaderRangeTracked(*device_addr, max_candidate_size) &&
+            memory_manager.IsDeviceRangeCached(*device_addr, max_candidate_size) &&
+            !Tegra::Nx2MayBeGpuWritten(*device_addr, max_candidate_size) &&
+            memory_manager.RemapHostSerial() == host_serial &&
+            g_code_invalidation_serial.load(std::memory_order_acquire) == inv_serial &&
+            memory_manager.DeviceUncacheGeneration() == uncache_gen &&
+            Tegra::Nx2GpuWrittenGeneration() == gpu_written_gen;
+        if (safe_to_cache) {
+            cached.inv_serial = inv_serial;
+            cached.uncache_gen = uncache_gen;
+            cached.gpu_written_gen = gpu_written_gen;
+            cached.device_addr = *device_addr;
+            cached.first_word = first_word;
+            cached.checked_size = max_candidate_size;
+            cached.matched_key = matched_key;
+            cached.verdict_valid = true;
+        } else {
+            cached.verdict_valid = false;
+        }
+    }
+    return matched_key != 0 ? BypassOotNetwork(program_id, matched_key) : false;
 }
 
 /// Replace a known output pass with a copy of the latest tonemapped image, using scaling for the

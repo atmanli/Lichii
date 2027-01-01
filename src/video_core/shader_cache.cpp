@@ -217,6 +217,7 @@ void ShaderCache::ClearAsyncTranslationCallbacks() {
 }
 
 void ShaderCache::InvalidateRegion(VAddr addr, size_t size) {
+    VideoCommon::OotNetwork::NoteCodeInvalidation();
     std::scoped_lock lock{invalidation_mutex};
     const std::array<std::pair<DAddr, size_t>, 1> ranges{{{addr, size}}};
     WaitForInvalidatedAsyncTranslations(ranges);
@@ -228,6 +229,7 @@ void ShaderCache::InvalidateRegions(std::span<const std::pair<DAddr, size_t>> se
     if (sequences.empty()) {
         return;
     }
+    VideoCommon::OotNetwork::NoteCodeInvalidation();
     std::scoped_lock lock{invalidation_mutex};
     WaitForInvalidatedAsyncTranslations(sequences);
     for (const auto& [addr, size] : sequences) {
@@ -237,6 +239,7 @@ void ShaderCache::InvalidateRegions(std::span<const std::pair<DAddr, size_t>> se
 }
 
 void ShaderCache::OnCacheInvalidation(VAddr addr, size_t size) {
+    VideoCommon::OotNetwork::NoteCodeInvalidation();
     std::scoped_lock lock{invalidation_mutex};
     const std::array<std::pair<DAddr, size_t>, 1> ranges{{{addr, size}}};
     WaitForInvalidatedAsyncTranslations(ranges);
@@ -615,6 +618,29 @@ std::shared_ptr<const ShaderInfo> ShaderCache::KnownComputeShader() const {
     const std::optional<VAddr> cpu_shader_addr{
         gpu_memory->GpuToCpuAddress(kepler_compute->regs.code_loc.Address() + qmd.program_start)};
     return cpu_shader_addr ? TryGet(*cpu_shader_addr) : nullptr;
+}
+
+bool ShaderCache::TrySkipKnownComputeShader(const ShaderInfo* shader) {
+    if (!kepler_compute->IsNativeMode() || !shader->lowered_native) {
+        return true;
+    }
+    using namespace OotNetwork;
+    const u64 key = shader->lowered_native->native_program_key;
+    if (!BypassEnabled(program_id) ||
+        (key != PrepassProgramKey && key != UnusedDispatchProgramKey &&
+         key != NetworkProgramKey)) {
+        return true;
+    }
+    if (!Shader::Ampere::VerifyTrapGuards(
+            shader->lowered_native->trap_prefix, [&](u32 bank, u32 offset) {
+                return ReadNativeGuardConstant(*kepler_compute, *gpu_memory, bank, offset);
+            })) {
+        throw Shader::Ampere::TrapGuardError{};
+    }
+    if (kepler_compute->BypassOotNetwork(program_id, key)) {
+        throw FireEmblemUpscale::DispatchReplaced{};
+    }
+    return false;
 }
 
 bool ShaderCache::KnownComputeShaderChecks(const ShaderInfo* shader) {

@@ -269,6 +269,12 @@ public:
         InnerInvalidation(sequences);
     }
 
+    /// Whether every page of [addr, addr + size) is tracked by the shader cache's page filter
+    /// (so any invalidation reaching those pages notifies the shader cache).
+    [[nodiscard]] virtual bool IsShaderRangeTracked(DAddr addr, u64 size) const {
+        return false;
+    }
+
     /// Notify rasterizer that any caches of the specified region are desync with guest
     virtual void OnCacheInvalidation(PAddr addr, u64 size) = 0;
 

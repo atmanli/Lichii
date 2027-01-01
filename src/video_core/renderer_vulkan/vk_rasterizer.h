@@ -170,6 +170,9 @@ public:
     void InvalidateInlineData(std::span<const std::pair<DAddr, std::size_t>> sequences) override;
     void InvalidateConstantBufferData(
         std::span<const std::pair<DAddr, std::size_t>> sequences) override;
+    bool IsShaderRangeTracked(DAddr addr, u64 size) const override {
+        return pipeline_cache.page_filter.All(addr, size);
+    }
     void OnCacheInvalidation(DAddr addr, u64 size) override;
     void OnCacheInvalidations(std::span<const std::pair<DAddr, u64>> ranges) override;
     bool TryCacheInvalidation(DAddr addr, u64 size) override;

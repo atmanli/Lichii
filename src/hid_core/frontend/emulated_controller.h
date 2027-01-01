@@ -42,6 +42,7 @@ struct ControllerMotionInfo {
     // The newest load generation of a mapped device that has reported anything, an all-zero
     // report included: a report from an older one is ignored.
     u32 newest_generation{};
+    f32 sensitivity{MotionInput::IsAtRestStandard};
 };
 
 using ButtonDevices =
@@ -229,6 +230,14 @@ public:
     /// Sets the NpadStyleIndex for this controller
     void SetNpadStyleIndex(NpadStyleIndex npad_type_);
     void CommitNpadStyleIndex(NpadStyleIndex style);
+    struct JoyconSplit {
+        EmulatedController* source{};
+        DeviceIndex side{DeviceIndex::None};
+    };
+    void SplitJoyconsTo(EmulatedController& other, DeviceIndex keep);
+    void SwapJoyconSeats(EmulatedController& other);
+    void ClearJoyconSplit();
+    JoyconSplit GetJoyconSplit() const;
     void SetInputReconnectBlocked(bool blocked);
     /// Disconnects the controller on purpose for a JoyCon2Link Direct Join (P2 leaves the joined
     /// layout). While reconnects are blocked, a deferred supported-style reconnect replayed on
@@ -259,7 +268,7 @@ public:
     void Connect(bool use_temporary_value = false);
 
     /// Sets the connected status to false
-    void Disconnect();
+    void Disconnect(bool preserve_split = false);
 
     /**
      * Is the emulated connected
@@ -299,6 +308,19 @@ public:
 
     /// Overrides current mapped devices with the stored configuration and reloads all input devices
     void ReloadFromSettings();
+
+    /// Replaces the live bindings without changing the saved configuration.
+    void SetTemporaryInputParams(const ButtonParams& buttons, const StickParams& sticks,
+                                 const ControllerMotionParams& motions);
+
+    /// Loads the saved bindings into the live controller, dropping a temporary assignment.
+    void RestoreSavedInputParams();
+
+    /// Returns true while the live bindings are a temporary assignment not saved to settings.
+    bool HasTemporaryInputParams() const;
+
+    /// Makes a temporary assignment the one SaveCurrentConfig saves.
+    void KeepTemporaryInputParams();
 
     /// Updates current colors with the ones stored in the configuration
     void ReloadColorsFromSettings();
@@ -527,6 +549,10 @@ private:
     /// creates input devices from params
     void LoadDevices();
 
+    /// Releases the buttons, sticks and triggers held by bindings that LoadDevices replaced. Runs
+    /// after it, once the old devices are gone: none of their callbacks can press anything again.
+    void ReleaseReplacedInput();
+
     /// The motion device at `index` and the output devices, for a call from any thread. The call
     /// is made outside device_mutex: the callbacks it can reach take other locks.
     std::shared_ptr<Common::Input::InputDevice> LoadMotionDevice(std::size_t index) const;
@@ -654,9 +680,19 @@ private:
 
     NpadButton GetTurboButtonMask() const;
 
+    void ClearJoyconSplitLocked();
+    JoyconSplit GetJoyconSplitLocked() const;
+    void ApplyGyroscopeMode(std::size_t index);
+    static inline std::mutex split_mutex;
+    bool has_joycon_pair{};
+    std::atomic<EmulatedController*> split_source{};
+    std::array<EmulatedController*, 2> split_seats{};
+    std::atomic<GyroscopeZeroDriftMode> gyro_mode{GyroscopeZeroDriftMode::Standard};
+    std::array<GyroscopeZeroDriftMode, Settings::NativeMotion::NumMotions> split_gyro_modes{
+        GyroscopeZeroDriftMode::Standard, GyroscopeZeroDriftMode::Standard};
+
     const NpadIdType npad_id_type;
     NpadStyleTag supported_style_tag{NpadStyleSet::All};
-    f32 motion_sensitivity{Core::HID::MotionInput::IsAtRestStandard};
     u32 turbo_button_state{0};
     std::size_t nfc_handles{0};
     std::array<VibrationValue, 2> last_vibration_value{DEFAULT_VIBRATION_VALUE,
@@ -679,12 +715,16 @@ private:
     std::atomic<bool> tmp_is_connected{false};
     std::atomic<bool> is_connected{false};
     std::atomic<bool> is_configuring{false};
+    std::atomic<bool> temporary_input{false};
     std::atomic<bool> is_initialized{false};
     std::atomic<bool> system_buttons_enabled{true};
 
     ButtonParams button_params;
     StickParams stick_params;
     ControllerMotionParams motion_params;
+    /// The params the devices in use were made from
+    ButtonParams loaded_button_params;
+    StickParams loaded_stick_params;
     // Each motion slot's MotionDeviceIdentity at the last input reload (empty before the first),
     // to tell a reload of the same device from one that replaces it. Only used by LoadDevices,
     // under load_mutex.

@@ -8,6 +8,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "common/atomic_ref.h"
 #include "video_core/engines/puller.h"
 #include "video_core/nx2.h"
 
@@ -151,7 +152,7 @@ TEST_CASE("Semaphore waiters see stores to the words they wait on", "[video_core
     CHECK_FALSE(waiters.WordStored());
 
     // Any store that changes the word, met or not, and once per change.
-    std::jthread([&] { std::atomic_ref<u32>{words[0]}.store(4); }).join();
+    std::jthread([&] { Common::AtomicRef<u32>{words[0]}.store(4); }).join();
     CHECK(waiters.WordStored());
     CHECK_FALSE(waiters.WordStored());
     words[1] = 9;

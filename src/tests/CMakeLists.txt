@@ -257,6 +257,7 @@ add_executable(tests
     core/nca_verify_integrity.cpp
     core/fsp_create_save_data.cpp
     core/system_data_view.cpp
+    core/placeholder_cache_size.cpp
     input_common/calibration_lifetime.cpp
     video_core/ampere_logged_numeric.cpp
     video_core/ampere_logged_textures.cpp

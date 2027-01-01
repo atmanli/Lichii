@@ -55,6 +55,9 @@
 #include "video_core/vulkan_common/vulkan_memory_allocator.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
+// X11 makes it a macro, and it's an enumerator of SystemResultStatus
+#undef Success
+
 extern "C" const char arm_cpu_guest_begin[ARM_GUEST_IMAGE_SIZE];
 
 namespace {

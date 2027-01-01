@@ -165,6 +165,9 @@ struct TestRuntime {
         uploaded.push_back(image.gpu_addr);
     }
     void InsertUploadMemoryBarrier() {}
+    bool CanAccelerateImageUploadLayers(const TestImage&) const {
+        return true;
+    }
     // UploadLayers uploads only with this (the CompactLayers path).
     void AccelerateImageUploadLayers(TestImage&, const TestAsyncBuffer&,
                                      std::span<const VideoCommon::SwizzleParameters>,

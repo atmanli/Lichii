@@ -110,6 +110,10 @@ public:
     // Edition installed as the update of a Switch 1 base runs as Switch 2.
     [[nodiscard]] std::optional<u64> GetSwitch2ProgramId(std::optional<u64> base) const;
 
+    // The program NCA of the update the title runs with, nullptr when it has none or the user
+    // disabled it.
+    [[nodiscard]] VirtualFile GetEnabledUpdateProgram() const;
+
     [[nodiscard]] std::optional<std::string> GetEnabledUpdateDisplayVersion(
         bool include_revision) const;
     [[nodiscard]] std::string GetBaseDisplayVersion() const;

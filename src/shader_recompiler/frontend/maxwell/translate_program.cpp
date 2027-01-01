@@ -148,17 +148,29 @@ void AddNVNStorageBuffers(IR::Program& program, const HostTranslateInfo& host_in
 
 using IR::IsLegacyAttribute; //rescoped to attribute.h to make it visible in load_store_attribute.cpp IPA
 
+/// A legacy varying that needs a generic when none is free has no entry in the result, and neither
+/// has one of `left_out` that the previous stage's mapping lacks.
 std::map<IR::Attribute, IR::Attribute> GenerateLegacyToGenericMappings(
     const VaryingState& state, std::queue<IR::Attribute> unused_generics,
-    const std::map<IR::Attribute, IR::Attribute>& previous_stage_mapping) {
+    const std::map<IR::Attribute, IR::Attribute>& previous_stage_mapping,
+    const VaryingState& left_out) {
     std::map<IR::Attribute, IR::Attribute> mapping;
-    auto update_mapping = [&mapping, &unused_generics, previous_stage_mapping](IR::Attribute attr,
-                                                                               size_t count) {
+    auto update_mapping = [&](IR::Attribute attr, size_t count) {
         if (previous_stage_mapping.find(attr) != previous_stage_mapping.end()) {
             for (size_t i = 0; i < count; ++i) {
-                mapping.insert({attr + i, previous_stage_mapping.at(attr + i)});
+                if (const auto it = previous_stage_mapping.find(attr + i);
+                    it != previous_stage_mapping.end()) {
+                    mapping.insert({attr + i, it->second});
+                }
             }
-        } else {
+            return;
+        }
+        for (size_t i = 0; i < count; ++i) {
+            if (left_out[attr + i]) {
+                return;
+            }
+        }
+        if (!unused_generics.empty()) {
             for (size_t i = 0; i < count; ++i) {
                 mapping.insert({attr + i, unused_generics.front() + i});
             }
@@ -728,15 +740,20 @@ void ConvertLegacyToGeneric(IR::Program& program, const Shader::RuntimeInfo& run
             }
         }
         program.info.legacy_stores_mapping =
-            GenerateLegacyToGenericMappings(stores, unused_output_generics, {});
+            GenerateLegacyToGenericMappings(stores, unused_output_generics, {}, {});
+        const auto& mapping = program.info.legacy_stores_mapping;
         for (IR::Block* const block : program.post_order_blocks) {
             for (IR::Inst& inst : block->Instructions()) {
                 switch (inst.GetOpcode()) {
                 case IR::Opcode::SetAttribute: {
                     const auto attr = inst.Arg(0).Attribute();
                     if (IsLegacyAttribute(attr)) {
-                        stores.Set(program.info.legacy_stores_mapping[attr], true);
-                        inst.SetArg(0, Shader::IR::Value(program.info.legacy_stores_mapping[attr]));
+                        if (const auto it = mapping.find(attr); it != mapping.end()) {
+                            stores.Set(it->second, true);
+                            inst.SetArg(0, Shader::IR::Value(it->second));
+                        } else {
+                            inst.Invalidate();
+                        }
                     }
                     break;
                 }
@@ -757,16 +774,37 @@ void ConvertLegacyToGeneric(IR::Program& program, const Shader::RuntimeInfo& run
                 unused_input_generics.push(IR::Attribute::Generic0X + index * 4);
             }
         }
-        auto mappings = GenerateLegacyToGenericMappings(
-            loads, unused_input_generics, runtime_info.previous_stage_legacy_stores_mapping);
+        // A previous stage that uses every generic can have left out a legacy varying it stores.
+        // Any generic given to it here would read another varying. (The first stage has no previous
+        // one, and finds the whole mask set.)
+        const auto& previous_stores = runtime_info.previous_stage_stores;
+        // It can also have given a generic to one that no instruction stores, such as fog that its
+        // header says it writes. That generic isn't in the mask, but it's taken.
+        VaryingState taken = previous_stores;
+        for (const auto& [legacy, generic] : runtime_info.previous_stage_legacy_stores_mapping) {
+            taken.Set(generic);
+        }
+        bool previous_is_full = !previous_stores.mask.all();
+        for (size_t index = 0; index < IR::NUM_GENERICS; ++index) {
+            previous_is_full = previous_is_full && taken.Generic(index);
+        }
+        const auto mappings = GenerateLegacyToGenericMappings(
+            loads, unused_input_generics, runtime_info.previous_stage_legacy_stores_mapping,
+            previous_is_full ? previous_stores : VaryingState{});
         for (IR::Block* const block : program.post_order_blocks) {
             for (IR::Inst& inst : block->Instructions()) {
                 switch (inst.GetOpcode()) {
                 case IR::Opcode::GetAttribute: {
                     const auto attr = inst.Arg(0).Attribute();
                     if (IsLegacyAttribute(attr)) {
-                        loads.Set(mappings[attr], true);
-                        inst.SetArg(0, Shader::IR::Value(mappings[attr]));
+                        if (const auto it = mappings.find(attr); it != mappings.end()) {
+                            loads.Set(it->second, true);
+                            inst.SetArg(0, Shader::IR::Value(it->second));
+                        } else {
+                            // As a varying that nothing stores: (0, 0, 0, 1)
+                            const bool is_w = static_cast<size_t>(attr) % 4 == 3;
+                            inst.ReplaceUsesWith(Shader::IR::Value(is_w ? 1.0f : 0.0f));
+                        }
                     }
                     break;
                 }

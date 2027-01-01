@@ -240,6 +240,31 @@ VkRenderPass RenderPassCache::Get(const RenderPassKey& key) {
             .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
             .dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT
     };
+    boost::container::static_vector<VkSubpassDependency, 2> dependencies{dependency};
+    if (device->IsTiler() && key.samples != VK_SAMPLE_COUNT_1_BIT &&
+        (num_colors > 0 || has_depth)) {
+        // A pass that resolves begins by discarding its resolve images: a layout transition, which
+        // only a dependency of the pass itself can order after the last pass that wrote them. It
+        // follows a copy from them only through the barrier that ends CopyImageMSAA's copy, whose
+        // second scope is every command. A pipeline may be built with a render pass that lacks the
+        // depth resolve. That leaves the two compatible, but their dependencies have to match, so
+        // don't look at what the key resolves. Without attachments nothing resolves, and the
+        // pipeline's sample count is the guest's while the framebuffer's is 1.
+        static constexpr VkPipelineStageFlags ATTACHMENT_STAGES =
+            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+        static constexpr VkAccessFlags ATTACHMENT_WRITES =
+            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        dependencies.push_back(VkSubpassDependency{
+            .srcSubpass = VK_SUBPASS_EXTERNAL,
+            .dstSubpass = 0,
+            .srcStageMask = ATTACHMENT_STAGES,
+            .dstStageMask = ATTACHMENT_STAGES,
+            .srcAccessMask = ATTACHMENT_WRITES,
+            .dstAccessMask = ATTACHMENT_WRITES,
+            .dependencyFlags = 0,
+        });
+    }
 
     if (device->IsKhrCreateRenderPass2Supported()) {
         boost::container::static_vector<VkAttachmentDescription2, MAX_ATTACHMENTS> descriptions2;
@@ -298,18 +323,21 @@ VkRenderPass RenderPassCache::Get(const RenderPassKey& key) {
             .preserveAttachmentCount = 0,
             .pPreserveAttachments = nullptr,
         };
-        const VkSubpassDependency2 dependency2{
-            .sType = VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2,
-            .pNext = nullptr,
-            .srcSubpass = dependency.srcSubpass,
-            .dstSubpass = dependency.dstSubpass,
-            .srcStageMask = dependency.srcStageMask,
-            .dstStageMask = dependency.dstStageMask,
-            .srcAccessMask = dependency.srcAccessMask,
-            .dstAccessMask = dependency.dstAccessMask,
-            .dependencyFlags = dependency.dependencyFlags,
-            .viewOffset = 0,
-        };
+        boost::container::static_vector<VkSubpassDependency2, 2> dependencies2;
+        for (const VkSubpassDependency& entry : dependencies) {
+            dependencies2.push_back(VkSubpassDependency2{
+                .sType = VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2,
+                .pNext = nullptr,
+                .srcSubpass = entry.srcSubpass,
+                .dstSubpass = entry.dstSubpass,
+                .srcStageMask = entry.srcStageMask,
+                .dstStageMask = entry.dstStageMask,
+                .srcAccessMask = entry.srcAccessMask,
+                .dstAccessMask = entry.dstAccessMask,
+                .dependencyFlags = entry.dependencyFlags,
+                .viewOffset = 0,
+            });
+        }
         pair->second = device->GetLogical().CreateRenderPass2({
             .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2,
             .pNext = nullptr,
@@ -318,8 +346,8 @@ VkRenderPass RenderPassCache::Get(const RenderPassKey& key) {
             .pAttachments = descriptions2.empty() ? nullptr : descriptions2.data(),
             .subpassCount = 1,
             .pSubpasses = &subpass2,
-            .dependencyCount = 1,
-            .pDependencies = &dependency2,
+            .dependencyCount = static_cast<u32>(dependencies2.size()),
+            .pDependencies = dependencies2.data(),
             .correlatedViewMaskCount = 0,
             .pCorrelatedViewMasks = nullptr,
         });
@@ -334,8 +362,8 @@ VkRenderPass RenderPassCache::Get(const RenderPassKey& key) {
         .pAttachments = descriptions.empty() ? nullptr : descriptions.data(),
         .subpassCount = 1,
         .pSubpasses = &subpass,
-        .dependencyCount = 1,
-        .pDependencies = &dependency,
+        .dependencyCount = static_cast<u32>(dependencies.size()),
+        .pDependencies = dependencies.data(),
     });
     return *pair->second;
 }

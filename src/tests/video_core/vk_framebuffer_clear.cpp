@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstring>
 #include <memory>
 #include <span>
@@ -574,4 +575,100 @@ TEST_CASE("A whole clear follows host conditional rendering",
 
     const auto texels = ReadTargets(h, {&target});
     CHECK(u32{texels[0][0]} == (condition ? 255u : 0u));
+}
+
+// Every pass on a tiler resolves into the same image, and a copy to a single-sampled image reads
+// it. Only the validation layer sees a missing order: the values pass without it, and through the
+// copy that doesn't read the resolve too.
+TEST_CASE("Passes and copies in a row share a multisampled target's resolve",
+          "[video_core][vulkan][texture_cache]") {
+    using Access = VideoCommon::FramebufferTestAccess;
+    const bool copies_depth = GENERATE(false, true);
+    CAPTURE(copies_depth);
+    ClearHarness h;
+    Access::SetDriver(*h.test.device, VK_DRIVER_ID_MESA_TURNIP);
+    auto info = TargetInfo();
+    info.format = copies_depth ? PixelFormat::D32_FLOAT : PixelFormat::A8B8G8R8_UNORM;
+    Vulkan::Image copied(h.runtime, info, 0x300000, 0);
+    info = TargetInfo();
+    info.num_samples = 4;
+    info.size = {TARGET_SIZE * 2, TARGET_SIZE * 2, 1};
+    Vulkan::Image color(h.runtime, info, 0x100000, 0);
+    info.format = PixelFormat::D32_FLOAT;
+    Vulkan::Image depth(h.runtime, info, 0x200000, 0);
+    Core::DeviceMemory physical;
+    Tegra::MaxwellDeviceMemoryManager memory{physical};
+    auto cache = std::make_unique<Vulkan::TextureCache>(h.runtime, memory);
+    Access::Bind(*cache, color, depth);
+    const Vulkan::Framebuffer* const framebuffer = cache->GetFramebuffer();
+    Vulkan::Image& source = copies_depth ? depth : color;
+    if (!h.runtime.resolve_shadows.contains(source.Handle())) {
+        h.scheduler.Finish();
+        SKIP("The device doesn't resolve this target");
+    }
+    h.runtime.TransitionImageLayout(color);
+    h.runtime.TransitionImageLayout(depth);
+    h.runtime.TransitionImageLayout(copied);
+
+    const std::array copy{VideoCommon::ImageCopy{
+        .src_subresource = {.base_level = 0, .base_layer = 0, .num_layers = 1},
+        .dst_subresource = {.base_level = 0, .base_layer = 0, .num_layers = 1},
+        .src_offset = {0, 0, 0},
+        .dst_offset = {0, 0, 0},
+        .extent = {TARGET_SIZE, TARGET_SIZE, 1},
+    }};
+    for (const float value : {0.0f, 1.0f}) {
+        for (u32 pass = 0; pass < 2; ++pass) {
+            h.scheduler.RequestRenderpass(framebuffer);
+            h.scheduler.Record([value](Vulkan::vk::CommandBuffer cmdbuf) {
+                const VkClearRect rect{{{0, 0}, {TARGET_SIZE, TARGET_SIZE}}, 0, 1};
+                cmdbuf.ClearAttachments(
+                    VkClearAttachment{
+                        .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                        .colorAttachment = 3,
+                        .clearValue{.color{.float32{value, value, value, value}}},
+                    },
+                    rect);
+                cmdbuf.ClearAttachments(
+                    VkClearAttachment{
+                        .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,
+                        .colorAttachment = 0,
+                        .clearValue{.depthStencil{.depth = value, .stencil = 0}},
+                    },
+                    rect);
+            });
+            h.scheduler.RequestOutsideRenderPassOperationContext();
+        }
+        REQUIRE(h.runtime.GetValidResolveShadow(source.Handle()));
+        h.runtime.CopyImageMSAA(copied, source, copy);
+    }
+
+    const auto download =
+        h.staging.Request(TARGET_SIZE * TARGET_SIZE * 4, Vulkan::MemoryUsage::Download);
+    h.scheduler.RequestOutsideRenderPassOperationContext();
+    h.scheduler.Record([image = copied.Handle(), aspect = copied.AspectMask(),
+                        buffer = download.buffer,
+                        offset = download.offset](Vulkan::vk::CommandBuffer cmdbuf) {
+        cmdbuf.CopyImageToBuffer(image, VK_IMAGE_LAYOUT_GENERAL, buffer,
+                                 VkBufferImageCopy{
+                                     .bufferOffset = offset,
+                                     .bufferRowLength = 0,
+                                     .bufferImageHeight = 0,
+                                     .imageSubresource = {aspect, 0, 0, 1},
+                                     .imageOffset = {0, 0, 0},
+                                     .imageExtent = {TARGET_SIZE, TARGET_SIZE, 1},
+                                 });
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0,
+                               VkMemoryBarrier{
+                                   .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                                   .pNext = nullptr,
+                                   .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                                   .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+                               });
+    });
+    h.scheduler.Finish();
+    std::array<u32, TARGET_SIZE * TARGET_SIZE> texels;
+    std::memcpy(texels.data(), download.mapped_span.data(), sizeof(texels));
+    const u32 expected = copies_depth ? std::bit_cast<u32>(1.0f) : 0xFFFFFFFFu;
+    CHECK(std::ranges::count(texels, expected) == TARGET_SIZE * TARGET_SIZE);
 }

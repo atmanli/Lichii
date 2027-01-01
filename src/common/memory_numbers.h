@@ -24,6 +24,10 @@ struct Numbers {
     std::optional<u64> pc_left;
     /// What Lichii uses of it, with the game's memory
     std::optional<u64> pc_lichii;
+    /// Guest memory that the system doesn't count as private: committed section bytes on Windows,
+    /// blocks in use on Linux. Not known on macOS: Lichii doesn't count there how much of the shared
+    /// memory is in use.
+    std::optional<u64> guest_memory_committed;
     /// Instead of pc_lichii when it isn't known how much of the game's memory macOS counted twice.
     /// It can be too high by all of that memory, so a report leaves it out: it is only for who
     /// opens the record.
@@ -42,6 +46,7 @@ inline constexpr auto Names =
         {"pc_limit", &Numbers::pc_limit},
         {"pc_left", &Numbers::pc_left},
         {"pc_lichii", &Numbers::pc_lichii},
+        {"guest_memory_committed", &Numbers::guest_memory_committed},
         {"pc_lichii_most", &Numbers::pc_lichii_most},
         {"graphics_used", &Numbers::graphics_used},
         {"graphics_available", &Numbers::graphics_available},

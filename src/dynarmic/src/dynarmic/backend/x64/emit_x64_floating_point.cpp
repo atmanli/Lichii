@@ -755,12 +755,12 @@ static void EmitFPMulAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, bo
                     code.mov(code.ABI_PARAM4.cvt32(), ctx.FPCR().Value());
 #ifdef _WIN32
                     code.lea(rsp, ptr[rsp - (16 + ABI_SHADOW_SPACE)]);
-                    code.lea(rax, code.ptr[code.ABI_JIT_PTR + code.GetJitStateInfo().offsetof_fpsr_exc]);
+                    code.lea(rax, code.ptr[code.JIT_STATE + code.GetJitStateInfo().offsetof_fpsr_exc]);
                     code.mov(qword[rsp + ABI_SHADOW_SPACE], rax);
                     code.CallFunction(fallback_fn);
                     code.add(rsp, 16 + ABI_SHADOW_SPACE);
 #else
-                    code.lea(code.ABI_PARAM5, code.ptr[code.ABI_JIT_PTR + code.GetJitStateInfo().offsetof_fpsr_exc]);
+                    code.lea(code.ABI_PARAM5, code.ptr[code.JIT_STATE + code.GetJitStateInfo().offsetof_fpsr_exc]);
                     code.CallFunction(fallback_fn);
 #endif
                     code.movq(result, code.ABI_RETURN);
@@ -864,12 +864,12 @@ static void EmitFPMulAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, bo
     code.mov(code.ABI_PARAM4.cvt32(), ctx.FPCR().Value());
 #ifdef _WIN32
     ctx.reg_alloc.AllocStackSpace(code, 16 + ABI_SHADOW_SPACE);
-    code.lea(rax, code.ptr[code.ABI_JIT_PTR + code.GetJitStateInfo().offsetof_fpsr_exc]);
+    code.lea(rax, code.ptr[code.JIT_STATE + code.GetJitStateInfo().offsetof_fpsr_exc]);
     code.mov(qword[rsp + ABI_SHADOW_SPACE], rax);
     code.CallFunction(fallback_fn);
     ctx.reg_alloc.ReleaseStackSpace(code, 16 + ABI_SHADOW_SPACE);
 #else
-    code.lea(code.ABI_PARAM5, code.ptr[code.ABI_JIT_PTR + code.GetJitStateInfo().offsetof_fpsr_exc]);
+    code.lea(code.ABI_PARAM5, code.ptr[code.JIT_STATE + code.GetJitStateInfo().offsetof_fpsr_exc]);
     code.CallFunction(fallback_fn);
 #endif
 }
@@ -988,7 +988,7 @@ static void EmitFPRecipEstimate(BlockOfCode& code, EmitContext& ctx, IR::Inst* i
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     ctx.reg_alloc.HostCall(code, inst, args[0]);
     code.mov(code.ABI_PARAM2.cvt32(), ctx.FPCR().Value());
-    code.lea(code.ABI_PARAM3, code.ptr[code.ABI_JIT_PTR + code.GetJitStateInfo().offsetof_fpsr_exc]);
+    code.lea(code.ABI_PARAM3, code.ptr[code.JIT_STATE + code.GetJitStateInfo().offsetof_fpsr_exc]);
     code.CallFunction(&FP::FPRecipEstimate<FPT>);
 }
 
@@ -1011,7 +1011,7 @@ static void EmitFPRecipExponent(BlockOfCode& code, EmitContext& ctx, IR::Inst* i
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     ctx.reg_alloc.HostCall(code, inst, args[0]);
     code.mov(code.ABI_PARAM2.cvt32(), ctx.FPCR().Value());
-    code.lea(code.ABI_PARAM3, code.ptr[code.ABI_JIT_PTR + code.GetJitStateInfo().offsetof_fpsr_exc]);
+    code.lea(code.ABI_PARAM3, code.ptr[code.JIT_STATE + code.GetJitStateInfo().offsetof_fpsr_exc]);
     code.CallFunction(&FP::FPRecipExponent<FPT>);
 }
 
@@ -1069,7 +1069,7 @@ static void EmitFPRecipStepFused(BlockOfCode& code, EmitContext& ctx, IR::Inst* 
                 code.movq(code.ABI_PARAM1, operand1);
                 code.movq(code.ABI_PARAM2, operand2);
                 code.mov(code.ABI_PARAM3.cvt32(), ctx.FPCR().Value());
-                code.lea(code.ABI_PARAM4, code.ptr[code.ABI_JIT_PTR + code.GetJitStateInfo().offsetof_fpsr_exc]);
+                code.lea(code.ABI_PARAM4, code.ptr[code.JIT_STATE + code.GetJitStateInfo().offsetof_fpsr_exc]);
                 code.CallFunction(&FP::FPRecipStepFused<FPT>);
                 code.movq(result, code.ABI_RETURN);
                 ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLocXmmIdx(result.getIdx()));
@@ -1098,7 +1098,7 @@ static void EmitFPRecipStepFused(BlockOfCode& code, EmitContext& ctx, IR::Inst* 
 
     ctx.reg_alloc.HostCall(code, inst, args[0], args[1]);
     code.mov(code.ABI_PARAM3.cvt32(), ctx.FPCR().Value());
-    code.lea(code.ABI_PARAM4, code.ptr[code.ABI_JIT_PTR + code.GetJitStateInfo().offsetof_fpsr_exc]);
+    code.lea(code.ABI_PARAM4, code.ptr[code.JIT_STATE + code.GetJitStateInfo().offsetof_fpsr_exc]);
     code.CallFunction(&FP::FPRecipStepFused<FPT>);
 }
 
@@ -1127,28 +1127,118 @@ static u64 EmitFPRoundThunk(u64 input, FP::FPSR& fpsr, FP::FPCR fpcr, u32 extra_
     return FP::FPRoundInt<FPT>(FPT(input), fpcr, rounding_mode, exact, fpsr);
 }
 
+template<size_t fsize>
+static void EmitFPRoundTieAway(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
+    static_assert(fsize == 32 || fsize == 64);
+    constexpr u64 non_sign_mask = fsize == 32 ? f32_non_sign_mask : f64_non_sign_mask;
+    constexpr u64 sign_mask = fsize == 32 ? f32_negative_zero : f64_negative_zero;
+    constexpr u64 int_threshold = fsize == 32 ? 0x4b000000u : 0x4330000000000000ull;  // 2^(p-1)
+    constexpr u64 half_const = fsize == 32 ? 0x3f000000u : 0x3fe0000000000000ull;     // 0.5
+    constexpr u64 one_const = fsize == 32 ? 0x3f800000u : 0x3ff0000000000000ull;      // 1.0
+
+    FPTwoOp<fsize>(code, ctx, inst, [&](Xbyak::Xmm result) {
+        const Xbyak::Xmm tmp1 = ctx.reg_alloc.ScratchXmm(code);
+        const Xbyak::Xmm tmp2 = ctx.reg_alloc.ScratchXmm(code);
+        Xbyak::Label skip_round;
+
+        // If |x| >= 2^(p-1) or x is NaN/Inf, x is already an exact integer (or NaN/Inf): skip.
+        if (code.HasHostFeature(HostFeature::AVX)) {
+            code.vandps(tmp1, result, code.Const(xword, non_sign_mask));
+            code.vmovaps(xmm0, code.Const(xword, int_threshold));
+            FCODE(vucomis)(xmm0, tmp1);
+            code.jbe(skip_round);
+
+            // t = trunc(x) (suppresses PE), f = x - t (exact: zero rounding, PE=0).
+            if constexpr (fsize == 64) {
+                code.vroundsd(tmp1, result, result, 3 | 8);
+                code.vsubsd(tmp2, result, tmp1);
+            } else {
+                code.vroundss(tmp1, result, result, 3 | 8);
+                code.vsubss(tmp2, result, tmp1);
+            }
+            code.vandps(tmp2, tmp2, code.Const(xword, non_sign_mask));
+            code.vmovaps(xmm0, code.Const(xword, half_const));
+            if constexpr (fsize == 64) {
+                code.vcmplesd(xmm0, xmm0, tmp2);
+            } else {
+                code.vcmpless(xmm0, xmm0, tmp2);
+            }
+            code.vandps(xmm0, xmm0, code.Const(xword, one_const));
+            code.vandps(result, result, code.Const(xword, sign_mask));
+            code.vorps(xmm0, xmm0, result);
+            // t + ((|f| >= 0.5 ? 1.0 : 0.0) | sign(x)): exact (|t| <= 2^(p-1)-1, PE=0), preserves -0.0.
+            if constexpr (fsize == 64) {
+                code.vaddsd(result, tmp1, xmm0);
+            } else {
+                code.vaddss(result, tmp1, xmm0);
+            }
+        } else {
+            code.movaps(tmp1, result);
+            code.andps(tmp1, code.Const(xword, non_sign_mask));
+            code.movaps(xmm0, code.Const(xword, int_threshold));
+            FCODE(ucomis)(xmm0, tmp1);
+            code.jbe(skip_round);
+
+            if constexpr (fsize == 64) {
+                code.roundsd(tmp1, result, 3 | 8);
+                code.movaps(tmp2, result);
+                code.subsd(tmp2, tmp1);
+            } else {
+                code.roundss(tmp1, result, 3 | 8);
+                code.movaps(tmp2, result);
+                code.subss(tmp2, tmp1);
+            }
+            code.andps(tmp2, code.Const(xword, non_sign_mask));
+            code.movaps(xmm0, code.Const(xword, half_const));
+            if constexpr (fsize == 64) {
+                code.cmplesd(xmm0, tmp2);
+            } else {
+                code.cmpless(xmm0, tmp2);
+            }
+            code.andps(xmm0, code.Const(xword, one_const));
+            code.andps(result, code.Const(xword, sign_mask));
+            code.orps(xmm0, result);
+            if constexpr (fsize == 64) {
+                code.addsd(tmp1, xmm0);
+                code.movsd(result, tmp1);
+            } else {
+                code.addss(tmp1, xmm0);
+                code.movss(result, tmp1);
+            }
+        }
+        code.L(skip_round);
+    });
+}
+
 static void EmitFPRound(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, size_t fsize) {
     auto const rounding_mode = FP::RoundingMode(inst->GetArg(1).GetU8());
     bool const exact = inst->GetArg(2).GetU1();
     auto const round_imm = ConvertRoundingModeToX64Immediate(rounding_mode);
-    if (fsize != 16 && code.HasHostFeature(HostFeature::SSE41) && round_imm && !exact) {
-        fsize == 64
-            ? FPTwoOp<64>(code, ctx, inst, [&](Xbyak::Xmm result) { code.roundsd(result, result, *round_imm | 8); })
-            : FPTwoOp<32>(code, ctx, inst, [&](Xbyak::Xmm result) { code.roundss(result, result, *round_imm | 8); });
-    } else {
-        auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-        // See EmitFPRoundThunk
-        auto const extra_args = u32(rounding_mode) | (u32(exact) << 8);
-        ctx.reg_alloc.HostCall(code, inst, args[0]);
-        code.lea(code.ABI_PARAM2, code.ptr[code.ABI_JIT_PTR + code.GetJitStateInfo().offsetof_fpsr_exc]);
-        code.mov(code.ABI_PARAM3.cvt32(), ctx.FPCR().Value());
-        code.mov(code.ABI_PARAM4.cvt32(), extra_args);
-        switch (fsize) {
-        case 64: code.CallFunction(EmitFPRoundThunk<u64>); break;
-        case 32: code.CallFunction(EmitFPRoundThunk<u32>); break;
-        case 16: code.CallFunction(EmitFPRoundThunk<u16>); break;
-        default: UNREACHABLE();
+    if (fsize != 16 && code.HasHostFeature(HostFeature::SSE41) && !exact) {
+        if (round_imm) {
+            fsize == 64
+                ? FPTwoOp<64>(code, ctx, inst, [&](Xbyak::Xmm result) { code.roundsd(result, result, *round_imm | 8); })
+                : FPTwoOp<32>(code, ctx, inst, [&](Xbyak::Xmm result) { code.roundss(result, result, *round_imm | 8); });
+            return;
         }
+        if (rounding_mode == FP::RoundingMode::ToNearest_TieAwayFromZero) {
+            fsize == 64 ? EmitFPRoundTieAway<64>(code, ctx, inst)
+                        : EmitFPRoundTieAway<32>(code, ctx, inst);
+            return;
+        }
+    }
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    // See EmitFPRoundThunk
+    auto const extra_args = u32(rounding_mode) | (u32(exact) << 8);
+    ctx.reg_alloc.HostCall(code, inst, args[0]);
+    code.lea(code.ABI_PARAM2, code.ptr[code.JIT_STATE + code.GetJitStateInfo().offsetof_fpsr_exc]);
+    code.mov(code.ABI_PARAM3.cvt32(), ctx.FPCR().Value());
+    code.mov(code.ABI_PARAM4.cvt32(), extra_args);
+    switch (fsize) {
+    case 64: code.CallFunction(EmitFPRoundThunk<u64>); break;
+    case 32: code.CallFunction(EmitFPRoundThunk<u32>); break;
+    case 16: code.CallFunction(EmitFPRoundThunk<u16>); break;
+    default: UNREACHABLE();
     }
 }
 
@@ -1312,7 +1402,7 @@ static void EmitFPRSqrtEstimate(BlockOfCode& code, EmitContext& ctx, IR::Inst* i
                 ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLocXmmIdx(result.getIdx()));
                 code.movq(code.ABI_PARAM1, operand);
                 code.mov(code.ABI_PARAM2.cvt32(), ctx.FPCR().Value());
-                code.lea(code.ABI_PARAM3, code.ptr[code.ABI_JIT_PTR + code.GetJitStateInfo().offsetof_fpsr_exc]);
+                code.lea(code.ABI_PARAM3, code.ptr[code.JIT_STATE + code.GetJitStateInfo().offsetof_fpsr_exc]);
                 code.CallFunction(&FP::FPRSqrtEstimate<FPT>);
                 code.movq(result, rax);
                 ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLocXmmIdx(result.getIdx()));
@@ -1326,7 +1416,7 @@ static void EmitFPRSqrtEstimate(BlockOfCode& code, EmitContext& ctx, IR::Inst* i
         auto args = ctx.reg_alloc.GetArgumentInfo(inst);
         ctx.reg_alloc.HostCall(code, inst, args[0]);
         code.mov(code.ABI_PARAM2.cvt32(), ctx.FPCR().Value());
-        code.lea(code.ABI_PARAM3, code.ptr[code.ABI_JIT_PTR + code.GetJitStateInfo().offsetof_fpsr_exc]);
+        code.lea(code.ABI_PARAM3, code.ptr[code.JIT_STATE + code.GetJitStateInfo().offsetof_fpsr_exc]);
         code.CallFunction(&FP::FPRSqrtEstimate<FPT>);
     }
 }
@@ -1396,7 +1486,7 @@ static void EmitFPRSqrtStepFused(BlockOfCode& code, EmitContext& ctx, IR::Inst* 
                 code.movq(code.ABI_PARAM1, operand1);
                 code.movq(code.ABI_PARAM2, operand2);
                 code.mov(code.ABI_PARAM3.cvt32(), ctx.FPCR().Value());
-                code.lea(code.ABI_PARAM4, code.ptr[code.ABI_JIT_PTR + code.GetJitStateInfo().offsetof_fpsr_exc]);
+                code.lea(code.ABI_PARAM4, code.ptr[code.JIT_STATE + code.GetJitStateInfo().offsetof_fpsr_exc]);
                 code.CallFunction(&FP::FPRSqrtStepFused<FPT>);
                 code.movq(result, code.ABI_RETURN);
                 ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLocXmmIdx(result.getIdx()));
@@ -1426,7 +1516,7 @@ static void EmitFPRSqrtStepFused(BlockOfCode& code, EmitContext& ctx, IR::Inst* 
 
     ctx.reg_alloc.HostCall(code, inst, args[0], args[1]);
     code.mov(code.ABI_PARAM3.cvt32(), ctx.FPCR().Value());
-    code.lea(code.ABI_PARAM4, code.ptr[code.ABI_JIT_PTR + code.GetJitStateInfo().offsetof_fpsr_exc]);
+    code.lea(code.ABI_PARAM4, code.ptr[code.JIT_STATE + code.GetJitStateInfo().offsetof_fpsr_exc]);
     code.CallFunction(&FP::FPRSqrtStepFused<FPT>);
 }
 
@@ -1563,7 +1653,7 @@ void EmitX64::EmitFPHalfToDouble(EmitContext& ctx, IR::Inst* inst) {
     ctx.reg_alloc.HostCall(code, inst, args[0]);
     code.mov(code.ABI_PARAM2.cvt32(), ctx.FPCR().Value());
     code.mov(code.ABI_PARAM3.cvt32(), static_cast<u32>(rounding_mode));
-    code.lea(code.ABI_PARAM4, code.ptr[code.ABI_JIT_PTR + code.GetJitStateInfo().offsetof_fpsr_exc]);
+    code.lea(code.ABI_PARAM4, code.ptr[code.JIT_STATE + code.GetJitStateInfo().offsetof_fpsr_exc]);
     code.CallFunction(&FP::FPConvert<u64, u16>);
 }
 
@@ -1587,7 +1677,7 @@ void EmitX64::EmitFPHalfToSingle(EmitContext& ctx, IR::Inst* inst) {
     ctx.reg_alloc.HostCall(code, inst, args[0]);
     code.mov(code.ABI_PARAM2.cvt32(), ctx.FPCR().Value());
     code.mov(code.ABI_PARAM3.cvt32(), static_cast<u32>(rounding_mode));
-    code.lea(code.ABI_PARAM4, code.ptr[code.ABI_JIT_PTR + code.GetJitStateInfo().offsetof_fpsr_exc]);
+    code.lea(code.ABI_PARAM4, code.ptr[code.JIT_STATE + code.GetJitStateInfo().offsetof_fpsr_exc]);
     code.CallFunction(&FP::FPConvert<u32, u16>);
 }
 
@@ -1608,7 +1698,7 @@ void EmitX64::EmitFPSingleToDouble(EmitContext& ctx, IR::Inst* inst) {
         ctx.reg_alloc.HostCall(code, inst, args[0]);
         code.mov(code.ABI_PARAM2.cvt32(), ctx.FPCR().Value());
         code.mov(code.ABI_PARAM3.cvt32(), static_cast<u32>(rounding_mode));
-        code.lea(code.ABI_PARAM4, code.ptr[code.ABI_JIT_PTR + code.GetJitStateInfo().offsetof_fpsr_exc]);
+        code.lea(code.ABI_PARAM4, code.ptr[code.JIT_STATE + code.GetJitStateInfo().offsetof_fpsr_exc]);
         code.CallFunction(&FP::FPConvert<u64, u32>);
     }
 }
@@ -1634,7 +1724,7 @@ void EmitX64::EmitFPSingleToHalf(EmitContext& ctx, IR::Inst* inst) {
     ctx.reg_alloc.HostCall(code, inst, args[0]);
     code.mov(code.ABI_PARAM2.cvt32(), ctx.FPCR().Value());
     code.mov(code.ABI_PARAM3.cvt32(), u32(rounding_mode));
-    code.lea(code.ABI_PARAM4, code.ptr[code.ABI_JIT_PTR + code.GetJitStateInfo().offsetof_fpsr_exc]);
+    code.lea(code.ABI_PARAM4, code.ptr[code.JIT_STATE + code.GetJitStateInfo().offsetof_fpsr_exc]);
     code.CallFunction(&FP::FPConvert<u16, u32>);
 }
 
@@ -1648,7 +1738,7 @@ void EmitX64::EmitFPDoubleToHalf(EmitContext& ctx, IR::Inst* inst) {
     ctx.reg_alloc.HostCall(code, inst, args[0]);
     code.mov(code.ABI_PARAM2.cvt32(), ctx.FPCR().Value());
     code.mov(code.ABI_PARAM3.cvt32(), static_cast<u32>(rounding_mode));
-    code.lea(code.ABI_PARAM4, code.ptr[code.ABI_JIT_PTR + code.GetJitStateInfo().offsetof_fpsr_exc]);
+    code.lea(code.ABI_PARAM4, code.ptr[code.JIT_STATE + code.GetJitStateInfo().offsetof_fpsr_exc]);
     code.CallFunction(&FP::FPConvert<u16, u64>);
 }
 
@@ -1669,7 +1759,7 @@ void EmitX64::EmitFPDoubleToSingle(EmitContext& ctx, IR::Inst* inst) {
         ctx.reg_alloc.HostCall(code, inst, args[0]);
         code.mov(code.ABI_PARAM2.cvt32(), ctx.FPCR().Value());
         code.mov(code.ABI_PARAM3.cvt32(), static_cast<u32>(rounding_mode));
-        code.lea(code.ABI_PARAM4, code.ptr[code.ABI_JIT_PTR + code.GetJitStateInfo().offsetof_fpsr_exc]);
+        code.lea(code.ABI_PARAM4, code.ptr[code.JIT_STATE + code.GetJitStateInfo().offsetof_fpsr_exc]);
         code.CallFunction(&FP::FPConvert<u32, u64>);
     }
 }
@@ -1806,7 +1896,7 @@ static void EmitFPToFixed(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
     auto const extra_args = (u32(unsigned_) << 24) | (u32(isize) << 16)
         | (u32(rounding_mode) << 8) | (u32(fbits));
     ctx.reg_alloc.HostCall(code, inst, args[0]);
-    code.lea(code.ABI_PARAM2, code.ptr[code.ABI_JIT_PTR + code.GetJitStateInfo().offsetof_fpsr_exc]);
+    code.lea(code.ABI_PARAM2, code.ptr[code.JIT_STATE + code.GetJitStateInfo().offsetof_fpsr_exc]);
     code.mov(code.ABI_PARAM3.cvt32(), ctx.FPCR().Value());
     code.mov(code.ABI_PARAM4.cvt32(), extra_args);
     code.CallFunction(EmitFPToFixedThunk<fsize>);

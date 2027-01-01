@@ -131,3 +131,83 @@ TEST_CASE("JIT: FRINTX rounds with FPCR's mode and reports inexact", "[jit][roun
     // An integer stays exact.
     CHECK(Run(0x1E674000, 0x4000'0000'0000'0000, FpcrRoundDown).fpsr == 0);
 }
+
+TEST_CASE("JIT: FRINTA edge cases preserve IEEE-754 bits and FPSR", "[jit][round_int]") {
+    constexpr u32 FrintaS = 0x1E264000;
+    constexpr u32 FrintaD = 0x1E664000;
+    constexpr u32 FpcrDN = 1u << 25;
+    constexpr u32 FpcrFZ = 1u << 24;
+    constexpr u32 Ioc = 0x01;
+
+    for (const u32 rmode : {0u, FpcrRoundUp, FpcrRoundDown, 0x00C0'0000u}) {
+        // Single-precision edge cases: +/-0, +/-0.49999997, +/-0.5, +/-1.5, +/-(2^23-0.5), +/-2^23, +/-FLT_MAX, +/-Inf, subnormals.
+        for (const auto& [input, expected] : std::array<std::pair<u64, u64>, 16>{{
+                 {0x0000'0000u, 0x0000'0000u}, // +0.0
+                 {0x8000'0000u, 0x8000'0000u}, // -0.0
+                 {0x0000'0001u, 0x0000'0000u}, // +min subnormal
+                 {0x8000'0001u, 0x8000'0000u}, // -min subnormal
+                 {0x3EFF'FFFFu, 0x0000'0000u}, // +nextafter(0.5f, 0)
+                 {0xBEFF'FFFFu, 0x8000'0000u}, // -nextafter(0.5f, 0)
+                 {0x3F00'0000u, 0x3F80'0000u}, // +0.5f -> +1.0f
+                 {0xBF00'0000u, 0xBF80'0000u}, // -0.5f -> -1.0f
+                 {0x3FC0'0000u, 0x4000'0000u}, // +1.5f -> +2.0f
+                 {0xBFC0'0000u, 0xC000'0000u}, // -1.5f -> -2.0f
+                 {0x4AFF'FFFFu, 0x4B00'0000u}, // +(2^23 - 0.5f) -> +2^23
+                 {0xCAFF'FFFFu, 0xCB00'0000u}, // -(2^23 - 0.5f) -> -2^23
+                 {0x4B00'0000u, 0x4B00'0000u}, // +2^23 -> +2^23
+                 {0x7F7F'FFFFu, 0x7F7F'FFFFu}, // +FLT_MAX
+                 {0x7F80'0000u, 0x7F80'0000u}, // +Inf
+                 {0xFF80'0000u, 0xFF80'0000u}, // -Inf
+             }}) {
+            const Rounded r = Run(FrintaS, input, rmode);
+            INFO("f32 rmode=0x" << std::hex << rmode << " in=0x" << input);
+            CHECK(r.value == expected);
+            CHECK(r.fpsr == 0);
+        }
+
+        // Double-precision edge cases.
+        for (const auto& [input, expected] : std::array<std::pair<u64, u64>, 16>{{
+                 {0x0000'0000'0000'0000ull, 0x0000'0000'0000'0000ull}, // +0.0
+                 {0x8000'0000'0000'0000ull, 0x8000'0000'0000'0000ull}, // -0.0
+                 {0x0000'0000'0000'0001ull, 0x0000'0000'0000'0000ull}, // +min subnormal
+                 {0x8000'0000'0000'0001ull, 0x8000'0000'0000'0000ull}, // -min subnormal
+                 {0x3FDF'FFFF'FFFF'FFFFull, 0x0000'0000'0000'0000ull}, // +nextafter(0.5, 0)
+                 {0xBFDF'FFFF'FFFF'FFFFull, 0x8000'0000'0000'0000ull}, // -nextafter(0.5, 0)
+                 {0x3FE0'0000'0000'0000ull, 0x3FF0'0000'0000'0000ull}, // +0.5 -> +1.0
+                 {0xBFE0'0000'0000'0000ull, 0xBFF0'0000'0000'0000ull}, // -0.5 -> -1.0
+                 {0x3FF8'0000'0000'0000ull, 0x4000'0000'0000'0000ull}, // +1.5 -> +2.0
+                 {0xBFF8'0000'0000'0000ull, 0xC000'0000'0000'0000ull}, // -1.5 -> -2.0
+                 {0x432F'FFFF'FFFF'FFFFull, 0x4330'0000'0000'0000ull}, // +(2^52 - 0.5) -> +2^52
+                 {0xC32F'FFFF'FFFF'FFFFull, 0xC330'0000'0000'0000ull}, // -(2^52 - 0.5) -> -2^52
+                 {0x4330'0000'0000'0000ull, 0x4330'0000'0000'0000ull}, // +2^52 -> +2^52
+                 {0x7FEF'FFFF'FFFF'FFFFull, 0x7FEF'FFFF'FFFF'FFFFull}, // +DBL_MAX
+                 {0x7FF0'0000'0000'0000ull, 0x7FF0'0000'0000'0000ull}, // +Inf
+                 {0xFFF0'0000'0000'0000ull, 0xFFF0'0000'0000'0000ull}, // -Inf
+             }}) {
+            const Rounded r = Run(FrintaD, input, rmode);
+            INFO("f64 rmode=0x" << std::hex << rmode << " in=0x" << input);
+            CHECK(r.value == expected);
+            CHECK(r.fpsr == 0);
+        }
+    }
+
+    // NaNs with DN=0 and DN=1, plus FZ=1 on subnormals.
+    CHECK(Run(FrintaS, 0x7FC1'2345u, 0).value == 0x7FC1'2345u);
+    CHECK(Run(FrintaS, 0x7FC1'2345u, 0).fpsr == 0);
+    CHECK(Run(FrintaS, 0x7F81'2345u, 0).value == 0x7FC1'2345u);
+    CHECK((Run(FrintaS, 0x7F81'2345u, 0).fpsr & Ioc) == Ioc);
+    CHECK(Run(FrintaS, 0x7FC1'2345u, FpcrDN).value == 0x7FC0'0000u);
+    CHECK(Run(FrintaS, 0x7F81'2345u, FpcrDN).value == 0x7FC0'0000u);
+    CHECK((Run(FrintaS, 0x7F81'2345u, FpcrDN).fpsr & Ioc) == Ioc);
+
+    CHECK(Run(FrintaD, 0x7FF8'1234'5678'9ABCu, 0).value == 0x7FF8'1234'5678'9ABCu);
+    CHECK(Run(FrintaD, 0x7FF8'1234'5678'9ABCu, 0).fpsr == 0);
+    CHECK(Run(FrintaD, 0x7FF0'1234'5678'9ABCu, 0).value == 0x7FF8'1234'5678'9ABCu);
+    CHECK((Run(FrintaD, 0x7FF0'1234'5678'9ABCu, 0).fpsr & Ioc) == Ioc);
+    CHECK(Run(FrintaD, 0x7FF8'1234'5678'9ABCu, FpcrDN).value == 0x7FF8'0000'0000'0000ull);
+    CHECK(Run(FrintaD, 0x7FF0'1234'5678'9ABCu, FpcrDN).value == 0x7FF8'0000'0000'0000ull);
+    CHECK((Run(FrintaD, 0x7FF0'1234'5678'9ABCu, FpcrDN).fpsr & Ioc) == Ioc);
+
+    CHECK(Run(FrintaS, 0x8000'0001u, FpcrFZ).value == 0x8000'0000u);
+    CHECK(Run(FrintaD, 0x8000'0000'0000'0001ull, FpcrFZ).value == 0x8000'0000'0000'0000ull);
+}

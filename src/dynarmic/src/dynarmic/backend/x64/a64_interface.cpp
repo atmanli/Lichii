@@ -65,9 +65,9 @@ static std::function<void(BlockOfCode&)> GenRCP(const A64::UserConfig& conf) {
             // frame that is the first StackLayout word (the spills live in the JIT state), which
             // holds a value no location descriptor has (bits 57-58 are never set in one).
             code.mov(code.qword[code.rsp + ABI_SHADOW_SPACE], -1);
-            code.mov(code.qword[code.ABI_JIT_PTR + offsetof(A64JitState, host_stack_base)], code.rsp);
+            code.mov(code.qword[code.JIT_STATE + offsetof(A64JitState, host_stack_base)], code.rsp);
             code.lea(code.rax, code.ptr[code.rsp - HostCallFrameSize * HostCallMaxDepth]);
-            code.mov(code.qword[code.ABI_JIT_PTR + offsetof(A64JitState, host_stack_limit)], code.rax);
+            code.mov(code.qword[code.JIT_STATE + offsetof(A64JitState, host_stack_limit)], code.rax);
         }
     };
 }

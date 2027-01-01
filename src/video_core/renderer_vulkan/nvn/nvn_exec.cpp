@@ -2352,6 +2352,53 @@ u64 TakeoverTrackOf(Context::Impl& impl, Pool& pool) {
     return pool.takeover_track;
 }
 
+/// From here on the page tracker tells of guest writes to the memory of a GPU-written image.
+bool ArmTakeover(Context::Impl& impl, Storage& s) {
+    s.takeover_written.clear();
+    Pool* const pool = CpuReadablePoolOf(impl, s);
+    VC::GuestMemory* const memory = impl.guest.load(std::memory_order_acquire);
+    if (pool == nullptr || memory == nullptr) {
+        return false;
+    }
+    const u64 track = TakeoverTrackOf(impl, *pool);
+    if (track == 0) {
+        return false;
+    }
+    // Other images can share these pages and still have to hear of writes to them. Taking the
+    // writes arms the pages again in the same step; only pages that no image had before are armed
+    // here.
+    const u64 first = pool->address / Pool::MIRROR_PAGE;
+    const u64 begin = pool->address + s.pool_offset;
+    const u64 end = begin + (std::min)(s.layout.size, pool->size - s.pool_offset);
+    std::vector<std::pair<u64, u64>> written;
+    memory->TakeWritten(track, begin, end - begin, written);
+    const u64 last = (pool->address + pool->size - 1) / Pool::MIRROR_PAGE;
+    pool->takeover_armed_pages.resize(static_cast<size_t>((last - first) / 64 + 1));
+    u64 run = 0;
+    u64 page = begin / Pool::MIRROR_PAGE;
+    const auto flush = [&] {
+        if (run != 0) {
+            memory->Arm(track, (page - run) * Pool::MIRROR_PAGE, run * Pool::MIRROR_PAGE);
+            run = 0;
+        }
+    };
+    for (; page * Pool::MIRROR_PAGE < end; ++page) {
+        u64& word = pool->takeover_armed_pages[static_cast<size_t>((page - first) / 64)];
+        const u64 bit = u64{1} << ((page - first) % 64);
+        if ((word & bit) != 0) {
+            flush();
+            continue;
+        }
+        word |= bit;
+        ++run;
+    }
+    flush();
+    if (!written.empty()) {
+        impl.NoteTakeoverWrites(s, *pool, written);
+    }
+    return true;
+}
+
 std::optional<u64> GuestSignatureOf(Context::Impl& impl, const Storage& s) {
     const Pool* const found = CpuReadablePoolOf(impl, s);
     if (found == nullptr) {
@@ -2566,26 +2613,18 @@ void Recorder::NoteGpuWrite(Storage& s) {
     if (linear_wb) {
         s.gpu_guest_sig = 0;
         s.gpu_guest_sig_valid = false;
-        s.gpu_takeover_armed = false;
         s.linear_writeback_seq = flight.seq;
         std::shared_ptr<Storage> owner = s.shared_from_this();
         NoteTouched(owner);
         if (linear_writeback_set.insert(&s).second) {
+            s.gpu_takeover_armed = ArmTakeover(impl, s);
             linear_writebacks.push_back(std::move(owner));
         }
     } else if (s.origin != StorageOrigin::Gpu) {
         const std::optional<u64> signature = GuestSignatureOf(impl, s);
         s.gpu_guest_sig = signature.value_or(0);
         s.gpu_guest_sig_valid = signature.has_value();
-        s.gpu_takeover_armed = false;
-        if (Pool* const pool = CpuReadablePoolOf(impl, s)) {
-            VC::GuestMemory* const memory = impl.guest.load(std::memory_order_acquire);
-            if (const u64 track = TakeoverTrackOf(impl, *pool); track != 0 && memory != nullptr) {
-                memory->Arm(track, pool->address + s.pool_offset,
-                            (std::min)(s.layout.size, pool->size - s.pool_offset));
-                s.gpu_takeover_armed = true;
-            }
-        }
+        s.gpu_takeover_armed = ArmTakeover(impl, s);
     }
     s.origin = StorageOrigin::Gpu;
     s.gpu_levels = gpu_levels;
@@ -8932,6 +8971,12 @@ bool Context::Impl::GuestRewroteGpuImage(Storage& s, u64 begin, u64 end, const c
         if (pool != nullptr && pool->takeover_track != 0 && memory != nullptr && to > from &&
             memory->AnyWritten(pool->takeover_track, pool->address + from, to - from)) {
             how = " (page tracker)";
+            return true;
+        }
+        if (std::ranges::any_of(s.takeover_written, [&](const auto& range) {
+                return range.first < to && from < range.second;
+            })) {
+            how = " (page tracker, noted before)";
             return true;
         }
     }

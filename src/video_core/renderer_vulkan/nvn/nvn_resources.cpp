@@ -1438,6 +1438,7 @@ void Context::Impl::DestroyNow(u64 serial) {
                 memory->Untrack(pool->takeover_track);
             }
             pool->takeover_track = 0;
+            pool->takeover_armed_pages.clear();
         }
         if (pool->mirror_track != 0) {
             if (VC::GuestMemory* const memory = guest.load(std::memory_order_acquire)) {

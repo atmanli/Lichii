@@ -142,6 +142,8 @@ struct Pool {
     u64 last_use_seq{0};
     u64 takeover_track{};
     bool takeover_track_tried{false};
+    /// Pages armed for takeover_track, a bit each. From then on they stay armed.
+    std::vector<u64> takeover_armed_pages;
     std::mutex dirty_mutex;
     std::vector<Dirty> gpu_dirty;
     std::vector<std::pair<u64, u64>> landed_writebacks;
@@ -405,6 +407,9 @@ struct Storage : std::enable_shared_from_this<Storage> {
     u64 gpu_guest_sig{0};
     bool gpu_guest_sig_valid{false};
     bool gpu_takeover_armed{false};
+    /// Pool ranges that the guest wrote since then, taken from the page tracker for an image that
+    /// shares their pages.
+    std::vector<std::pair<u64, u64>> takeover_written;
     u32 unchanged_checks{0};
     u64 next_check_tick{0};
     u64 next_full_tick{0};
@@ -1734,7 +1739,9 @@ struct Context::Impl {
     bool DownscaleNow(Storage& s);
     void RecordScaleBlit(vk::CommandBuffer cmd, Storage& native, bool to_scaled) const;
     void FlushTextureNow(CmdFlushTexture& command);
-    void ArmGpuTakeover(Storage& s);
+    void SignGpuTakeover(Storage& s);
+    void NoteTakeoverWrites(const Storage& s, const Pool& pool,
+                            std::span<const std::pair<u64, u64>> written);
     [[nodiscard]] bool GuestRewroteGpuImage(Storage& s, u64 begin, u64 end, const char*& how);
     void HintColdGuestSpan(const Pool& pool, u64 offset, u64 size) const;
 

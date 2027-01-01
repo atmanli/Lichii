@@ -259,33 +259,57 @@ bool Context::Impl::PoolWrittenSince(const Pool& pool, u64 offset, u64 size, u32
     return false;
 }
 
-void Context::Impl::ArmGpuTakeover(Storage& s) {
-    s.gpu_guest_sig = 0;
-    s.gpu_guest_sig_valid = false;
-    s.gpu_takeover_armed = false;
+void Context::Impl::SignGpuTakeover(Storage& s) {
     const auto pool_it = pools.find(s.pool_serial);
-    if (pool_it != pools.end() && pool_it->second) {
-        Pool& pool = *pool_it->second;
-        if ((pool.flags & PoolFlag::CpuNoAccess) == 0 && !pool.IsVirtual() &&
-            s.pool_offset < pool.size) {
-            const u64 size = (std::min)(s.layout.size, pool.size - s.pool_offset);
-            if (size != 0) {
-                Common::ScratchBuffer<u8> scratch;
-                if (const u8* const data = GuestBytes(pool, s.pool_offset, size, scratch)) {
-                    s.gpu_guest_sig = SampleGuestBytes(data, size, mario_kart_world);
-                    s.gpu_guest_sig_valid = true;
-                }
-                VC::GuestMemory* const memory = guest.load(std::memory_order_acquire);
-                if (pool.takeover_track == 0 && !pool.takeover_track_tried) {
-                    pool.takeover_track_tried = true;
-                    if (memory != nullptr) {
-                        pool.takeover_track = memory->Track(pool.address, pool.size);
-                    }
-                }
-                if (pool.takeover_track != 0 && memory != nullptr) {
-                    memory->Arm(pool.takeover_track, pool.address + s.pool_offset, size);
-                    s.gpu_takeover_armed = true;
-                }
+    if (pool_it == pools.end() || !pool_it->second) {
+        return;
+    }
+    Pool& pool = *pool_it->second;
+    if ((pool.flags & PoolFlag::CpuNoAccess) != 0 || pool.IsVirtual() ||
+        s.pool_offset >= pool.size) {
+        return;
+    }
+    const u64 size = (std::min)(s.layout.size, pool.size - s.pool_offset);
+    if (size == 0) {
+        return;
+    }
+    Common::ScratchBuffer<u8> scratch;
+    if (const u8* const data = GuestBytes(pool, s.pool_offset, size, scratch)) {
+        s.gpu_guest_sig = SampleGuestBytes(data, size, mario_kart_world);
+        s.gpu_guest_sig_valid = true;
+        s.sample_hash = s.gpu_guest_sig;
+        s.watch_valid = true;
+    }
+    // The pages were armed when the write-back was recorded. The guest may have written since it
+    // finished, and then the signature is of those bytes. Asked last, so no write falls between.
+    VC::GuestMemory* const memory = guest.load(std::memory_order_acquire);
+    if (s.gpu_takeover_armed && memory != nullptr &&
+        (!s.takeover_written.empty() ||
+         memory->AnyWritten(pool.takeover_track, pool.address + s.pool_offset, size))) {
+        s.force_upload = true;
+    }
+}
+
+void Context::Impl::NoteTakeoverWrites(const Storage& s, const Pool& pool,
+                                       std::span<const std::pair<u64, u64>> written) {
+    const auto found = storage_index.find(pool.serial);
+    if (found == storage_index.end()) {
+        return;
+    }
+    const PoolIndex& index = found->second;
+    for (const auto& [first, last] : written) {
+        const u64 begin = first > pool.address ? first - pool.address : 0;
+        const u64 end = last - pool.address;
+        for (auto it = index.spans.lower_bound(index.ScanFrom(begin));
+             it != index.spans.end() && it->first < end; ++it) {
+            Storage& other = *it->second;
+            if (&other == &s || other.origin != StorageOrigin::Gpu || !other.gpu_takeover_armed ||
+                it->first + other.layout.size <= begin) {
+                continue;
+            }
+            const std::pair range{begin, end};
+            if (std::ranges::find(other.takeover_written, range) == other.takeover_written.end()) {
+                other.takeover_written.push_back(range);
             }
         }
     }
@@ -301,7 +325,7 @@ bool Context::Impl::SettleLinearWriteback(Storage& s) {
     s.linear_writeback_seq = 0;
     s.watch_valid = false;
     if (s.origin == StorageOrigin::Gpu) {
-        ArmGpuTakeover(s);
+        SignGpuTakeover(s);
     }
     return true;
 }
@@ -2526,6 +2550,7 @@ bool Context::Impl::TrimResidentImages(const StorageTrimPlan& plan, bool at_pres
                 s.gpu_write_gen = s.sync_gen = 0;
                 s.pool_gen_seen = ~u64{0};
                 s.gpu_guest_sig_valid = s.gpu_takeover_armed = false;
+                s.takeover_written.clear();
                 s.watch_valid = false;
                 NoteBindlessStorageChanged(s);
                 stats.storages_superseded_evicted.fetch_add(1, std::memory_order_relaxed);

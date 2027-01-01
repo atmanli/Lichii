@@ -1,8 +1,8 @@
 # LSFG4-VK by AreChen
 
-Source: [AreChen/LSFG4-VK at f77fa3d24ac9efbea5b921414f78064809937004](https://github.com/AreChen/LSFG4-VK/tree/f77fa3d24ac9efbea5b921414f78064809937004).
-The [source archive](https://github.com/AreChen/LSFG4-VK/archive/f77fa3d24ac9efbea5b921414f78064809937004.tar.gz)
-has SHA-512 `ac887a2aa48e7978dbd3731e2cec55838603b514c87e315c2b4c961e202eda97aa19a41a4320693e9646273d49d8a65b7904afd17b20de4f77dcd08093801403`.
+Source: [AreChen/LSFG4-VK at 3f3a5ea25c7eda994b8d4f4e6db0a000056dbd65](https://github.com/AreChen/LSFG4-VK/tree/3f3a5ea25c7eda994b8d4f4e6db0a000056dbd65).
+The [source archive](https://github.com/AreChen/LSFG4-VK/archive/3f3a5ea25c7eda994b8d4f4e6db0a000056dbd65.tar.gz)
+has SHA-512 `0ba431752736266fc07d31a8d25c7a8c71f6c68f7361258ad3487c2b6955825e8a5a01b6a30b204c6045813626a5fab68093afaff23b7d600c1b0cccfd1d502e`.
 
 Lichii builds the desktop runtime and its synthetic plan test. The local CMake
 file uses Lichii's Vulkan headers. The device, capability checks, executor and

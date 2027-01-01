@@ -74,7 +74,6 @@ private:
     std::optional<OpticalFlowFrameGen> optical_flow_chain;
 #ifdef HAS_LSFG4
     std::optional<Lsfg4FrameGen> lsfg4;
-    size_t first_output{};
 #endif
     bool lsfg4_failed{};
     u32 built_multiplier{};

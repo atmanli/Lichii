@@ -151,21 +151,22 @@ Lsfg4FrameGen::Lsfg4FrameGen(const Device& device, MemoryAllocator& allocator, V
             allocator, extent, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_STORAGE_BIT));
         images.outputs.push_back(*outputs.back());
     }
+    runtime.pairedFlow = true;
     runtime.mixedWeightDots = device.ApiVersion() >= VK_API_VERSION_1_2 &&
                               device.IsHostFloat16Supported() &&
                               ff4::supportsMixedPrecision(runtime);
     session = std::make_unique<ff4::Session>(runtime, ff4::Config{extent, flow_scale, multiplier},
                                              images, model);
-    LOG_INFO(Render_Vulkan, "LSFG 4.0 initialized at {}x{}, {}x, scale {:.2f}, {}", extent.width,
-             extent.height, multiplier, flow_scale,
+    LOG_INFO(Render_Vulkan, "LSFG 4.0 initialized at {}x{}, {}x, scale {:.2f}, {}, paired flow",
+             extent.width, extent.height, multiplier, flow_scale,
              runtime.mixedWeightDots ? "mixed FP16" : "FP32");
 }
 
 Lsfg4FrameGen::~Lsfg4FrameGen() = default;
 
-void Lsfg4FrameGen::Process(Scheduler& scheduler, VkImage source, u64 count, bool generate) {
+void Lsfg4FrameGen::Process(Scheduler& scheduler, VkImage source, u64 count, size_t generations) {
     scheduler.RequestOutsideRenderPassOperationContext();
-    scheduler.Record([this, source, count, generate](vk::CommandBuffer cmd) {
+    scheduler.Record([this, source, count, generations](vk::CommandBuffer cmd) {
         const std::array before{
             Transition(source, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
                        VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
@@ -186,22 +187,21 @@ void Lsfg4FrameGen::Process(Scheduler& scheduler, VkImage source, u64 count, boo
         size_t barrier_count = 2;
         const auto prior_access =
             count == 0 ? VkAccessFlags{} : VkAccessFlags{VK_ACCESS_SHADER_WRITE_BIT};
-        // A reduced presentation budget may have left some outputs unconsumed.
-        // Order their writes as well as the images copied by Generate.
-        if (count == 0 || generate) {
-            for (const auto& output : outputs) {
-                after[barrier_count++] =
-                    Transition(*output, prior_access, VK_ACCESS_SHADER_WRITE_BIT,
-                               count == 0 ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_GENERAL,
-                               VK_IMAGE_LAYOUT_GENERAL);
-            }
+        // A midpoint uses slot zero. Initialize all slots on seed, then order only those written.
+        const size_t written = count == 0 ? outputs.size() : generations;
+        for (size_t i = 0; i < written; ++i) {
+            after[barrier_count++] =
+                Transition(*outputs[i], prior_access, VK_ACCESS_SHADER_WRITE_BIT,
+                           count == 0 ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_GENERAL,
+                           VK_IMAGE_LAYOUT_GENERAL);
         }
         cmd.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
                             0, {}, {}, {after.data(), barrier_count});
-        const auto step = count == 0 ? ff4::Step::seed
-                          : generate ? ff4::Step::interpolate
-                                     : ff4::Step::advance;
+        const auto step = count == 0         ? ff4::Step::seed
+                          : generations == 0 ? ff4::Step::advance
+                          : generations == 1 ? ff4::Step::midpoint
+                                             : ff4::Step::interpolate;
         session->record(*cmd, static_cast<u32>(count % 2), step);
     });
 }

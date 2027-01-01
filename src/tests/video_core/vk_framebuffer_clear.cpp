@@ -20,6 +20,7 @@
 
 #include "tests/video_core/vulkan_test_device.h"
 #include "video_core/renderer_vulkan/blit_image.h"
+#include "video_core/renderer_vulkan/present/util.h"
 #include "video_core/renderer_vulkan/vk_descriptor_pool.h"
 #include "video_core/renderer_vulkan/vk_render_pass_cache.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -86,6 +87,61 @@ struct ClearHarness {
     Vulkan::RenderPassCache render_passes;
     Vulkan::UpdateDescriptorQueue queue;
     Vulkan::TextureCacheRuntime runtime;
+};
+
+// Keeps what the render passes made while it lives do with their multisampled attachments.
+class RenderPassWatch {
+public:
+    struct Attachment {
+        VkAttachmentLoadOp load_op;
+        VkAttachmentStoreOp store_op;
+        VkAttachmentStoreOp stencil_store_op;
+    };
+
+    explicit RenderPassWatch(const Vulkan::Device& device)
+        : dispatch{const_cast<Vulkan::vk::DeviceDispatch&>(device.GetDispatchLoader())} {
+        passes.clear();
+        create = dispatch.vkCreateRenderPass;
+        create2 = dispatch.vkCreateRenderPass2;
+        dispatch.vkCreateRenderPass = [](VkDevice logical, const VkRenderPassCreateInfo* info,
+                                         const VkAllocationCallbacks* allocator,
+                                         VkRenderPass* pass) {
+            Keep(std::span{info->pAttachments, info->attachmentCount});
+            return create(logical, info, allocator, pass);
+        };
+        dispatch.vkCreateRenderPass2 = [](VkDevice logical, const VkRenderPassCreateInfo2* info,
+                                          const VkAllocationCallbacks* allocator,
+                                          VkRenderPass* pass) {
+            Keep(std::span{info->pAttachments, info->attachmentCount});
+            return create2(logical, info, allocator, pass);
+        };
+    }
+
+    ~RenderPassWatch() {
+        dispatch.vkCreateRenderPass = create;
+        dispatch.vkCreateRenderPass2 = create2;
+    }
+
+    RenderPassWatch(const RenderPassWatch&) = delete;
+    RenderPassWatch& operator=(const RenderPassWatch&) = delete;
+
+    static inline std::vector<std::vector<Attachment>> passes;
+
+private:
+    template <typename Description>
+    static void Keep(std::span<const Description> descriptions) {
+        auto& pass = passes.emplace_back();
+        for (const auto& description : descriptions) {
+            if (description.samples != VK_SAMPLE_COUNT_1_BIT) {
+                pass.push_back(
+                    {description.loadOp, description.storeOp, description.stencilStoreOp});
+            }
+        }
+    }
+
+    static inline PFN_vkCreateRenderPass create;
+    static inline PFN_vkCreateRenderPass2 create2;
+    Vulkan::vk::DeviceDispatch& dispatch;
 };
 
 VideoCommon::ImageInfo TargetInfo() {
@@ -313,6 +369,168 @@ TEST_CASE("A depth clear of another size keeps the cached draw's depth resolve",
     REQUIRE(resolved);
     CHECK(*resolved->view == draw_shadow);
     CHECK(resolved->extent.width == 4);
+}
+
+// A tiler can lose what a render pass doesn't store. A clear that waited for its framebuffer's next
+// pass is stored with it: whatever ends that pass, the next one loads the target.
+TEST_CASE("A multisampled target keeps a deferred clear for the pass after the clear's",
+          "[video_core][vulkan][texture_cache]") {
+    using Access = VideoCommon::FramebufferTestAccess;
+    const bool clears_depth = GENERATE(false, true);
+    CAPTURE(clears_depth);
+    ClearHarness h;
+    // The depth is read back as floats, and no other format stands in for this one.
+    if (clears_depth && !h.test.device->IsFormatSupported(
+                            VK_FORMAT_D32_SFLOAT, VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                            Vulkan::FormatType::Optimal)) {
+        SKIP("The device has no depth targets of 32 bits");
+    }
+    Access::SetDriver(*h.test.device, VK_DRIVER_ID_MESA_TURNIP);
+    auto info = TargetInfo();
+    info.num_samples = 4;
+    // In samples: TARGET_SIZE pixels a side.
+    info.size = {TARGET_SIZE * 2, TARGET_SIZE * 2, 1};
+    Vulkan::Image color(h.runtime, info, 0x100000, 0);
+    info.format = clears_depth ? PixelFormat::D32_FLOAT : PixelFormat::D24_UNORM_S8_UINT;
+    Vulkan::Image depth(h.runtime, info, 0x200000, 0);
+    Core::DeviceMemory physical;
+    Tegra::MaxwellDeviceMemoryManager memory{physical};
+    auto cache = std::make_unique<Vulkan::TextureCache>(h.runtime, memory);
+    Access::Bind(*cache, color, depth);
+    const Vulkan::Framebuffer* const framebuffer = cache->GetFramebuffer();
+    REQUIRE(framebuffer->RenderArea().width == TARGET_SIZE);
+    const VkImage target = clears_depth ? depth.Handle() : color.Handle();
+    if (!h.runtime.resolve_shadows.contains(target)) {
+        h.scheduler.Finish();
+        SKIP("The device doesn't resolve this target");
+    }
+    h.runtime.TransitionImageLayout(color);
+    h.runtime.TransitionImageLayout(depth);
+
+    // What the target holds before, written inside a pass that loads and stores.
+    h.scheduler.RequestRenderpass(framebuffer);
+    h.scheduler.Record([clears_depth](Vulkan::vk::CommandBuffer cmdbuf) {
+        VkClearValue value{};
+        if (clears_depth) {
+            value.depthStencil.depth = 0.25f;
+        } else {
+            value.color.float32[2] = 1.0f;
+        }
+        const VkClearAttachment attachment{
+            .aspectMask = static_cast<VkImageAspectFlags>(clears_depth ? VK_IMAGE_ASPECT_DEPTH_BIT
+                                                                       : VK_IMAGE_ASPECT_COLOR_BIT),
+            .colorAttachment = clears_depth ? 0u : 3u,
+            .clearValue = value,
+        };
+        cmdbuf.ClearAttachments(attachment,
+                                VkClearRect{{{0, 0}, {TARGET_SIZE, TARGET_SIZE}}, 0, 1});
+    });
+    h.scheduler.RequestOutsideRenderPassOperationContext();
+
+    VkClearValue clear{};
+    if (clears_depth) {
+        clear.depthStencil.depth = 0.75f;
+        REQUIRE(h.scheduler.DeferDepthStencilClear(framebuffer, clear));
+    } else {
+        clear.color.float32[0] = 1.0f;
+        REQUIRE(h.scheduler.DeferColorClear(framebuffer, 3, clear));
+    }
+    // The first draw's pass, which a copy or a dispatch ends, and the next draw's.
+    h.scheduler.RequestRenderpass(framebuffer);
+    h.scheduler.RequestOutsideRenderPassOperationContext();
+    h.scheduler.RequestRenderpass(framebuffer);
+    h.scheduler.RequestOutsideRenderPassOperationContext();
+
+    // The second pass resolved the samples it loaded.
+    const auto* const shadow = h.runtime.GetValidResolveShadow(target);
+    REQUIRE(shadow);
+    const auto download = Vulkan::CreateWrappedBuffer(h.allocator, TARGET_SIZE * TARGET_SIZE * 4,
+                                                      Vulkan::MemoryUsage::Download);
+    h.scheduler.Record([image = *shadow->image, aspect = shadow->aspect_mask,
+                        buffer = *download](Vulkan::vk::CommandBuffer cmdbuf) {
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                               0,
+                               VkMemoryBarrier{
+                                   .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                                   .pNext = nullptr,
+                                   .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+                                   .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+                               });
+        cmdbuf.CopyImageToBuffer(image, VK_IMAGE_LAYOUT_GENERAL, buffer,
+                                 VkBufferImageCopy{
+                                     .bufferOffset = 0,
+                                     .bufferRowLength = 0,
+                                     .bufferImageHeight = 0,
+                                     .imageSubresource = {aspect, 0, 0, 1},
+                                     .imageOffset = {0, 0, 0},
+                                     .imageExtent = {TARGET_SIZE, TARGET_SIZE, 1},
+                                 });
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0,
+                               VkMemoryBarrier{
+                                   .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                                   .pNext = nullptr,
+                                   .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                                   .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+                               });
+    });
+    h.scheduler.Finish();
+    download.Invalidate();
+    if (clears_depth) {
+        std::array<float, TARGET_SIZE * TARGET_SIZE> texels;
+        std::memcpy(texels.data(), download.Mapped().data(), sizeof(texels));
+        CHECK(texels[0] == 0.75f);
+        CHECK(std::ranges::count(texels, 0.75f) == TARGET_SIZE * TARGET_SIZE);
+    } else {
+        std::array<Texel, TARGET_SIZE * TARGET_SIZE> texels;
+        std::memcpy(texels.data(), download.Mapped().data(), sizeof(texels));
+        CHECK(texels[0] == Texel{255, 0, 0, 0});
+        CHECK(std::ranges::count(texels, Texel{255, 0, 0, 0}) == TARGET_SIZE * TARGET_SIZE);
+    }
+}
+
+// A host can keep what a render pass leaves unstored, and the test above passes there regardless.
+TEST_CASE("The pass of a deferred clear stores its multisampled targets",
+          "[video_core][vulkan][texture_cache]") {
+    using Access = VideoCommon::FramebufferTestAccess;
+    const bool clears_depth = GENERATE(false, true);
+    CAPTURE(clears_depth);
+    ClearHarness h;
+    Access::SetDriver(*h.test.device, VK_DRIVER_ID_MESA_TURNIP);
+    auto info = TargetInfo();
+    info.num_samples = 4;
+    info.size = {TARGET_SIZE * 2, TARGET_SIZE * 2, 1};
+    Vulkan::Image color(h.runtime, info, 0x100000, 0);
+    info.format = PixelFormat::D24_UNORM_S8_UINT;
+    Vulkan::Image depth(h.runtime, info, 0x200000, 0);
+    Core::DeviceMemory physical;
+    Tegra::MaxwellDeviceMemoryManager memory{physical};
+    auto cache = std::make_unique<Vulkan::TextureCache>(h.runtime, memory);
+    Access::Bind(*cache, color, depth);
+    const RenderPassWatch watch{*h.test.device};
+    const Vulkan::Framebuffer* const framebuffer = cache->GetFramebuffer();
+    h.runtime.TransitionImageLayout(color);
+    h.runtime.TransitionImageLayout(depth);
+
+    if (clears_depth) {
+        REQUIRE(h.scheduler.DeferDepthStencilClear(framebuffer, VkClearValue{}));
+    } else {
+        REQUIRE(h.scheduler.DeferColorClear(framebuffer, 3, VkClearValue{}));
+    }
+    h.scheduler.RequestRenderpass(framebuffer);
+    h.scheduler.RequestOutsideRenderPassOperationContext();
+    h.scheduler.Finish();
+
+    // Color, then depth and stencil.
+    const size_t cleared = clears_depth ? 1 : 0;
+    const auto pass = std::ranges::find_if(watch.passes, [&](const auto& attachments) {
+        return attachments.size() == 2 &&
+               attachments[cleared].load_op == VK_ATTACHMENT_LOAD_OP_CLEAR;
+    });
+    REQUIRE(pass != watch.passes.end());
+    CHECK((*pass)[1 - cleared].load_op == VK_ATTACHMENT_LOAD_OP_LOAD);
+    CHECK((*pass)[0].store_op == VK_ATTACHMENT_STORE_OP_STORE);
+    CHECK((*pass)[1].store_op == VK_ATTACHMENT_STORE_OP_STORE);
+    CHECK((*pass)[1].stencil_store_op == VK_ATTACHMENT_STORE_OP_STORE);
 }
 
 // Slot 0 unbound and slots 1 and 2 bound: the framebuffer packs slot 2's view as its second

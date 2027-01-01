@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -42,6 +43,7 @@
 #include "video_core/texture_cache/descriptor_table.h"
 #include "video_core/texture_cache/texture_cache.h"
 #include "video_core/textures/decoders.h"
+#include "video_core/textures/workers.h"
 
 namespace {
 
@@ -842,6 +844,26 @@ struct TextureCacheTestAccess {
     static void BlockDecoder(C& cache, std::latch& release) {
         cache.texture_decode_worker.QueueWork([&release] { release.wait(); });
     }
+    /// Returns once the decode's row jobs run.
+    template <class C>
+    static void StartDecode(C& cache, ImageId id, const ImageInfo& info, size_t out_size) {
+        const BufferImageCopy copy{
+            .buffer_row_length = info.size.width,
+            .buffer_image_height = info.size.height,
+            .image_subresource = {.base_level = 0, .base_layer = 0, .num_layers = 1},
+            .image_extent = info.size,
+        };
+        auto decode = std::make_unique<AsyncDecodeContext>();
+        decode->image_id = id;
+        auto* const context = decode.get();
+        cache.async_decodes.push_back(std::move(decode));
+        cache.ScheduleAsyncDecode(context, out_size, {copy}, info,
+                                  std::vector<u8>(CalculateGuestSizeInBytes(info)));
+        while (Tegra::Texture::GetThreadWorkers().WaitForRequestsFor(std::chrono::nanoseconds{0})) {
+            REQUIRE_FALSE(context->complete);
+            std::this_thread::yield();
+        }
+    }
     template <class C>
     static void WaitForDecodes(C& cache) {
         cache.texture_decode_worker.WaitForRequests();
@@ -1332,6 +1354,70 @@ TEST_CASE("A descriptor finds the image made over a remapped one",
         REQUIRE(Access::FindOrInsert(cache, target, base, retry) != old_image);
         CHECK(Access::Sample(cache, 0) == old_image);
     }
+}
+
+TEST_CASE("A 64-bit atomic gets an image it can work on, with the old contents",
+          "[video_core][texture_cache][image_atomic64]") {
+    using namespace VideoCommon;
+    using namespace Tegra::Texture;
+    using VideoCore::Surface::PixelFormat;
+    constexpr u32 tile = 0x10000;
+    constexpr GPUVAddr pool = 0x100000;
+    constexpr GPUVAddr base = 0x200000;
+    Fixture f{2 * tile};
+    f.runtime.allow_cpu_uploads = true;
+    f.memory->Map(base, 0x10000 + tile, tile, Tegra::PTEKind::PITCH, true);
+
+    const auto make_tic = [](TextureFormat format, ComponentType type) {
+        TICEntry tic{};
+        tic.address_low = base;
+        tic.format.Assign(format);
+        tic.r_type.Assign(type);
+        tic.g_type.Assign(type);
+        tic.b_type.Assign(type);
+        tic.a_type.Assign(type);
+        tic.texture_type.Assign(TextureType::Texture2D);
+        tic.header_version.Assign(TICHeaderVersion::BlockLinear);
+        tic.width_minus_one.Assign(63);
+        tic.height_minus_1.Assign(63);
+        return tic;
+    };
+    const TICEntry tic = make_tic(TextureFormat::R32G32, ComponentType::UINT);
+    std::memcpy(f.bytes, &tic, sizeof(tic));
+    auto& cache = *f.cache;
+    Access::ImageTable(cache).Refresh(pool, 4);
+    const auto bind = [&](bool atomic64) {
+        std::array views{ImageViewInOut{.index = 0, .blacklist = true, .atomic64 = atomic64}};
+        cache.FillImageViews(views, false);
+        REQUIRE(views[0].id);
+        return cache.GetImageView(views[0].id).image_id;
+    };
+
+    // The game drew to the memory as RGBA16F first.
+    bool retry = false;
+    const ImageInfo target{make_tic(TextureFormat::R16G16B16A16, ComponentType::FLOAT)};
+    REQUIRE(target.format == PixelFormat::R16G16B16A16_FLOAT);
+    const ImageId drawn = Access::FindOrInsert(cache, target, base, retry);
+    REQUIRE(drawn);
+    Access::WriteGpu(cache, drawn, {});
+    // Any other use keeps that image.
+    REQUIRE(bind(false) == drawn);
+    CHECK(Access::Image(cache, drawn).info.format == PixelFormat::R16G16B16A16_FLOAT);
+
+    f.runtime.image_copies.emplace();
+    const ImageId atomic = bind(true);
+    const auto& image = Access::Image(cache, atomic);
+    CHECK(image.info.format == PixelFormat::R32G32_UINT);
+    CHECK(image.info.size == target.size);
+    CHECK(True(image.flags & ImageFlagBits::GpuModified));
+    REQUIRE(f.runtime.image_copies->size() == 1);
+    CHECK(f.runtime.image_copies->front().extent == target.size);
+
+    // The next atomic and the old format both find the new image: nothing is copied again.
+    CHECK(bind(true) == atomic);
+    CHECK(Access::FindOrInsert(cache, target, base, retry) == atomic);
+    CHECK(bind(true) == atomic);
+    CHECK(f.runtime.image_copies->size() == 1);
 }
 
 TEST_CASE("A large bound BC6H layer uploads in bounded rows without changing its mip chain",
@@ -1894,6 +1980,28 @@ TEST_CASE("Async texture allocation failure retires without uploading",
     CHECK_FALSE(True(Access::Image(cache, id).flags & ImageFlagBits::IsDecoding));
     const bool retry = target != id && Access::Image(cache, id).gpu_addr == 0x100000;
     CHECK(True(Access::Image(cache, id).flags & ImageFlagBits::CpuModified) == retry);
+}
+
+// Freed with the cache, the buffer of this size went back to the system at once, and the row jobs
+// still compressing into it crashed.
+TEST_CASE("Destroying the texture cache waits for the decode that is running",
+          "[video_core][texture_cache][async_decode_teardown]") {
+    Settings::SetAstcRecompressionOverride(Settings::AstcRecompression::Bc3);
+    SCOPE_EXIT {
+        Settings::SetAstcRecompressionOverride(std::nullopt);
+    };
+    Fixture f;
+    auto info = MakeInfo();
+    info.format = VideoCore::Surface::PixelFormat::ASTC_2D_4X4_UNORM;
+    info.size = {4, 4, 1};
+    const auto id = Access::Insert(*f.cache, info, 0x100000, 0x10000);
+    info.size = {4096, 4096, 1};
+    const size_t out_size = VideoCommon::CalculateConvertedSizeBytes(info);
+    REQUIRE(out_size == 4096 * 4096);
+    Access::StartDecode(*f.cache, id, info, out_size);
+    f.cache.reset();
+    // Every row job is done: none is left to use what the cache owned.
+    CHECK(Tegra::Texture::GetThreadWorkers().WaitForRequestsFor(std::chrono::nanoseconds{0}));
 }
 
 TEST_CASE("A plain texture array uploads only the layers that are dirty",

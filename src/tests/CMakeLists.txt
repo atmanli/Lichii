@@ -254,6 +254,7 @@ add_executable(tests
     video_core/ampere_selevet_spills.cpp
     video_core/blit_dither.cpp
     video_core/maxwell_numeric.cpp
+    video_core/maxwell_coverage.cpp
     video_core/maxwell_shf.cpp
     video_core/maxwell_r2p.cpp
     video_core/maxwell_atom_inc.cpp
@@ -392,6 +393,7 @@ add_executable(tests
     video_core/vk_mesh_buffers.cpp
     video_core/vk_msaa_alias_copy.cpp
     video_core/vk_msaa_storage_usage.cpp
+    video_core/ampere_image_atomic64.cpp
     video_core/vk_typeless_storage_view.cpp
     video_core/vk_depth_stencil_transfer.cpp
     video_core/vk_framebuffer_clear.cpp
@@ -542,6 +544,7 @@ add_executable(tests
     video_core/ampere_guarded_bindless_cbuf.cpp
     video_core/ampere_guarded_ulea.cpp
     video_core/ampere_compute_lowering.cpp
+    video_core/ampere_strong_global.cpp
     video_core/ampere_store_zero_wide.cpp
     video_core/ampere_uniform_immediate_shift.cpp
     video_core/ampere_bindless_surfaces.cpp
@@ -590,6 +593,16 @@ target_link_libraries(tests PRIVATE nlohmann_json::nlohmann_json OpenSSL::Crypto
 
 if (ENABLE_LIBUSB)
     target_sources(tests PRIVATE input_common/gc_adapter.cpp)
+endif()
+
+if (MSVC AND TARGET usb)
+    # Includes libusb's WinUSB backend to stand in for Windows' device lists.
+    add_executable(libusb_windows_enumeration_tests input_common/libusb_windows_enumeration.c)
+    target_include_directories(libusb_windows_enumeration_tests PRIVATE
+        $<TARGET_PROPERTY:usb,INCLUDE_DIRECTORIES>)
+    target_compile_options(libusb_windows_enumeration_tests PRIVATE /w)
+    target_link_libraries(libusb_windows_enumeration_tests PRIVATE usb)
+    add_test(NAME libusb_windows_enumeration_tests COMMAND libusb_windows_enumeration_tests)
 endif()
 
 add_executable(room_enet_tests core/room_enet.cpp)
@@ -679,7 +692,7 @@ endif()
 
 if (TARGET dynarmic::dynarmic)
     target_sources(tests PRIVATE core/jit_rsqrt_estimate.cpp)
-    target_sources(tests PRIVATE core/host_cpu_features.cpp core/jit_block_links.cpp
+    target_sources(tests PRIVATE core/jit_block_links.cpp
         core/jit_codegen_options.cpp
         core/jit_recip_estimate.cpp
         core/jit_vector_fp_arith.cpp
@@ -688,7 +701,7 @@ if (TARGET dynarmic::dynarmic)
         core/jit_long_block.cpp
         core/jit_fp_to_fixed.cpp
         core/jit_ordered_loads.cpp core/jit_round_int.cpp core/jit_scalar_ops.cpp
-        core/jit_vector_round_int16.cpp
+        core/jit_vector_fp16_ops.cpp core/jit_vector_round_int16.cpp
         core/jit_vector_forwarding.cpp
         core/window_trace.cpp)
     target_sources(tests PRIVATE core/jit_vector_insert.cpp)

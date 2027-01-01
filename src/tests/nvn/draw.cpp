@@ -20,6 +20,7 @@
 #include "common/settings.h"
 #include "shader_recompiler/vtx/shader_info.h"
 #include "video_core/nvn/guest_memory.h"
+#include "video_core/nvn/nvn_types.h"
 #include "video_core/nvn/record.h"
 #include "video_core/nvn/shader/nvn_program_map.h"
 #include "video_core/nvn/sink.h"
@@ -1200,4 +1201,274 @@ TEST_CASE("NVN draw: rendering through a block view of a 3D texture writes its s
     const auto stats = rig.context.Stats();
     CHECK(stats.ops_failed == 0);
     CHECK(stats.ops_unsupported == 0);
+}
+
+struct ResizeCase {
+    static constexpr s32 RGBA8 = 0x25;
+    static constexpr s32 DEPTH32F = 0x34;
+    static constexpr u64 FROM = 10;
+    static constexpr u64 TO = 11;
+    static constexpr u64 COLOR = 12;
+    using Rect = VC::ScissorRect;
+
+    std::string_view name;
+    std::array<s32, 2> from;
+    std::array<s32, 2> to;
+    VC::CopyRegion source;
+    VC::CopyRegion target;
+    Rect marked;   ///< Of the source
+    Rect expected; ///< Where it has to be in the target
+    s32 format = RGBA8;
+    u32 flags = 0;
+    s32 layers = 1;
+    bool blended = false; ///< The columns next to the edge of what's marked have some of both
+};
+
+/// Copies between two textures with a region of another size.
+class ResizeRig {
+public:
+    using Rect = VC::ScissorRect;
+
+    explicit ResizeRig(HeadlessVulkan& vulkan)
+        : context{*vulkan.device, vulkan.submit_mutex, nullptr, {}} {
+        memory.Add(TEXTURE_POOL_VA, 64_MiB);
+        buffer = memory.Add(BUFFER_POOL_VA, 16_MiB);
+        context.SetGuestMemory(&memory);
+        context.CreatePool({.serial = 2,
+                            .guest_address = BUFFER_POOL_VA,
+                            .size = 16_MiB,
+                            .flags = POOL_CPU_CACHED});
+        CreatePool();
+    }
+
+    /// Without the textures. The pipelines stay, as making them again takes most of the time where
+    /// the CPU draws. Like a game's, the next textures have serials that weren't used before: with
+    /// those of the ones before they'd count as targets that are still set.
+    void Restart() {
+        for (const u64 serial : textures) {
+            context.Destroy(serial);
+        }
+        textures.clear();
+        context.Destroy(pool);
+        ++pool;
+        first += 16;
+        CreatePool();
+        before = Rows();
+    }
+
+    void Create(u64 serial, s32 format, std::array<s32, 2> size, s32 layers = 1) {
+        VC::TextureDesc desc =
+            MakeTexture(first + serial, format, (serial - ResizeCase::FROM) * 16_MiB);
+        desc.pool_serial = pool;
+        desc.width = size[0];
+        desc.height = size[1];
+        if (layers > 1) {
+            desc.target = static_cast<s32>(Vulkan::Nvn::TexTarget::Dim2DArray);
+            desc.depth = layers;
+        }
+        context.CreateTexture(desc);
+        textures.push_back(first + serial);
+    }
+    /// Clears a part of one layer, of a depth to the red value.
+    void Clear(u64 serial, Rect rect, float red, float green, u32 layer = 0, u64 color = 0) {
+        VC::RenderTargetRef target = Target(first + serial);
+        target.texture.layer = layer;
+        target.view.set_layers = 1;
+        target.view.nlayers = 1;
+        if (color != 0) {
+            SetTargets(list, {Target(first + color)}, target);
+        } else {
+            SetTargets(list, {target});
+        }
+        Push(list, VC::Op::SetScissors, VC::SetScissorsPayload{0, 1}, Bytes(rect));
+        if (color != 0) {
+            ClearColor(list, {0, 0, 0, 1});
+            Push(list, VC::Op::ClearDepthStencil, VC::ClearDepthStencilPayload{red, 1, 0, 0});
+        } else {
+            ClearColor(list, {red, green, 0, 1});
+        }
+    }
+    void Copy(u64 from, u64 to, const VC::CopyRegion& source, const VC::CopyRegion& target,
+              u32 flags = 0) {
+        VC::CopyTextureToTexturePayload copy{};
+        copy.src = {.serial = first + from, .level = 0, .layer = 0};
+        copy.dst = {.serial = first + to, .level = 0, .layer = 0};
+        copy.src_region = source;
+        copy.dst_region = target;
+        copy.flags = flags;
+        Push(list, VC::Op::CopyTextureToTexture, copy);
+    }
+    /// The last layer of a texture
+    void Read(u64 serial, std::array<s32, 2> size, s32 layers = 1) {
+        VC::CopyBufferTexturePayload copy{};
+        copy.buffer = BUFFER_POOL_VA;
+        copy.texture = {
+            .serial = first + serial, .level = 0, .layer = static_cast<u32>(layers - 1)};
+        copy.region = {0, 0, 0, size[0], size[1], 1};
+        Push(list, VC::Op::CopyTextureToBuffer, copy);
+    }
+    void Run() {
+        const u64 failed = context.Stats().ops_failed;
+        const u64 unsupported = context.Stats().ops_unsupported;
+        PushEnd(list);
+        std::vector<u64> kept{2};
+        kept.insert(kept.end(), textures.begin(), textures.end());
+        context.Submit(MakeSubmission(++seq, std::exchange(list, {}), std::move(kept)));
+        context.Present({.seq = ++seq});
+        REQUIRE(context.Wait(seq, 20s));
+        CHECK(context.Stats().ops_failed == failed);
+        CHECK(context.Stats().ops_unsupported == unsupported);
+    }
+    /// Since the last restart
+    u64 Stat(std::string_view name) const {
+        const auto count = [name](const std::vector<VC::SinkStat>& rows) {
+            const auto row = std::ranges::find_if(rows, [&](const VC::SinkStat& stat) {
+                return stat.reason.find(name) != std::string::npos;
+            });
+            return row != rows.end() ? row->count : 0;
+        };
+        return count(Rows()) - count(before);
+    }
+
+    u8* buffer{};
+
+private:
+    void CreatePool() {
+        context.CreatePool({.serial = pool,
+                            .guest_address = TEXTURE_POOL_VA,
+                            .size = 64_MiB,
+                            .flags = POOL_CPU_NO_ACCESS});
+    }
+    std::vector<VC::SinkStat> Rows() const {
+        std::vector<VC::SinkStat> rows;
+        context.CollectStats(rows);
+        return rows;
+    }
+
+    FakeMemory memory;
+    Vulkan::Nvn::Context context;
+    std::vector<u64> list;
+    std::vector<u64> textures;
+    std::vector<VC::SinkStat> before;
+    u64 first = 0x10000; ///< Added to each texture's serial
+    u64 pool = 100;      ///< Of the textures: a new one has none of the images of the one before
+    u64 seq{};
+};
+
+static bool Holds(const VC::ScissorRect& rect, s32 x, s32 y) {
+    return x >= rect.x && y >= rect.y && x < rect.x + rect.width && y < rect.y + rect.height;
+}
+
+static void CheckResizingCopy(ResizeRig& rig, const ResizeCase& test, bool scaled) {
+    constexpr u64 FROM = ResizeCase::FROM;
+    constexpr u64 TO = ResizeCase::TO;
+    const bool depth = test.format == ResizeCase::DEPTH32F;
+    const u64 color = depth ? ResizeCase::COLOR : 0;
+    rig.Restart();
+    rig.Create(FROM, test.format, test.from, test.layers);
+    rig.Create(TO, test.format, test.to, test.layers);
+    if (depth) {
+        rig.Create(color, ResizeCase::RGBA8, test.from);
+    }
+    for (s32 layer = 0; layer < test.layers; ++layer) {
+        const u32 at = static_cast<u32>(layer);
+        rig.Clear(FROM, {0, 0, test.from[0], test.from[1]}, 0, 0, at, color);
+        rig.Clear(TO, {0, 0, test.to[0], test.to[1]}, 0.5f, 1, at, color);
+    }
+    rig.Clear(FROM, test.marked, 1, 0, static_cast<u32>(test.layers - 1), color);
+    rig.Copy(FROM, TO, test.source, test.target, test.flags);
+    rig.Read(TO, test.to, test.layers);
+    rig.Run();
+    const VC::CopyRegion& target = test.target;
+    const VC::ScissorRect copied{target.x, target.y,
+                                 target.width > 0 ? target.width : test.to[0] - target.x,
+                                 target.height > 0 ? target.height : test.to[1] - target.y};
+    const s32 edge = test.expected.x + test.expected.width;
+    s32 wrong = 0;
+    for (s32 y = 0; y < test.to[1]; ++y) {
+        for (s32 x = 0; x < test.to[0]; ++x) {
+            const u8* const texel = rig.buffer + (y * test.to[0] + x) * 4;
+            const bool marked = Holds(test.expected, x, y);
+            const float value = Holds(copied, x, y) ? (marked ? 1.0f : 0.0f) : 0.5f;
+            if (depth) {
+                float found{};
+                std::memcpy(&found, texel, sizeof(found));
+                wrong += found != value;
+            } else if (test.blended && (x == edge - 1 || x == edge)) {
+                wrong += texel[0] == 0 || texel[0] == 255;
+            } else {
+                wrong += !Near(texel[0], static_cast<int>(value * 255.0f + 0.5f)) ||
+                         texel[1] != (value == 0.5f ? 255 : 0);
+            }
+        }
+    }
+    CHECK(wrong == 0);
+    if (scaled) {
+        // Made between the scaled images: only what's read was needed at the guest's size.
+        CHECK(rig.Stat("copies done on twins") == 1);
+        CHECK(rig.Stat("downscale blits") == 1);
+    }
+}
+
+TEST_CASE("NVN scaled: a copy that changes the size takes all of its source",
+          "[nvn][resize_copy]") {
+    const auto previous = Settings::values.resolution_setup.GetValue();
+    SCOPE_EXIT {
+        Settings::values.resolution_setup.SetValue(previous);
+        Settings::values.UpdateRescalingInfo(0);
+    };
+    constexpr u32 LINEAR = static_cast<u32>(VC::NVNcopyFlags::LINEAR_FILTER_BIT);
+    constexpr s32 DEPTH = ResizeCase::DEPTH32F;
+    // clang-format off
+    const std::vector<ResizeCase> cases{
+        {"wider", {64, 384}, {64, 384}, {0, 0, 0, 32, 384, 1}, {0, 0, 0, 64, 384, 1},
+         {0, 0, 16, 384}, {0, 0, 32, 384}},
+        {"narrower", {64, 384}, {64, 384}, {0, 0, 0, 64, 384, 1}, {0, 0, 0, 32, 384, 1},
+         {0, 0, 32, 384}, {0, 0, 16, 384}},
+        {"higher", {64, 384}, {64, 384}, {0, 0, 0, 64, 192, 1}, {0, 0, 0, 64, 384, 1},
+         {0, 0, 64, 96}, {0, 0, 64, 192}},
+        {"lower", {64, 384}, {64, 384}, {0, 0, 0, 64, 384, 1}, {0, 0, 0, 64, 192, 1},
+         {0, 0, 64, 192}, {0, 0, 64, 96}},
+        {"all of 1080 rows to all of 1088", {64, 1080}, {64, 1088}, {}, {},
+         {0, 0, 64, 810}, {0, 0, 64, 816}},
+        {"all of 1088 rows to all of 1080", {64, 1088}, {64, 1080}, {}, {},
+         {0, 0, 64, 816}, {0, 0, 64, 810}},
+        {"from one place to another", {64, 384}, {64, 384}, {8, 64, 0, 16, 128, 1},
+         {24, 32, 0, 32, 320, 1}, {12, 96, 8, 64}, {32, 112, 16, 160}},
+        {"up to the end of both", {64, 384}, {80, 512}, {32, 192, 0, 0, 0, 1},
+         {16, 128, 0, 0, 0, 1}, {48, 288, 16, 96}, {48, 320, 32, 192}},
+        {"of all layers", {64, 384}, {64, 384}, {0, 0, 0, 32, 384, 2}, {0, 0, 0, 64, 384, 2},
+         {0, 0, 16, 384}, {0, 0, 32, 384}, ResizeCase::RGBA8, 0, 2},
+        {"of a depth", {64, 384}, {64, 384}, {0, 0, 0, 32, 384, 1}, {0, 0, 0, 64, 384, 1},
+         {0, 0, 16, 384}, {0, 0, 32, 384}, DEPTH},
+        {"of a depth, with a filter that it can't have", {64, 384}, {64, 384},
+         {0, 0, 0, 32, 384, 1}, {0, 0, 0, 64, 384, 1}, {0, 0, 16, 384}, {0, 0, 32, 384}, DEPTH,
+         LINEAR},
+        {"to half the size, filtered", {128, 768}, {64, 384}, {}, {},
+         {0, 0, 64, 768}, {0, 0, 32, 384}, ResizeCase::RGBA8, LINEAR},
+        {"to twice the size, filtered", {64, 384}, {64, 384}, {0, 0, 0, 32, 384, 1},
+         {0, 0, 0, 64, 384, 1}, {0, 0, 16, 384}, {0, 0, 32, 384}, ResizeCase::RGBA8, LINEAR, 1,
+         true},
+        {"of the same size", {64, 384}, {64, 384}, {8, 64, 0, 32, 128, 1},
+         {24, 32, 0, 32, 128, 1}, {12, 96, 8, 64}, {28, 64, 8, 64}},
+    };
+    // clang-format on
+    HeadlessVulkan vulkan;
+    const bool blits_depth = vulkan.device->IsFormatSupported(
+        VK_FORMAT_D32_SFLOAT, VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT,
+        Vulkan::FormatType::Optimal);
+    for (const Settings::ResolutionSetup resolution :
+         {Settings::ResolutionSetup::Res1X, Settings::ResolutionSetup::Res3_2X,
+          Settings::ResolutionSetup::Res2X}) {
+        Settings::values.resolution_setup.SetValue(resolution);
+        Settings::values.UpdateRescalingInfo(0);
+        const auto rig = std::make_unique<ResizeRig>(vulkan);
+        for (const ResizeCase& test : cases) {
+            if (test.format == ResizeCase::DEPTH32F && !blits_depth) {
+                continue;
+            }
+            CAPTURE(static_cast<u32>(resolution), test.name);
+            CheckResizingCopy(*rig, test, resolution != Settings::ResolutionSetup::Res1X);
+        }
+    }
 }

@@ -41,6 +41,7 @@
 #include "video_core/memory_manager.h"
 #include "video_core/pte_kind.h"
 #include "video_core/renderer_base.h"
+#include "video_core/textures/texture.h"
 
 // Last: Vulkan's headers bring X11's macros, which break enumerators in the headers above
 #define VMA_IMPLEMENTATION
@@ -177,6 +178,7 @@ public:
 };
 
 /// Copies a word of the guest's heap to another one with a dispatch, in place of a game's GPU work.
+/// Or the first texel of each layer of a texture there, which is uploaded by layer.
 class GpuReader {
 public:
     static constexpr DAddr DEVICE = 0x10000000;
@@ -184,14 +186,24 @@ public:
     static constexpr u64 MAPPED = 0x50000;
     static constexpr u64 PROGRAM = 0x20000;
     static constexpr u64 CONSTANTS = 0x30000;
+    static constexpr u64 HEADERS = 0x40000;
+    static constexpr u64 TEXTURE = 0x200000;
+    /// Two layers of this size are exactly TextureCache::PlainArrayUploadMinSize, the least that is
+    /// uploaded by layer.
+    static constexpr u32 TEXTURE_SIZE = 2048;
+    static constexpr u64 LAYER = u64{TEXTURE_SIZE} * TEXTURE_SIZE * sizeof(u32);
+    using Words = std::array<u32, 2>;
 
-    GpuReader(Core::System& system_, Kernel::KProcess& process, u64 result_)
+    GpuReader(Core::System& system_, Kernel::KProcess& process, u64 result_, bool layers_)
         : system{system_}, memory{process.GetMemory()},
-          device_memory{system.Host1x().MemoryManager()}, result{result_} {
+          device_memory{system.Host1x().MemoryManager()},
+          mapped{layers_ ? TEXTURE + 2 * LAYER : MAPPED}, written{layers_ ? TEXTURE + LAYER : 0},
+          result{result_}, layers{layers_} {
         Kernel::KProcessAddress start{};
         auto& page_table = process.GetPageTable();
-        if (page_table.SetMaxHeapSize(0x200000).IsError() ||
-            page_table.SetHeapSize(&start, 0x200000).IsError()) {
+        const u64 heap_size = Common::AlignUp(mapped, 0x200000);
+        if (page_table.SetMaxHeapSize(heap_size).IsError() ||
+            page_table.SetHeapSize(&start, heap_size).IsError()) {
             throw std::runtime_error{"Cannot make the guest's heap"};
         }
         heap = GetInteger(start);
@@ -199,11 +211,11 @@ public:
         renderer = owned.get();
         system.GPU().BindRenderer(std::move(owned));
         asid = device_memory.RegisterProcess(&memory);
-        device_memory.Map(DEVICE, heap, MAPPED, asid);
+        device_memory.Map(DEVICE, heap, mapped, asid);
         gpu_memory =
             std::make_shared<Tegra::MemoryManager>(system, device_memory, 32, 1ULL << 31, 16);
         gpu_memory->BindRasterizer(&renderer->rasterizer);
-        gpu_memory->Map(GPU_BASE, DEVICE, MAPPED, Tegra::PTEKind::PITCH, true);
+        gpu_memory->Map(GPU_BASE, DEVICE, mapped, Tegra::PTEKind::PITCH, true);
         channel.memory_manager = gpu_memory.get();
         channel.Init(system, 0);
         channel.BindRasterizer(&renderer->rasterizer);
@@ -225,7 +237,40 @@ public:
             0xe2400fffff87000fULL, // BRA itself, the program's end
             0x50b0000000070f00ULL, // NOP
         };
-        memory.WriteBlock(heap + PROGRAM, copy.data(), sizeof(copy));
+        // result = texture[0][0][0], result + 4 = texture[1][0][0]
+        constexpr auto constant = [](u64 reg, u64 offset) { // MOV reg, c[0][offset]
+            return 0x4c98078000070000ULL | (offset / 4 << 20) | reg;
+        };
+        constexpr auto fetch = [](u64 reg) { // TLD.LZ reg, [R8, R9, R10], c[0][0x338], 2D array
+            return 0xdc380000bff70800ULL | (u64{0x338 / 4} << 36) | reg;
+        };
+        constexpr std::array<u64, 20> copy_layers{
+            0x001f8000fc0007e0ULL, // sched
+            constant(4, 0x320),
+            constant(5, 0x324),
+            constant(8, 0x330),
+            0x001f8000fc0007e0ULL,
+            constant(9, 0x330),
+            constant(10, 0x330),
+            fetch(6),
+            0x001f8000fc0007e0ULL,
+            constant(8, 0x334),
+            fetch(7),
+            0xeedc200000070406ULL, // STG.E [R4], R6
+            0x001f8000fc0007e0ULL,
+            0xeedc200000470407ULL, // STG.E [R4 + 4], R7
+            0xe30000000007000fULL, // EXIT
+            0xe2400fffff87000fULL, // BRA itself
+            0x001f8000fc0007e0ULL,
+            0x50b0000000070f00ULL, // NOP
+            0x50b0000000070f00ULL,
+            0x50b0000000070f00ULL,
+        };
+        if (layers) {
+            memory.WriteBlock(heap + PROGRAM, copy_layers.data(), sizeof(copy_layers));
+        } else {
+            memory.WriteBlock(heap + PROGRAM, copy.data(), sizeof(copy));
+        }
         const auto pointer = [&](u64 at, u64 offset) {
             const GPUVAddr address = GPU_BASE + offset;
             const std::array<u32, 4> words{static_cast<u32>(address),
@@ -234,27 +279,51 @@ public:
         };
         pointer(0x310, 0);
         pointer(0x320, result);
+        const std::array<u32, 3> texel_and_handle{0, 1, 1};
+        memory.WriteBlock(heap + CONSTANTS + 0x330, texel_and_handle.data(),
+                          sizeof(texel_and_handle));
+        Tegra::Texture::TICEntry header{};
+        header.address_low = static_cast<u32>(GPU_BASE + TEXTURE);
+        header.format.Assign(Tegra::Texture::TextureFormat::R32);
+        header.r_type.Assign(Tegra::Texture::ComponentType::UINT);
+        header.g_type.Assign(Tegra::Texture::ComponentType::UINT);
+        header.b_type.Assign(Tegra::Texture::ComponentType::UINT);
+        header.a_type.Assign(Tegra::Texture::ComponentType::UINT);
+        header.x_source.Assign(Tegra::Texture::SwizzleSource::R);
+        header.texture_type.Assign(Tegra::Texture::TextureType::Texture2DArray);
+        header.header_version.Assign(Tegra::Texture::TICHeaderVersion::BlockLinear);
+        header.block_height.Assign(4);
+        header.width_minus_one.Assign(TEXTURE_SIZE - 1);
+        header.height_minus_1.Assign(TEXTURE_SIZE - 1);
+        header.depth_minus_1.Assign(1);
+        memory.WriteBlock(heap + HEADERS + sizeof(header), &header, sizeof(header));
     }
     ~GpuReader() {
         renderer->scheduler.Finish();
         renderer->rasterizer.ReleaseChannel(channel.bind_id);
-        device_memory.Unmap(DEVICE, MAPPED);
+        device_memory.Unmap(DEVICE, mapped);
         device_memory.UnregisterProcess(asid);
     }
 
-    /// The word that the GPU found
-    u32 Read() {
+    /// The words that the GPU found: of each layer, or twice the only one
+    Words Read() {
         Dispatch();
-        renderer->rasterizer.FlushRegion(DEVICE + result, sizeof(u32));
-        u32 word{};
-        std::memcpy(&word, memory.GetPointerSilent(heap + result), sizeof(word));
-        return word;
+        renderer->rasterizer.FlushRegion(DEVICE + result, sizeof(Words));
+        Words words{};
+        std::memcpy(words.data(), memory.GetPointerSilent(heap + result), sizeof(words));
+        if (!layers) {
+            words[1] = words[0];
+        }
+        return words;
     }
     /// Leaves the result only on the GPU.
     void Dispatch() {
         auto& compute = channel.payload->kepler_compute;
         compute.regs.code_loc.address_high = 0;
         compute.regs.code_loc.address_low = static_cast<u32>(GPU_BASE + PROGRAM);
+        compute.regs.tic.address_low = static_cast<u32>(GPU_BASE + HEADERS);
+        compute.regs.tic.limit = 1;
+        compute.regs.tex_cb_index = 0;
         auto& launch = compute.launch_description;
         launch.program_start = 0;
         launch.grid_dim_x.Assign(1);
@@ -270,7 +339,21 @@ public:
         renderer->rasterizer.DispatchCompute();
     }
     bool Cached() const {
-        return device_memory.IsRangeCached(DEVICE, sizeof(u32));
+        return device_memory.IsRangeCached(DEVICE + written, sizeof(u32));
+    }
+
+    /// Whether the texture is uploaded by layer: a write then leaves its other layer watched.
+    bool UploadsByLayer() const {
+        return device_memory.IsRangeCached(DEVICE + TEXTURE, sizeof(u32));
+    }
+
+    /// Whether the caches stop watching a page that just faulted, and the one after it, when they
+    /// drop what they have there.
+    bool ForgetsAfterFault() {
+        memory.InvalidateNCE(heap + written, ARM_GUEST_PAGE_SIZE);
+        renderer->rasterizer.UnmapMemory(DEVICE, mapped);
+        return !Cached() &&
+               !device_memory.IsRangeCached(DEVICE + written + ARM_GUEST_PAGE_SIZE, sizeof(u32));
     }
 
     Core::System& system;
@@ -282,7 +365,10 @@ public:
     std::shared_ptr<Tegra::MemoryManager> gpu_memory;
     Tegra::Control::ChannelState channel{0};
     u64 heap{};
-    u64 result; ///< Of the heap
+    u64 mapped;  ///< Of the heap, for the GPU
+    u64 written; ///< Where the guest writes first
+    u64 result;
+    bool layers;
 };
 
 /// Each value that the guest writes has to reach the GPU.
@@ -303,21 +389,25 @@ bool CheckTrackedWrites(GpuReader& gpu, Core::Memory::Memory& memory, u64 report
         }
         // A page that still counts as watched isn't protected again: the next write goes unseen.
         const bool watched = gpu.Cached();
-        const u32 found = gpu.Read();
-        if (found != round || watched) {
-            std::fprintf(stderr, "Write %u: the GPU found %u, page watched after it: %d\n", round,
-                         found, watched);
+        const auto found = gpu.Read();
+        if (found != GpuReader::Words{round, round} || watched) {
+            std::fprintf(stderr, "Write %u: the GPU found %u and %u, page watched after it: %d\n",
+                         round, found[0], found[1], watched);
             right = false;
         }
         // The next write finds the GPU's own on the page, if they share it.
         gpu.Dispatch();
+        if (round == ARM_GUEST_TRACKED_ROUNDS && !gpu.ForgetsAfterFault()) {
+            std::fputs("A page is still watched after its last cache let it go\n", stderr);
+            right = false;
+        }
         word(ARM_GUEST_TRACKED_TAKEN).store(round, std::memory_order_release);
     }
     return right;
 }
 
 int RunGuest(Core::System& system, const fs::path& image, std::string_view backend, u32 mode,
-             u64 expected_frequency, u64 tracked_result = 0) {
+             u64 expected_frequency, u64 tracked_result = 0, bool tracked_layers = false) {
     const bool nce = backend == "nce";
 #ifdef HAS_HYPERVISOR
     const bool hvf = backend == "hvf";
@@ -415,18 +505,27 @@ int RunGuest(Core::System& system, const fs::path& image, std::string_view backe
     }
     std::optional<GpuReader> gpu_reader;
     if (mode == ARM_GUEST_TRACKED_WRITES) {
-        gpu_reader.emplace(system, *process, tracked_result);
+        gpu_reader.emplace(system, *process, tracked_result, tracked_layers);
         // As NCE on Android recovers, and as the others begin
         gpu_reader->Read();
         const bool watched = gpu_reader->Cached();
-        if (!watched || !memory.InvalidateNCE(gpu_reader->heap, ARM_GUEST_PAGE_SIZE) ||
+        if (!watched ||
+            !memory.InvalidateNCE(gpu_reader->heap + gpu_reader->written, ARM_GUEST_PAGE_SIZE) ||
             gpu_reader->Cached()) {
             std::fprintf(stderr, "A page that faulted is still watched (watched before: %d)\n",
                          watched);
             tracked_writes_right = false;
         }
+        if (tracked_layers && !gpu_reader->UploadsByLayer()) {
+            std::fputs("The texture isn't uploaded by layer: this doesn't test it\n", stderr);
+            tracked_writes_right = false;
+        }
         gpu_reader->Read();
-        memory.Write64(report_address + ARM_GUEST_TRACKED_ADDRESS, gpu_reader->heap);
+        memory.Write64(report_address + ARM_GUEST_TRACKED_ADDRESS,
+                       gpu_reader->heap + gpu_reader->written);
+        // The other layer, before the GPU takes the first one's write
+        memory.Write64(report_address + ARM_GUEST_TRACKED_SECOND,
+                       gpu_reader->heap + (tracked_layers ? GpuReader::TEXTURE : 0));
     }
     memory.Write32(report_address + ARM_GUEST_MODE, mode);
     const auto fault_worker_suspended = [&] {
@@ -561,7 +660,8 @@ int main(int argc, char** argv) try {
     const bool nx2_clock = option == "--nx2-clock";
     // The second one's result is on the page that the guest writes.
     const bool tracked_shared = option == "--tracked-writes-shared-page";
-    const bool tracked = option == "--tracked-writes" || tracked_shared;
+    const bool tracked_layers = option == "--tracked-writes-layers";
+    const bool tracked = option == "--tracked-writes" || tracked_shared || tracked_layers;
 #ifdef HAS_HYPERVISOR
     const bool native = backend == "hvf";
     const bool fallback = backend == "hvf-fallback";
@@ -579,7 +679,7 @@ int main(int argc, char** argv) try {
         std::fputs("Usage: arm_cpu_guest_tests BACKEND "
                    "[--benchmark|--nx2-clock|--fault|--permission-fault|--execute-fault|"
                    "--revoke-fault|--ignored-fault|--relaunch|--tracked-writes|"
-                   "--tracked-writes-shared-page]\n",
+                   "--tracked-writes-shared-page|--tracked-writes-layers]\n",
                    stderr);
         return EXIT_FAILURE;
     }
@@ -657,7 +757,7 @@ int main(int argc, char** argv) try {
     }
     Settings::values.use_asynchronous_shaders.SetValue(false);
     const int status = RunGuest(system, image, backend, mode, expected_frequency,
-                                tracked_shared ? 0x800 : 0x10000);
+                                tracked_shared ? 0x800 : 0x10000, tracked_layers);
     if (status == EXIT_SUCCESS && relaunch) {
         return RunGuest(system, image, backend, mode, expected_frequency);
     }

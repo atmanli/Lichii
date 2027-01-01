@@ -810,7 +810,7 @@ if ((HAS_NCE AND LINUX) OR HAS_HYPERVISOR)
         arm_cpu_guest_dynarmic arm_cpu_guest_${native_backend}_fault
         arm_cpu_guest_${native_backend}_permission_fault
         PROPERTIES LABELS arm_cpu_guest RESOURCE_LOCK arm_cpu_guest TIMEOUT 35)
-    foreach (option tracked-writes tracked-writes-shared-page)
+    foreach (option tracked-writes tracked-writes-shared-page tracked-writes-layers)
         add_test(NAME arm_cpu_guest_${native_backend}_${option}
             COMMAND arm_cpu_guest_tests ${native_backend} --${option})
         set_tests_properties(arm_cpu_guest_${native_backend}_${option}

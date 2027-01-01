@@ -46,6 +46,7 @@ add_executable(tests
     video_core/frame_dump_decode.cpp
     video_core/frame_dump_readback.cpp
     video_core/frame_gen_generations.cpp
+    video_core/optical_flow_frame_gen.cpp
     video_core/frame_pacer.cpp
     video_core/nx2_stutter_trace.cpp
     video_core/depth_image_reuse.cpp
@@ -129,6 +130,7 @@ add_executable(tests
     audio_core/nx2_input_service.cpp
     audio_core/audio_in.cpp
     audio_core/mix_buffer_index.cpp
+    audio_core/suspended_renderer.cpp
     audio_core/sysmix_sink.cpp
     audio_core/renderer_stalled_stream.cpp
     audio_core/sysmix_test_context.h
@@ -208,6 +210,7 @@ add_executable(tests
     video_core/native_route_cbuf_declared.cpp
     core/nup_validation.cpp
     core/fs_read_throttle.cpp
+    core/fs_manual.cpp
     core/fs_storage_read_bounds.cpp
     core/npdm_kac.cpp
     core/nx_archive.cpp
@@ -236,6 +239,7 @@ add_executable(tests
     core/file_sys_parsers.cpp
     core/nca_header_authentication.cpp
     core/nca_verify_integrity.cpp
+    core/fsp_create_save_data.cpp
     core/system_data_view.cpp
     input_common/calibration_lifetime.cpp
     video_core/ampere_logged_numeric.cpp
@@ -276,6 +280,7 @@ add_executable(tests
     video_core/fire_emblem_upscale.cpp
     video_core/query_copy.cpp
     video_core/dlss_contract.cpp
+    video_core/fsr3_depth_direction.cpp
     video_core/dlss_mode.cpp
     video_core/frame_gen_choice.cpp
     video_core/ampere_fast_fusion.cpp
@@ -479,6 +484,7 @@ add_executable(tests
     core/filesystem_rename.cpp
     core/thread_startup_policy.cpp
     core/nup_convert.cpp
+    core/nup_edition.cpp
     core/nup_writer.cpp
     core/launch_params.cpp
     core/loose_romfs.cpp
@@ -581,6 +587,10 @@ target_link_libraries(tests PRIVATE common core audio_core input_common video_co
 target_link_libraries(tests PRIVATE ${PLATFORM_LIBRARIES} Catch2::Catch2WithMain Threads::Threads)
 target_link_libraries(tests PRIVATE nlohmann_json::nlohmann_json OpenSSL::Crypto)
 
+if (ENABLE_LIBUSB)
+    target_sources(tests PRIVATE input_common/gc_adapter.cpp)
+endif()
+
 add_executable(room_enet_tests core/room_enet.cpp)
 target_link_libraries(room_enet_tests PRIVATE enet::enet Catch2::Catch2WithMain ${PLATFORM_LIBRARIES})
 if (SOLARIS)
@@ -628,6 +638,11 @@ target_link_libraries(syncpoint_publication_tests PRIVATE common Catch2::Catch2W
     ${PLATFORM_LIBRARIES} Threads::Threads)
 add_test(NAME syncpoint_publication_tests COMMAND syncpoint_publication_tests)
 
+add_executable(nx2_mapping_allocation_tests video_core/nx2_mapping_allocation.cpp)
+target_link_libraries(nx2_mapping_allocation_tests PRIVATE common Catch2::Catch2WithMain
+    ${PLATFORM_LIBRARIES} Threads::Threads)
+add_test(NAME nx2_mapping_allocation_tests COMMAND nx2_mapping_allocation_tests)
+
 add_executable(discord_ipc_tests
     qt_common/discord_ipc.cpp
     ../qt_common/discord/ipc/discord_ipc.cpp
@@ -667,7 +682,9 @@ if (TARGET dynarmic::dynarmic)
         core/jit_codegen_options.cpp
         core/jit_recip_estimate.cpp
         core/jit_vector_fp_arith.cpp
+        core/jit_fcma_half.cpp
         core/jit_fp_memory.cpp
+        core/jit_long_block.cpp
         core/jit_fp_to_fixed.cpp
         core/jit_ordered_loads.cpp core/jit_round_int.cpp core/jit_scalar_ops.cpp
         core/jit_vector_round_int16.cpp
@@ -709,6 +726,8 @@ endif()
 target_compile_definitions(tests PRIVATE
     LICHII_NX_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/core/nx_fixtures"
     LICHII_NEXTENDO_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/common/nextendo_fixtures"
+    LICHII_NOTO_SANS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../core/file_sys/system_archive/data"
+    LICHII_TESTS_BIN_DIR="$<TARGET_FILE_DIR:tests>"
     LICHII_TESTS_LOG_DIR="${CMAKE_CURRENT_BINARY_DIR}/test-log")
 
 # Shard the Catch2 test binary across 16 CTest jobs instead of running the full suite serially in one
@@ -848,6 +867,10 @@ endif()
 
 if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND ARCHITECTURE_x86_64)
     target_sources(tests PRIVATE common/nx2_sampler_linux.cpp)
+endif()
+
+if (WIN32)
+    target_sources(tests PRIVATE video_core/vulkan_win32_surface.cpp)
 endif()
 
 if (WIN32 AND ARCHITECTURE_x86_64)
@@ -1024,6 +1047,7 @@ if (NOT ANDROID)
     # Its own program, because it stands in for SDL's hidapi.
     add_executable(joycon_driver_tests
         input_common/joycon_driver.cpp
+        ../input_common/drivers/joycon.cpp
         ../input_common/helpers/joycon_driver.cpp
         ../input_common/helpers/joycon_protocol/calibration.cpp
         ../input_common/helpers/joycon_protocol/common_protocol.cpp
@@ -1032,7 +1056,8 @@ if (NOT ANDROID)
         ../input_common/helpers/joycon_protocol/nfc.cpp
         ../input_common/helpers/joycon_protocol/poller.cpp
         ../input_common/helpers/joycon_protocol/ringcon.cpp
-        ../input_common/helpers/joycon_protocol/rumble.cpp)
+        ../input_common/helpers/joycon_protocol/rumble.cpp
+        ../input_common/input_engine.cpp)
     target_include_directories(joycon_driver_tests PRIVATE
         $<TARGET_PROPERTY:SDL3::SDL3,INTERFACE_INCLUDE_DIRECTORIES>)
     target_link_libraries(joycon_driver_tests PRIVATE common Catch2::Catch2WithMain)

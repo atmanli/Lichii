@@ -1608,6 +1608,9 @@ ComputePipeline* PipelineCache::UnlentComputePipeline(u64& native_key) {
     if (!shader) {
         return nullptr;
     }
+    if (!TrySkipKnownComputeShader(shader.get())) {
+        return nullptr;
+    }
     const auto& qmd{kepler_compute->launch_description};
     const ComputePipelineCacheKey key{
         .unique_hash = shader->unique_hash,
@@ -3247,7 +3250,7 @@ GraphicsPipeline* PipelineCache::CurrentGraphicsPipelineSlowPath() {
                     async_it->second->wait_timed_out = true;
                 }
             } else {
-                shader_jobs->RunOrWait(job);
+                VideoCommon::WaitForPipeline([&] { shader_jobs->RunOrWait(job); });
             }
             async_it->second->translate_wait += std::chrono::steady_clock::now() - begin;
             return ready;

@@ -214,6 +214,9 @@ public:
                                    std::array<f32, 2> motion_scale, bool use_history,
                                    std::optional<std::array<u32, 2>> render_region) override;
     VideoCommon::OotNetwork::BypassState* OotNetworkBypass() override;
+    VideoCommon::OotNetwork::BypassState* OotNetworkBypassBack() override {
+        return OcarinaTemporalMayRun() ? nullptr : &oot_network_bypass;
+    }
     Tegra::Engines::AccelerateDMAInterface& AccessAccelerateDMA() override;
     void AccelerateInlineToMemory(GPUVAddr address, size_t copy_size,
                                   std::span<const u8> memory) override;
@@ -271,7 +274,7 @@ private:
     /// Records the parts of a clear asked for on `framebuffer`, one of the bound render targets'.
     void ClearFramebuffer(Tegra::Engines::Maxwell3D::Regs& regs, u32 layer_count,
                           const Framebuffer* framebuffer, bool use_color, bool use_depth,
-                          bool use_stencil);
+                          u8 stencil_mask);
     /// Zeroes the storage buffers under the whole-surface zero clear ClearImpl just recorded.
     void ZeroBuffersUnderClear();
     /// The back: posts `op` to GPURender with the state tracker on the view's flags (its submits

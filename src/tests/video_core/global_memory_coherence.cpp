@@ -17,6 +17,7 @@
 #include "shader_recompiler/host_translate_info.h"
 #include "shader_recompiler/ir_opt/passes.h"
 #include "video_core/renderer_vulkan/legends_za_padding.h"
+#include "video_core/renderer_vulkan/pikmin_indirection.h"
 
 namespace {
 using namespace Shader;
@@ -520,6 +521,125 @@ TEST_CASE("Global atomic add rejects unsupported 64-bit addressing",
         CHECK(message.find("GlobalAtomicIAdd32") != std::string::npos);
         CHECK(message.find("64-bit integers") != std::string::npos);
     }
+}
+
+TEST_CASE("Pikmin brick scatter fetches unsigned coordinates from one buffer", "[pikmin_bricks]") {
+    constexpr u64 title = 0x0400B7C00933A000ULL;
+    constexpr u64 hash = 0xf64cf7bd9e54f57eULL;
+    Program fixture;
+    auto& program = fixture.program;
+    program.workgroup_size = {64, 1, 1};
+    program.info.texture_descriptors.push_back(
+        {.type = TextureType::Color1D, .count = 1, .handle_program = 1});
+    program.info.image_descriptors.push_back(
+        {.type = TextureType::Color3D, .is_written = true, .count = 1, .handle_program = 0});
+    IR::IREmitter ir{fixture.block};
+    IR::TextureInstInfo flags{};
+    flags.type.Assign(TextureType::Color1D);
+    for (u32 i = 0; i < 3; ++i) {
+        CHECK_FALSE(Vulkan::FixPikminIndirection(program, title, hash));
+        fixture.block.PrependNewInst(fixture.block.end(), IR::Opcode::ImageFetch,
+                                     {{}, ir.Imm32(i), {}, ir.Imm32(0), {}}, flags.raw);
+    }
+    CHECK_FALSE(Vulkan::FixPikminIndirection(program, 0, hash));
+    CHECK_FALSE(Vulkan::FixPikminIndirection(program, title, 0));
+    REQUIRE(Vulkan::FixPikminIndirection(program, title, hash));
+    CHECK(program.info.texture_descriptors.empty());
+    REQUIRE(program.info.texture_buffer_descriptors.size() == 1);
+    CHECK(program.info.texture_buffer_descriptors.front().handle_program == 1);
+    CHECK(program.info.image_descriptors.front().is_integer);
+    const auto code = Backend::SPIRV::EmitSPIRV(fixture.profile, program);
+    const auto images = Instructions(code, 25); // OpTypeImage
+    const auto integers = Instructions(code, 21); // OpTypeInt
+    REQUIRE(images.size() == 2);
+    for (const auto& image : images) {
+        REQUIRE(image.size() >= 8);
+        CHECK(std::ranges::any_of(integers, [&](const auto& t) {
+            return t[0] == image[1] && t[1] == 32 && t[2] == 0;
+        }));
+    }
+    CHECK(Instructions(code, 95).size() == 3); // OpImageFetch
+}
+
+TEST_CASE("Pikmin light grid keeps descriptor order and coordinate types", "[pikmin_grid]") {
+    constexpr u64 title = 0x0400B7C00933A000ULL;
+    for (const bool compact : {false, true}) {
+        const u64 hash = compact ? 0xef0e9ae2318883f1ULL : 0x276ece633cf8e70eULL;
+        Program fixture;
+        auto& program = fixture.program;
+        auto& info = program.info;
+        program.workgroup_size = {4, 4, 4};
+        for (u32 i : {1U, 0U}) {
+            info.texture_descriptors.push_back(
+                {.type = TextureType::Color1D, .count = 1, .handle_program = i});
+        }
+        info.image_buffer_descriptors.push_back(
+            {.format = ImageFormat::Typeless, .is_written = true, .count = 1, .handle_program = 2});
+        IR::IREmitter ir{fixture.block};
+        IR::TextureInstInfo flags{};
+        flags.type.Assign(TextureType::Color1D);
+        for (u32 i = 0; i < (compact ? 4U : 2U); ++i) {
+            flags.descriptor_index.Assign(i % 2);
+            fixture.block.PrependNewInst(fixture.block.end(), IR::Opcode::ImageFetch,
+                                         {{}, ir.Imm32(i), {}, ir.Imm32(0), {}}, flags.raw);
+        }
+        CHECK_FALSE(Vulkan::FixPikminLightGrid(program, 0, hash));
+        CHECK_FALSE(Vulkan::FixPikminLightGrid(program, title, 0));
+        REQUIRE(Vulkan::FixPikminLightGrid(program, title, hash));
+        REQUIRE(info.texture_buffer_descriptors.size() == 2);
+        CHECK(info.texture_buffer_descriptors[0].handle_program == 1);
+        CHECK(info.texture_buffer_descriptors[1].handle_program == 0);
+        CHECK(info.texture_buffer_descriptors[0].is_integer == compact);
+        CHECK(info.image_buffer_descriptors.front().is_integer);
+        CHECK_FALSE(Vulkan::FixPikminLightGrid(program, title, hash));
+    }
+}
+
+TEST_CASE("Pikmin capsule shadows retain depth and remap fetches", "[pikmin_capsules]") {
+    constexpr u64 title = 0x0400B7C00933A000ULL;
+    constexpr u64 hash = 0x0f019630a6497149ULL;
+    Program fixture;
+    auto& program = fixture.program;
+    auto& info = program.info;
+    program.workgroup_size = {8, 8, 1};
+    info.image_descriptors.push_back(
+        {.type = TextureType::Color2D, .is_written = true, .count = 1});
+    info.image_buffer_descriptors.push_back(
+        {.format = ImageFormat::Typeless, .is_written = true, .count = 1});
+    IR::IREmitter ir{fixture.block};
+    for (u32 i = 0; i < 7; ++i) {
+        const bool depth = i == 2 || i == 6;
+        const auto type = depth ? TextureType::Color2D : TextureType::Color1D;
+        info.texture_descriptors.push_back({.type = type, .count = 1, .handle_program = i});
+        IR::TextureInstInfo flags{};
+        flags.type.Assign(type);
+        flags.descriptor_index.Assign(i);
+        if (depth) {
+            fixture.block.AppendNewInst(IR::Opcode::IsTextureScaled, {ir.Imm32(i)});
+        } else {
+            fixture.block.PrependNewInst(fixture.block.end(), IR::Opcode::ImageFetch,
+                                         {{}, ir.Imm32(i), {}, ir.Imm32(0), {}}, flags.raw);
+        }
+    }
+    CHECK_FALSE(Vulkan::FixPikminCapsules(program, title, 0));
+    CHECK_FALSE(Vulkan::FixPikminCapsules(program, 0, hash));
+    REQUIRE(Vulkan::FixPikminCapsules(program, title, hash));
+    REQUIRE(info.texture_descriptors.size() == 2);
+    CHECK(info.texture_descriptors[0].handle_program == 2);
+    CHECK(info.texture_descriptors[1].handle_program == 6);
+    REQUIRE(info.texture_buffer_descriptors.size() == 5);
+    u32 buffer_index{};
+    u32 depth_index{};
+    for (const auto& inst : fixture.block) {
+        if (inst.GetOpcode() == IR::Opcode::ImageFetch) {
+            const auto flags = inst.Flags<IR::TextureInstInfo>();
+            CHECK(flags.type == TextureType::Buffer);
+            CHECK(flags.descriptor_index.Value() == buffer_index++);
+        } else if (inst.GetOpcode() == IR::Opcode::IsTextureScaled) {
+            CHECK(inst.Arg(0).U32() == depth_index++);
+        }
+    }
+    CHECK_FALSE(Vulkan::FixPikminCapsules(program, title, hash));
 }
 
 TEST_CASE("Legends Z-A masks only the matching six encoder input loads", "[za_padding]") {

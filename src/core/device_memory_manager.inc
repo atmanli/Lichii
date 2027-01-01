@@ -953,6 +953,7 @@ void DeviceMemoryManager<Traits>::UpdatePagesCachedRangesNoLock(
     bool have_state = false;
     size_t old_vpage = 0;
     size_t prev_page_end = 0;
+    size_t track_block = (std::numeric_limits<size_t>::max)();
 
     const auto release_pending = [&] {
         if (uncache_bytes > 0) {
@@ -1033,6 +1034,12 @@ void DeviceMemoryManager<Traits>::UpdatePagesCachedRangesNoLock(
             }
 
             old_vpage = vpage;
+
+            if (delta > 0 && vpage >> track_block_bits != track_block) {
+                track_block = vpage >> track_block_bits;
+                // Who sees it in an invalidation also sees what was set before this count.
+                track_generations[TrackSlot(vpage)].fetch_add(1, std::memory_order_release);
+            }
 
             // Adds or subtracts 1, as count is a unsigned 8-bit value
             const CounterType new_count =

@@ -207,6 +207,15 @@ public:
     void EndDeferredCachedUpdates() {
         deferred_cached_updates.fetch_sub(1, std::memory_order_release);
     }
+    [[nodiscard]] bool HasDeferredCachedUpdates() const {
+        return deferred_cached_updates.load(std::memory_order_acquire) != 0;
+    }
+    /// Changes before a cached count goes up of a device page that maps the guest's `address`. The
+    /// page's protection doesn't show it when the count was above 0, because another one comes off
+    /// late. Other pages share it: it can change for one of those.
+    [[nodiscard]] u32 TrackGeneration(VAddr address) const {
+        return track_generations[TrackSlot(address >> page_bits)].load(std::memory_order_acquire);
+    }
 
     /// Traps the next guest CPU read of these pages, to learn which GPU writes the CPU reads.
     void ArmReadTraps(DAddr addr, size_t size);
@@ -367,6 +376,12 @@ private:
     Common::RangeMutex counter_guard;
     std::mutex mapping_guard;
     std::atomic<u32> deferred_cached_updates{};
+    /// By guest page, in blocks: all device addresses of a page have the same slot.
+    static constexpr size_t track_block_bits = 4;
+    std::array<std::atomic<u32>, 1024> track_generations{};
+    [[nodiscard]] static constexpr size_t TrackSlot(size_t vpage) {
+        return (vpage >> track_block_bits) % std::tuple_size_v<decltype(track_generations)>;
+    }
 
     /// Taken before mapping_guard. The pages KeepWrites keeps, by device page; null reads zero.
     mutable std::mutex kept_mutex;

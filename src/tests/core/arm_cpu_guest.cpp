@@ -10,6 +10,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <optional>
 #include <stdexcept>
@@ -33,6 +34,7 @@
 #include "core/hle/kernel/kernel.h"
 #include "core/hle/service/am/applet_manager.h"
 #include "tests/core/arm_cpu_guest_layout.h"
+#include "tests/video_core/null_rasterizer.h"
 #include "video_core/control/channel_state.h"
 #include "video_core/engines/kepler_compute.h"
 #include "video_core/gpu.h"
@@ -41,6 +43,7 @@
 #include "video_core/memory_manager.h"
 #include "video_core/pte_kind.h"
 #include "video_core/renderer_base.h"
+#include "video_core/renderer_null/renderer_null.h"
 
 // Last: Vulkan's headers bring X11's macros, which break enumerators in the headers above
 #define VMA_IMPLEMENTATION
@@ -316,6 +319,141 @@ bool CheckTrackedWrites(GpuReader& gpu, Core::Memory::Memory& memory, u64 report
     return right;
 }
 
+#if defined(HAS_NCE) || defined(HAS_HYPERVISOR)
+/// Does in each invalidation or read what the GPU's thread can do at the same time.
+class RacingRenderer final : public VideoCore::RendererBase {
+public:
+    explicit RacingRenderer(Core::Frontend::EmuWindow& window)
+        : RendererBase{window, window.CreateSharedContext()} {}
+
+    void Composite(std::span<const Tegra::FramebufferConfig>) override {}
+    std::vector<u8> GetAppletCaptureBuffer() override {
+        return {};
+    }
+    VideoCore::RasterizerInterface* ReadRasterizer() override {
+        return &rasterizer;
+    }
+    [[nodiscard]] std::string GetDeviceVendor() const override {
+        return "Test";
+    }
+
+    struct Rasterizer final : NullRasterizer {
+        void OnCacheInvalidation(DAddr, u64) override {
+            on_invalidation(++invalidations);
+        }
+        VideoCore::RasterizerDownloadArea GetFlushArea(DAddr addr, u64 size) override {
+            on_read();
+            return {addr, addr + size, true};
+        }
+        std::function<void(u32)> on_invalidation;
+        std::function<void()> on_read = [] {};
+        u32 invalidations{};
+    } rasterizer;
+};
+
+/// A guest's store can fault while the GPU tracks the page again. It isn't a store that the guest
+/// may not do, and the page can't stay open while the GPU counts on the trap.
+bool CheckTrapRaces(Core::System& system, Core::Frontend::EmuWindow& window,
+                    Core::Memory::Memory& memory, u64 address) {
+    auto& device = system.Host1x().MemoryManager();
+    const auto asid = device.RegisterProcess(&memory);
+    const DAddr mapped = device.Allocate(ARM_GUEST_PAGE_SIZE);
+    device.Map(mapped, address, ARM_GUEST_PAGE_SIZE, asid);
+    auto owned = std::make_unique<RacingRenderer>(window);
+    auto& gpu = owned->rasterizer;
+    system.GPU().BindRenderer(std::move(owned));
+    SCOPE_EXIT {
+        gpu.on_invalidation = [](u32) {};
+        device.Unmap(mapped, ARM_GUEST_PAGE_SIZE);
+        device.Free(mapped, ARM_GUEST_PAGE_SIZE);
+        device.UnregisterProcess(asid);
+        system.GPU().BindRenderer(std::make_unique<Null::RendererNull>(
+            window, system.GPU(), window.CreateSharedContext()));
+    };
+    const auto track = [&](s32 delta) {
+        device.UpdatePagesCachedCount(mapped, ARM_GUEST_PAGE_SIZE, delta);
+    };
+    const auto store = [&] {
+        gpu.invalidations = 0;
+        return memory.RecoverNceAccess(address, true, std::nullopt).has_value();
+    };
+    const auto untrack_first = [&](u32 invalidation) {
+        if (invalidation == 1) {
+            track(-1);
+        }
+    };
+    bool right = true;
+    const auto check = [&](bool value, const char* what) {
+        if (!value) {
+            std::fprintf(stderr, "Trap race: %s (%u invalidations)\n", what, gpu.invalidations);
+            right = false;
+        }
+    };
+
+    track(1);
+    gpu.on_invalidation = [&](u32) {
+        track(-1);
+        track(1);
+    };
+    check(store(), "a page tracked again each time refused the store");
+    gpu.on_invalidation = untrack_first;
+    check(store() && gpu.invalidations == 1, "a page tracked again was left open");
+
+    // Another thread's write has untracked the page, but its count comes off late: after the GPU's
+    // next one, which finds the page counted and doesn't protect it.
+    track(1);
+    gpu.on_invalidation = [&](u32 invalidation) {
+        if (invalidation == 1) {
+            device.BeginDeferredCachedUpdates();
+        }
+    };
+    check(store(), "a late count refused the store");
+    track(1);
+    track(-1);
+    device.EndDeferredCachedUpdates();
+    gpu.on_invalidation = untrack_first;
+    check(store() && gpu.invalidations == 1, "a page was opened with a count left to come off");
+
+    // The GPU's count comes before the late one each time, so the page looks the same.
+    track(1);
+    gpu.on_invalidation = [&](u32) {
+        track(1);
+        track(-1);
+    };
+    check(store(), "a page that looks the same refused the store");
+    gpu.on_invalidation = untrack_first;
+    check(store() && gpu.invalidations == 1, "a page that looks the same was left open");
+
+    // Nobody takes this count off, and the guest has to go on.
+    track(1);
+    gpu.on_invalidation = [](u32) {};
+    check(store() && store() && gpu.invalidations == 0, "a page with a stale count wasn't opened");
+    track(-1);
+
+    // The load has to fault once more, but another core's load opens the page before that.
+    const auto load = [&](std::optional<u64> prior) {
+        return memory.RecoverNceAccess(address, false, prior);
+    };
+    track(1);
+    gpu.on_read = [&] {
+        track(-1);
+        track(1);
+    };
+    const auto closed = load(std::nullopt);
+    gpu.on_read = [] {};
+    check(closed && load(std::nullopt), "a page tracked again refused the load");
+    const auto opened = load(closed);
+    check(opened.has_value(), "a page that another load opened refused the load");
+    check(!load(opened), "a load that faults on an open page was not refused");
+    track(-1);
+
+    // Nothing that an invalidation reaches tracks this one.
+    memory.RasterizerMarkRegionCached(address, ARM_GUEST_PAGE_SIZE, true);
+    check(store() && store() && gpu.invalidations == 0, "a page nothing tracks was not opened");
+    return right;
+}
+#endif
+
 int RunGuest(Core::System& system, const fs::path& image, std::string_view backend, u32 mode,
              u64 expected_frequency, u64 tracked_result = 0) {
     const bool nce = backend == "nce";
@@ -410,6 +548,9 @@ int RunGuest(Core::System& system, const fs::path& image, std::string_view backe
         release_trap(tracked_data);
         if (!memory.RecoverNceAccess(tracked_data, true, first)) {
             std::fputs("NCE rejected a newly cleared cache trap at the same address\n", stderr);
+            return EXIT_FAILURE;
+        }
+        if (!CheckTrapRaces(system, window, memory, tracked_data)) {
             return EXIT_FAILURE;
         }
     }

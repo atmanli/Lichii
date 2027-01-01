@@ -12,6 +12,7 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
@@ -32,6 +33,7 @@
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/engines/maxwell_dma.h"
 #include "video_core/gpu.h"
+#include "video_core/gpu_split.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
 #include "video_core/memory_manager.h"
 #include "video_core/nx2_fast_draw.h"
@@ -126,15 +128,21 @@ constexpr std::array<f32, 12> Triangle{
 struct ScopedState {
     ScopedState() {
         Settings::values.use_asynchronous_shaders.SetValue(false);
+        Settings::values.render_thread.SetValue(true);
+        Settings::values.renderer_backend.SetValue(Settings::RendererBackend::Vulkan);
     }
     ~ScopedState() {
         Settings::values.use_asynchronous_shaders.SetValue(asynchronous);
+        Settings::values.render_thread.SetValue(render_thread);
+        Settings::values.renderer_backend.SetValue(backend);
         VideoCommon::Nx2FastDraw::g_dynamic_vertex_input = vertex_input;
         VideoCommon::Nx2FastDraw::g_dynamic_vertex_streams = vertex_streams;
         VideoCommon::Nx2FastDraw::g_dynamic_state_mask = state_mask;
     }
 
     const bool asynchronous = Settings::values.use_asynchronous_shaders.GetValue();
+    const bool render_thread = Settings::values.render_thread.GetValue();
+    const Settings::RendererBackend backend = Settings::values.renderer_backend.GetValue();
     const bool vertex_input = VideoCommon::Nx2FastDraw::g_dynamic_vertex_input;
     const bool vertex_streams = VideoCommon::Nx2FastDraw::g_dynamic_vertex_streams;
     const u8 state_mask = VideoCommon::Nx2FastDraw::g_dynamic_state_mask;
@@ -374,6 +382,43 @@ TEST_CASE("What an indirect draw reads is not overtaken by a later write of it",
         CHECK(same_pass);
     }
     CHECK(f.Count(Target, Green) == ImageWords);
+}
+
+TEST_CASE("An upload elsewhere in the buffer an indirect draw reads leaves the render pass open",
+          "[video_core][vulkan][upload_order]") {
+    const auto fixture = std::make_unique<Fixture>();
+    auto& f = *fixture;
+    if (!f.scheduler.BufferArenaEnabled()) {
+        SKIP("The buffer arena is off in the environment or for this driver");
+    }
+    IndirectDraw draw{f, Kind::FromArguments};
+    constexpr GPUVAddr Elsewhere = Arguments + 0x4000;
+    bool pass_open = false;
+    bool same_pass = false;
+    // The buffers' clock only moves with each command on the GPU thread.
+    std::thread{[&] {
+        VideoCommon::GpuSplit::MarkGpuThread();
+        // One buffer for both, which a batch of its own fills
+        f.Draw(Target, Arguments, 0x5000);
+        draw.Prepare();
+        draw.Draw(Target);
+        f.memory->WriteBlock(Elsewhere, Triangle.data(), sizeof(Triangle));
+        f.Draw(Target, Elsewhere);
+        f.NextBatch();
+
+        // By the time of the indirect draw, the last upload to the buffer is long ago.
+        for (int i = 0; i < 100; ++i) {
+            f.Draw(Target);
+        }
+        draw.Draw(Target);
+        pass_open = f.scheduler.IsRenderPassActive();
+        const u64 pass = f.scheduler.RenderPassSerial();
+        f.memory->WriteBlock(Elsewhere, Triangle.data(), sizeof(Triangle));
+        f.Draw(Target, Elsewhere);
+        same_pass = f.scheduler.RenderPassSerial() == pass;
+    }}.join();
+    REQUIRE(pass_open);
+    CHECK(same_pass);
 }
 
 TEST_CASE("What a DMA copy to an image reads is not overtaken by a later write of it",

@@ -2269,11 +2269,11 @@ void EmitContext::DefineTextureBuffers(const Info& info, u32& binding) {
         return;
     }
     const spv::ImageFormat format{spv::ImageFormat::Unknown};
-    image_buffer_type = TypeImage(F32[1], spv::Dim::Buffer, 0U, false, false, 1, format);
-
-    const Id type{TypePointer(spv::StorageClass::UniformConstant, image_buffer_type)};
     texture_buffers.reserve(info.texture_buffer_descriptors.size());
     for (const TextureBufferDescriptor& desc : info.texture_buffer_descriptors) {
+        const Id image_type{TypeImage(desc.is_integer ? U32[1] : F32[1], spv::Dim::Buffer,
+                                      0U, false, false, 1, format)};
+        const Id type{TypePointer(spv::StorageClass::UniformConstant, image_type)};
         if (desc.count != 1) {
             throw NotImplementedException("Array of texture buffers");
         }
@@ -2283,6 +2283,8 @@ void EmitContext::DefineTextureBuffers(const Info& info, u32& binding) {
         Name(id, NameOf(stage, desc, "texbuf"));
         texture_buffers.push_back({
             .id = id,
+            .image_type = image_type,
+            .is_integer = desc.is_integer,
             .count = desc.count,
         });
         if (profile.supported_spirv >= 0x00010400) {

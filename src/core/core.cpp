@@ -8,16 +8,19 @@
 #include <chrono>
 #include <atomic>
 #include <exception>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <new>
 #include <stdexcept>
+#include <system_error>
 #include <utility>
 
 #include "game_settings.h"
 #include "common/cpu_features.h"
 #include "audio_core/audio_core.h"
 #include "common/fs/fs.h"
+#include "common/fs/fs_util.h"
 #include "common/game_presets.h"
 #include "common/literals.h"
 #include "common/logging.h"
@@ -175,6 +178,16 @@ void RecordGuestPresent() {
 
 FileSys::VirtualFile GetGameFileFromPath(const FileSys::VirtualFilesystem& vfs,
                                          const std::string& path) {
+    // A file named without a folder ("game.nro", "./game.nro"): loaders ask it for its folder.
+    const std::filesystem::path host_path{Common::FS::ToU8String(path)};
+    if (!path.empty() && host_path.lexically_normal().parent_path().empty()) {
+        std::error_code ec;
+        const auto full_path = std::filesystem::absolute(host_path, ec).lexically_normal();
+        if (!ec) {
+            return GetGameFileFromPath(vfs, Common::FS::PathToUTF8String(full_path));
+        }
+    }
+
     // To account for split 00+01+etc files.
     std::string dir_name;
     std::string filename;

@@ -256,23 +256,43 @@ std::optional<NroLayout> ValidateNroLayout(std::span<const u8> data, std::string
     return layout;
 }
 
+// The NRO's path relative to the emulated SD card's host folder, empty when it is outside.
+static std::filesystem::path PathOnSdCard(const std::filesystem::path& nro,
+                                          const std::filesystem::path& sdmc) {
+    const auto inside = [&nro](const std::filesystem::path& folder,
+                               const std::filesystem::path& root) {
+        auto relative = (folder / nro.filename()).lexically_relative(root);
+        return relative.empty() || *relative.begin() == ".." ? std::filesystem::path{} : relative;
+    };
+    // As written first, as the guest's file system does: a linked folder on the card is on it.
+    std::error_code ec;
+    const auto folder = std::filesystem::absolute(nro.parent_path(), ec);
+    const auto root = ec ? std::filesystem::path{} : std::filesystem::absolute(sdmc, ec);
+    if (ec) {
+        return {};
+    }
+    if (auto path = inside(folder.lexically_normal(), root.lexically_normal()); !path.empty()) {
+        return path;
+    }
+    // The card's folder may have another name. An NRO that is itself a link keeps its own.
+    const auto real_folder = std::filesystem::weakly_canonical(folder, ec);
+    const auto real_root =
+        ec ? std::filesystem::path{} : std::filesystem::weakly_canonical(root, ec);
+    return ec ? std::filesystem::path{} : inside(real_folder, real_root);
+}
+
 std::string MakeNroArgv(const std::filesystem::path& nro, const std::filesystem::path& sdmc,
                         std::string_view program_args) {
-    // Only the folders are resolved: an NRO that is itself a link still has its path on the card.
-    std::error_code ec;
-    const auto folder = std::filesystem::weakly_canonical(nro.parent_path(), ec);
-    const auto root = ec ? std::filesystem::path{} : std::filesystem::weakly_canonical(sdmc, ec);
-    const auto relative =
-        ec ? std::filesystem::path{} : (folder / nro.filename()).lexically_relative(root);
-
     std::string argv;
-    if (!relative.empty() && *relative.begin() != "..") {
-        argv = "sdmc:/" + Common::FS::ToUTF8String(relative.generic_u8string());
-        // libnx splits the arguments at spaces, except inside quotes.
-        if (argv.find(' ') != std::string::npos) {
-            argv = '"' + argv + '"';
+    if (const auto path = PathOnSdCard(nro, sdmc); !path.empty()) {
+        argv = "sdmc:/" + Common::FS::ToUTF8String(path.generic_u8string());
+        // libnx splits the arguments at whitespace, except inside quotes, and has no escape for a
+        // quote: a path with both would arrive cut, so it is not given.
+        if (argv.find_first_of(" \t\n\v\f\r") != std::string::npos) {
+            argv = argv.find('"') == std::string::npos ? '"' + argv + '"' : std::string{};
         }
-    } else if (!program_args.empty()) {
+    }
+    if (argv.empty() && !program_args.empty()) {
         // Not a file it can open, but still a path: some programs take their folder from it.
         argv = "sdmc:/switch/homebrew.nro";
     }

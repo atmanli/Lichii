@@ -53,9 +53,9 @@ std::optional<NroLayout> ValidateNroLayout(std::span<const u8> data,
 
 /// The arguments an NRO at the host path `nro` starts with, for libnx to split: argv[0], then
 /// `program_args`. As with a homebrew loader, argv[0] is the NRO's path on the SD card when it is
-/// inside `sdmc`, the host folder of the emulated one. Outside it, a made-up path comes before the
-/// arguments. Without arguments the result is then empty, and libnx takes the RomFS from the
-/// process instead of from argv[0].
+/// inside `sdmc`, the host folder of the emulated one. Outside it, or when libnx would split that
+/// path, a made-up one comes before the arguments. Without arguments the result is then empty,
+/// and libnx takes the RomFS from the process instead of from argv[0].
 std::string MakeNroArgv(const std::filesystem::path& nro, const std::filesystem::path& sdmc,
                         std::string_view program_args);
 

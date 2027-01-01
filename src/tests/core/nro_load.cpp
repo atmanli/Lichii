@@ -3,24 +3,29 @@
 
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
 
 #include "common/common_funcs.h"
+#include "common/fs/fs_util.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "core/core.h"
 #include "core/core_timing.h"
+#include "core/file_sys/vfs/vfs_real.h"
 #include "core/file_sys/vfs/vfs_vector.h"
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/kernel/k_thread.h"
 #include "core/hle/kernel/kernel.h"
 #include "core/loader/nro.h"
 #include "core/memory.h"
+#include "tests/common/temp_dir.h"
 #include "tests/core/system_test_context.h"
 
 namespace {
@@ -147,6 +152,66 @@ TEST_CASE("NRO on the emulated SD card gets its path there as argv[0]", "[core][
     CHECK(Loader::MakeNroArgv(game, sdmc, "--flag") == "sdmc:/switch/game/game.nro --flag");
     CHECK(Loader::MakeNroArgv(sdmc / "my game.nro", sdmc, "--flag") ==
           "\"sdmc:/my game.nro\" --flag");
+    CHECK(Loader::MakeNroArgv(sdmc / "my\tgame.nro", sdmc, "") == "\"sdmc:/my\tgame.nro\"");
+}
+
+TEST_CASE("NRO path that libnx would split is not passed", "[core][loader]") {
+    const std::filesystem::path sdmc{"/nro-test/sdmc"};
+    CHECK(Loader::MakeNroArgv(sdmc / "my\" game.nro", sdmc, "").empty());
+    CHECK(Loader::MakeNroArgv(sdmc / "my\" game.nro", sdmc, "--flag") ==
+          "sdmc:/switch/homebrew.nro --flag");
+    // Without a space the quote is an ordinary character.
+    CHECK(Loader::MakeNroArgv(sdmc / "my\"game.nro", sdmc, "") == "sdmc:/my\"game.nro");
+}
+
+TEST_CASE("NRO in a linked folder keeps its path on the emulated SD card", "[core][loader]") {
+    namespace fs = std::filesystem;
+    const Tests::TempDir temp{"lichii-nro-link"};
+    const auto sdmc = temp / "sdmc";
+    fs::create_directories(sdmc / "switch");
+    fs::create_directories(temp / "games");
+    std::error_code error;
+    fs::create_directory_symlink(temp / "games", sdmc / "switch" / "game", error);
+    if (!error) {
+        fs::create_directory_symlink(sdmc, temp / "card", error);
+    }
+    if (error) {
+        SKIP("This system cannot make a folder link");
+    }
+    CHECK(Loader::MakeNroArgv(sdmc / "switch" / "game" / "game.nro", sdmc, "") ==
+          "sdmc:/switch/game/game.nro");
+    // The card itself, reached by another name.
+    CHECK(Loader::MakeNroArgv(temp / "card" / "switch" / "game.nro", sdmc, "") ==
+          "sdmc:/switch/game.nro");
+    CHECK(Loader::MakeNroArgv(temp / "games" / "game.nro", sdmc, "").empty());
+    CHECK(Loader::MakeNroArgv(sdmc / ".." / "games" / "game.nro", sdmc, "").empty());
+}
+
+TEST_CASE("NRO opened by a relative path gets its path on the SD card", "[core][loader]") {
+    namespace fs = std::filesystem;
+    const Tests::TempDir temp{"lichii-nro-relative"};
+    const auto sdmc = temp / "sdmc";
+    fs::create_directories(sdmc / "switch");
+    std::ofstream{sdmc / "game.nro"} << "nro";
+    std::ofstream{sdmc / "switch" / "game.nro"} << "nro";
+
+    const auto old_directory = fs::current_path();
+    SCOPE_EXIT {
+        std::error_code error;
+        fs::current_path(old_directory, error);
+    };
+    fs::current_path(sdmc);
+
+    const auto vfs = std::make_shared<FileSys::RealVfsFilesystem>();
+    const auto argv = [&](const std::string& path) {
+        const auto file = Core::GetGameFileFromPath(vfs, path);
+        REQUIRE(file);
+        return Loader::MakeNroArgv(Common::FS::ToU8String(file->GetFullPath()), sdmc, "");
+    };
+    CHECK(argv("game.nro") == "sdmc:/game.nro");
+    CHECK(argv("./game.nro") == "sdmc:/game.nro");
+    CHECK(argv("switch/game.nro") == "sdmc:/switch/game.nro");
+    CHECK(argv("switch/../game.nro") == "sdmc:/game.nro");
 }
 
 TEST_CASE("NRO outside the emulated SD card gets a path only before arguments", "[core][loader]") {

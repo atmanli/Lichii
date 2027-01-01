@@ -56,13 +56,15 @@ struct Shader {
 struct Module {
     Model model;
     explicit Module(const std::vector<uint8_t>& file) : model(file) {}
-    Shader get(int resource, bool compat11, bool mixed = false) const {
+    Shader get(int resource, bool compat11, bool mixed, bool mixedFeatures) const {
         const auto data = model.shader(resource);
         Shader shader;
-        shader.compile(data.data(), data.size(), compat11,
-                       mixed &&
-                           ((resource >= 406 && resource <= 409) || (resource >= 412 && resource <= 414) ||
-                            (resource >= 423 && resource <= 425)));
+        // Reduce precision only for constant-weight dot products. Exclude
+        // motion coordinates, accumulation and final synthesis.
+        const bool flow = (resource >= 406 && resource <= 409) || (resource >= 412 && resource <= 414) ||
+                          (resource >= 423 && resource <= 425);
+        const bool features = mixedFeatures && resource >= 416 && resource <= 421;
+        shader.compile(data.data(), data.size(), compat11, mixed && (flow || features));
         return shader;
     }
 };

@@ -5,7 +5,9 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <filesystem>
 #include <iterator>
+#include <system_error>
 #include <utility>
 #ifdef _WIN32
 #include <windows.h>
@@ -521,6 +523,11 @@ VirtualDir RealVfsFile::GetContainingDirectory() const {
     // directory with.
     if (!state->alive.load()) {
         return nullptr;
+    }
+    // A name on its own ("game.nro") is a file in the current folder.
+    if (reference->path.find_first_of("\\/") == std::string::npos) {
+        std::error_code ec;
+        return base.OpenDirectory(FS::PathToUTF8String(std::filesystem::current_path(ec)), perms);
     }
     return base.OpenDirectory(FS::GetParentPath(reference->path), perms);
 }

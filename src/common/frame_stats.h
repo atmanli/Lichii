@@ -253,8 +253,11 @@ public:
     }
     ~Scope() {
         if (active) {
-            AddStall(cause, static_cast<u64>(static_cast<double>(Detail::Ticks() - start) *
-                                             Detail::g_ns_per_tick));
+            const u64 now = Detail::Ticks();
+            if (now > start) {
+                AddStall(cause, static_cast<u64>(static_cast<double>(now - start) *
+                                                 Detail::g_ns_per_tick));
+            }
         }
     }
     Scope(const Scope&) = delete;
@@ -275,8 +278,11 @@ public:
     explicit AlwaysOnStall(Cause cause_) : cause{cause_}, start{Detail::Ticks()} {}
     ~AlwaysOnStall() {
         if (!Detail::g_enabled) {
-            AddStall(cause, static_cast<u64>(static_cast<double>(Detail::Ticks() - start) *
-                                             Detail::g_ns_per_tick));
+            const u64 now = Detail::Ticks();
+            if (now > start) {
+                AddStall(cause, static_cast<u64>(static_cast<double>(now - start) *
+                                                 Detail::g_ns_per_tick));
+            }
         }
     }
     AlwaysOnStall(const AlwaysOnStall&) = delete;

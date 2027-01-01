@@ -12,27 +12,21 @@
 
 namespace VideoCore {
 
-// LSFG 4.0 fixes its interpolation times when creating the session. Target-rate pacing may
-// alternate between zero and one midpoint without rebuilding the model on every frame.
+// Target-rate pacing requests at most a single midpoint per real frame.
 [[nodiscard]] constexpr u32 Lsfg4Multiplier(u32 manual, u32 target_rate) {
     return target_rate == 0 ? manual : 2;
 }
 
-struct Lsfg4Outputs {
-    size_t first;
-    size_t count;
-};
-
-/// Present only equally spaced frames. A 4x session can supply a midpoint when short on
-/// buffers. Neither of the 3x samples would be at the right time for 2x.
-[[nodiscard]] constexpr Lsfg4Outputs SelectLsfg4Outputs(u32 multiplier, size_t available) {
+/// Keep the configured cadence. Only 4x can drop the quarter steps and still
+/// present an evenly spaced subset when the frame pool runs short.
+[[nodiscard]] constexpr size_t Lsfg4OutputCount(u32 multiplier, size_t available) {
     if (multiplier < 2 || multiplier > 4 || available == 0) {
-        return {};
+        return 0;
     }
     if (available >= multiplier - 1) {
-        return {0, multiplier - 1};
+        return multiplier - 1;
     }
-    return multiplier == 4 ? Lsfg4Outputs{1, 1} : Lsfg4Outputs{};
+    return multiplier == 4 ? 1 : 0;
 }
 
 /// The Legend of Zelda: Ocarina of Time. Its DLSS evaluation hands DLSS Frame Generation the

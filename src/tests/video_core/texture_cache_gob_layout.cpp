@@ -2830,6 +2830,117 @@ TEST_CASE("Without memory for staging, an overlapped image goes without its writ
     }
 }
 
+TEST_CASE("A DMA copy finds the GPU's bytes in an image that is in several pieces",
+          "[video_core][texture_cache][dma_pieces]") {
+    constexpr DAddr Linear = 0x10000;
+    constexpr GPUVAddr LinearGpu = 0x100000;
+    constexpr GPUVAddr PiecesGpu = 0x200000;
+    constexpr DAddr First = 0x30000;
+    constexpr u64 Page = Core::DEVICE_PAGESIZE;
+    constexpr u64 Piece = 2 * Page;
+    constexpr u64 GuestSize = 2 * Piece;
+    // The second piece comes after the first one in device memory, or before it.
+    const DAddr second = GENERATE(as<DAddr>{}, 0x40000, 0x20000);
+    CAPTURE(second);
+    Fixture f;
+    auto& cache = *f.cache;
+    f.runtime.allow_cpu_uploads = true;
+    f.memory->Map(PiecesGpu, First, Piece, Tegra::PTEKind::PITCH, false);
+    // And the page after it, which isn't the image's
+    f.memory->Map(PiecesGpu + Piece, second, Piece + Page, Tegra::PTEKind::PITCH, false);
+    const auto make = [&](GPUVAddr gpu_addr, bool is_sparse) {
+        auto info = MakeInfo();
+        info.is_sparse = is_sparse;
+        bool retry = false;
+        const auto id = Access::FindOrInsert(cache, info, gpu_addr, retry);
+        REQUIRE(Access::Image(cache, id).guest_size_bytes == GuestSize);
+        REQUIRE(True(Access::Image(cache, id).flags & VideoCommon::ImageFlagBits::Sparse) ==
+                is_sparse);
+        Access::Image(cache, id).flags &= ~VideoCommon::ImageFlagBits::CpuModified;
+        return id;
+    };
+    const auto linear = make(LinearGpu, false);
+    const auto pieces = make(PiecesGpu, true);
+    const auto write_gpu = [&](VideoCommon::ImageId id) {
+        Access::WriteGpu(cache, id,
+                         std::vector<u8>(Access::Image(cache, id).unswizzled_size_bytes, 0xA1));
+    };
+    const auto marked = [&](VideoCommon::ImageId id) {
+        return True(Access::Image(cache, id).flags & VideoCommon::ImageFlagBits::CpuModified);
+    };
+
+    SECTION("From it") {
+        const bool written = GENERATE(true, false);
+        // From the second piece's first page, or from its last one on
+        const u64 offset = GENERATE(u64{0}, u64{Core::DEVICE_PAGESIZE});
+        CAPTURE(written, offset);
+        if (written) {
+            write_gpu(pieces);
+        }
+        Access::MarkStale(cache, Linear, GuestSize);
+        cache.WriteDmaCopy(PiecesGpu + Piece + offset, LinearGpu, Piece, {});
+        // What guest memory has now isn't stale, and it's all that the copy clears.
+        const u64 missing = written ? Piece - offset : 0;
+        for (u64 at = 0; at < GuestSize; at += Page) {
+            CAPTURE(at);
+            CHECK(Access::IsStale(cache, Linear + at, Page) == (at < missing || at >= Piece));
+        }
+        // The image there doesn't take bytes that guest memory doesn't have.
+        CHECK(marked(linear) == !written);
+    }
+    SECTION("To it") {
+        const bool written = GENERATE(true, false);
+        CAPTURE(written);
+        if (written) {
+            write_gpu(linear);
+        }
+        cache.WriteDmaCopy(LinearGpu, PiecesGpu + Piece, Piece, {});
+        CHECK(marked(pieces) == !written);
+    }
+}
+
+TEST_CASE("A DMA copy replaces an image in several pieces only if it covers them all",
+          "[video_core][texture_cache][dma_pieces]") {
+    constexpr GPUVAddr SourceGpu = 0x100000;
+    constexpr GPUVAddr PiecesGpu = 0x200000;
+    constexpr GPUVAddr CopyGpu = 0x300000;
+    constexpr DAddr First = 0x30000;
+    constexpr u64 Piece = 2 * Core::DEVICE_PAGESIZE;
+    constexpr u64 GuestSize = 2 * Piece;
+    struct Case {
+        DAddr second;
+        DAddr copy;
+        bool covers;
+    };
+    // The copy has the image's size. It covers what that would be from the first piece on, with the
+    // second one after or right before it, or both pieces.
+    const auto [second, copy, covers] =
+        GENERATE(Case{0x40000, First, false}, Case{First - Piece, First, false},
+                 Case{First - Piece, First - Piece, true});
+    const bool written = GENERATE(true, false);
+    CAPTURE(second, copy, written);
+    Fixture f;
+    auto& cache = *f.cache;
+    f.runtime.allow_cpu_uploads = true;
+    f.memory->Map(PiecesGpu, First, Piece, Tegra::PTEKind::PITCH, false);
+    f.memory->Map(PiecesGpu + Piece, second, Piece, Tegra::PTEKind::PITCH, false);
+    f.memory->Map(CopyGpu, copy, GuestSize, Tegra::PTEKind::PITCH, false);
+    auto info = MakeInfo();
+    info.is_sparse = true;
+    bool retry = false;
+    const auto id = Access::FindOrInsert(cache, info, PiecesGpu, retry);
+    auto& image = Access::Image(cache, id);
+    REQUIRE(image.guest_size_bytes == GuestSize);
+    REQUIRE(True(image.flags & VideoCommon::ImageFlagBits::Sparse));
+    image.flags &= ~VideoCommon::ImageFlagBits::CpuModified;
+    if (written) {
+        Access::WriteGpu(cache, id, std::vector<u8>(image.unswizzled_size_bytes, 0xA1));
+    }
+    cache.WriteDmaCopy(SourceGpu, CopyGpu, GuestSize, {});
+    // What only the GPU has outside the copy would be lost if the image loaded guest memory.
+    CHECK(True(image.flags & VideoCommon::ImageFlagBits::CpuModified) == (covers || !written));
+}
+
 TEST_CASE("Without memory for a download's helper, the collector keeps what it can't write back",
           "[video_core][texture_cache][collector_writeback]") {
     Fixture f;

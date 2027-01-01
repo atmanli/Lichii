@@ -1962,9 +1962,15 @@ void RasterizerVulkan::CollectQuerySync(QuerySyncPacket& packet) {
                 const auto [buffer, offset] = buffer_cache.ObtainCPUBuffer(
                     begin, static_cast<u32>(end - begin),
                     VideoCommon::ObtainBufferSynchronize::FullSynchronize,
-                    VideoCommon::ObtainBufferOperation::DoNothing);
+                    VideoCommon::ObtainBufferOperation::MarkQuery);
                 if (buffer != nullptr) {
                     packet.targets.push_back({begin, end - begin, buffer->Handle(), offset});
+                    // A later upload must not go ahead of the copies to the reports.
+                    for (const DAddr slot : samples_slots) {
+                        if (slot >= begin && slot < end) {
+                            buffer->MarkUsageExact(offset + (slot - begin), 16);
+                        }
+                    }
                 }
             }
         });
@@ -7382,6 +7388,8 @@ bool AccelerateDMA::DmaBufferImageCopy(const Tegra::DMA::ImageCopy& copy_info,
         texture_cache.PrepareImage(image_id, true, false);
         try {
             image->UploadMemory(buffer->Handle(), offset, copy_span);
+            // Again: preparing the image can submit the batch of the first mark.
+            buffer->MarkUsageExact(offset, buffer_size);
         } catch (const std::bad_alloc&) {
             const auto& info = image->info;
             if (info.num_samples > 1 &&

@@ -698,33 +698,67 @@ if (ANDROID AND ARCHITECTURE_arm64)
     target_link_libraries(video_core PRIVATE adrenotools)
 endif()
 
-# NVIDIA DLSS through NVIDIA Streamline, in place of a game's DLSS (before FSR 3.1) when the
-# setting is on. Only Streamline's MIT-licensed headers are compiled in and nothing of NVIDIA's is
-# linked or copied: sl.interposer.dll and the DLSS plugins are loaded at run time from the user's PC.
-cmake_dependent_option(ENABLE_NVIDIA_DLSS "Enable NVIDIA DLSS through NVIDIA Streamline" ON
-                       "MSVC AND ARCHITECTURE_x86_64" OFF)
+# NVIDIA DLSS in place of a game's DLSS (before FSR 3.1) when the setting is on: through NVIDIA
+# Streamline on Windows, and on Linux, which has no Streamline, through the NGX library of NVIDIA's
+# driver (vulkan_common/streamline_ngx.cpp). Only Streamline's MIT-licensed headers are compiled in
+# and nothing of NVIDIA's is linked or copied: its libraries are loaded at run time from the user's PC.
+cmake_dependent_option(ENABLE_NVIDIA_DLSS "Enable NVIDIA DLSS" ON
+                       "MSVC OR LINUX;ARCHITECTURE_x86_64" OFF)
 set(EGLANTINE_STREAMLINE_SDK "" CACHE PATH
     "NVIDIA Streamline SDK directory for its headers (empty: download them)")
 if (ENABLE_NVIDIA_DLSS)
     if (EGLANTINE_STREAMLINE_SDK)
         set(STREAMLINE_INCLUDE_DIR "${EGLANTINE_STREAMLINE_SDK}/include")
+        set(streamline_notice "${EGLANTINE_STREAMLINE_SDK}/license.txt")
     else()
         AddJsonPackage(NAME streamline DOWNLOAD_ONLY)
         set(STREAMLINE_INCLUDE_DIR "${streamline_SOURCE_DIR}/include")
+        set(streamline_notice "${streamline_SOURCE_DIR}/license.txt")
+    endif()
+    # The MIT notice of the headers goes with every copy of the programs.
+    if (EXISTS "${streamline_notice}")
+        set(streamline_notice_dir "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}")
+        get_property(multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+        if (multi_config)
+            string(APPEND streamline_notice_dir "/$<CONFIG>")
+        endif()
+        string(APPEND streamline_notice_dir "/licenses/streamline")
+        add_custom_target(streamline_notice
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "${streamline_notice_dir}"
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${streamline_notice}"
+                    "${streamline_notice_dir}"
+            VERBATIM)
+        add_dependencies(video_core streamline_notice)
+        install(FILES "${streamline_notice}" DESTINATION share/licenses/streamline)
+    else()
+        message(WARNING "No ${streamline_notice}: a package of this build lacks Streamline's notice")
     endif()
     target_sources(video_core PRIVATE
         renderer_vulkan/vk_streamline_dlss.cpp
         renderer_vulkan/vk_streamline_dlss.h
-        vulkan_common/streamline.cpp
         vulkan_common/streamline.h
         vulkan_common/streamline_api.h
         vulkan_common/streamline_frame_gen.cpp
         vulkan_common/streamline_frame_gen.h
     )
-    target_include_directories(video_core PRIVATE "${STREAMLINE_INCLUDE_DIR}")
-    target_link_libraries(video_core PRIVATE version wintrust crypt32)
     target_compile_definitions(video_core PUBLIC EGLANTINE_STREAMLINE)
-    message(STATUS "NVIDIA DLSS through Streamline: ${STREAMLINE_INCLUDE_DIR}")
+    if (WIN32)
+        target_sources(video_core PRIVATE vulkan_common/streamline.cpp)
+        target_include_directories(video_core PRIVATE "${STREAMLINE_INCLUDE_DIR}")
+        target_link_libraries(video_core PRIVATE version wintrust crypt32)
+        # DLSS Frame Generation
+        target_compile_definitions(video_core PUBLIC HAS_DLSSG)
+        message(STATUS "NVIDIA DLSS through Streamline: ${STREAMLINE_INCLUDE_DIR}")
+    else()
+        target_sources(video_core PRIVATE
+            vulkan_common/ngx.cpp
+            vulkan_common/ngx.h
+            vulkan_common/streamline_ngx.cpp
+        )
+        # SYSTEM: Lichii's warnings are not for NVIDIA's headers.
+        target_include_directories(video_core SYSTEM PRIVATE "${STREAMLINE_INCLUDE_DIR}")
+        message(STATUS "NVIDIA DLSS through the driver's NGX: ${STREAMLINE_INCLUDE_DIR}")
+    endif()
 endif()
 
 # FlyHigh frame generation (renderer_vulkan/present/flyhigh_frame_gen.cpp): a neural network in its

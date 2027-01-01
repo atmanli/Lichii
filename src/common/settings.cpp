@@ -98,6 +98,7 @@ Values values;
 namespace {
 std::atomic<u32> nvidia_dlss_runtime_options{};
 std::atomic<u32> applied_ocarina_render_scale{};
+std::atomic<bool> ocarina_full_size_handheld{};
 }
 
 void RefreshNvidiaDlssRuntimeSettings() {
@@ -128,6 +129,14 @@ std::optional<NvidiaDlssQuality> AppliedOcarinaRenderScale() {
         return std::nullopt;
     }
     return static_cast<NvidiaDlssQuality>(value - 1);
+}
+
+void SetOcarinaFullSizeHandheld(bool full_size) {
+    ocarina_full_size_handheld.store(full_size, std::memory_order_relaxed);
+}
+
+bool OcarinaFullSizeHandheld() {
+    return ocarina_full_size_handheld.load(std::memory_order_relaxed);
 }
 
 NvidiaDlssRuntimeSettings GetNvidiaDlssRuntimeSettings() {

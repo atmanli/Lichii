@@ -29,6 +29,7 @@
 #include "common/hex_util.h"
 #include "common/logging.h"
 #include "common/scope_exit.h"
+#include "common/settings.h"
 #include "core/core.h"
 #include "core/crypto/key_manager.h"
 #include "core/crypto/xts_encryption_layer.h"
@@ -848,6 +849,162 @@ TEST_CASE("A secondary update program keeps its package's CNMT version", "[boot-
     const auto versions = provider.ListUpdateVersions(Update + 1);
     REQUIRE(versions.size() == 1);
     CHECK(versions.front().version == 0x90000);
+}
+
+// A folder in memory whose files lead back to it, as those on disk do.
+struct GameFolder {
+    std::shared_ptr<VectorVfsDirectory> dir = std::make_shared<VectorVfsDirectory>();
+
+    GameFolder() = default;
+    // The files own the folder that owns them.
+    ~GameFolder() {
+        for (const auto& file : dir->GetFiles()) {
+            dir->DeleteFile(file->GetName());
+        }
+    }
+    GameFolder(const GameFolder&) = delete;
+    GameFolder& operator=(const GameFolder&) = delete;
+
+    VirtualFile Add(std::string name, std::vector<u8> data) {
+        auto file = std::make_shared<VectorVfsFile>(std::move(data), std::move(name), dir);
+        dir->AddFile(file);
+        return file;
+    }
+};
+
+TEST_CASE("Updates and DLC next to a game are registered", "[core][file_sys][game_folder]") {
+    constexpr u64 Base = 0x0100ABCD00010000ULL;
+    constexpr u64 Other = 0x0100ABCD00020000ULL;
+    constexpr u64 Update = GetUpdateTitleID(Base);
+    constexpr u64 Dlc = Base + 0x1001;
+    constexpr u64 OwnDlc = Base + 0x1002;
+    constexpr u64 SubfolderDlc = Base + 0x1003;
+    const auto container = [](u64 title_id, TitleType type, u32 version) {
+        const bool dlc = type == TitleType::AOC;
+        CNMTHeader header{};
+        header.title_id = title_id;
+        header.title_version = version;
+        header.type = type;
+        header.table_offset = sizeof(OptionalHeader);
+        header.number_content_entries = 1;
+        ContentRecord record{};
+        record.type = dlc ? ContentRecordType::Data : ContentRecordType::Program;
+        record.nca_id.fill(0x11);
+        const CNMT cnmt{header, {}, {record}, {}};
+        return MakePfs0WithFiles({
+            {"title.cnmt.nca",
+             MakeDiscoveryNca(title_id, NcaHeader::ContentType::Meta,
+                              MakePfs0WithFiles({{"title.cnmt", cnmt.Serialize()}}))},
+            {"11111111111111111111111111111111.nca",
+             MakeDiscoveryNca(title_id,
+                              dlc ? NcaHeader::ContentType::PublicData
+                                  : NcaHeader::ContentType::Program,
+                              MakePfs0WithFiles({{"main", {0}}}))},
+        });
+    };
+    GameFolder folder;
+    const auto game = folder.Add("game.nsp", container(OwnDlc, TitleType::AOC, 0));
+    folder.Add("update 1.nsp", container(Update, TitleType::Update, 0x10000));
+    folder.Add("update 2.NSP", container(Update, TitleType::Update, 0x20000));
+    folder.Add("dlc.nsp", container(Dlc, TitleType::AOC, 0));
+    folder.Add("other.nsp", container(Other, TitleType::Application, 0));
+    folder.Add("broken.nsp", {1, 2, 3});
+    folder.Add("update.txt", container(Update, TitleType::Update, 0x30000));
+    folder.dir->AddDirectory(std::make_shared<VectorVfsDirectory>(
+        std::vector<VirtualFile>{
+            std::make_shared<VectorVfsFile>(container(SubfolderDlc, TitleType::AOC, 0), "dlc.nsp")},
+        std::vector<VirtualDir>{}, "subfolder"));
+
+    ManualContentProvider provider;
+    provider.AddEntriesFromGameFolder(game);
+
+    const auto versions = provider.ListUpdateVersions(Update);
+    REQUIRE(versions.size() == 2);
+    CHECK(versions.front().version == 0x20000);
+    CHECK(provider.HasEntry(Update, ContentRecordType::Program));
+    CHECK(provider.HasEntry(Dlc, ContentRecordType::Data));
+    // The caller registers the game itself, and other games and subfolders stay out.
+    CHECK_FALSE(provider.HasEntry(OwnDlc, ContentRecordType::Data));
+    CHECK(provider.ListEntriesFilter(TitleType::Application, {}, {}).empty());
+    CHECK_FALSE(provider.HasEntry(SubfolderDlc, ContentRecordType::Data));
+
+    // A file without a folder adds nothing.
+    ManualContentProvider alone;
+    alone.AddEntriesFromGameFolder(MakeFile({0}));
+    alone.AddEntriesFromGameFolder(nullptr);
+    CHECK(alone.ListEntriesFilter({}, {}, {}).empty());
+}
+
+TEST_CASE("A program only an update has is not loaded from a disabled update",
+          "[core][file_sys][game_folder]") {
+    constexpr u64 Base = 0x0100ABCD00010000ULL;
+    constexpr u64 Update = GetUpdateTitleID(Base);
+    constexpr u32 Version = 0x20000;
+    const auto section = MakePfs0WithFiles({{"main", {0}}});
+    const auto meta = [](u64 title_id, TitleType type, u32 version, u16 programs) {
+        CNMTHeader header{};
+        header.title_id = title_id;
+        header.title_version = version;
+        header.type = type;
+        header.table_offset = sizeof(OptionalHeader);
+        header.number_content_entries = programs;
+        std::vector<ContentRecord> records(programs);
+        for (u16 i = 0; i < programs; ++i) {
+            records[i].type = ContentRecordType::Program;
+            records[i].nca_id.fill(static_cast<u8>(0x11 * (i + 1)));
+            records[i].id_offset = static_cast<u8>(i);
+        }
+        const CNMT cnmt{header, {}, records, {}};
+        return MakeDiscoveryNca(title_id, NcaHeader::ContentType::Meta,
+                                MakePfs0WithFiles({{"title.cnmt", cnmt.Serialize()}}));
+    };
+    GameFolder folder;
+    const auto game = folder.Add(
+        "game.nsp", MakePfs0WithFiles({
+                        {"base.cnmt.nca", meta(Base, TitleType::Application, 0, 1)},
+                        {"11111111111111111111111111111111.nca",
+                         MakeDiscoveryNca(Base, NcaHeader::ContentType::Program, section)},
+                    }));
+    folder.Add("update.nsp",
+               MakePfs0WithFiles({
+                   {"update.cnmt.nca", meta(Update, TitleType::Update, Version, 2)},
+                   {"11111111111111111111111111111111.nca",
+                    MakeDiscoveryNca(Update, NcaHeader::ContentType::Program, section)},
+                   {"22222222222222222222222222222222.nca",
+                    MakeDiscoveryNca(Update + 1, NcaHeader::ContentType::Program, section)},
+               }));
+
+    // As eden-cli registers them.
+    ManualContentProvider provider;
+    REQUIRE(provider.AddEntriesFromContainer(game));
+    provider.AddEntriesFromGameFolder(game);
+    REQUIRE(provider.HasEntry(Update + 1, ContentRecordType::Program));
+    Core::System system{Service::Account::ProfileStorage::Scratch};
+    system.SetContentProvider(std::make_unique<ContentProviderUnion>());
+    system.RegisterContentProvider(ContentProviderUnionSlot::FrontendManual, &provider);
+
+    // The user disables an update for the game, not for each of its programs.
+    auto& disabled = Settings::values.disabled_addons;
+    const auto previous = std::exchange(disabled, {});
+    SCOPE_EXIT {
+        disabled = previous;
+    };
+    const auto load = [&] { return Loader::GetLoader(system, game, Base, 1); };
+
+    const auto enabled = load();
+    REQUIRE(enabled != nullptr);
+    CHECK(enabled->GetFileType() == Loader::FileType::NCA);
+    u64 program_id = 0;
+    REQUIRE(enabled->ReadProgramId(program_id) == Loader::ResultStatus::Success);
+    CHECK(program_id == Base + 1);
+
+    for (const std::string& key : {std::string{"Update"}, fmt::format("Update@{}", Version)}) {
+        INFO(key);
+        disabled[Base] = {key};
+        const auto container = load();
+        REQUIRE(container != nullptr);
+        CHECK(container->GetFileType() == Loader::FileType::NSP);
+    }
 }
 
 TEST_CASE("Manual update registration ignores unsupported content record types", "[boot-version]") {

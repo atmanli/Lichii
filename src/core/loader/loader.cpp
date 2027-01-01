@@ -68,10 +68,11 @@ std::optional<IndexedProgram> ResolveIndexedProgram(Core::System& system, u64 pr
         return IndexedProgram{std::move(base), target_id, false};
     }
 
-    const auto update_id = FileSys::GetUpdateTitleID(target_id);
-    if (auto update = provider.GetEntryRaw(update_id, FileSys::ContentRecordType::Program)) {
+    // The same update PatchManager applies to the program, so not one the user disabled.
+    const FileSys::PatchManager patch{target_id, system.GetFileSystemController(), provider};
+    if (auto update = patch.GetEnabledUpdateProgram()) {
         LOG_INFO(Loader, "Program index {} has no base program, loading it from update {:016X}",
-                 program_index, update_id);
+                 program_index, FileSys::GetUpdateTitleID(target_id));
         return IndexedProgram{std::move(update), target_id, true};
     }
 

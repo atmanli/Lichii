@@ -546,6 +546,7 @@ void GpuSplit::Stop() {
     synced_writer_position = 0;
     queued_sync_release = 0;
     last_entry_start = 0;
+    front_page_tlb = {};
     back_entry_start = 0;
     {
         std::scoped_lock lock{fenced_mutex};
@@ -993,8 +994,7 @@ void GpuSplit::PublishFencedLanded() {
 
 namespace {
 
-/// Calls `func(device_address, size)` for each contiguous mapped piece of [address, address + size);
-/// nothing is read or written where no device memory is mapped.
+/// Stateless GPU->device range iteration (safe from any thread, including GPUBack).
 template <typename Func>
 void ForEachDeviceRange(const Tegra::MemoryManager& memory, GPUVAddr address, u64 size,
                         Func&& func) {
@@ -1017,6 +1017,43 @@ void ForEachDeviceRange(const Tegra::MemoryManager& memory, GPUVAddr address, u6
 
 } // Anonymous namespace
 
+std::optional<DAddr> GpuSplit::LookupFrontDeviceAddress(const Tegra::MemoryManager& memory,
+                                                        GPUVAddr address) const {
+    const GPUVAddr gpu_page = address & ~GPUVAddr{0xfff};
+    const u64 remap_serial = memory.RemapSerial();
+    auto& entry = front_page_tlb[static_cast<size_t>(
+        ((gpu_page >> 12) * 0x9E3779B97F4A7C15ULL) >> 58)];
+    if (entry.memory == &memory && entry.remap_serial == remap_serial &&
+        entry.gpu_page == gpu_page) [[likely]] {
+        return entry.device_page + (address & 0xfffULL);
+    }
+    const auto device = memory.GpuToCpuAddress(address);
+    if (device) {
+        entry = {&memory, remap_serial, gpu_page, *device & ~DAddr{0xfff}};
+    }
+    return device;
+}
+
+template <typename Func>
+void GpuSplit::ForEachFrontDeviceRange(const Tegra::MemoryManager& memory, GPUVAddr address,
+                                       u64 size, Func&& func) const {
+    constexpr GPUVAddr page_size = 0x1000;
+    if ((address & (page_size - 1)) + size <= page_size) [[likely]] {
+        if (const auto device = LookupFrontDeviceAddress(memory, address)) {
+            func(*device, size);
+        }
+        return;
+    }
+    const GPUVAddr end = address + size;
+    for (GPUVAddr begin = address; begin < end;) {
+        const auto [device, step] = memory.GpuToCpuSpan(begin, end - begin);
+        if (device) {
+            func(*device, step);
+        }
+        begin += step;
+    }
+}
+
 void GpuSplit::NoteWrite(const Tegra::MemoryManager& memory, GPUVAddr address, u64 size) {
     NoteWriteAt(memory, address, size, write_position);
 }
@@ -1031,12 +1068,12 @@ void GpuSplit::NoteWriteAt(const Tegra::MemoryManager& memory, GPUVAddr address,
         return;
     }
     if (size > MaxNotedBytes) {
-        ForEachDeviceRange(memory, address, size, [this, position](DAddr device, u64 bytes) {
+        ForEachFrontDeviceRange(memory, address, size, [this, position](DAddr device, u64 bytes) {
             NoteCoarseDeviceWriteAt(device, bytes, position);
         });
         return;
     }
-    ForEachDeviceRange(memory, address, size, [this, position](DAddr device, u64 bytes) {
+    ForEachFrontDeviceRange(memory, address, size, [this, position](DAddr device, u64 bytes) {
         NoteDeviceWriteAt(device, bytes, position);
     });
 }
@@ -1048,7 +1085,7 @@ void GpuSplit::NoteSemaphoreRelease(const Tegra::MemoryManager& memory, GPUVAddr
         NoteWrite(memory, address, size);
         return;
     }
-    const auto device = memory.GpuToCpuAddress(address);
+    const auto device = LookupFrontDeviceAddress(memory, address);
     if (!device) {
         NoteWrite(memory, address, size);
         return;
@@ -1117,7 +1154,7 @@ u64 GpuSplit::WritesTarget(const Tegra::MemoryManager& memory, GPUVAddr address,
         return std::max(any_or_shim, last_noted_write);
     }
     u64 target = any_or_shim;
-    ForEachDeviceRange(memory, address, size, [this, &target](DAddr device, u64 bytes) {
+    ForEachFrontDeviceRange(memory, address, size, [this, &target](DAddr device, u64 bytes) {
         target = std::max(target, DeviceWritesTarget(device, bytes));
     });
     return target;
@@ -1129,7 +1166,7 @@ u64 GpuSplit::MemoryWritesTarget(const Tegra::MemoryManager& memory, GPUVAddr ad
     if (size > MaxNotedBytes || address + size < address) {
         target = std::max(target, last_noted_write);
     } else {
-        ForEachDeviceRange(memory, address, size, [this, &target](DAddr device, u64 bytes) {
+        ForEachFrontDeviceRange(memory, address, size, [this, &target](DAddr device, u64 bytes) {
             target = std::max(target, DeviceWritesTarget(device, bytes));
         });
     }
@@ -1138,7 +1175,7 @@ u64 GpuSplit::MemoryWritesTarget(const Tegra::MemoryManager& memory, GPUVAddr ad
 
 u64 GpuSplit::OtherWritesTarget(const Tegra::MemoryManager& memory, GPUVAddr address) const {
     u64 target = last_unplaced_write;
-    ForEachDeviceRange(memory, address, sizeof(u32), [this, &target](DAddr device, u64 bytes) {
+    ForEachFrontDeviceRange(memory, address, sizeof(u32), [this, &target](DAddr device, u64 bytes) {
         target = std::max(target, DeviceWritesTarget(device, bytes, false));
     });
     return std::min(target, write_position);
@@ -1267,8 +1304,8 @@ void GpuSplit::NotePlacedWriter(const Tegra::MemoryManager& memory, GPUVAddr add
         NoteWriter();
         return;
     }
-    ForEachDeviceRange(memory, address, size,
-                       [this](DAddr device, u64 bytes) { NotePlacedWriter(device, bytes); });
+    ForEachFrontDeviceRange(memory, address, size,
+                            [this](DAddr device, u64 bytes) { NotePlacedWriter(device, bytes); });
 }
 
 u64 GpuSplit::PlacedWritersTarget(const Tegra::MemoryManager& memory, GPUVAddr address, u64 size,
@@ -1285,7 +1322,7 @@ u64 GpuSplit::PlacedWritersTarget(const Tegra::MemoryManager& memory, GPUVAddr a
         return 0;
     }
     u64 target = 0;
-    ForEachDeviceRange(memory, address, size, [&](DAddr device, u64 bytes) {
+    ForEachFrontDeviceRange(memory, address, size, [&](DAddr device, u64 bytes) {
         const DAddr dev_begin = device & ~DAddr{0xfff};
         const DAddr dev_end = (device + bytes + 0xfff) & ~DAddr{0xfff};
         for (u64 i = placed_head; i != placed_tail; ++i) {

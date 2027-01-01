@@ -1715,6 +1715,19 @@ private:
     [[nodiscard]] static u64 SetTarget(const WriteSet& set, u64 granule);
     void NoteDeviceWriteAt(DAddr address, u64 size, u64 position);
     void NoteCoarseDeviceWriteAt(DAddr address, u64 size, u64 position);
+    /// Front-only single-page GPU->device TLB (64 entries, keyed by MemoryManager + RemapSerial).
+    struct FrontPageTlbEntry {
+        const Tegra::MemoryManager* memory{};
+        u64 remap_serial{};
+        GPUVAddr gpu_page{~GPUVAddr{0}};
+        DAddr device_page{};
+    };
+    [[nodiscard]] std::optional<DAddr> LookupFrontDeviceAddress(
+        const Tegra::MemoryManager& memory, GPUVAddr address) const;
+    template <typename Func>
+    void ForEachFrontDeviceRange(const Tegra::MemoryManager& memory, GPUVAddr address, u64 size,
+                                 Func&& func) const;
+
     /// The position WaitForWrites waits for.
     [[nodiscard]] u64 WritesTarget(const Tegra::MemoryManager& memory, GPUVAddr address,
                                    u64 size) const;
@@ -1856,6 +1869,7 @@ private:
     u64 synced_writer_position{};
     u64 queued_sync_release{}; ///< NoteSync: the queued release that met the last acquire
     u64 last_entry_start{}; ///< Where the last entry sent starts
+    mutable std::array<FrontPageTlbEntry, 64> front_page_tlb{};
     struct SemaphoreWrite {
         u64 position; ///< write_position once it was sent
         /// Where `fenced`: the entry (EntryTag) whose fenced writes must have landed

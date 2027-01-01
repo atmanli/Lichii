@@ -1638,9 +1638,24 @@ bool Maxwell3D::WriteBoundConstantBuffer(u32 offset, const void* data, u32 bytes
     BoundConstantBuffer& bound =
         hit != nullptr ? *hit : bound_constant_buffers[bound_cb_next++ & (BoundConstBufferSlots - 1)];
     if (hit == nullptr) {
-        bound = {address,     size, host_serial, host_serial, tic,
-                 tic_size,    tsc,  tsc_size,    0,           ~DAddr{0},
-                 nullptr,     full_fast_draw};
+        bound = BoundConstantBuffer{
+            .address = address,
+            .size = size,
+            .map_serial = host_serial,
+            .host_serial = host_serial,
+            .tic = tic,
+            .tic_size = tic_size,
+            .tsc = tsc,
+            .tsc_size = tsc_size,
+            .device = 0,
+            .cached_page = ~DAddr{0},
+            .cached_page_ptr = nullptr,
+            .clean_gpu_page = ~DAddr{0},
+            .clean_gpu_gen = 0,
+            .cached_dev_page = ~DAddr{0},
+            .cached_uncache_gen = 0,
+            .checked_headers = full_fast_draw,
+        };
         const std::optional<DAddr> device =
             address != 0 && size != 0 && memory_manager.IsContinuousRange(address, size)
                 ? memory_manager.GpuToCpuAddress(address)
@@ -1755,9 +1770,36 @@ bool Maxwell3D::WriteBoundConstantBuffer(u32 offset, const void* data, u32 bytes
         single_page_ptr != nullptr
             ? single_page_matches()
             : memory_manager.ConstantBufferDataMatches(device, data, bytes);
-    const bool cached_unchanged =
-        matches && !Tegra::Nx2MayBeGpuWritten(device, bytes) &&
-        memory_manager.IsDeviceRangeCached(device, bytes);
+    bool cached_unchanged = false;
+    if (matches) {
+        const bool single_page = single_page_ptr != nullptr;
+        const DAddr dev_page = device >> Core::DEVICE_PAGEBITS;
+        bool may_be_gpu_written = false;
+        const u64 gpu_gen = Tegra::Nx2GpuWrittenGeneration();
+        if (single_page && bound.clean_gpu_page == dev_page && bound.clean_gpu_gen == gpu_gen)
+            [[likely]] {
+            may_be_gpu_written = false;
+        } else {
+            may_be_gpu_written = Tegra::Nx2MayBeGpuWritten(device, bytes);
+            if (!may_be_gpu_written && single_page) {
+                bound.clean_gpu_page = dev_page;
+                bound.clean_gpu_gen = gpu_gen;
+            }
+        }
+        if (!may_be_gpu_written) {
+            const u64 uncache_gen = memory_manager.DeviceUncacheGeneration();
+            if (single_page && bound.cached_dev_page == dev_page &&
+                bound.cached_uncache_gen == uncache_gen) [[likely]] {
+                cached_unchanged = true;
+            } else if (memory_manager.IsDeviceRangeCached(device, bytes)) {
+                cached_unchanged = true;
+                if (single_page) {
+                    bound.cached_dev_page = dev_page;
+                    bound.cached_uncache_gen = uncache_gen;
+                }
+            }
+        }
+    }
     const bool skip_delta =
         cached_unchanged && (!full_fast_draw || FastDraw::HandleMemoryUnchanged());
     if (!skip_delta) {

@@ -3663,14 +3663,18 @@ FramebufferId TextureCache<P>::GetFramebufferId(const RenderTargets& key) {
 }
 
 template <class P>
-void TextureCache<P>::WriteMemory(DAddr cpu_addr, size_t size) {
+void TextureCache<P>::WriteMemory(DAddr cpu_addr, size_t size, bool faulted) {
     VideoCommon::GpuSplit::RenderOwned("TextureCache::WriteMemory");
     if (!async_overlap_downloads.empty()) {
         KeepGuestWrite(cpu_addr, size);
     }
     ClearStale(cpu_addr, size);
-    ForEachImageInRegion(cpu_addr, size, [this, cpu_addr, size](ImageId image_id, Image& image) {
+    ForEachImageInRegion(cpu_addr, size, [=, this](ImageId image_id, Image& image) {
         MarkImageWritten(image_id, image, cpu_addr, size);
+        // Images of which only some parts are dirty stay tracked.
+        if (faulted && True(image.flags & ImageFlagBits::Tracked)) {
+            UntrackFaultedPages(image, image_id, cpu_addr, size);
+        }
     });
 }
 
@@ -3989,6 +3993,7 @@ void TextureCache<P>::SyncComputeStorageWrite(BufferType src_buffer, u64 src_off
             if (False(image.flags & ImageFlagBits::Tracked)) {
                 TrackImage(image, image_id);
             }
+            TrackFaultedPages(image, image_id);
             MarkModification(image);
             image.buffer_tick = modification_tick;
         }
@@ -5488,6 +5493,7 @@ void TextureCache<P>::RefreshContents(Image& image, ImageId image_id) {
     if (False(image.flags & ImageFlagBits::Tracked)) {
         TrackImage(image, image_id);
     }
+    TrackFaultedPages(image, image_id);
     if (True(image.flags & ImageFlagBits::SparseTiles)) {
         RefreshSparseTiles(image);
         ClearRtHistory(image_id, image);
@@ -8370,6 +8376,7 @@ void TextureCache<P>::TrackImage(ImageBase& image, ImageId image_id) {
 template <class P>
 void TextureCache<P>::UntrackImage(ImageBase& image, ImageId image_id) {
     ASSERT(True(image.flags & ImageFlagBits::Tracked));
+    TrackFaultedPages(image, image_id);
     image.flags &= ~ImageFlagBits::Tracked;
     if (False(image.flags & ImageFlagBits::Sparse)) {
         if (image.cpu_addr < ~(1ULL << 40)) {
@@ -8388,6 +8395,71 @@ void TextureCache<P>::UntrackImage(ImageBase& image, ImageId image_id) {
         const std::size_t size = map.size;
         device_memory.UpdatePagesCachedCount(cpu_addr, size, -1);
         ForgetReadTraps(cpu_addr, size);
+    }
+}
+
+template <class P>
+template <typename Func>
+void TextureCache<P>::ForEachTrackedRange(const ImageBase& image, ImageId image_id, Func&& func) {
+    if (False(image.flags & ImageFlagBits::Sparse)) {
+        if (image.cpu_addr < ~(1ULL << 40)) {
+            func(image.cpu_addr, image.guest_size_bytes);
+        }
+        return;
+    }
+    const auto it = sparse_views.find(image_id);
+    ASSERT(it != sparse_views.end());
+    for (const ImageMapId map_view_id : it->second) {
+        const ImageMapView& map = slot_map_views[map_view_id];
+        func(map.cpu_addr, map.size);
+    }
+}
+
+template <class P>
+void TextureCache<P>::UntrackFaultedPages(ImageBase& image, ImageId image_id, DAddr cpu_addr,
+                                          size_t size) {
+    ASSERT(True(image.flags & ImageFlagBits::Tracked));
+    for (DAddr page = Common::AlignDown(cpu_addr, Core::DEVICE_PAGESIZE); page < cpu_addr + size;
+         page += Core::DEVICE_PAGESIZE) {
+        const auto at = std::ranges::lower_bound(image.faulted_pages, page);
+        if (at != image.faulted_pages.end() && *at == page) {
+            continue;
+        }
+        bool tracked = false;
+        ForEachTrackedRange(image, image_id, [&](DAddr begin, size_t range_size) {
+            if (begin < page + Core::DEVICE_PAGESIZE && page < begin + range_size) {
+                device_memory.UpdatePagesCachedCount(page, Core::DEVICE_PAGESIZE, -1);
+                tracked = true;
+            }
+        });
+        if (tracked) {
+            ForgetReadTraps(page, Core::DEVICE_PAGESIZE);
+            image.faulted_pages.insert(at, page);
+        }
+    }
+}
+
+template <class P>
+void TextureCache<P>::TrackFaultedPages(ImageBase& image, ImageId image_id) {
+    const auto pages = std::exchange(image.faulted_pages, {});
+    for (size_t first = 0; first < pages.size();) {
+        size_t last = first + 1;
+        while (last < pages.size() && pages[last] == pages[last - 1] + Core::DEVICE_PAGESIZE) {
+            ++last;
+        }
+        const DAddr run_begin = pages[first];
+        const DAddr run_end = pages[last - 1] + Core::DEVICE_PAGESIZE;
+        ForEachTrackedRange(image, image_id, [&](DAddr range_begin, size_t range_size) {
+            const DAddr begin = (std::max)(run_begin, range_begin);
+            const DAddr end = (std::min<DAddr>)(run_end, range_begin + range_size);
+            if (begin < end) {
+                device_memory.UpdatePagesCachedCount(begin, end - begin, 1);
+                if (True(image.flags & ImageFlagBits::GpuModified)) {
+                    ArmReadTraps(begin, end - begin);
+                }
+            }
+        });
+        first = last;
     }
 }
 
@@ -9175,6 +9247,7 @@ void TextureCache<P>::PrepareImage(ImageId image_id, bool is_modification, bool 
         if (False(image.flags & ImageFlagBits::Tracked)) {
             TrackImage(image, image_id);
         }
+        TrackFaultedPages(image, image_id);
     } else {
         RefreshContents(image, image_id);
         if (!image.aliased_images.empty()) {
@@ -9190,6 +9263,9 @@ void TextureCache<P>::PrepareImage(ImageId image_id, bool is_modification, bool 
                          image.gpu_addr);
                 if (BackSparseTilesWhole(image)) {
                     image.dirty_ranges.clear();
+                    // RefreshContents may have put the refresh off for lack of memory, without
+                    // tracking them.
+                    TrackFaultedPages(image, image_id);
                     RefreshSparseTiles(image);
                     ClearRtHistory(image_id, image);
                 } else {

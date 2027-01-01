@@ -80,6 +80,7 @@ add_executable(tests
     core/general_channel.cpp
     core/hle_reply_address.cpp
     core/home_menu.cpp
+    core/vsync_manager.cpp
     core/window_system.cpp
     core/applet_system_data.cpp
     core/applet_window_replies.cpp

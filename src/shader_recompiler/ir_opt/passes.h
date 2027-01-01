@@ -42,6 +42,10 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
 /// How many times this thread has run the texture pass's handle search (for tests).
 [[nodiscard]] u64 TrackCalls();
 void LimitSampledTextureArrays(IR::Program& program, const HostTranslateInfo& host_info);
+/// Cuts the arrays of storage images and texel buffers that no instruction uses any more to one
+/// element. Refuses a stage with another that the host can't index or has no room for, or with an
+/// array of texel buffers, whose indexing the renderer doesn't enable.
+void CheckStorageImageArrays(IR::Program& program, const HostTranslateInfo& host_info);
 /// Shrinks the texture arrays of a pipeline's stages to fit the descriptor set limits, which count
 /// every stage; LimitSampledTextureArrays sizes a stage's arrays as if it had them to itself
 void LimitPipelineSampledTextureArrays(std::span<IR::Program* const> programs,

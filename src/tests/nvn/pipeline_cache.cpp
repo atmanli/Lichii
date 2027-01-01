@@ -14,8 +14,10 @@
 #include <catch2/generators/catch_generators.hpp>
 
 #include "shader_recompiler/vtx/program_header.h"
+#include "video_core/nvn/state_layouts.h"
 #include "video_core/renderer_vulkan/nvn/nvn_pipeline_disk.h"
 #include "video_core/renderer_vulkan/nvn/nvn_pipeline_library.h"
+#include "video_core/renderer_vulkan/nvn/nvn_pipeline_state.h"
 #include "video_core/renderer_vulkan/nvn/nvn_program_warmup.h"
 #include "video_core/renderer_vulkan/nvn/nvn_recipe_schedule.h"
 
@@ -254,4 +256,27 @@ TEST_CASE("Recorded pipelines of the programs a game has loaded are prepared fir
         CHECK(seen.insert(pick->index).second);
     }
     CHECK(seen.size() == COUNT);
+}
+
+TEST_CASE("NVN shaders get a second blend source only where the first target blends",
+          "[nvn][dual_source]") {
+    namespace VCN = VideoCommon::Nvn;
+    constexpr u32 src1_color = 0x10;
+    Vulkan::Nvn::GraphicsFixedState state{};
+    state.color = VCN::ColorState::WithBlendEnabled(state.color, 0, true);
+    state.blend[0] = VCN::BlendState::WithDstRgbFunc(VCN::BlendState::Defaults(), src1_color);
+    REQUIRE(Vulkan::Nvn::UsesDualSourceBlend(state));
+
+    const auto second_source = [&state](VkFormat format) {
+        Vulkan::Nvn::RenderPassKey targets{};
+        targets.color[0] = format;
+        return Vulkan::Nvn::MakeTranslationState(state, targets, {}, false).dual_source_blend != 0;
+    };
+    CHECK(second_source(VK_FORMAT_R8G8B8A8_UNORM));
+    CHECK(second_source(VK_FORMAT_R16G16B16A16_SFLOAT));
+    CHECK_FALSE(second_source(VK_FORMAT_R8G8B8A8_UINT));
+    CHECK_FALSE(second_source(VK_FORMAT_R32_SINT));
+
+    state.color = VCN::ColorState::WithBlendEnabled(state.color, 0, false);
+    CHECK_FALSE(second_source(VK_FORMAT_R8G8B8A8_UNORM));
 }

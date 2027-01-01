@@ -20,9 +20,11 @@
 #include "common/scope_exit.h"
 #include "core/core.h"
 #include "core/core_timing.h"
+#include "core/file_sys/program_metadata.h"
 #include "core/hle/kernel/k_memory_manager.h"
 #include "core/hle/kernel/k_page_buffer.h"
 #include "core/hle/kernel/k_page_group.h"
+#include "core/hle/kernel/k_process.h"
 #include "core/hle/kernel/k_shared_memory.h"
 #include "core/hle/kernel/k_system_resource.h"
 #include "core/hle/kernel/k_thread.h"
@@ -80,7 +82,7 @@ TEST_CASE("CommitBacking checks requests against the exact guest memory size",
 }
 
 #ifdef _WIN32
-TEST_CASE("Windows guest memory is committed as it is handed out or mapped",
+TEST_CASE("Windows guest memory is committed as it is handed out or first used",
           "[host_memory_commit]") {
     Common::HostMemory memory{Backing, Virtual};
     u8* const backing = memory.BackingBasePointer();
@@ -96,19 +98,20 @@ TEST_CASE("Windows guest memory is committed as it is handed out or mapped",
     CHECK(Query(backing + 0x20000).State == MEM_RESERVE);
 
     memory.Map(0x40000, 0x30000, 0x2000, ReadWrite, false);
-    CHECK(Query(backing + 0x30000).State == MEM_COMMIT);
+    CHECK(Query(backing + 0x30000).State == MEM_RESERVE);
     u8* const view = memory.VirtualBasePointer() + 0x40000;
     view[0] = 0x5a;
+    CHECK(Query(backing + 0x30000).State == MEM_COMMIT);
     CHECK(backing[0x30000] == 0x5a);
     memory.Protect(0x40000, 0x1000, Common::MemoryPermission::Read);
     CHECK(Query(view).Protect == PAGE_READONLY);
 
-    // Out of commit, Map leaves the range unmapped instead of a view over reserved pages.
+    // Out of commit, memory handed out is refused. Mapping it needs no commit.
     Common::HostMemoryTestAccess::FailCommits(memory, true);
     CHECK_FALSE(memory.MarkUsed(0x60000, 0x1000));
     memory.Map(0x80000, 0x70000, 0x1000, ReadWrite, false);
     CHECK(Query(backing + 0x70000).State == MEM_RESERVE);
-    CHECK(Query(memory.VirtualBasePointer() + 0x80000).Type != MEM_MAPPED);
+    CHECK(Query(memory.VirtualBasePointer() + 0x80000).Type == MEM_MAPPED);
     Common::HostMemoryTestAccess::FailCommits(memory, false);
     CHECK(Query(backing + 0x60000).State == MEM_RESERVE);
 }
@@ -291,6 +294,7 @@ TEST_CASE("A write that still faults after the vectored handler is caught",
 
 TEST_CASE("A section's teardown waits for a fault handler that accepted it",
           "[host_memory_commit]") {
+    const u64 uncommitted = Common::HostMemory::UncommittedGuestBytes();
     auto memory = std::make_unique<Common::HostMemory>(Backing, Virtual);
     u8* const backing = memory->BackingBasePointer();
     REQUIRE(backing != nullptr);
@@ -365,6 +369,8 @@ TEST_CASE("A section's teardown waits for a fault handler that accepted it",
     CHECK(page.State == MEM_RESERVE);
     CHECK(g_handler_resumed.load() == 1);
     CHECK(teardown_done.load() == 2);
+    // What the handler committed meanwhile is counted once.
+    CHECK(Common::HostMemory::UncommittedGuestBytes() == uncommitted);
     // Once the handler let go, the teardown may unmap before the retried store runs: the order
     // above is what the hold guarantees, the store's fate is not.
     if (!written.load()) {
@@ -487,6 +493,78 @@ TEST_CASE("An allocation that doesn't fit in the host's commit takes none of it"
     Access::SetCommitRoom(buffer, Access::UnlimitedCommitRoom);
     CHECK(allocate().IsSuccess());
     CHECK(manager.GetFreeSize(Manager::Pool::Application) == free_before);
+
+    system.CoreTiming().ClearPendingEvents();
+    kernel.Shutdown();
+    kernel.SetCurrentEmuThread(nullptr);
+    kernel.UnregisterKernelObject(&bootstrap);
+}
+
+TEST_CASE("The kernel hands out a large block without committing it",
+          "[core][kernel][host_memory_commit]") {
+    ScopedSystemTestContext environment;
+    Core::System system;
+    system.Initialize();
+    auto& kernel = system.Kernel();
+    Kernel::KThread bootstrap{kernel};
+    REQUIRE(Kernel::KThread::InitializeDummyThread(system, &bootstrap, nullptr).IsSuccess());
+    kernel.SetCurrentEmuThread(&bootstrap);
+    kernel.Initialize();
+
+    using Manager = Kernel::KMemoryManager;
+    auto& manager = kernel.MemoryManager();
+    auto& buffer = system.DeviceMemory().buffer;
+    const u32 option = Manager::EncodeOption(Manager::Pool::Application,
+                                             Manager::Direction::FromFront);
+    const size_t free_before = manager.GetFreeSize(Manager::Pool::Application);
+    const u64 committed_before = buffer.CommittedBytes();
+    {
+        Kernel::KPageGroup group{kernel,
+                                 kernel.GetSystemSystemResource().GetBlockInfoManagerPointer()};
+        REQUIRE(manager.AllocateAndOpen(&group, 0x10000, option).IsSuccess()); // 256 MiB
+        for (const auto& block : group) {
+            buffer.ClearBackingRegion(GetInteger(block.GetAddress()) - Core::DramMemoryMap::Base,
+                                      block.GetSize(), 0);
+        }
+        CHECK(buffer.CommittedBytes() == committed_before);
+        u8* const first = system.DeviceMemory().GetPointer<u8>(group.begin()->GetAddress());
+        *first = 0x5a;
+        CHECK(buffer.CommittedBytes() == (committed_before != 0 ? committed_before + 0x10000 : 0));
+        group.Close(kernel);
+    }
+    CHECK(manager.GetFreeSize(Manager::Pool::Application) == free_before);
+
+    system.CoreTiming().ClearPendingEvents();
+    kernel.Shutdown();
+    kernel.SetCurrentEmuThread(nullptr);
+    kernel.UnregisterKernelObject(&bootstrap);
+}
+
+TEST_CASE("A game's code is committed before the loader writes it",
+          "[core][kernel][host_memory_commit]") {
+    ScopedSystemTestContext environment;
+    Core::System system;
+    system.Initialize();
+    auto& kernel = system.Kernel();
+    Kernel::KThread bootstrap{kernel};
+    REQUIRE(Kernel::KThread::InitializeDummyThread(system, &bootstrap, nullptr).IsSuccess());
+    kernel.SetCurrentEmuThread(&bootstrap);
+    kernel.Initialize();
+
+    auto& buffer = system.DeviceMemory().buffer;
+    constexpr size_t CodeSize = size_t{64} << 20;
+    Kernel::KProcess* const process = Kernel::KProcess::Create(kernel);
+    REQUIRE(process != nullptr);
+    [[maybe_unused]] const u64 before = buffer.CommittedBytes();
+    REQUIRE(process->LoadFromMetadata(kernel, FileSys::ProgramMetadata::GetDefault(), CodeSize, 0, 0)
+                .IsSuccess());
+    Kernel::KProcess::Register(kernel, process);
+#ifdef _WIN32
+    if (before != 0) {
+        CHECK(buffer.CommittedBytes() >= before + CodeSize);
+    }
+#endif
+    process->Close(kernel);
 
     system.CoreTiming().ClearPendingEvents();
     kernel.Shutdown();

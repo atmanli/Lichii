@@ -7,11 +7,13 @@
 #include <mutex>
 #include <new>
 #include <span>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
+#include <catch2/generators/catch_generators_range.hpp>
 
 #include "common/settings.h"
 #include "video_core/renderer_vulkan/vk_state_tracker.h"
@@ -26,6 +28,7 @@
 #include "video_core/renderer_vulkan/vk_staging_buffer_pool.h"
 #include "video_core/renderer_vulkan/vk_texture_cache.h"
 #include "video_core/renderer_vulkan/vk_update_descriptor.h"
+#include "video_core/texture_cache/image_view_info.h"
 #include "video_core/vulkan_common/vulkan_memory_allocator.h"
 
 namespace {
@@ -45,15 +48,16 @@ struct ScopedResolution {
     const Settings::ResolutionSetup previous = Settings::values.resolution_setup.GetValue();
 };
 
-/// Watches a device: the layouts the barriers it records take each image from, the aspects they name
-/// and the sizes of the framebuffers it makes, in order. It counts the depth and stencil clears, and
-/// can run out of memory for framebuffers.
+/// Watches a device: the layouts the barriers it records take each image from and to, the aspects
+/// they name and the sizes of the framebuffers it makes, in order. It counts the depth and stencil
+/// clears, and can run out of memory for framebuffers.
 class DeviceWatch {
 public:
     explicit DeviceWatch(Vulkan::Device& device)
         : dispatch{const_cast<Vulkan::vk::DeviceDispatch&>(device.GetDispatchLoader())} {
         original = dispatch;
         old_layouts.clear();
+        new_layouts.clear();
         aspects.clear();
         framebuffers.clear();
         zeta_clears = 0;
@@ -119,10 +123,26 @@ public:
         return it == old_layouts.end() ? std::vector<VkImageLayout>{} : it->second;
     }
 
+    std::vector<VkImageLayout> NewLayouts(VkImage image) const {
+        std::scoped_lock lock{mutex};
+        const auto it = new_layouts.find(image);
+        return it == new_layouts.end() ? std::vector<VkImageLayout>{} : it->second;
+    }
+
     std::vector<VkImageAspectFlags> Aspects(VkImage image) const {
         std::scoped_lock lock{mutex};
         const auto it = aspects.find(image);
         return it == aspects.end() ? std::vector<VkImageAspectFlags>{} : it->second;
+    }
+
+    /// The images the barriers were for.
+    std::vector<VkImage> Images() const {
+        std::scoped_lock lock{mutex};
+        std::vector<VkImage> images;
+        for (const auto& [image, layouts] : old_layouts) {
+            images.push_back(image);
+        }
+        return images;
     }
 
     /// How many images the barriers were for.
@@ -150,12 +170,14 @@ private:
         std::scoped_lock lock{mutex};
         for (const Barrier& barrier : barriers) {
             old_layouts[barrier.image].push_back(barrier.oldLayout);
+            new_layouts[barrier.image].push_back(barrier.newLayout);
             aspects[barrier.image].push_back(barrier.subresourceRange.aspectMask);
         }
     }
 
     static inline std::mutex mutex;
     static inline std::map<VkImage, std::vector<VkImageLayout>> old_layouts;
+    static inline std::map<VkImage, std::vector<VkImageLayout>> new_layouts;
     static inline std::map<VkImage, std::vector<VkImageAspectFlags>> aspects;
     static inline std::vector<std::pair<u32, u32>> framebuffers;
     static inline Vulkan::vk::DeviceDispatch original;
@@ -169,12 +191,25 @@ enum class S8Uint {
     Unsupported,
 };
 
-/// A test device, made again if the driver has to seem to support less of S8_UINT.
+/// A test device, made again if the driver has to seem to support less of S8_UINT, or to lack
+/// VK_EXT_shader_stencil_export.
 struct TestDevice : VideoCore::Tests::VulkanTestDevice {
-    explicit TestDevice(S8Uint s8_uint_) {
-        if (s8_uint_ == S8Uint::AsIs) {
+    explicit TestDevice(S8Uint s8_uint_, bool has_stencil_export) {
+        if (s8_uint_ == S8Uint::AsIs && has_stencil_export) {
             return;
         }
+        if (s8_uint_ != S8Uint::AsIs) {
+            HideS8Uint(s8_uint_);
+        }
+        if (!has_stencil_export) {
+            HideStencilExport();
+        }
+        const VkPhysicalDevice physical = device->GetPhysical();
+        device.emplace(**instance, Vulkan::vk::PhysicalDevice(physical, dld), VK_NULL_HANDLE, dld);
+    }
+
+private:
+    void HideS8Uint(S8Uint s8_uint_) {
         s8_uint = s8_uint_;
         get_format_properties = dld.vkGetPhysicalDeviceFormatProperties;
         dld.vkGetPhysicalDeviceFormatProperties = [](VkPhysicalDevice physical, VkFormat format,
@@ -188,16 +223,34 @@ struct TestDevice : VideoCore::Tests::VulkanTestDevice {
                     ~(VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT);
             }
         };
-        const VkPhysicalDevice physical = device->GetPhysical();
-        device.emplace(**instance, Vulkan::vk::PhysicalDevice(physical, dld), VK_NULL_HANDLE, dld);
+    }
+
+    void HideStencilExport() {
+        enumerate_extensions = dld.vkEnumerateDeviceExtensionProperties;
+        dld.vkEnumerateDeviceExtensionProperties = [](VkPhysicalDevice physical, const char* layer,
+                                                      u32* count,
+                                                      VkExtensionProperties* properties) {
+            const VkResult result = enumerate_extensions(physical, layer, count, properties);
+            if (properties) {
+                for (VkExtensionProperties& extension : std::span{properties, *count}) {
+                    if (std::string_view{extension.extensionName} ==
+                        VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME) {
+                        extension.extensionName[0] = '\0';
+                    }
+                }
+            }
+            return result;
+        };
     }
 
     static inline S8Uint s8_uint;
     static inline PFN_vkGetPhysicalDeviceFormatProperties get_format_properties;
+    static inline PFN_vkEnumerateDeviceExtensionProperties enumerate_extensions;
 };
 
 struct Harness {
-    explicit Harness(S8Uint s8_uint = S8Uint::AsIs) : test{s8_uint} {}
+    explicit Harness(S8Uint s8_uint = S8Uint::AsIs, bool has_stencil_export = true)
+        : test{s8_uint, has_stencil_export} {}
 
     TestDevice test;
     DeviceWatch watch{*test.device};
@@ -241,6 +294,71 @@ std::vector<VideoCommon::BufferImageCopy> WholeCopy() {
         .image_offset = {0, 0, 0},
         .image_extent = {Size, Size, 1},
     }};
+}
+
+VideoCommon::ImageInfo SingleSampledInfo(PixelFormat format) {
+    VideoCommon::ImageInfo info = MultisampledInfo(format);
+    info.num_samples = 1;
+    return info;
+}
+
+std::vector<VideoCommon::ImageCopy> WholeImageCopy() {
+    return {{
+        .src_subresource = {.base_level = 0, .base_layer = 0, .num_layers = 1},
+        .dst_subresource = {.base_level = 0, .base_layer = 0, .num_layers = 1},
+        .src_offset = {0, 0, 0},
+        .dst_offset = {0, 0, 0},
+        .extent = {Size, Size, 1},
+    }};
+}
+
+VkFormat HostFormat(const Harness& h, PixelFormat format) {
+    return Vulkan::MaxwellToVK::SurfaceFormat(*h.test.device, Vulkan::FormatType::Optimal, false,
+                                              format)
+        .format;
+}
+
+constexpr VkImageAspectFlags DepthAndStencil =
+    VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+
+/// A guest format and the aspects that barriers for its images name on a driver without S8_UINT.
+struct FormatAspects {
+    PixelFormat format;
+    VkImageAspectFlags aspects;
+};
+
+/// Stencil alone, and other formats whose barriers name the guest's aspects.
+constexpr FormatAspects BarrierFormats[]{
+    {PixelFormat::S8_UINT, DepthAndStencil},
+    {PixelFormat::A8B8G8R8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT},
+    {PixelFormat::D32_FLOAT, VK_IMAGE_ASPECT_DEPTH_BIT},
+    {PixelFormat::D24_UNORM_S8_UINT, DepthAndStencil},
+};
+
+/// Formats with a multisampled upload.
+constexpr FormatAspects MultisampledFormats[]{
+    {PixelFormat::D24_UNORM_S8_UINT, DepthAndStencil},
+    {PixelFormat::D32_FLOAT_S8_UINT, DepthAndStencil},
+    {PixelFormat::D32_FLOAT, VK_IMAGE_ASPECT_DEPTH_BIT},
+    {PixelFormat::A8B8G8R8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT},
+};
+
+/// Checks that at least `least` barriers were recorded for `image`, that all of them name `aspects`
+/// and that each takes the image from the layout the one before left it in. The first one takes it
+/// from UNDEFINED and the last one leaves it in GENERAL, the layout render passes expect.
+void CheckBarriers(const Harness& h, VkImage image, VkImageAspectFlags aspects, size_t least) {
+    const std::vector<VkImageAspectFlags> named = h.watch.Aspects(image);
+    const std::vector<VkImageLayout> from = h.watch.OldLayouts(image);
+    const std::vector<VkImageLayout> to = h.watch.NewLayouts(image);
+    REQUIRE(named.size() >= least);
+    CHECK(std::ranges::count(named, aspects) == std::ssize(named));
+    VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    for (size_t i = 0; i < from.size(); ++i) {
+        CAPTURE(i);
+        CHECK(from[i] == layout);
+        layout = to[i];
+    }
+    CHECK(layout == VK_IMAGE_LAYOUT_GENERAL);
 }
 
 } // Anonymous namespace
@@ -334,6 +452,209 @@ TEST_CASE("Stencil alone in a format with depth gets its layout with both aspect
     REQUIRE_FALSE(aspects.empty());
     constexpr VkImageAspectFlags Both = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
     CHECK(std::ranges::count(aspects, Both) == std::ssize(aspects));
+}
+
+TEST_CASE("The first contents of an image give every aspect of its host format a layout",
+          "[video_core][vulkan][scale_draw]") {
+    const auto [format, aspects] = GENERATE(from_range(BarrierFormats));
+    const bool upload = GENERATE(true, false);
+    CAPTURE(format, upload);
+    Harness h{S8Uint::Unsupported};
+    if (HostFormat(h, format) == VK_FORMAT_S8_UINT) {
+        SKIP("No format with depth and stencil can take the place of S8_UINT");
+    }
+    Vulkan::Image image(h.runtime, SingleSampledInfo(format), 0x10000000, 0);
+    REQUIRE_FALSE(image.OutOfMemory());
+    // Twice: the second one has to find the layout that the first one left
+    if (upload) {
+        const std::vector<VideoCommon::BufferImageCopy> copies = WholeCopy();
+        const Vulkan::StagingBufferRef map = h.runtime.UploadStagingBuffer(copies[0].buffer_size);
+        std::ranges::fill(map.mapped_span, u8{});
+        image.UploadMemory(map, copies);
+        image.UploadMemory(map, copies);
+    } else {
+        h.runtime.ClearZeroImage(image);
+        h.runtime.ClearZeroImage(image);
+    }
+    h.Finish();
+    // Two for each
+    CheckBarriers(h, image.Handle(), aspects, 4);
+}
+
+TEST_CASE("The barriers of an image copy name every aspect of the host formats",
+          "[video_core][vulkan][scale_draw]") {
+    const auto [format, aspects] = GENERATE(from_range(BarrierFormats));
+    CAPTURE(format);
+    Harness h{S8Uint::Unsupported};
+    if (HostFormat(h, format) == VK_FORMAT_S8_UINT) {
+        SKIP("No format with depth and stencil can take the place of S8_UINT");
+    }
+    Vulkan::Image src(h.runtime, SingleSampledInfo(format), 0x10000000, 0);
+    Vulkan::Image dst(h.runtime, SingleSampledInfo(format), 0x20000000, 0);
+    REQUIRE_FALSE(src.OutOfMemory());
+    REQUIRE_FALSE(dst.OutOfMemory());
+    h.runtime.TransitionImageLayout(src);
+    h.runtime.TransitionImageLayout(dst);
+    h.runtime.CopyImage(dst, src, WholeImageCopy());
+    h.Finish();
+    // The first layout, then one before the copy and one after it
+    CheckBarriers(h, src.Handle(), aspects, 3);
+    CheckBarriers(h, dst.Handle(), aspects, 3);
+}
+
+TEST_CASE("The barriers of a copy between stencil and color name every aspect of each host format",
+          "[video_core][vulkan][scale_draw]") {
+    const bool from_stencil = GENERATE(true, false);
+    CAPTURE(from_stencil);
+    constexpr PixelFormat format = PixelFormat::S8_UINT;
+    Harness h{S8Uint::Unsupported};
+    if (HostFormat(h, format) == VK_FORMAT_S8_UINT) {
+        SKIP("No format with depth and stencil can take the place of S8_UINT");
+    }
+    Vulkan::Image stencil(h.runtime, SingleSampledInfo(format), 0x10000000, 0);
+    Vulkan::Image color(h.runtime, SingleSampledInfo(PixelFormat::R8_UNORM), 0x20000000, 0);
+    REQUIRE_FALSE(stencil.OutOfMemory());
+    REQUIRE_FALSE(color.OutOfMemory());
+    h.runtime.TransitionImageLayout(stencil);
+    h.runtime.TransitionImageLayout(color);
+    if (from_stencil) {
+        h.runtime.ReinterpretImage(color, stencil, WholeImageCopy());
+    } else {
+        h.runtime.ReinterpretImage(stencil, color, WholeImageCopy());
+    }
+    h.Finish();
+    CheckBarriers(h, stencil.Handle(), DepthAndStencil, 3);
+    CheckBarriers(h, color.Handle(), VK_IMAGE_ASPECT_COLOR_BIT, 3);
+}
+
+TEST_CASE("The barriers of an image download name every aspect of the host format",
+          "[video_core][vulkan][scale_draw]") {
+    const auto [format, aspects] = GENERATE(from_range(BarrierFormats));
+    CAPTURE(format);
+    Harness h{S8Uint::Unsupported};
+    if (HostFormat(h, format) == VK_FORMAT_S8_UINT) {
+        SKIP("No format with depth and stencil can take the place of S8_UINT");
+    }
+    Vulkan::Image image(h.runtime, SingleSampledInfo(format), 0x10000000, 0);
+    REQUIRE_FALSE(image.OutOfMemory());
+    h.runtime.TransitionImageLayout(image);
+    const std::vector<VideoCommon::BufferImageCopy> copies = WholeCopy();
+    const Vulkan::StagingBufferRef map = h.runtime.DownloadStagingBuffer(copies[0].buffer_size);
+    REQUIRE(image.TryDownloadMemory(map, copies));
+    h.Finish();
+    CheckBarriers(h, image.Handle(), aspects, 3);
+}
+
+TEST_CASE("The barriers of a multisampled upload name every aspect of the image and its scratch",
+          "[video_core][vulkan][scale_draw]") {
+    const auto [format, aspects] = GENERATE(from_range(MultisampledFormats));
+    // Without it only the depth of the scratch image is written
+    const bool has_stencil_export = GENERATE(true, false);
+    CAPTURE(format, has_stencil_export);
+    Harness h{S8Uint::AsIs, has_stencil_export};
+    if (!has_stencil_export) {
+        REQUIRE_FALSE(h.test.device->IsExtShaderStencilExportSupported());
+    }
+    Vulkan::Image image(h.runtime, MultisampledInfo(format), 0x10000000, 0);
+    REQUIRE_FALSE(image.OutOfMemory());
+    const std::vector<VideoCommon::BufferImageCopy> copies = WholeCopy();
+    const Vulkan::StagingBufferRef map = h.runtime.UploadStagingBuffer(copies[0].buffer_size);
+    std::ranges::fill(map.mapped_span, u8{});
+    image.UploadMemory(map, copies);
+    h.Finish();
+    const std::vector<VkImage> images = h.watch.Images();
+    REQUIRE(std::ranges::count(images, image.Handle()) == 1);
+    REQUIRE(images.size() >= 2);
+    for (const VkImage handle : images) {
+        CAPTURE(handle == image.Handle());
+        CheckBarriers(h, handle, aspects, 3);
+    }
+}
+
+TEST_CASE("The barriers of a multisampled download name every aspect of the image and its scratch",
+          "[video_core][vulkan][scale_draw]") {
+    const auto [format, aspects] = GENERATE(from_range(MultisampledFormats));
+    CAPTURE(format);
+    Harness h;
+    const VideoCommon::ImageInfo info = MultisampledInfo(format);
+    if (!h.runtime.CanDownloadMsaa(info)) {
+        SKIP("Stencil isn't downloaded without VK_EXT_shader_stencil_export");
+    }
+    Vulkan::Image image(h.runtime, info, 0x10000000, 0);
+    REQUIRE_FALSE(image.OutOfMemory());
+    h.runtime.TransitionImageLayout(image);
+    const std::vector<VideoCommon::BufferImageCopy> copies = WholeCopy();
+    const Vulkan::StagingBufferRef map = h.runtime.DownloadStagingBuffer(copies[0].buffer_size);
+    REQUIRE(image.TryDownloadMemory(map, copies));
+    h.Finish();
+    const std::vector<VkImage> images = h.watch.Images();
+    REQUIRE(std::ranges::count(images, image.Handle()) == 1);
+    REQUIRE(images.size() >= 2);
+    for (const VkImage handle : images) {
+        CAPTURE(handle == image.Handle());
+        CheckBarriers(h, handle, aspects, 2);
+    }
+}
+
+TEST_CASE("The barrier after a render pass names every aspect of the host format",
+          "[video_core][vulkan][scale_draw]") {
+    const auto [format, aspects] = GENERATE(from_range(BarrierFormats));
+    const u32 num_samples = GENERATE(1U, 4U);
+    CAPTURE(format, num_samples);
+    Harness h{S8Uint::Unsupported};
+    if (HostFormat(h, format) == VK_FORMAT_S8_UINT) {
+        SKIP("No format with depth and stencil can take the place of S8_UINT");
+    }
+    VideoCommon::ImageInfo info = SingleSampledInfo(format);
+    info.num_samples = num_samples;
+    Vulkan::Image image(h.runtime, info, 0x10000000, 0);
+    REQUIRE_FALSE(image.OutOfMemory());
+    const VideoCommon::ImageViewInfo view_info{
+        VideoCommon::ImageViewType::e2D, format, {{0, 0}, {1, 1}}};
+    Vulkan::ImageView view(h.runtime, view_info, VideoCommon::ImageId{}, image);
+    const bool is_color = aspects == VK_IMAGE_ASPECT_COLOR_BIT;
+    const u32 size = num_samples == 1 ? Size : Size / 2;
+    const Vulkan::Framebuffer framebuffer(h.runtime, is_color ? &view : nullptr,
+                                          is_color ? nullptr : &view, VkExtent2D{size, size},
+                                          false);
+    // What the guest draws to is still what its format has
+    CHECK(framebuffer.HasAspectDepthBit() == (format != PixelFormat::S8_UINT && !is_color));
+    CHECK(framebuffer.HasAspectStencilBit() ==
+          (format == PixelFormat::S8_UINT || format == PixelFormat::D24_UNORM_S8_UINT));
+    h.runtime.TransitionImageLayout(image);
+    h.scheduler.RequestRenderpass(&framebuffer);
+    h.Finish();
+    CheckBarriers(h, image.Handle(), aspects, 2);
+}
+
+TEST_CASE("Stencil alone in a format with depth is scaled with barriers for both aspects",
+          "[video_core][vulkan][scale_draw]") {
+    constexpr PixelFormat format = PixelFormat::S8_UINT;
+    const ScopedResolution resolution{Settings::ResolutionSetup::Res2X};
+    Harness h{S8Uint::Unsupported};
+    if (HostFormat(h, format) == VK_FORMAT_S8_UINT) {
+        SKIP("No format with depth and stencil can take the place of S8_UINT");
+    }
+    if (!h.test.device->IsFormatSupported(
+            HostFormat(h, format), VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT,
+            Vulkan::FormatType::Optimal)) {
+        SKIP("The driver can't blit the format that takes the place of S8_UINT");
+    }
+    Vulkan::Image image(h.runtime, SingleSampledInfo(format), 0x10000000, 0);
+    REQUIRE_FALSE(image.OutOfMemory());
+    h.runtime.TransitionImageLayout(image);
+    const VkImage original = image.Handle();
+    REQUIRE(image.ScaleUp());
+    const VkImage scaled = image.Handle();
+    REQUIRE(scaled != original);
+    REQUIRE(image.ScaleDown());
+    h.Finish();
+    for (const VkImage handle : {original, scaled}) {
+        const std::vector<VkImageAspectFlags> named = h.watch.Aspects(handle);
+        // Two for each blit
+        REQUIRE(named.size() >= 4);
+        CHECK(std::ranges::count(named, DepthAndStencil) == std::ssize(named));
+    }
 }
 
 TEST_CASE("A new scaled image that is drawn gets its layout first",

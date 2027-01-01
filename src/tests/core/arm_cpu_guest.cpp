@@ -346,6 +346,10 @@ public:
     bool UploadsByLayer() const {
         return device_memory.IsRangeCached(DEVICE + TEXTURE, sizeof(u32));
     }
+    /// The last page of the layer that the guest writes first
+    bool LayerEndCached() const {
+        return device_memory.IsRangeCached(DEVICE + written + LAYER - sizeof(u32), sizeof(u32));
+    }
 
     /// Whether the caches stop watching a page that just faulted, and the one after it, when they
     /// drop what they have there.
@@ -389,7 +393,16 @@ bool CheckTrackedWrites(GpuReader& gpu, Core::Memory::Memory& memory, u64 report
         }
         // A page that still counts as watched isn't protected again: the next write goes unseen.
         const bool watched = gpu.Cached();
+        // A fault gives back the whole layer, which is uploaded whole and then watched again.
+        const bool layer_end_watched = gpu.layers && gpu.LayerEndCached();
         const auto found = gpu.Read();
+        if (gpu.layers && (layer_end_watched || !gpu.LayerEndCached())) {
+            std::fprintf(stderr,
+                         "Write %u: the layer's end was watched after it: %d, and after "
+                         "the GPU's read: %d\n",
+                         round, layer_end_watched, gpu.LayerEndCached());
+            right = false;
+        }
         if (found != GpuReader::Words{round, round} || watched) {
             std::fprintf(stderr, "Write %u: the GPU found %u and %u, page watched after it: %d\n",
                          round, found[0], found[1], watched);

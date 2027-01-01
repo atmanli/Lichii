@@ -929,12 +929,18 @@ private:
     /// Stop tracking CPU reads and writes for image
     void UntrackImage(ImageBase& image, ImageId image_id);
 
-    /// Stops tracking only the pages of [cpu_addr, +size) of a tracked image, until
-    /// TrackFaultedPages. The other pages still have to tell which parts are written.
+    /// Stops tracking only the pages of [cpu_addr, +size) of a tracked image, and the rest of its
+    /// layers there if it's uploaded by layer, until TrackFaultedPages. The other pages still have
+    /// to tell which parts are written.
     void UntrackFaultedPages(ImageBase& image, ImageId image_id, DAddr cpu_addr, size_t size);
 
     /// Tracks them again. Before the image's guest memory is read, as TrackImage.
     void TrackFaultedPages(ImageBase& image, ImageId image_id);
+
+    /// Calls func(address, size) for each tracked range in these pages of an image, given in order
+    template <typename Func>
+    void ForEachFaultedRange(const ImageBase& image, ImageId image_id, std::span<const u64> pages,
+                             Func&& func);
 
     /// Calls func(address, size) for each range of guest memory that TrackImage tracks
     template <typename Func>

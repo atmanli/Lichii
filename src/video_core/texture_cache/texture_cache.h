@@ -8419,29 +8419,62 @@ template <class P>
 void TextureCache<P>::UntrackFaultedPages(ImageBase& image, ImageId image_id, DAddr cpu_addr,
                                           size_t size) {
     ASSERT(True(image.flags & ImageFlagBits::Tracked));
-    for (DAddr page = Common::AlignDown(cpu_addr, Core::DEVICE_PAGESIZE); page < cpu_addr + size;
-         page += Core::DEVICE_PAGESIZE) {
-        const auto at = std::ranges::lower_bound(image.faulted_pages, page);
-        if (at != image.faulted_pages.end() && *at == page) {
-            continue;
-        }
-        bool tracked = false;
-        ForEachTrackedRange(image, image_id, [&](DAddr begin, size_t range_size) {
-            if (begin < page + Core::DEVICE_PAGESIZE && page < begin + range_size) {
-                device_memory.UpdatePagesCachedCount(page, Core::DEVICE_PAGESIZE, -1);
-                tracked = true;
-            }
-        });
-        if (tracked) {
-            ForgetReadTraps(page, Core::DEVICE_PAGESIZE);
-            image.faulted_pages.insert(at, page);
+    DAddr begin = Common::AlignDown(cpu_addr, Core::DEVICE_PAGESIZE);
+    DAddr end = Common::AlignUp(cpu_addr + size, Core::DEVICE_PAGESIZE);
+    const auto is_faulted = [&image](DAddr page) {
+        return std::ranges::binary_search(image.faulted_pages, page);
+    };
+    // Another cache may still watch pages of a layer given back before: each of them faults.
+    DAddr known_end = begin;
+    while (known_end < end && is_faulted(known_end)) {
+        known_end += Core::DEVICE_PAGESIZE;
+    }
+    if (known_end == end) {
+        return;
+    }
+    if (const u64 stride = image.info.layer_stride;
+        UploadsByLayer(image) && LayersByOffset(image.flags) && stride != 0) {
+        // The next refresh uploads the written layers whole, so nothing is left to see there until
+        // then. Pages that another layer shares have to fault on their own, and so do those of an
+        // image in several pieces, where a layer isn't one device range.
+        const u64 first = (std::max)(cpu_addr, image.cpu_addr) - image.cpu_addr;
+        const u64 last = (std::min)(cpu_addr + size, image.cpu_addr_end) - image.cpu_addr;
+        const DAddr layers_begin = image.cpu_addr + Common::AlignDown(first, stride);
+        const DAddr layers_end =
+            (std::min)(image.cpu_addr + Common::AlignUp(last, stride), image.cpu_addr_end);
+        begin = (std::min)(begin, Common::AlignUp(layers_begin, Core::DEVICE_PAGESIZE));
+        end = (std::max)(end, Common::AlignDown(layers_end, Core::DEVICE_PAGESIZE));
+    }
+    std::vector<u64> pages;
+    for (DAddr page = begin; page < end; page += Core::DEVICE_PAGESIZE) {
+        if (!is_faulted(page)) {
+            pages.push_back(page);
         }
     }
+    ForEachFaultedRange(image, image_id, pages, [this](DAddr addr, size_t range_size) {
+        device_memory.UpdatePagesCachedCount(addr, range_size, -1);
+        ForgetReadTraps(addr, range_size);
+    });
+    const auto middle =
+        image.faulted_pages.insert(image.faulted_pages.end(), pages.begin(), pages.end());
+    std::inplace_merge(image.faulted_pages.begin(), middle, image.faulted_pages.end());
 }
 
 template <class P>
 void TextureCache<P>::TrackFaultedPages(ImageBase& image, ImageId image_id) {
     const auto pages = std::exchange(image.faulted_pages, {});
+    ForEachFaultedRange(image, image_id, pages, [&](DAddr addr, size_t range_size) {
+        device_memory.UpdatePagesCachedCount(addr, range_size, 1);
+        if (True(image.flags & ImageFlagBits::GpuModified)) {
+            ArmReadTraps(addr, range_size);
+        }
+    });
+}
+
+template <class P>
+template <typename Func>
+void TextureCache<P>::ForEachFaultedRange(const ImageBase& image, ImageId image_id,
+                                          std::span<const u64> pages, Func&& func) {
     for (size_t first = 0; first < pages.size();) {
         size_t last = first + 1;
         while (last < pages.size() && pages[last] == pages[last - 1] + Core::DEVICE_PAGESIZE) {
@@ -8453,10 +8486,7 @@ void TextureCache<P>::TrackFaultedPages(ImageBase& image, ImageId image_id) {
             const DAddr begin = (std::max)(run_begin, range_begin);
             const DAddr end = (std::min<DAddr>)(run_end, range_begin + range_size);
             if (begin < end) {
-                device_memory.UpdatePagesCachedCount(begin, end - begin, 1);
-                if (True(image.flags & ImageFlagBits::GpuModified)) {
-                    ArmReadTraps(begin, end - begin);
-                }
+                func(begin, end - begin);
             }
         });
         first = last;

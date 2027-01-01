@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <memory>
@@ -11,9 +12,11 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "common/literals.h"
 #include "common/scope_exit.h"
@@ -638,6 +641,56 @@ TEST_CASE("NVN draw: switching render targets keeps both images' contents", "[nv
     CHECK(rig.context.Stats().ops_failed == 0);
 }
 
+static u64 Statistic(const Vulkan::Nvn::Context& context, std::string_view name) {
+    std::vector<VC::SinkStat> rows;
+    context.CollectStats(rows);
+    const auto it = std::ranges::find(rows, name, &VC::SinkStat::reason);
+    return it == rows.end() ? ~u64{0} : it->count;
+}
+
+static u64 FramebuffersForgotten(const Vulkan::Nvn::Context& context) {
+    return Statistic(context, "cached framebuffers forgotten after views were destroyed");
+}
+
+TEST_CASE("NVN draw: framebuffers go with the views of a target that's destroyed while bound",
+          "[nvn][stale_framebuffer]") {
+    auto vulkan = std::make_unique<HeadlessVulkan>();
+    Rig rig{*vulkan};
+    const auto forgotten = [&] { return FramebuffersForgotten(rig.context); };
+    rig.context.CreateTexture(MakeTexture(10, 0x25, 0));
+    rig.context.CreateTexture(MakeTexture(11, 0x25, 128 * 1024));
+    std::vector<u64> list;
+    SetTargets(list, {Target(10)});
+    ClearColor(list, {1.0f, 0.0f, 0.0f, 1.0f});
+    rig.Run(std::move(list), {10});
+    CHECK(forgotten() == 0);
+    // Its first views wait for the GPU, and more may be made for the pass after that.
+    rig.context.Destroy(10);
+    for (u32 pass = 0; pass < 3; ++pass) {
+        list.clear();
+        ClearColor(list, {0.0f, 1.0f, 0.0f, 1.0f});
+        rig.Run(std::move(list), {});
+    }
+    const u64 before = forgotten();
+    CHECK(before == 1);
+    // They're destroyed when another target takes its place. The driver may give their handles to
+    // the next views, so what had them has to be forgotten, and not only found to be missing.
+    for (u32 pass = 0; pass < 3; ++pass) {
+        list.clear();
+        if (pass == 0) {
+            // The GPU still needs them for this one then.
+            ClearColor(list, {0.0f, 1.0f, 0.0f, 1.0f});
+        }
+        SetTargets(list, {Target(11)});
+        ClearColor(list, {0.0f, 0.0f, 1.0f, 1.0f});
+        CopyToBuffer(list, 11, BUFFER_POOL_VA);
+        rig.Run(std::move(list), {11});
+    }
+    CHECK(forgotten() > before);
+    CHECK(Texel(rig.readback, 0, 10, 10) == std::array<u8, 4>{0, 0, 255, 255});
+    CHECK(rig.context.Stats().ops_failed == 0);
+}
+
 TEST_CASE("NVN draw: merged barriers leave the same pictures and buffers", "[nvn]") {
     auto vulkan = std::make_unique<HeadlessVulkan>();
     constexpr const char* REQUESTS = "memory barriers recorded (ALL_COMMANDS, between replayed ops)";
@@ -1126,6 +1179,95 @@ TEST_CASE("NVN draw: rendering through a block view writes the compressed textur
     const auto stats = rig.context.Stats();
     CHECK(stats.ops_failed == 0);
     CHECK(stats.ops_unsupported == 0);
+}
+
+TEST_CASE("NVN draw: the views of a scaled image or a block view stay until the GPU is done",
+          "[nvn][stale_framebuffer]") {
+    const bool scaled = GENERATE(true, false);
+    CAPTURE(scaled);
+    const auto previous = Settings::values.resolution_setup.GetValue();
+    Settings::values.resolution_setup.SetValue(scaled ? Settings::ResolutionSetup::Res2X
+                                                      : Settings::ResolutionSetup::Res1X);
+    Settings::values.UpdateRescalingInfo(0);
+    SCOPE_EXIT {
+        Settings::values.resolution_setup.SetValue(previous);
+        Settings::values.UpdateRescalingInfo(0);
+    };
+    auto vulkan = std::make_unique<HeadlessVulkan>();
+    if (!scaled && !vulkan->device->IsOptimalBcnSupported()) {
+        SKIP("the device has no native BC4 images to draw to the blocks of");
+    }
+    constexpr s32 BC4 = 0x49;
+    constexpr s32 RGBA16_UINT = 0x2C;
+    std::atomic<u64> allowed{~u64{0}};
+    Rig rig{*vulkan};
+    const auto allow = [&allowed](u64 seq) {
+        allowed = seq;
+        allowed.notify_all();
+    };
+    SCOPE_EXIT {
+        allow(~u64{0});
+    };
+    rig.context.SetCompletionCallback([&allowed](u64 done) {
+        for (u64 now = allowed.load(); now < done; now = allowed.load()) {
+            allowed.wait(now);
+        }
+    });
+    VC::TextureDesc desc = MakeTexture(10, scaled ? 0x25 : BC4, 0);
+    desc.height = scaled ? 384 : TEX_SIZE;
+    rig.context.CreateTexture(desc);
+    rig.context.CreateTexture(MakeTexture(11, 0x25, 512 * 1024));
+    const auto submit = [&](std::vector<u64> list, std::vector<u64> retained) {
+        PushEnd(list);
+        rig.context.Submit(MakeSubmission(++rig.seq, std::move(list), std::move(retained)));
+    };
+    const auto clear = [&](std::vector<u64>& list) {
+        if (scaled) {
+            ClearColor(list, {1.0f, 0.0f, 0.0f, 1.0f});
+        } else {
+            ClearColorUint(list, {1, 2, 3, 4});
+        }
+    };
+    const auto draw_other = [&] {
+        std::vector<u64> list;
+        SetTargets(list, {Target(11)});
+        ClearColor(list, {0.0f, 0.0f, 1.0f, 1.0f});
+        submit(std::move(list), {11});
+    };
+    std::vector<u64> list;
+    SetTargets(list, {scaled ? Target(10) : BlockTarget(10, 0, RGBA16_UINT)});
+    clear(list);
+    rig.Run(std::move(list), {10});
+    if (scaled) {
+        const u64 passes =
+            Statistic(rig.context, "resolution scale: passes drawn at the scaled size");
+        REQUIRE(passes != ~u64{0});
+        CHECK(passes > 0);
+    }
+    const u64 before = FramebuffersForgotten(rig.context);
+    // The target isn't set again for the next one, and the GPU isn't done with that when the
+    // texture goes.
+    allow(rig.seq);
+    list.clear();
+    clear(list);
+    submit(std::move(list), {});
+    rig.context.Destroy(10);
+    draw_other();
+    // All of the last one is recorded once the next is counted.
+    submit({}, {});
+    for (u32 i = 0; i < 2000 && rig.context.Stats().submissions < rig.seq; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    REQUIRE(rig.context.Stats().submissions == rig.seq);
+    CHECK(FramebuffersForgotten(rig.context) == before);
+    allow(~u64{0});
+    REQUIRE(rig.context.Wait(rig.seq, 20s));
+    draw_other();
+    draw_other();
+    REQUIRE(rig.context.Wait(rig.seq, 20s));
+    CHECK(FramebuffersForgotten(rig.context) > before);
+    CHECK(rig.context.Stats().ops_failed == 0);
+    CHECK(rig.context.Stats().ops_unsupported == 0);
 }
 
 TEST_CASE("NVN draw: rendering through a block view of a 3D texture writes its slices' blocks",

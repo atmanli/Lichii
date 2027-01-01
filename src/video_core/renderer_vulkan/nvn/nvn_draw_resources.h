@@ -6,6 +6,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <chrono>
@@ -35,9 +36,31 @@ struct ShadowChunk {
     u64 used{};
 };
 
+/// Goes up whenever views that may be in a framebuffer are destroyed. The driver can give their
+/// handles to new ones, so a framebuffer found by its handles is only good within one value.
+using FramebufferEpoch = std::shared_ptr<std::atomic<u64>>;
+
 struct TextureViews {
+    TextureViews(std::shared_ptr<Storage> storage_, FramebufferEpoch epoch_)
+        : storage{std::move(storage_)}, epoch{std::move(epoch_)} {}
+    ~TextureViews() {
+        NoteDestroyed();
+    }
+    TextureViews(const TextureViews&) = delete;
+    TextureViews& operator=(const TextureViews&) = delete;
+
+    /// Whether one of them was in a framebuffer
+    bool NoteDestroyed() {
+        if (!std::exchange(used_in_framebuffer, false)) {
+            return false;
+        }
+        epoch->fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+
     std::shared_ptr<Storage> storage;
     std::vector<std::pair<ViewKey, vk::ImageView>> views;
+    FramebufferEpoch epoch; ///< It may outlive the resources, in what waits for the GPU
     bool used_in_framebuffer{false};
 };
 
@@ -367,11 +390,14 @@ struct DrawResources {
     [[nodiscard]] std::optional<VideoCommon::PathDiff::Sampler> DescribeSampler(u64 serial) const;
     void ReleaseSampler(u64 serial, u64 after_seq);
 
-    u64 framebuffer_views_epoch{1};
+    const FramebufferEpoch framebuffer_epoch = std::make_shared<std::atomic<u64>>(1);
+    [[nodiscard]] u64 FramebufferViewsEpoch() const {
+        return framebuffer_epoch->load(std::memory_order_relaxed);
+    }
     u64 samplers_epoch{1};
     VkImageView GetView(const Texture& texture, const ViewKey& key, bool for_framebuffer = false);
     std::shared_ptr<TextureViews> TakeViews(Texture& texture);
-    std::vector<vk::ImageView> TakeStorageViews(Storage& storage);
+    std::vector<vk::ImageView> TakeStorageViews(Storage& storage, bool* in_framebuffer = nullptr);
 
     struct Scratch {
         std::shared_ptr<Storage> storage;

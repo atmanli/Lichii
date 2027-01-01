@@ -12,6 +12,7 @@
 #include <mutex>
 #include <thread>
 #include <unordered_set>
+#include <vector>
 #include "common/container/unordered_map.h"
 
 #include <SDL3/SDL.h>
@@ -135,6 +136,10 @@ private:
     /// Map of GUID of a list of corresponding virtual Joysticks
     ::Common::unordered_map<Common::UUID, std::vector<std::shared_ptr<SDLJoystick>>> joystick_map;
     std::mutex joystick_map_mutex;
+#ifdef _WIN32
+    std::atomic_bool motion_waiters_changed{};
+    std::vector<std::weak_ptr<SDLJoystick>> motion_waiters;
+#endif
 #ifdef HAVE_RENHDRUM
     std::atomic_bool rumble_devices_changed{true};
     std::vector<std::shared_ptr<SDLJoystick>> rumble_devices;

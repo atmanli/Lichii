@@ -69,6 +69,7 @@ else()
         helpers/joycon_driver.h
         helpers/switch2_protocol.cpp
         helpers/switch2_protocol.h
+          helpers/switch_pro_motion_start.h
         helpers/joycon_protocol/calibration.cpp
         helpers/joycon_protocol/calibration.h
         helpers/joycon_protocol/common_protocol.cpp

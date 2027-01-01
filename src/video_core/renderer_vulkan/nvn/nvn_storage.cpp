@@ -2474,13 +2474,10 @@ bool Context::Impl::TrimResidentImages(const StorageTrimPlan& plan, bool at_pres
         size_t demote_ops = 0;
         enum class Release { Guest, Superseded, StaleNative };
         const auto detach = [&](Storage& s, bool recycle) {
-            const u64 fb_epoch_before =
-                draw_resources ? draw_resources->framebuffer_views_epoch : 0;
-            std::vector<vk::ImageView> views = draw_resources
-                                                   ? draw_resources->TakeStorageViews(s)
-                                                   : std::vector<vk::ImageView>{};
-            const bool had_fb_view =
-                draw_resources && draw_resources->framebuffer_views_epoch != fb_epoch_before;
+            bool had_fb_view = false;
+            std::vector<vk::ImageView> views =
+                draw_resources ? draw_resources->TakeStorageViews(s, &had_fb_view)
+                               : std::vector<vk::ImageView>{};
             const bool pinned = s.bindless_active_count != 0;
             if (had_fb_view || pinned) {
                 auto old_image = std::make_shared<vk::Image>(std::move(s.image));

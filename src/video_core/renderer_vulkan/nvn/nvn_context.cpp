@@ -2992,6 +2992,8 @@ void Context::CollectStats(std::vector<VideoCommon::Nvn::SinkStat>& out) const {
                    impl->stats.alias_byte_transfers.load()});
     out.push_back({"alias_transfers: MiB of window those moved",
                    impl->stats.alias_byte_bytes.load() >> 20});
+    out.push_back({"cached framebuffers forgotten after views were destroyed",
+                   impl->stats.framebuffers_forgotten.load()});
     if (impl->RescaleFactor().Active()) {
         out.push_back({"resolution scale: passes drawn at the scaled size",
                        impl->stats.rescale_passes.load()});

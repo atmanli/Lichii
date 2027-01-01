@@ -479,6 +479,7 @@ struct Texture {
     u64 serial{};
     std::shared_ptr<Storage> storage;
     mutable std::shared_ptr<TextureViews> views;
+    bool views_taken{false}; ///< It's destroyed: only what still has it bound uses it.
     u64 last_use_seq{0};
     bool live{true};
     DescriptorView descriptor;
@@ -879,6 +880,7 @@ struct Context::Impl {
         std::atomic<u64> device_peak_bytes{};
         std::atomic<u64> storage_trim_pressure_passes{};
         std::atomic<u64> storage_cache_bytes{};
+        std::atomic<u64> framebuffers_forgotten{};
         std::atomic<u64> alias_transfers{};
         std::atomic<u64> alias_byte_transfers{};
         std::atomic<u64> alias_byte_bytes{};

@@ -209,6 +209,9 @@ TEST_CASE("NRO opened by a relative path gets its path on the SD card", "[core][
         return Loader::MakeNroArgv(Common::FS::ToU8String(file->GetFullPath()), sdmc, "");
     };
     CHECK(argv("game.nro") == "sdmc:/game.nro");
+    const auto folder = Core::GetGameFileFromPath(vfs, "game.nro")->GetContainingDirectory();
+    REQUIRE(folder);
+    CHECK(folder->GetFile("game.nro"));
     CHECK(argv("./game.nro") == "sdmc:/game.nro");
     CHECK(argv("switch/game.nro") == "sdmc:/switch/game.nro");
     CHECK(argv("switch/../game.nro") == "sdmc:/game.nro");

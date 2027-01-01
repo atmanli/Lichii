@@ -361,6 +361,10 @@ public:
 
     [[nodiscard]] StagingBufferRef DownloadStagingBuffer(size_t size, bool deferred = false);
 
+    /// As DownloadStagingBuffer, but returns none when there is no memory for it.
+    [[nodiscard]] std::optional<StagingBufferRef> TryDownloadStagingBuffer(size_t size,
+                                                                           bool deferred = false);
+
     bool CanReorderUpload(Buffer& buffer, std::span<const VideoCommon::BufferCopy> copies);
 
     void FreeDeferredStagingBuffer(StagingBufferRef& ref);

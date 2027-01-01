@@ -457,6 +457,17 @@ TEST_CASE("A software blit its surfaces can't hold copies nothing", "[video_core
         source.pitch = source.width = source.height = 0x8000;
         CHECK_FALSE(f.Blit(source, destination, MakeConfig({0, 0, 0x8000, 0x8000}, inside)));
     }
+    SECTION("whole packed surfaces of 4 GiB or more") {
+        // 4 GiB, and 4 GiB and 1 KiB: 0 and 1 KiB in 32 bits
+        const u32 lines = GENERATE(0x400000U, 0x400001U);
+        source.width = 256;
+        source.pitch = 1024;
+        source.height = lines;
+        source.linear = destination.linear;
+        destination = source;
+        const Rect whole{0, 0, 256, static_cast<s32>(lines)};
+        CHECK_FALSE(f.Blit(source, destination, MakeConfig(whole, whole)));
+    }
     SECTION("a row of blocks of 4 GiB or more") {
         source.width = Huge;
         source.linear = Fermi2D::MemoryLayout::BlockLinear;
@@ -488,6 +499,61 @@ TEST_CASE("A cut software blit reports the rows of blocks that it writes whole",
     CHECK(native.second == rows * row);
     CHECK(native.first ==
           (rows == 0 ? 0 : BlitFixture::Destination + BlitFixture::Offset + first * row));
+}
+
+TEST_CASE("A software blit of whole packed surfaces copies what one in rows does",
+          "[video_core][blit_edges]") {
+    using Operation = Fermi2D::Operation;
+    const bool saved_ampere = Tegra::g_nx2_ampere;
+    SCOPE_EXIT {
+        Tegra::g_nx2_ampere = saved_ampere;
+    };
+    const bool native_order = GENERATE(false, true);
+    Tegra::g_nx2_ampere = native_order;
+    BlitFixture f;
+    if (native_order) {
+        f.memory->EnableNativeTiling();
+    }
+    REQUIRE(f.memory->UsesNativeGobOrder() == native_order);
+    const bool block_linear = GENERATE(false, true);
+    const Format format = GENERATE(Format::R8_UNORM, Format::R5G6B5_UNORM, Format::A8B8G8R8_UNORM,
+                                   Format::R16G16B16A16_UNORM, Format::R32G32B32A32_FLOAT);
+    const u32 block_height = GENERATE(0U, 1U, 2U);
+    // 128 bytes by 32 lines: 4 KiB, so that two of them share pages
+    auto source = MakeSurface(block_linear, format);
+    source.width = 128 / PixelBytes(source);
+    source.pitch = 128;
+    source.height = 32;
+    source.block_height.Assign(block_height);
+    constexpr size_t size = 128 * 32;
+    source.addr_lower = static_cast<u32>(BlitFixture::Source + BlitFixture::Offset);
+    auto destination = source;
+    // The same surface, some lines, GOBs or pages later or earlier, and next to it
+    const s32 distance = GENERATE(0, 128, -128, 512, -1536, 0x800, -0x800, 0x1000, -0x1000);
+    destination.addr_lower = source.addr_lower + static_cast<u32>(distance);
+    CAPTURE(native_order, block_linear, PixelBytes(source), block_height, distance);
+
+    const std::vector<u8> memory = Pattern(1);
+    const Rect whole{0, 0, static_cast<s32>(source.width), static_cast<s32>(source.height)};
+    std::array<std::vector<u8>, 2> results;
+    std::array<std::pair<GPUVAddr, size_t>, 2> written;
+    // Only a plain copy is done at once; the rows take any operation as one.
+    for (const size_t i : {0U, 1U}) {
+        f.Write(BlitFixture::Source, memory);
+        auto config = MakeConfig(whole, whole);
+        config.operation = i == 0 ? Operation::SrcCopy : Operation::SrcCopyAnd;
+        Tegra::Engines::Blitter::SoftwareBlitEngine blitter{*f.memory};
+        REQUIRE(blitter.Blit(source, destination, config, &written[i]));
+        results[i] = f.Read(BlitFixture::Source);
+    }
+    // All of the source as it was before the blit
+    std::vector<u8> expected = memory;
+    std::memcpy(expected.data() + BlitFixture::Offset + distance,
+                memory.data() + BlitFixture::Offset, size);
+    CHECK((results[0] == expected));
+    CHECK((results[1] == expected));
+    CHECK((written[0] == written[1]));
+    CHECK(written[0].second == (native_order && block_linear ? size : 0));
 }
 
 namespace {

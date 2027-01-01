@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -207,6 +208,20 @@ struct SubSurface {
     u32 origin_y; ///< The blit's first line in it
 };
 
+bool IsPackedSurface(const Fermi2D::Surface& surface, u32 width, u32 height, u32 bytes_per_pixel) {
+    if (surface.height != height || surface.depth != 1 || surface.layer != 0) {
+        return false;
+    }
+    const size_t row_bytes = size_t{width} * bytes_per_pixel;
+    if (surface.linear == Fermi2D::MemoryLayout::Pitch) {
+        return surface.pitch == row_bytes;
+    }
+    return surface.linear == Fermi2D::MemoryLayout::BlockLinear && surface.width == width &&
+           surface.block_width == 0 && surface.block_depth == 0 &&
+           std::has_single_bit(bytes_per_pixel) && row_bytes % GOB_SIZE_X == 0 &&
+           height % (GOB_SIZE_Y << surface.block_height) == 0;
+}
+
 /// The pixels a surface has in a row, as the texture cache counts them. A pitch one has those of
 /// its pitch: its width can be zero, or more than the pitch holds.
 u32 RowPixels(const Fermi2D::Surface& surface, u32 bytes_per_pixel) {
@@ -377,6 +392,27 @@ bool SoftwareBlitEngine::Blit(Fermi2D::Surface& src, Fermi2D::Surface& dst,
             LOG_WARNING(HW_GPU, "Skipping a software 2D blit that needs a buffer of 4 GiB or more");
         }
         return false;
+    }
+
+    if (!converts && !scaled && config.operation == Fermi2D::Operation::SrcCopy &&
+        config.src_x0 == 0 && config.src_y0 == 0 && config.dst_x0 == 0 && config.dst_y0 == 0 &&
+        src.linear == dst.linear &&
+        (src.linear == Fermi2D::MemoryLayout::Pitch || src.block_height == dst.block_height) &&
+        IsPackedSurface(src, src_extent_x, src_extent_y, src_bytes_per_pixel) &&
+        IsPackedSurface(dst, dst_extent_x, dst_extent_y, dst_bytes_per_pixel)) {
+        // The blit covers both surfaces, which have no padding: the parts checked above are their
+        // pixels, from their addresses and of one size.
+        const size_t copy_size = static_cast<size_t>(dst_part->size);
+        impl->src_buffer.resize_destructive(copy_size);
+        memory_manager.ReadBlock(src.Address(), impl->src_buffer.data(), copy_size);
+        memory_manager.FlushRegion(dst.Address(), copy_size);
+        memory_manager.WriteBlock(dst.Address(), impl->src_buffer.data(), copy_size);
+        if (written_native_range != nullptr && dst.linear == Fermi2D::MemoryLayout::BlockLinear &&
+            memory_manager.UsesNativeGobOrder()) {
+            *written_native_range = {dst.Address(), copy_size};
+        }
+        impl->ReleaseLargeBuffers();
+        return true;
     }
 
     // Do actual Blit

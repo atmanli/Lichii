@@ -775,14 +775,15 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
             LOG_WARNING(
                 Render_Vulkan,
                 "Disabling push descriptors on Qualcomm 512.676.53 to avoid heap corruption");
-        } else if (driver_id == VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA) {
-            LOG_WARNING(
-                Render_Vulkan,
-                "Disabling push descriptors on Mesa ANV to avoid severe performance loss (#3618)");
         } else {
             LOG_WARNING(Render_Vulkan, "Disabling push descriptors on this driver");
         }
         RemoveExtension(extensions.push_descriptor, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
+    }
+    if (extensions.push_descriptor && ShouldAvoidPushDescriptorsInGuestPipelines(driver_id)) {
+        LOG_INFO(Render_Vulkan,
+                 "Guest pipelines use ordinary descriptor sets on Mesa ANV, where pushing "
+                 "descriptors in every draw is slow (#3618)");
     }
 
     if (is_nvidia) {

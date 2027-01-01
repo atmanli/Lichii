@@ -573,8 +573,7 @@ VkImageView DrawResources::GetView(const Texture& texture, const ViewKey& key,
     if (!texture.views) {
         texture.views = texture.storage->views.lock();
         if (!texture.views) {
-            texture.views = std::make_shared<TextureViews>();
-            texture.views->storage = texture.storage;
+            texture.views = std::make_shared<TextureViews>(texture.storage, framebuffer_epoch);
             texture.storage->views = texture.views;
         }
     }
@@ -637,7 +636,7 @@ VkImageView DrawResources::GetView(const Texture& texture, const ViewKey& key,
     }
 }
 
-std::vector<vk::ImageView> DrawResources::TakeStorageViews(Storage& storage) {
+std::vector<vk::ImageView> DrawResources::TakeStorageViews(Storage& storage, bool* in_framebuffer) {
     const auto shared = storage.views.lock();
     if (!shared || shared->views.empty()) {
         return {};
@@ -649,17 +648,16 @@ std::vector<vk::ImageView> DrawResources::TakeStorageViews(Storage& storage) {
     }
     shared->views.clear();
     ++storage.view_epoch;
-    if (std::exchange(shared->used_in_framebuffer, false)) {
-        ++framebuffer_views_epoch;
+    const bool was_in_framebuffer = shared->NoteDestroyed();
+    if (in_framebuffer != nullptr) {
+        *in_framebuffer = was_in_framebuffer;
     }
     return taken;
 }
 
 std::shared_ptr<TextureViews> DrawResources::TakeViews(Texture& texture) {
     auto views = std::move(texture.views);
-    if (views && views->used_in_framebuffer) {
-        ++framebuffer_views_epoch;
-    }
+    texture.views_taken = true;
     texture.descriptor.view = VK_NULL_HANDLE;
     return views;
 }

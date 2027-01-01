@@ -14,6 +14,23 @@
 
 namespace VideoCore {
 
+/// How far from a read its core may keep a read area: up to the nearest GPU-written images that
+/// share the pages and that no read has flushed.
+struct ReadAreaLimits {
+    DAddr begin{};
+    DAddr end{~DAddr{0}};
+
+    /// Leaves out `[other_begin, other_end)`, which doesn't overlap the read at
+    /// `[addr, addr + size)`.
+    void Exclude(DAddr other_begin, DAddr other_end, DAddr addr, u64 size) {
+        if (other_end <= addr) {
+            begin = (std::max)(begin, other_end);
+        } else if (other_begin >= addr + size) {
+            end = (std::min)(end, other_begin);
+        }
+    }
+};
+
 struct RasterizerDownloadArea {
     VAddr start_address;
     VAddr end_address;
@@ -21,6 +38,13 @@ struct RasterizerDownloadArea {
     /// What guest memory lacks there is on its way for an earlier read: nothing to flush, only to
     /// wait for (RasterizerInterface::FinishRead).
     bool in_flight{};
+    ReadAreaLimits limits{};
+
+    /// Reads inside it don't ask the GPU again until the core drops it.
+    [[nodiscard]] bool Covers(DAddr addr, u64 size) const {
+        return (std::max)(start_address, limits.begin) <= addr &&
+               addr + size <= (std::min)(end_address, limits.end);
+    }
 };
 
 /// Downloads for guest CPU reads that are submitted but not yet written to guest memory

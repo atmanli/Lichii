@@ -148,17 +148,29 @@ void AddNVNStorageBuffers(IR::Program& program, const HostTranslateInfo& host_in
 
 using IR::IsLegacyAttribute; //rescoped to attribute.h to make it visible in load_store_attribute.cpp IPA
 
+/// A legacy varying that needs a generic when none is free has no entry in the result, and neither
+/// has one of `left_out` that the previous stage's mapping lacks.
 std::map<IR::Attribute, IR::Attribute> GenerateLegacyToGenericMappings(
     const VaryingState& state, std::queue<IR::Attribute> unused_generics,
-    const std::map<IR::Attribute, IR::Attribute>& previous_stage_mapping) {
+    const std::map<IR::Attribute, IR::Attribute>& previous_stage_mapping,
+    const VaryingState& left_out) {
     std::map<IR::Attribute, IR::Attribute> mapping;
-    auto update_mapping = [&mapping, &unused_generics, previous_stage_mapping](IR::Attribute attr,
-                                                                               size_t count) {
+    auto update_mapping = [&](IR::Attribute attr, size_t count) {
         if (previous_stage_mapping.find(attr) != previous_stage_mapping.end()) {
             for (size_t i = 0; i < count; ++i) {
-                mapping.insert({attr + i, previous_stage_mapping.at(attr + i)});
+                if (const auto it = previous_stage_mapping.find(attr + i);
+                    it != previous_stage_mapping.end()) {
+                    mapping.insert({attr + i, it->second});
+                }
             }
-        } else {
+            return;
+        }
+        for (size_t i = 0; i < count; ++i) {
+            if (left_out[attr + i]) {
+                return;
+            }
+        }
+        if (!unused_generics.empty()) {
             for (size_t i = 0; i < count; ++i) {
                 mapping.insert({attr + i, unused_generics.front() + i});
             }
@@ -445,6 +457,137 @@ const char* StageName(Stage stage) {
     return "unknown";
 }
 
+/// The built-in input an instruction of a program in this stage cannot read, or null.
+const char* StageMisuseInput(Stage stage, IR::Attribute attribute) {
+    const bool vertex{stage == Stage::VertexA || stage == Stage::VertexB};
+    const bool compute{stage == Stage::Compute};
+    if (IR::IsGeneric(attribute)) {
+        return compute ? "Generic attribute input" : nullptr;
+    }
+    switch (attribute) {
+    case IR::Attribute::PositionX:
+    case IR::Attribute::PositionY:
+    case IR::Attribute::PositionZ:
+    case IR::Attribute::PositionW:
+        return vertex || compute ? "Position input" : nullptr;
+    case IR::Attribute::PrimitiveId:
+        return vertex || compute ? "PrimitiveId input" : nullptr;
+    case IR::Attribute::Layer:
+        // Vulkan allows a Layer input only in fragment programs. Geometry and tessellation programs
+        // that read it are left alone on purpose, though their module is not valid: a Maxwell
+        // geometry program may read the layer its vertices were given.
+        return vertex || compute ? "Layer input" : nullptr;
+    case IR::Attribute::PointSpriteS:
+    case IR::Attribute::PointSpriteT:
+        return stage != Stage::Fragment ? "PointCoord input" : nullptr;
+    case IR::Attribute::FrontFace:
+        return stage != Stage::Fragment ? "FrontFacing input" : nullptr;
+    case IR::Attribute::VertexId:
+        return !vertex ? "VertexId input" : nullptr;
+    case IR::Attribute::InstanceId:
+        return !vertex ? "InstanceId input" : nullptr;
+    case IR::Attribute::TessellationEvaluationPointU:
+    case IR::Attribute::TessellationEvaluationPointV:
+        return stage != Stage::TessellationEval ? "TessCoord input" : nullptr;
+    default:
+        // A compute program has no attributes at all, so it refuses a read of any other kind
+        // too: legacy colours, fog and fixed-function texture coordinates, clip distances, point
+        // size, viewport index and mask, and the draw parameters below.
+        // A graphics program's BaseVertex, BaseInstance and DrawID are left alone: constant
+        // propagation reads them in place of the driver constants the macro engine replaces, in
+        // any graphics stage. A compute program never has them: its environment replaces no
+        // constants.
+        return compute ? "Attribute input" : nullptr;
+    }
+}
+
+/// What an instruction of a program in this stage does that the stage cannot have, or null.
+const char* StageMisuse(Stage stage, const IR::Inst& inst) {
+    switch (inst.GetOpcode()) {
+    case IR::Opcode::GetAttribute:
+    case IR::Opcode::GetAttributeU32:
+        return StageMisuseInput(stage, inst.Arg(0).Attribute());
+    // A fragment program's outputs are its colours, depth and sample mask (SetFragColor,
+    // SetFragDepth, SetSampleMask), and a compute program has none: an attribute store there has
+    // nowhere to go.
+    case IR::Opcode::SetAttribute:
+        return stage == Stage::Compute || stage == Stage::Fragment ? "Attribute output"
+                                                                   : nullptr;
+    // An indexed access's attribute is known only when the program runs, so a graphics program's
+    // read can't be judged here. A compute program has no attributes at all, and a store has
+    // nowhere to go in a fragment program either.
+    case IR::Opcode::GetAttributeIndexed:
+        return stage == Stage::Compute ? "Indexed attribute input" : nullptr;
+    case IR::Opcode::SetAttributeIndexed:
+        return stage == Stage::Compute || stage == Stage::Fragment
+                   ? "Indexed attribute output"
+                   : nullptr;
+    case IR::Opcode::EmitVertex:
+        return stage != Stage::Geometry ? "EmitVertex" : nullptr;
+    case IR::Opcode::EndPrimitive:
+        return stage != Stage::Geometry ? "EndPrimitive" : nullptr;
+    case IR::Opcode::DemoteToHelperInvocation:
+        return stage != Stage::Fragment ? "Demote to helper invocation (KIL)" : nullptr;
+    case IR::Opcode::Barrier:
+        return stage != Stage::Compute && stage != Stage::TessellationControl
+                   ? "Execution barrier (BAR)"
+                   : nullptr;
+    case IR::Opcode::LocalInvocationId:
+        // S2R SR_TID: the thread's position in a workgroup, which only compute programs have.
+        return stage != Stage::Compute ? "LocalInvocationId input (S2R SR_TID)" : nullptr;
+    case IR::Opcode::WorkgroupId:
+        // S2R SR_CTAID: the workgroup's position in a dispatch, likewise.
+        return stage != Stage::Compute ? "WorkgroupId input (S2R SR_CTAID)" : nullptr;
+    case IR::Opcode::InvocationId:
+        // S2R SR_INVOCATION_ID: the invocation of a tessellation control or geometry program,
+        // which Vulkan has only in those stages.
+        return stage != Stage::TessellationControl && stage != Stage::Geometry
+                   ? "InvocationId input (S2R SR_INVOCATION_ID)"
+                   : nullptr;
+    case IR::Opcode::IsHelperInvocation:
+        // S2R SR_THREAD_KILL: whether a fragment is a helper invocation, only fragments have it.
+        return stage != Stage::Fragment ? "HelperInvocation input (S2R SR_THREAD_KILL)" : nullptr;
+    case IR::Opcode::SampleId:
+        // PIXLD.MY_INDEX: the sample a fragment program runs for, likewise.
+        return stage != Stage::Fragment ? "SampleId input (PIXLD.MY_INDEX)" : nullptr;
+    default:
+        return nullptr;
+    }
+}
+
+// A fragment program has no workgroup to wait for on any host: its barriers only order memory.
+void KeepFragmentBarrierOrdering(IR::Program& program) {
+    for (IR::Block* const block : program.blocks) {
+        for (IR::Inst& inst : block->Instructions()) {
+            if (inst.GetOpcode() == IR::Opcode::Barrier) {
+                inst.ReplaceOpcode(IR::Opcode::WorkgroupMemoryBarrier);
+            }
+        }
+    }
+}
+
+// Built-ins and operations exist only in some stages: a vertex program has no fragment's front
+// face, only a geometry program emits vertices, only fragments demote, and so on. The SPIR-V
+// backend declares and emits them in any stage, which makes a module Vulkan does not allow
+// (spirv-val rejects it, and a driver may fail to compile it). Refuse such a program here, for
+// every backend, as a program the recompiler cannot handle. Only instructions count: an input the
+// header declares for indexed attribute access is not a use of it. Task and mesh programs are
+// emulated with programs of other stages, and are not checked.
+// This can fold into the per-instruction stage checks of the shader info pass, once those exist.
+void RejectStageMisuse(const IR::Program& program) {
+    const Stage stage{program.stage};
+    if (stage == Stage::Task || stage == Stage::Mesh) {
+        return;
+    }
+    for (const IR::Block* const block : program.blocks) {
+        for (const IR::Inst& inst : block->Instructions()) {
+            if (const char* const misuse{StageMisuse(stage, inst)}) {
+                throw NotImplementedException("{} in a {} program", misuse, StageName(stage));
+            }
+        }
+    }
+}
+
 // Shared memory is sized only for compute programs (the size of the launch). A program without it
 // that still accesses it would have the backends refer to storage they never declare: the SPIR-V
 // backend aborts the process there, and GLSL and GLASM emit code that does not compile. Refuse it
@@ -611,7 +754,9 @@ IR::Program TranslateProgram(ObjectPool<IR::Inst>& inst_pool, ObjectPool<IR::Blo
     Optimization::SsaRewritePass(program);
 
     Optimization::ConstantPropagationPass(env, program);
-    if (!normalized_host_info.support_conditional_barrier) {
+    if (program.stage == Stage::Fragment) {
+        KeepFragmentBarrierOrdering(program);
+    } else if (!normalized_host_info.support_conditional_barrier) {
         Optimization::ConditionalBarrierPass(program,
                                              normalized_host_info.max_compute_shared_memory_size);
     }
@@ -673,7 +818,9 @@ IR::Program TranslateProgram(ObjectPool<IR::Inst>& inst_pool, ObjectPool<IR::Blo
     AddNVNStorageBuffers(program, normalized_host_info);
     Optimization::ChooseStorageBufferArray(program, normalized_host_info);
     Optimization::LimitSampledTextureArrays(program, normalized_host_info);
-    // After the passes, so an access dead code elimination removed is not refused.
+    // After the passes, so a use or access dead code elimination removed is not refused.
+    // Programs this translation makes itself (GenerateGeometryPassthrough) are not checked.
+    RejectStageMisuse(program);
     RejectSharedMemoryAccessWithoutSharedMemory(program, launch_shared_memory_size);
     return program;
 }
@@ -728,15 +875,20 @@ void ConvertLegacyToGeneric(IR::Program& program, const Shader::RuntimeInfo& run
             }
         }
         program.info.legacy_stores_mapping =
-            GenerateLegacyToGenericMappings(stores, unused_output_generics, {});
+            GenerateLegacyToGenericMappings(stores, unused_output_generics, {}, {});
+        const auto& mapping = program.info.legacy_stores_mapping;
         for (IR::Block* const block : program.post_order_blocks) {
             for (IR::Inst& inst : block->Instructions()) {
                 switch (inst.GetOpcode()) {
                 case IR::Opcode::SetAttribute: {
                     const auto attr = inst.Arg(0).Attribute();
                     if (IsLegacyAttribute(attr)) {
-                        stores.Set(program.info.legacy_stores_mapping[attr], true);
-                        inst.SetArg(0, Shader::IR::Value(program.info.legacy_stores_mapping[attr]));
+                        if (const auto it = mapping.find(attr); it != mapping.end()) {
+                            stores.Set(it->second, true);
+                            inst.SetArg(0, Shader::IR::Value(it->second));
+                        } else {
+                            inst.Invalidate();
+                        }
                     }
                     break;
                 }
@@ -757,16 +909,37 @@ void ConvertLegacyToGeneric(IR::Program& program, const Shader::RuntimeInfo& run
                 unused_input_generics.push(IR::Attribute::Generic0X + index * 4);
             }
         }
-        auto mappings = GenerateLegacyToGenericMappings(
-            loads, unused_input_generics, runtime_info.previous_stage_legacy_stores_mapping);
+        // A previous stage that uses every generic can have left out a legacy varying it stores.
+        // Any generic given to it here would read another varying. (The first stage has no previous
+        // one, and finds the whole mask set.)
+        const auto& previous_stores = runtime_info.previous_stage_stores;
+        // It can also have given a generic to one that no instruction stores, such as fog that its
+        // header says it writes. That generic isn't in the mask, but it's taken.
+        VaryingState taken = previous_stores;
+        for (const auto& [legacy, generic] : runtime_info.previous_stage_legacy_stores_mapping) {
+            taken.Set(generic);
+        }
+        bool previous_is_full = !previous_stores.mask.all();
+        for (size_t index = 0; index < IR::NUM_GENERICS; ++index) {
+            previous_is_full = previous_is_full && taken.Generic(index);
+        }
+        const auto mappings = GenerateLegacyToGenericMappings(
+            loads, unused_input_generics, runtime_info.previous_stage_legacy_stores_mapping,
+            previous_is_full ? previous_stores : VaryingState{});
         for (IR::Block* const block : program.post_order_blocks) {
             for (IR::Inst& inst : block->Instructions()) {
                 switch (inst.GetOpcode()) {
                 case IR::Opcode::GetAttribute: {
                     const auto attr = inst.Arg(0).Attribute();
                     if (IsLegacyAttribute(attr)) {
-                        loads.Set(mappings[attr], true);
-                        inst.SetArg(0, Shader::IR::Value(mappings[attr]));
+                        if (const auto it = mappings.find(attr); it != mappings.end()) {
+                            loads.Set(it->second, true);
+                            inst.SetArg(0, Shader::IR::Value(it->second));
+                        } else {
+                            // As a varying that nothing stores: (0, 0, 0, 1)
+                            const bool is_w = static_cast<size_t>(attr) % 4 == 3;
+                            inst.ReplaceUsesWith(Shader::IR::Value(is_w ? 1.0f : 0.0f));
+                        }
                     }
                     break;
                 }

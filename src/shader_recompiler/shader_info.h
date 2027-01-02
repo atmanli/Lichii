@@ -15,6 +15,7 @@
 #include <map>
 #include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include "common/assert.h"
@@ -445,6 +446,10 @@ struct Info {
     /// Texture handles the shader reads from storage buffers, as programs over constant buffer
     /// and storage buffer words (see EvaluateHandleProgram), evaluated for each draw.
     std::vector<std::vector<u32>> handle_programs;
+    /// Compute: the handle programs of fetches with one coordinate, and whether each is fetched as
+    /// a linear buffer or as a 1D image (see Environment::IsLinearBufferHandle). A later dispatch
+    /// can name the other kind.
+    std::vector<std::pair<u32, bool>> fetch_programs;
     ImageDescriptors image_descriptors;
     /// Textures sampled at pixel coordinates, as their headers were rectangles at translation. A
     /// draw can bind a normalized one instead (see VideoCommon::RectTextureHeaders).
@@ -508,6 +513,9 @@ enum class HandleOp : u32 {
     Index,  ///< the element of the descriptor array being computed (see TextureDescriptor)
 };
 
+/// The slots Tee and Load can name
+inline constexpr size_t MaxHandleSlots{256};
+
 /// How many values EvaluateHandleProgram keeps at once. The texture pass uses no program that needs
 /// more, and nests its build too little to make one (see MaxHandleDepth there).
 inline constexpr size_t MAX_HANDLE_PROGRAM_STACK = 1024;
@@ -566,8 +574,8 @@ template <size_t StackSize, typename ReadCbuf, typename ReadStorage>
 std::optional<u32> RunHandleProgram(std::span<const u32> code, ReadCbuf& read_cbuf,
                                     ReadStorage& read_storage, u32 element) {
     std::array<u32, StackSize> stack;
-    std::array<u32, 256> slots;
-    std::array<u64, 4> written_slots{};
+    std::array<u32, MaxHandleSlots> slots;
+    std::array<u64, MaxHandleSlots / 64> written_slots{};
     size_t size = 0;
     const auto pop = [&]() -> u32 { return size > 0 ? stack[--size] : 0; };
     const auto push = [&](u32 value) { stack[size++] = value; };

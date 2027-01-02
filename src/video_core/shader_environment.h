@@ -306,10 +306,20 @@ public:
         return std::nullopt;
     }
 
+    bool IsLinearBufferHandle(const Shader::Info& info, u32 program,
+                              u64 storage_alignment) override;
+
 private:
     std::optional<u32> ReadTrapGuardConstant(u32 bank, u32 offset) override;
     Tegra::Engines::KeplerCompute* kepler_compute{};
 };
+
+/// Whether the handle that a compute program's handle program gives for the current launch names a
+/// linear buffer. Nothing when it names neither that nor a 1D image, as in a table not filled yet.
+[[nodiscard]] std::optional<bool> NamesLinearBuffer(const Tegra::Engines::KeplerCompute& compute,
+                                                    Tegra::MemoryManager& memory,
+                                                    const Shader::Info& info, u32 program,
+                                                    u64 storage_alignment);
 
 std::optional<u32> ReadNativeGuardConstant(Tegra::Engines::KeplerCompute& compute,
                                          Tegra::MemoryManager& memory, u32 bank, u32 offset);
@@ -396,6 +406,9 @@ public:
 
     [[nodiscard]] bool IsCbufIndirectStorageBufferPointer(u32 index, u32 offset,
                                                           u32 indirect) override;
+
+    [[nodiscard]] bool IsLinearBufferHandle(const Shader::Info& info, u32 program,
+                                            u64 storage_alignment) override;
 
     [[nodiscard]] std::vector<std::pair<u32, u32>> NullStoragePointerSlots() const override;
 

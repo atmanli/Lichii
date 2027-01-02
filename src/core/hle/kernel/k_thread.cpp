@@ -449,6 +449,9 @@ namespace Kernel {
             m_signaled = true;
             KSynchronizationObject::NotifyAvailable(kernel);
         }
+        // Only now that it is off its core and signaled, and while it can't be freed yet: a stop
+        // may end the cores after this.
+        kernel.NoteThreadExited(this);
 
         // Close the thread outside the scheduler lock: objects are destroyed on their last Close
         // here (HOS defers that), and if this one is the last, Finalize takes the process's light

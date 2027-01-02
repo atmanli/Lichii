@@ -38,6 +38,10 @@ public:
     void OnOpen(NvCore::SessionId session_id, DeviceFD fd) override;
     void OnClose(DeviceFD fd) override;
 
+    [[nodiscard]] const void* GetTag() const noexcept override {
+        return &device_tag<nvmap>;
+    }
+
     enum class HandleParameterType : u32_le {
         Size = 1,
         Alignment = 2,

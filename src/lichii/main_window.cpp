@@ -5866,6 +5866,7 @@ void MainWindow::OnStartGame() {
         return;
     }
     auto_paused = false;
+    paused_for_controller = false;
     PreventOSSleep();
 
     UpdateBigPictureGameplayGuard();
@@ -8715,7 +8716,9 @@ void MainWindow::OnCaptureScreenshot() {
         OnPauseGame();
         filename = QtCommon::FilePicker::ChooseSaveFile(this, tr("Capture Screenshot"), filename,
                                                          tr("PNG Image (*.png)"));
-        OnStartGame();
+        if (!paused_for_controller) {
+            OnStartGame();
+        }
         if (filename.isEmpty()) {
             return;
         }
@@ -9612,8 +9615,38 @@ void MainWindow::UpdateInputDrivers() {
     if (!input_subsystem)
         return;
     input_subsystem->PumpEvents();
+    // Before the auto-assignment, which can move the player to another controller.
+    PauseOnControllerDisconnect();
     if (!Spotlight::IsBigPictureActive() || IsBigPictureGameplay()) {
         AutoAssignSingleController();
+    }
+}
+
+void MainWindow::PauseOnControllerDisconnect() {
+    // A game that shuts down can't pause any more.
+    if (!emulation_running || QtCommon::system->IsShuttingDown() ||
+        !UISettings::values.pause_on_controller_disconnect) {
+        controller_disconnect_watcher.Reset();
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last_controller_disconnect_check < std::chrono::milliseconds{250}) {
+        return;
+    }
+    last_controller_disconnect_check = now;
+
+    // Pausing while the game loads would block the window until it has loaded.
+    const bool can_pause = !loading_screen->isVisible();
+    if (!controller_disconnect_watcher.Update(input_subsystem->GetInputDevices(),
+                                              QtCommon::system->HIDCore(), can_pause)) {
+        return;
+    }
+    // Only the user continues a game that has lost its controller.
+    auto_paused = false;
+    paused_for_controller = true;
+    if (QtCommon::emu_thread != nullptr && QtCommon::emu_thread->IsRunning()) {
+        LOG_INFO(Frontend, "Pausing: a player's controller disconnected");
+        OnPauseGame();
     }
 }
 

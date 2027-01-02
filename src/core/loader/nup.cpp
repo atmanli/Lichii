@@ -433,6 +433,10 @@ ResultStatus AppLoader_NUP::VerifyIntegrity(
     return nup->VerifyIntegrity(std::move(progress_callback));
 }
 
+void AppLoader_NUP::CancelReads() {
+    nup->CancelReads();
+}
+
 std::optional<std::size_t> AppLoader_NUP::FindRomFSUpdatePackage() const {
     auto update_index = boot_update_package;
     if (update_index && boot_base_package && *update_index != boot_program_package) {

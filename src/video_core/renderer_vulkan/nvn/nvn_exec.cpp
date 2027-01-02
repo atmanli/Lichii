@@ -875,7 +875,7 @@ private:
     bool PrepareScaledTarget(Storage& native);
     [[nodiscard]] Storage& PresentSource(Storage& guest);
     bool CopyTextureScaled(Storage& src, Storage& dst, u32 src_layer, u32 dst_layer, u32 layers,
-                           const Rescale::CopyRegion& region, bool dst_covered);
+                           const Rescale::CopyRegion& region, bool dst_covered, VkFilter filter);
     void NoteGpuWrite(Storage& s);
     void UploadStorage(Storage& s);
     void PauseGpuSpan();
@@ -2764,7 +2764,8 @@ Storage& Recorder::PresentSource(Storage& guest) {
 }
 
 bool Recorder::CopyTextureScaled(Storage& src, Storage& dst, u32 src_layer, u32 dst_layer,
-                                 u32 layers, const Rescale::CopyRegion& region, bool dst_covered) {
+                                 u32 layers, const Rescale::CopyRegion& region, bool dst_covered,
+                                 VkFilter filter) {
     const Rescale::Factor factor = impl.RescaleFactor();
     if (&src == &dst || !src.scaled || !Rescale::TwinIsCurrent(src.scale_state) ||
         dst.scale_owner != nullptr ||
@@ -2785,7 +2786,8 @@ bool Recorder::CopyTextureScaled(Storage& src, Storage& dst, u32 src_layer, u32 
     const Rescale::CopyRegion scaled =
         Rescale::ScaleCopy(factor, region, src_twin.extent.width, src_twin.extent.height,
                            dst_twin->extent.width, dst_twin->extent.height);
-    if (scaled.width == 0 || scaled.height == 0) {
+    if (scaled.src_width == 0 || scaled.src_height == 0 || scaled.dst_width == 0 ||
+        scaled.dst_height == 0) {
         return false;
     }
     if (!EnsureContentsAs("CopyTextureScaled", dst, dst_covered, true) ||
@@ -2796,15 +2798,33 @@ bool Recorder::CopyTextureScaled(Storage& src, Storage& dst, u32 src_layer, u32 
     NoteTouched(dst.scaled);
     PrepareImages({{&src_twin, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL},
                    {dst_twin, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL}});
-    const VkImageCopy copy{
-        .srcSubresource = {CopyAspect(src_twin), 0, src_layer, layers},
-        .srcOffset = {scaled.src_x, scaled.src_y, 0},
-        .dstSubresource = {CopyAspect(*dst_twin), 0, dst_layer, layers},
-        .dstOffset = {scaled.dst_x, scaled.dst_y, 0},
-        .extent = {scaled.width, scaled.height, 1},
-    };
-    Cmd().CopyImage(*src_twin.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, *dst_twin->image,
-                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, copy);
+    const VkImageSubresourceLayers src_sub{CopyAspect(src_twin), 0, src_layer, layers};
+    const VkImageSubresourceLayers dst_sub{CopyAspect(*dst_twin), 0, dst_layer, layers};
+    if (region.Stretches()) {
+        const auto end = [](s32 at, u32 size) { return at + static_cast<s32>(size); };
+        const VkImageBlit blit{
+            .srcSubresource = src_sub,
+            .srcOffsets = {{scaled.src_x, scaled.src_y, 0},
+                           {end(scaled.src_x, scaled.src_width),
+                            end(scaled.src_y, scaled.src_height), 1}},
+            .dstSubresource = dst_sub,
+            .dstOffsets = {{scaled.dst_x, scaled.dst_y, 0},
+                           {end(scaled.dst_x, scaled.dst_width),
+                            end(scaled.dst_y, scaled.dst_height), 1}},
+        };
+        Cmd().BlitImage(*src_twin.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, *dst_twin->image,
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, blit, filter);
+    } else {
+        const VkImageCopy copy{
+            .srcSubresource = src_sub,
+            .srcOffset = {scaled.src_x, scaled.src_y, 0},
+            .dstSubresource = dst_sub,
+            .dstOffset = {scaled.dst_x, scaled.dst_y, 0},
+            .extent = {scaled.dst_width, scaled.dst_height, 1},
+        };
+        Cmd().CopyImage(*src_twin.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, *dst_twin->image,
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, copy);
+    }
     MarkWritten(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
     impl.stats.rescale_copies.fetch_add(1, std::memory_order_relaxed);
     return true;
@@ -6732,14 +6752,26 @@ void Recorder::CopyTextureToTexture(const VC::CopyTextureToTexturePayload& p) {
     }
 
     const bool same = src == dst;
+    const bool filtered =
+        resized && (p.flags & static_cast<u32>(VC::NVNcopyFlags::LINEAR_FILTER_BIT)) != 0 &&
+        !src_view.depth && !src_view.stencil &&
+        !VideoCore::Surface::IsPixelFormatInteger(src_view.pixel_format) &&
+        impl.device.IsFormatSupported(src->host.format,
+                                      VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT,
+                                      FormatType::Optimal);
+    const VkFilter filter = filtered ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
     const bool dst_covered = !same && !dst_3d && dx == 0 && dy == 0 && width == dst_extent.width &&
                              height == dst_extent.height && dst->levels == 1 &&
                              layers == dst->layers && dst->samples == VK_SAMPLE_COUNT_1_BIT;
-    if (!mirror && !resolve && !same && !src_3d && src_level == 0 && dst_level == 0 &&
+    // One that converts between formats is made at the guest's size. Two textures of one format can
+    // have storages of others, and then the bytes are the same.
+    const bool converts = scaled_compute && (resized || src_view.format != dst_view.format);
+    if (!mirror && !resolve && !same && !src_3d && src_level == 0 && dst_level == 0 && !converts &&
         CopyTextureScaled(*src, *dst, src_first, dst_first, layers,
-                          {static_cast<s32>(sx), static_cast<s32>(sy), static_cast<s32>(dx),
-                           static_cast<s32>(dy), width, height},
-                          dst_covered)) {
+                          {static_cast<s32>(sx), static_cast<s32>(sy), resized ? sw : width,
+                           resized ? sh : height, static_cast<s32>(dx), static_cast<s32>(dy), width,
+                           height},
+                          dst_covered, filter)) {
         return;
     }
     EnsureContentsAs("CopyTextureToTexture", *src, false);
@@ -6756,7 +6788,13 @@ void Recorder::CopyTextureToTexture(const VC::CopyTextureToTexturePayload& p) {
             Failed("CopyTextureToTexture", "scaled copy pipeline is unavailable");
             return;
         }
+        // The source is only read, whatever its layout says: it keeps its scaled image.
+        if (track_writes) {
+            NoteGpuWrite(*dst);
+        }
+        const bool saved = std::exchange(track_writes, false);
         PrepareImages({{src, VK_IMAGE_LAYOUT_GENERAL}, {dst, VK_IMAGE_LAYOUT_GENERAL}});
+        track_writes = saved;
         auto views = std::make_shared<std::vector<vk::ImageView>>();
         views->reserve(2);
         const auto view = [&](const Storage& storage, VkFormat format, u32 level, u32 first) {
@@ -6858,14 +6896,6 @@ void Recorder::CopyTextureToTexture(const VC::CopyTextureToTexturePayload& p) {
         };
         Cmd().ResolveImage(*src->image, src_layout, *dst->image, dst_layout, region);
     } else if (resized) {
-        const bool linear_filter =
-            (p.flags & static_cast<u32>(VC::NVNcopyFlags::LINEAR_FILTER_BIT)) != 0;
-        const bool filtered =
-            linear_filter && !src_view.depth && !src_view.stencil &&
-            !VideoCore::Surface::IsPixelFormatInteger(src_view.pixel_format) &&
-            impl.device.IsFormatSupported(src->host.format,
-                                          VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT,
-                                          FormatType::Optimal);
         const VkImageBlit region{
             .srcSubresource = src_sub,
             .srcOffsets = {{static_cast<s32>(sx), static_cast<s32>(sy), 0},
@@ -6874,8 +6904,7 @@ void Recorder::CopyTextureToTexture(const VC::CopyTextureToTexturePayload& p) {
             .dstOffsets = {{static_cast<s32>(dx), static_cast<s32>(dy), 0},
                            {static_cast<s32>(dx + dw), static_cast<s32>(dy + dh), 1}},
         };
-        Cmd().BlitImage(*src->image, src_layout, *dst->image, dst_layout, region,
-                        filtered ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
+        Cmd().BlitImage(*src->image, src_layout, *dst->image, dst_layout, region, filter);
     } else if (staged) {
         CopyImageViaBuffer(*src, *dst, scratch, needs_reuse_barrier, staged->src, staged->dst);
     } else {

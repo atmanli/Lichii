@@ -11,6 +11,8 @@
 #include <limits>
 #include <set>
 #include <span>
+#include <tuple>
+#include <utility>
 
 #include "common/common_types.h"
 #include "common/settings.h"
@@ -292,10 +294,15 @@ struct Rect {
 struct CopyRegion {
     s32 src_x{};
     s32 src_y{};
+    u32 src_width{};
+    u32 src_height{};
     s32 dst_x{};
     s32 dst_y{};
-    u32 width{};
-    u32 height{};
+    u32 dst_width{};
+    u32 dst_height{};
+    [[nodiscard]] constexpr bool Stretches() const noexcept {
+        return src_width != dst_width || src_height != dst_height;
+    }
     [[nodiscard]] constexpr bool operator==(const CopyRegion&) const noexcept = default;
 };
 
@@ -308,16 +315,30 @@ struct CopyRegion {
         .src_y = factor.ScaleStart(region.src_y),
         .dst_x = factor.ScaleStart(region.dst_x),
         .dst_y = factor.ScaleStart(region.dst_y),
-        .width = factor.Scale(region.width),
-        .height = factor.Scale(region.height),
     };
     const auto room = [](u32 size, s32 at) {
         return at < 0 ? 0u : (size > static_cast<u32>(at) ? size - static_cast<u32>(at) : 0u);
     };
-    out.width = (std::min)({out.width, room(src_scaled_width, out.src_x),
-                            room(dst_scaled_width, out.dst_x)});
-    out.height = (std::min)({out.height, room(src_scaled_height, out.src_y),
-                             room(dst_scaled_height, out.dst_y)});
+    const auto lengths = [&](s32 src_at, u32 src_size, u32 src_room, s32 dst_at, u32 dst_size,
+                             u32 dst_room) -> std::pair<u32, u32> {
+        if (src_size == dst_size) {
+            const u32 size = (std::min)({factor.Scale(src_size), src_room, dst_room});
+            return {size, size};
+        }
+        // Stretched from edge to edge: cutting one of the two short would change the proportion.
+        const auto length = [&](s32 at, u32 size, u32 room_left) {
+            const s64 scaled =
+                factor.ScaleEdge(s64{at} + size, false) - factor.ScaleEdge(at, false);
+            return static_cast<u32>((std::min)((std::max)(scaled, s64{1}), s64{room_left}));
+        };
+        return {length(src_at, src_size, src_room), length(dst_at, dst_size, dst_room)};
+    };
+    std::tie(out.src_width, out.dst_width) =
+        lengths(region.src_x, region.src_width, room(src_scaled_width, out.src_x), region.dst_x,
+                region.dst_width, room(dst_scaled_width, out.dst_x));
+    std::tie(out.src_height, out.dst_height) =
+        lengths(region.src_y, region.src_height, room(src_scaled_height, out.src_y), region.dst_y,
+                region.dst_height, room(dst_scaled_height, out.dst_y));
     return out;
 }
 

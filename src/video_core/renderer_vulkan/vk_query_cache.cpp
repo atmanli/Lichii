@@ -1586,6 +1586,7 @@ struct QueryCacheRuntimeImpl {
     std::vector<std::pair<VkBuffer, VkDeviceSize>> buffers_to_upload_to;
     std::vector<size_t> redirect_cache;
     std::vector<std::vector<VkBufferCopy>> copies_setup;
+    std::vector<std::pair<VkDeviceSize, VkDeviceSize>> copy_ranges; ///< Scratch, sorts copies
     /// A value copy by compute was recorded since the last pre-barrier of a sync (Barriers).
     bool value_copies_recorded{};
     /// Tile based GPUs: the values wait for the next work outside a render pass (HeldWrites).
@@ -2164,7 +2165,7 @@ void QueryCacheRuntime::SyncValues(std::span<SyncValuesType> values, VkBuffer ba
         const u32 first = static_cast<u32>(flat_copies.size());
         if (group_copies.size() <= 1) {
             flat_copies.push_back(group_copies[0]);
-        } else {
+        } else if (!AppendDisjointQueryCopies(group_copies, flat_copies, impl->copy_ranges)) {
             const auto copies = NonOverlappingQueryCopies(group_copies);
             flat_copies.insert(flat_copies.end(), copies.begin(), copies.end());
         }

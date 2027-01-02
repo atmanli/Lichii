@@ -3,6 +3,7 @@
 
 #include <memory>
 #include <mutex>
+#include <fmt/format.h>
 
 #include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -503,6 +504,15 @@ TEST_CASE("A split Joy-Con pair keeps both hands' input", "[hid][npad][joycon_sp
     CHECK(second.joy_left_lifo.ReadCurrentEntry().state.npad_buttons.raw ==
           Core::HID::NpadButton::None);
     CHECK(second.sixaxis_left_lifo.lifo.ReadCurrentEntry().state.gyro[0] == -0.5f);
+    // One hand's all-zero report rests that hand's seat only, until its next sample.
+    pair->SetMotion(right, 1, {.delta_timestamp = 15000});
+    sample();
+    CHECK(first.sixaxis_right_lifo.lifo.ReadCurrentEntry().state.gyro[0] == 0.0f);
+    CHECK(first.sixaxis_right_lifo.lifo.ReadCurrentEntry().state.accel[2] == -1.0f);
+    CHECK(second.sixaxis_left_lifo.lifo.ReadCurrentEntry().state.gyro[0] == -0.5f);
+    pair->SetMotion(right, 1, {.gyro_x = -0.75f, .delta_timestamp = 15000});
+    sample();
+    CHECK(first.sixaxis_right_lifo.lifo.ReadCurrentEntry().state.gyro[0] == -0.75f);
 
     REQUIRE(npad->SetSupportedNpadStyleSet(kernel, aruid, lobby | singles).IsSuccess());
     REQUIRE(npad->MergeSingleJoyAsDualJoy(kernel, aruid, p1, p2).IsSuccess());
@@ -520,6 +530,31 @@ TEST_CASE("A split Joy-Con pair keeps both hands' input", "[hid][npad][joycon_sp
     sample();
     CHECK(first.sixaxis_dual_right_lifo.lifo.ReadCurrentEntry().state.gyro[0] == 0.0f);
 
+    // After a newer device in one slot, both hands stay live across a split.
+    for (int round = 0; round < 3; ++round) {
+        CAPTURE(round);
+        const PadIdentifier newer{.port = static_cast<std::size_t>(4 + round), .pad = 2};
+        hid.GetEmulatedController(p1)->SetMotionParam(
+            1,
+            Common::ParamPackage{fmt::format("engine:joycon,port:{},pad:2,motion:1", 4 + round)});
+        pair->SetMotion(newer, 1, {.gyro_x = 0.5f, .delta_timestamp = 15000});
+        REQUIRE(npad->SetNpadMode(kernel, aruid, other, p1, NpadJoyDeviceType::Left,
+                                  NpadJoyAssignmentMode::Single));
+        sample();
+        CHECK(first.sixaxis_left_lifo.lifo.ReadCurrentEntry().state.gyro[0] == -0.5f);
+        CHECK(second.sixaxis_dual_right_lifo.lifo.ReadCurrentEntry().state.gyro[0] == 0.5f);
+        pair->SetMotion(left, 0, {.gyro_x = 0.25f, .delta_timestamp = 15000});
+        pair->SetMotion(newer, 1, {.gyro_x = 0.625f, .delta_timestamp = 15000});
+        sample();
+        CHECK(first.sixaxis_left_lifo.lifo.ReadCurrentEntry().state.gyro[0] == 0.25f);
+        CHECK(second.sixaxis_dual_right_lifo.lifo.ReadCurrentEntry().state.gyro[0] == 0.625f);
+        pair->SetMotion(left, 0, {.gyro_x = -0.5f, .delta_timestamp = 15000});
+        REQUIRE(npad->MergeSingleJoyAsDualJoy(kernel, aruid, p1, p2).IsSuccess());
+        sample();
+        CHECK(first.sixaxis_dual_right_lifo.lifo.ReadCurrentEntry().state.gyro[0] == 0.625f);
+    }
+    hid.GetEmulatedController(p1)->SetMotionParam(
+        1, Common::ParamPackage{"engine:joycon,port:0,pad:2,motion:1"});
     hid.GetEmulatedController(p2)->SetButtonParam(
         Settings::NativeButton::A, Common::ParamPackage{"engine:joycon,port:3,pad:2,button:1"});
     REQUIRE(npad->SetNpadMode(kernel, aruid, other, p1, NpadJoyDeviceType::Right,

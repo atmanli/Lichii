@@ -4,10 +4,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <array>
 #include <random>
 
-#include "common/random.h"
+#include <fmt/format.h>
+
 #include "common/input.h"
+#include "common/param_package.h"
+#include "common/random.h"
 #include "hid_core/frontend/input_converter.h"
 
 namespace Core::HID {
@@ -148,6 +152,56 @@ Common::Input::MotionStatus TransformToMotion(const Common::Input::CallbackStatu
     SanitizeAnalog(status.gyro.z, false);
 
     return status;
+}
+
+bool IsAllZeroMotion(const Common::Input::MotionStatus& status) {
+    // Exact comparisons on purpose: a reset report holds literal zeros, while a real
+    // accelerometer's reading always carries gravity and noise.
+    return status.accel.x.raw_value == 0.0f && status.accel.y.raw_value == 0.0f &&
+           status.accel.z.raw_value == 0.0f && status.gyro.x.raw_value == 0.0f &&
+           status.gyro.y.raw_value == 0.0f && status.gyro.z.raw_value == 0.0f;
+}
+
+bool IsGyroOnlyMotion(const Common::ParamPackage& params) {
+    // InputFactory::Create builds these as other devices before it gets to motion: a battery,
+    // color, camera or NFC device, and with a button a trigger, touch or button device. None
+    // carries motion: their reports convert to all-zero motion, except a button's, which takes
+    // the key motion path. A key ("code") or hat mapping is a button device too, so its motion
+    // never reads all zero either, and its class makes no difference.
+    for (const char* const other_device : {"battery", "color", "camera", "nfc", "button"}) {
+        if (params.Has(other_device)) {
+            return false;
+        }
+    }
+    // Mouse motion: the mouse engine's motion sensor (a mapping with axes takes the axis rule).
+    if (params.Get("engine", "") == "mouse" && params.Has("motion")) {
+        return true;
+    }
+    return !params.Has("motion") &&
+           (params.Has("axis_x") && params.Has("axis_y") && params.Has("axis_z"));
+}
+
+std::string MotionDeviceIdentity(const Common::ParamPackage& params) {
+    // The keys that pick the device (see InputFactory::CreateMotionDevice and the input
+    // factory's dispatch) and the input on it. Read one by one: a ParamPackage's own
+    // serialization follows its hash map, so equal mappings may serialize differently.
+    // The engine and the pad (guid, port, pad) are always read with the defaults the factory
+    // uses for a missing key, so a missing port and "port:0" are the same device. The other
+    // keys count only when present, since which of them a mapping has selects the device type.
+    std::string identity =
+        fmt::format("engine={};guid={};port={};pad={};", params.Get("engine", "null"),
+                    params.Get("guid", ""), params.Get("port", 0), params.Get("pad", 0));
+    static constexpr std::array keys{"motion", "axis_x", "axis_y", "axis_z",   "axis",
+                                     "button", "code",   "hat",    "direction"};
+    for (const char* const key : keys) {
+        if (params.Has(key)) {
+            identity += key;
+            identity += '=';
+            identity += params.Get(key, "");
+            identity += ';';
+        }
+    }
+    return identity;
 }
 
 Common::Input::StickStatus TransformToStick(const Common::Input::CallbackStatus& callback) {

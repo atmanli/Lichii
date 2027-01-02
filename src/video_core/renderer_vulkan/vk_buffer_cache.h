@@ -129,38 +129,18 @@ public:
             MarkUsageWhole(now);
             return;
         }
-        if (has_usage_tracking) [[likely]] {
-            if (last_usage_tick == now) [[likely]] {
-                if ((offset == last_tracked_offset[0] && size == last_tracked_size[0]) ||
-                    (offset == last_tracked_offset[1] && size == last_tracked_size[1])) [[likely]] {
-                    return;
-                }
-                tracker.Track(offset, size);
-                tracker_dirty = true;
-                last_tracked_offset[1] = last_tracked_offset[0];
-                last_tracked_size[1] = last_tracked_size[0];
-                last_tracked_offset[0] = offset;
-                last_tracked_size[0] = size;
-                return;
-            }
-            const u64 mapped = arena->MappedFast(now);
-            if (last_usage_tick > mapped &&
-                (prev_usage_tick == 0 || prev_usage_tick > mapped ||
-                 prev_not_free_gpu_tick == arena->GpuTickFast())) [[likely]] {
-                if ((offset != last_tracked_offset[0] || size != last_tracked_size[0]) &&
-                    (offset != last_tracked_offset[1] || size != last_tracked_size[1])) {
-                    tracker.Track(offset, size);
-                    tracker_dirty = true;
-                    last_tracked_offset[1] = last_tracked_offset[0];
-                    last_tracked_size[1] = last_tracked_size[0];
-                    last_tracked_offset[0] = offset;
-                    last_tracked_size[0] = size;
-                }
-                last_usage_tick = now;
-                return;
-            }
+        MarkUsageRange(offset, size, now);
+    }
+
+    /// MarkUsage without its shortcut of the whole buffer, for uses whose exact range (in steps of
+    /// 64 bytes) is enough, so that uploads elsewhere in the buffer don't end the render pass.
+    void MarkUsageExact(u64 offset, u64 size) noexcept {
+        const u64 now = arena->Now();
+        // Marks of finished work would otherwise stay until the arena's next look at the GPU.
+        if (last_usage_tick != 0 && last_usage_tick != now && arena->IsFree(last_usage_tick)) {
+            ResetUsageTracking();
         }
-        MarkUsageSlow(offset, size, now);
+        MarkUsageRange(offset, size, now);
     }
 
     void MarkUsageWhole(u64 now) noexcept;
@@ -200,6 +180,44 @@ public:
 
 private:
     friend BufferCacheRuntime;
+
+#ifdef _MSC_VER
+    __forceinline
+#endif
+    void MarkUsageRange(u64 offset, u64 size, u64 now) noexcept {
+        if (has_usage_tracking) [[likely]] {
+            if (last_usage_tick == now) [[likely]] {
+                if ((offset == last_tracked_offset[0] && size == last_tracked_size[0]) ||
+                    (offset == last_tracked_offset[1] && size == last_tracked_size[1])) [[likely]] {
+                    return;
+                }
+                tracker.Track(offset, size);
+                tracker_dirty = true;
+                last_tracked_offset[1] = last_tracked_offset[0];
+                last_tracked_size[1] = last_tracked_size[0];
+                last_tracked_offset[0] = offset;
+                last_tracked_size[0] = size;
+                return;
+            }
+            const u64 mapped = arena->MappedFast(now);
+            if (last_usage_tick > mapped &&
+                (prev_usage_tick == 0 || prev_usage_tick > mapped ||
+                 prev_not_free_gpu_tick == arena->GpuTickFast())) [[likely]] {
+                if ((offset != last_tracked_offset[0] || size != last_tracked_size[0]) &&
+                    (offset != last_tracked_offset[1] || size != last_tracked_size[1])) {
+                    tracker.Track(offset, size);
+                    tracker_dirty = true;
+                    last_tracked_offset[1] = last_tracked_offset[0];
+                    last_tracked_size[1] = last_tracked_size[0];
+                    last_tracked_offset[0] = offset;
+                    last_tracked_size[0] = size;
+                }
+                last_usage_tick = now;
+                return;
+            }
+        }
+        MarkUsageSlow(offset, size, now);
+    }
 
     const Device* device{};
     BufferCacheRuntime* runtime{};

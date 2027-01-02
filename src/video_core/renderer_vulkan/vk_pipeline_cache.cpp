@@ -397,6 +397,10 @@ Shader::RuntimeInfo MakeRuntimeInfo(std::span<const Shader::IR::Program> program
                     info.color_output_types[i] = Shader::AttributeType::Float;
                 }
             }
+            // Integer targets don't blend, so the shader has no second source to write.
+            if (info.color_output_types[0] != Shader::AttributeType::Float) {
+                info.dual_source_blend = false;
+            }
         }
         break;
     }
@@ -1482,6 +1486,31 @@ bool PipelineCache::StaleNullPointerSlot(const ComputePipelineCacheEntry& entry)
     return false;
 }
 
+bool PipelineCache::StaleFetchKind(const ComputePipelineCacheEntry& entry) const {
+    if (!entry.pipeline) {
+        return false;
+    }
+    const Shader::Info& info{entry.pipeline->ShaderInfo()};
+    for (const auto& [program, linear] : info.fetch_programs) {
+        const auto named{VideoCommon::NamesLinearBuffer(*kepler_compute, *gpu_memory, info, program,
+                                                        host_info.min_ssbo_alignment)};
+        if (named && *named != linear) {
+            LOG_INFO(Render_Vulkan,
+                     "Rebuilding compute shader {:016x}: a texture it fetches as {} now",
+                     entry.pipeline->ShaderHash(),
+                     linear ? "a linear buffer is a 1D image" : "a 1D image is a linear buffer");
+            return true;
+        }
+    }
+    return false;
+}
+
+bool PipelineCache::NeedsComputeRebuild(const ComputePipelineCacheEntry& entry) const {
+    return entry.rebuilds < MaxComputeRebuilds &&
+           ((!entry.null_pointer_slots.empty() && StaleNullPointerSlot(entry)) ||
+            StaleFetchKind(entry));
+}
+
 ComputePipelineLookupKey PipelineCache::DispatchLookupKey(
     const ComputePipelineCacheKey& key) const {
     const auto& qmd{kepler_compute->launch_description};
@@ -1578,11 +1607,11 @@ ComputePipeline* PipelineCache::CurrentComputePipeline(u64& native_key) {
         replace(CreateComputePipeline(key, shader.get()));
         entry->rebuilds = rebuilds;
         entry->handle_bank_retries = retries;
-    } else if (!entry->null_pointer_slots.empty() && entry->rebuilds < MaxComputeRebuilds &&
-               StaleNullPointerSlot(*entry)) {
-        // The translation dropped accesses through a pointer that was null back then. Which slots
-        // the game fills depends on the area, so the new one keeps binding every pointer this one
-        // binds, null now or not: a null pointer binds nothing.
+    } else if (NeedsComputeRebuild(*entry)) {
+        // The translation dropped accesses through a pointer that was null back then, or fetches
+        // a texture as the kind its handle named back then. Which slots the game fills depends on
+        // the area, so the new one keeps binding every pointer this one binds, null now or not: a
+        // null pointer binds nothing.
         auto rebuilt{CreateComputePipeline(key, shader.get(), entry->mapped_pointers)};
         // The current translation keeps running until the new one's driver compile is done.
         if (rebuilt.pipeline && entry->pipeline && !rebuilt.pipeline->IsBuilt()) {
@@ -1659,9 +1688,7 @@ ComputePipeline* PipelineCache::UnlentComputePipeline(u64& native_key) {
         return nullptr;
     }
     ComputePipelineCacheEntry& entry{it->second};
-    if (!entry.pipeline || entry.pending_rebuild ||
-        (!entry.null_pointer_slots.empty() && entry.rebuilds < MaxComputeRebuilds &&
-         StaleNullPointerSlot(entry)) ||
+    if (!entry.pipeline || entry.pending_rebuild || NeedsComputeRebuild(entry) ||
         !KnownComputeShaderChecks(shader.get())) {
         return nullptr;
     }
@@ -5509,8 +5536,7 @@ ComputePipelineCacheEntry PipelineCache::CreateComputePipeline(
     return {.pipeline = std::move(pipeline),
             .null_pointer_slots = env.IsNativeProgram() ? env.NullStoragePointerSlots()
                                                         : std::vector<std::pair<u32, u32>>{},
-            .mapped_pointers =
-                env.IsNativeProgram() ? env.MappedStoragePointerKeys() : std::vector<u64>{},
+            .mapped_pointers = env.MappedStoragePointerKeys(),
             .depends_on_local_memory_layout = depends_on_local_memory_layout};
 
 } catch (const VideoCommon::MissingLocalMemoryLayout& exception) {

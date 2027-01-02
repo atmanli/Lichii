@@ -205,6 +205,7 @@ add_executable(tests
     video_core/typeless_read_format.cpp
     video_core/vk_byte_addressed_shadow.cpp
     video_core/global_memory_coherence.cpp
+    video_core/demote_reorder.cpp
     video_core/storage_buffer_pointer_tracking.cpp
     video_core/storage_write_extent.cpp
     video_core/storage_buffer_control_flow.cpp
@@ -215,6 +216,7 @@ add_executable(tests
     video_core/shared_memory_bounds.cpp
     video_core/far_plane_position.cpp
     video_core/storage_buffer_shared_tracking.cpp
+    video_core/storage_buffer_word_reach.cpp
     video_core/native_route_cbuf_declared.cpp
     core/nup_validation.cpp
     core/fs_read_throttle.cpp
@@ -262,6 +264,7 @@ add_executable(tests
     video_core/ampere_selevet_spills.cpp
     video_core/blit_dither.cpp
     video_core/maxwell_numeric.cpp
+    video_core/identity_chain.cpp
     video_core/maxwell_coverage.cpp
     video_core/maxwell_shf.cpp
     video_core/maxwell_r2p.cpp
@@ -270,6 +273,7 @@ add_executable(tests
     video_core/lower_fp64_to_fp32.cpp
     video_core/lower_fp16_to_fp32.cpp
     video_core/lower_fp64_conversion.cpp
+    video_core/spirv_operand_types.cpp
     video_core/maxwell_half_fmz.cpp
     video_core/constant_fold_immediates.cpp
     video_core/maxwell_permute_lod.cpp
@@ -308,6 +312,7 @@ add_executable(tests
     video_core/query_stream.cpp
     video_core/pipeline_optimization.cpp
     video_core/spirv_atomic_retry.cpp
+    video_core/spirv_storage_aliased.cpp
     video_core/spirv_storage_alignment.cpp
     video_core/spirv_fragment_shuffle.cpp
     video_core/phi_identity_operand.cpp
@@ -430,6 +435,7 @@ add_executable(tests
     video_core/due_composites.cpp
     video_core/nx2_video_av1.cpp
     video_core/nx2_video_render.cpp
+    video_core/nx2_video_start.cpp
     video_core/ampere_matrix.cpp
     video_core/spirv_software_matrix.cpp
     video_core/spirv_program_name.cpp
@@ -976,6 +982,7 @@ add_executable(shader_translation_tests
     video_core/header_system_inputs.cpp
     video_core/maxwell_half_rounding.cpp
     video_core/sparse_gather_operands.cpp
+    video_core/texture_fetch_multisample.cpp
     video_core/texture_gradient_1d.cpp
     video_core/texture_bound_buffer_bank.cpp
     video_core/stage_translation.cpp
@@ -993,6 +1000,7 @@ add_executable(shader_translation_tests
     ../video_core/shader_stage_translation.cpp
     ../video_core/stage_cache.cpp)
 target_sources(shader_translation_tests PRIVATE video_core/unreachable_software_hmma.cpp)
+target_sources(shader_translation_tests PRIVATE video_core/legacy_varyings.cpp)
 target_sources(shader_translation_tests PRIVATE video_core/unreached_code.cpp)
 target_sources(shader_translation_tests PRIVATE video_core/ssa_fixed_variables.cpp)
 target_link_libraries(shader_translation_tests PRIVATE common shader_recompiler
@@ -1003,10 +1011,13 @@ target_sources(shader_translation_tests PRIVATE video_core/shader_goto_statement
 target_compile_definitions(shader_translation_tests PRIVATE
     SHADER_SWEEP_FIXTURES="${PROJECT_SOURCE_DIR}/tools/shader-sweep/fixtures")
 target_sources(shader_translation_tests PRIVATE video_core/isberd_unhandled_fields.cpp)
+target_sources(shader_translation_tests PRIVATE video_core/integer_target_alpha_test.cpp)
 add_test(NAME shader_translation_tests COMMAND shader_translation_tests)
+target_sources(shader_translation_tests PRIVATE video_core/stage_misuse_refusal.cpp)
 
 if (TARGET vtx_shader_recompiler)
-    add_executable(vtx_shader_tests video_core/vtx_shader.cpp)
+    add_executable(vtx_shader_tests video_core/vtx_input_bounds.cpp
+                                    video_core/vtx_shader.cpp)
     target_link_libraries(vtx_shader_tests PRIVATE vtx_shader_recompiler Catch2::Catch2WithMain)
     add_test(NAME vtx_shader_tests COMMAND vtx_shader_tests)
 endif()

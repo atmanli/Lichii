@@ -450,15 +450,46 @@ GatherOperands SparseGatherOperands(IR::Inst* inst, const ImageOperands& image_o
     return result;
 }
 
+/// Vulkan compares depths in 1D, 2D and cube images only, and so does GLSL.
+void CheckComparisonType(const IR::TextureInstInfo& info) {
+    if (info.type == TextureType::Color3D) {
+        throw NotImplementedException("Depth comparison in a 3D texture");
+    }
+}
+
+bool IsConstantOffset(const IR::Value& offset) {
+    return offset.IsImmediate() || offset.InstRecursive()->AreAllArgsImmediates();
+}
+
 bool IsDynamicPtp(IR::Inst* inst, const IR::Value& offset, const IR::Value& offset2) {
     if (offset2.IsEmpty() || offset.IsEmpty() ||
         inst->GetAssociatedPseudoOperation(IR::Opcode::GetSparseFromOp)) {
         return false;
     }
-    const auto constant{[](const IR::Value& value) {
-        return value.IsImmediate() || value.InstRecursive()->AreAllArgsImmediates();
-    }};
-    return !constant(offset) || !constant(offset2);
+    return !IsConstantOffset(offset) || !IsConstantOffset(offset2);
+}
+
+/// SPIR-V gathers from 2D and cube images only, and from a cube without offsets, and so does GLSL.
+void CheckGatherType(IR::Inst* inst, const IR::TextureInstInfo& info, const IR::Value& offset,
+                     const IR::Value& offset2) {
+    switch (info.type) {
+    case TextureType::Color2D:
+    case TextureType::ColorArray2D:
+    case TextureType::Color2DRect:
+        return;
+    case TextureType::ColorCube:
+    case TextureType::ColorArrayCube: {
+        // ImageOperands ignores offsets for each tap that it can't give as constants.
+        const bool ignored{!offset2.IsEmpty() && !IsDynamicPtp(inst, offset, offset2) &&
+                           (!IsConstantOffset(offset) || !IsConstantOffset(offset2))};
+        if (!offset.IsEmpty() && !ignored) {
+            throw NotImplementedException("Gather with offsets from a cube texture");
+        }
+        return;
+    }
+    default:
+        throw NotImplementedException("Gather from a 1D, 3D or buffer texture");
+    }
 }
 
 // Per-tap offsets the IR could not fold to constants (ConstOffsets must be constant): one gather
@@ -720,6 +751,7 @@ Id EmitImageSampleExplicitLod(EmitContext& ctx, IR::Inst* inst, const IR::Value&
 Id EmitImageSampleDrefImplicitLod(EmitContext& ctx, IR::Inst* inst, const IR::Value& index,
                                   Id coords, Id dref, Id bias_lc, const IR::Value& offset) {
     const auto info{inst->Flags<IR::TextureInstInfo>()};
+    CheckComparisonType(info);
     if (ctx.stage == Stage::Fragment) {
         const ImageOperands operands(ctx, info.has_bias != 0, false, info.has_lod_clamp != 0,
                                      bias_lc, offset);
@@ -741,6 +773,7 @@ Id EmitImageSampleDrefImplicitLod(EmitContext& ctx, IR::Inst* inst, const IR::Va
 Id EmitImageSampleDrefExplicitLod(EmitContext& ctx, IR::Inst* inst, const IR::Value& index,
                                   Id coords, Id dref, Id lod, const IR::Value& offset) {
     const auto info{inst->Flags<IR::TextureInstInfo>()};
+    CheckComparisonType(info);
     const ImageOperands operands(ctx, false, true, false, lod, offset);
     return Emit(&EmitContext::OpImageSparseSampleDrefExplicitLod,
                 &EmitContext::OpImageSampleDrefExplicitLod, ctx, inst, ctx.F32[1],
@@ -750,6 +783,7 @@ Id EmitImageSampleDrefExplicitLod(EmitContext& ctx, IR::Inst* inst, const IR::Va
 Id EmitImageGather(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id coords,
                    const IR::Value& offset, const IR::Value& offset2) {
     const auto info{inst->Flags<IR::TextureInstInfo>()};
+    CheckGatherType(inst, info, offset, offset2);
     const bool is_integer{IsTextureInteger(ctx, info)};
     const Id result_type{is_integer ? ctx.U32[4] : ctx.F32[4]};
     if (ctx.profile.need_gather_subpixel_offset) {
@@ -778,6 +812,7 @@ Id EmitImageGather(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id 
 Id EmitImageGatherDref(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id coords,
                        const IR::Value& offset, const IR::Value& offset2, Id dref) {
     const auto info{inst->Flags<IR::TextureInstInfo>()};
+    CheckGatherType(inst, info, offset, offset2);
     const bool is_integer{IsTextureInteger(ctx, info)};
     const Id result_type{is_integer ? ctx.U32[4] : ctx.F32[4]};
     if (ctx.profile.need_gather_subpixel_offset) {
@@ -804,15 +839,24 @@ Id EmitImageGatherDref(EmitContext& ctx, IR::Inst* inst, const IR::Value& index,
 Id EmitImageFetch(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id coords, Id offset,
                   Id lod, Id ms) {
     const auto info{inst->Flags<IR::TextureInstInfo>()};
+    if (info.type == TextureType::ColorCube || info.type == TextureType::ColorArrayCube) {
+        // SPIR-V has no texel fetch from a cube image, and neither has GLSL.
+        throw NotImplementedException("Texel fetch from a cube texture");
+    }
     const bool is_integer{IsTextureInteger(ctx, info)};
     const Id result_type{is_integer ? ctx.U32[4] : ctx.F32[4]};
     AddOffsetToCoordinates(ctx, info, coords, offset);
     if (info.type == TextureType::Buffer) {
         lod = Id{};
     }
-    if (Sirit::ValidId(ms)) {
-        // This image is multisampled, lod must be implicit
+    if (IsTextureMsaa(ctx, info)) {
+        // A fetch from a multisampled image takes a sample and no level of detail. The image is
+        // multisampled when any fetch from its slot has a sample index: one without it reads
+        // sample 0.
         lod = Id{};
+        if (!Sirit::ValidId(ms)) {
+            ms = ctx.u32_zero_value;
+        }
     }
     const ImageOperands operands(lod, ms);
     const Id color{Emit(&EmitContext::OpImageSparseFetch, &EmitContext::OpImageFetch, ctx, inst,
@@ -827,18 +871,17 @@ Id EmitImageQueryDimensions(EmitContext& ctx, IR::Inst* inst, const IR::Value& i
     const Id image{TextureImage(ctx, info, index)};
     const Id zero{ctx.u32_zero_value};
     const bool skip_mips{skip_mips_val.U1()};
-    const bool is_msaa{IsTextureMsaa(ctx, info)};
-    // OpImageQueryLevels requires MS 0, and a multisampled image has a single level.
+    const bool has_levels{!IsTextureMsaa(ctx, info) && info.type != TextureType::Buffer};
+    // OpImageQueryLevels takes neither a multisampled image nor a buffer: they have a single level.
     const auto mips{[&] {
         if (skip_mips) {
             return zero;
         }
-        return is_msaa ? ctx.Const(1U) : ctx.OpImageQueryLevels(ctx.U32[1], image);
+        return has_levels ? ctx.OpImageQueryLevels(ctx.U32[1], image) : ctx.Const(1U);
     }};
-    const bool uses_lod{!is_msaa && info.type != TextureType::Buffer};
     const auto query{[&](Id type) {
-        return uses_lod ? ctx.OpImageQuerySizeLod(type, image, lod)
-                        : ctx.OpImageQuerySize(type, image);
+        return has_levels ? ctx.OpImageQuerySizeLod(type, image, lod)
+                          : ctx.OpImageQuerySize(type, image);
     }};
     switch (info.type) {
     case TextureType::Color1D:

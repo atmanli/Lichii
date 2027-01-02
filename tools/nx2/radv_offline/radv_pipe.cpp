@@ -333,6 +333,7 @@ void PrintProfile(VkPhysicalDevice physical, const HasExtension& has_extension) 
         {"max_per_stage_descriptor_sampled_images", limits.maxPerStageDescriptorSampledImages},
         {"max_per_stage_resources", limits.maxPerStageResources},
         {"max_per_stage_descriptor_storage_buffers", limits.maxPerStageDescriptorStorageBuffers},
+        {"max_per_stage_descriptor_storage_images", limits.maxPerStageDescriptorStorageImages},
         {"max_per_stage_descriptor_samplers", limits.maxPerStageDescriptorSamplers},
         {"max_descriptor_set_samplers", limits.maxDescriptorSetSamplers},
         {"max_descriptor_set_uniform_buffers", limits.maxDescriptorSetUniformBuffers},
@@ -354,6 +355,8 @@ void PrintProfile(VkPhysicalDevice physical, const HasExtension& has_extension) 
         {"single_lane_geometry_subgroups", !(subgroup_stages & (1u << 3))},
         {"support_byte_addressed_r16", 1},
         {"support_handle_table_arrays", v12.shaderSampledImageArrayNonUniformIndexing},
+        {"support_storage_image_arrays", features.features.shaderStorageImageArrayDynamicIndexing &&
+                                             v12.shaderStorageImageArrayNonUniformIndexing},
     };
     const std::vector<std::pair<const char*, unsigned long long>> profile = {
         {"supported_spirv", properties.properties.apiVersion >= VK_API_VERSION_1_3 ? 0x00010600u : 0x00010400u},

@@ -11,6 +11,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <source_location>
 #include <span>
 
 #include "common/settings.h"
@@ -118,7 +119,7 @@ public:
     /// transcode that starts at this layer.
     void (*before_transcode_group)(u32 first_layer){};
 
-    void Finish();
+    void Finish(std::source_location location = std::source_location::current());
 
     /// Throws std::bad_alloc when the device has no memory for it.
     StagingBufferRef UploadStagingBuffer(size_t size, bool deferred = false);
@@ -273,6 +274,10 @@ public:
     void AccelerateImageUpload(Image&, const StagingBufferRef&,
                                std::span<const VideoCommon::SwizzleParameters>,
                                u32 z_start, u32 z_count);
+
+    /// Whether the call below takes `image`. It decodes into the image itself, so not into one
+    /// that holds the texels re-compressed.
+    [[nodiscard]] bool CanAccelerateImageUploadLayers(const Image& image) const;
 
     /// Decodes only `layers` of an ASTC array; the staging buffer holds those layers in order.
     void AccelerateImageUploadLayers(Image&, const StagingBufferRef&,
@@ -1188,12 +1193,13 @@ public:
 private:
     struct StorageViews {
         std::array<std::array<vk::ImageView, Shader::NUM_TEXTURE_TYPES>,
-                   static_cast<size_t>(Shader::ImageFormat::R32G32B32A32_UINT) + 1> formats;
+                   static_cast<size_t>(Shader::ImageFormat::R64_UINT) + 1> formats;
         std::array<vk::ImageView, Shader::NUM_TEXTURE_TYPES> typeless;
     };
 
     [[nodiscard]] vk::ImageView MakeView(VkFormat vk_format, VkImageAspectFlags aspect_mask,
-                                         std::optional<Shader::TextureType> texture_type = std::nullopt);
+                                         std::optional<Shader::TextureType> texture_type = std::nullopt,
+                                         VkImageUsageFlags usage = 0);
 
     [[nodiscard]] VkImageView TypelessReadView(Shader::TextureType texture_type,
                                                Shader::TexturePixelFormat read_format);

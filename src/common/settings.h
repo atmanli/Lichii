@@ -437,7 +437,7 @@ struct Values {
                                                   Specialization::Scalar,
                                                   true,
                                                   false};
-    // NVIDIA DLSS (through NVIDIA Streamline) in place of a game's DLSS.
+    // NVIDIA DLSS in place of a game's DLSS.
     SwitchableSetting<bool> nvidia_dlss{linkage, false, "nvidia_dlss", Category::Renderer};
     SwitchableSetting<NvidiaDlssQuality> nvidia_dlss_quality{linkage,
                                                              NvidiaDlssQuality::Automatic,
@@ -1222,6 +1222,11 @@ std::optional<NvidiaDlssQuality> OcarinaDlssRenderScale();
 /// The quality whose render-scale patch the running game's main module got (none: unpatched).
 void SetAppliedOcarinaRenderScale(std::optional<NvidiaDlssQuality> quality);
 std::optional<NvidiaDlssQuality> AppliedOcarinaRenderScale();
+/// Whether the running game is Ocarina of Time, started handheld with Max Resolution. Its scene is
+/// then as large as its output, an upscale pass that FSR 3.1 replaces and DLSS doesn't. Docking
+/// later doesn't change it, as the session keeps the upscaler it started with.
+void SetOcarinaFullSizeHandheld(bool full_size);
+bool OcarinaFullSizeHandheld();
 
 constexpr u32 MIN_FRAME_GEN_MULTIPLIER = 2;
 constexpr u32 MAX_FRAME_GEN_MULTIPLIER = 4;

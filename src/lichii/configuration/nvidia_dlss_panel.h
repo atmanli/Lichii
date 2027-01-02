@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // Shown under the NVIDIA DLSS setting: which of NVIDIA's files were found, and
-// a button that fetches missing ones from NVIDIA's own Streamline release.
+// a button that fetches missing ones from NVIDIA's own release.
 
 #pragma once
 

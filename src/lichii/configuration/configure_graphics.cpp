@@ -242,7 +242,7 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder, bool 
         }
 #endif
 #ifndef EGLANTINE_STREAMLINE
-        // Only builds with NVIDIA Streamline (Windows) can use it.
+        // Only builds with NVIDIA DLSS can use it.
         if (setting->Id() == Settings::values.nvidia_dlss.Id() ||
             setting->Id() == Settings::values.nvidia_dlss_quality.Id() ||
             setting->Id() == Settings::values.nvidia_dlss_preset.Id()) {
@@ -507,6 +507,14 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder, bool 
     }
 #endif
 
+#ifndef HAS_DLSSG
+    // Only builds with NVIDIA Streamline (Windows) have DLSS Frame Generation.
+    if (frame_gen_type_combobox != nullptr) {
+        frame_gen_type_combobox->removeItem(frame_gen_type_combobox->findData(
+            static_cast<u32>(Settings::FrameGenType::NvidiaDlssG)));
+    }
+#endif
+
 #ifdef EGLANTINE_STREAMLINE
     // The panel lists DLSS Frame Generation's files too while that frame generation type is
     // chosen, and shows for it even before "Use NVIDIA DLSS" is ticked.
@@ -529,12 +537,6 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder, bool 
             connect(frame_gen_type_combobox, &QComboBox::currentIndexChanged, nvidia_dlss_panel,
                     update_panel);
         }
-    }
-#else
-    // Only builds with NVIDIA Streamline (Windows) have DLSS Frame Generation.
-    if (frame_gen_type_combobox != nullptr) {
-        frame_gen_type_combobox->removeItem(frame_gen_type_combobox->findData(
-            static_cast<u32>(Settings::FrameGenType::NvidiaDlssG)));
     }
 #endif
 

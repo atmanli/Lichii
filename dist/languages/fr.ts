@@ -3764,8 +3764,8 @@ Définit aussi la netteté des filtres de fenêtre adaptatifs AMD FSR 1 et SGSR.
     </message>
     <message>
         <location filename="../../src/qt_common/config/shared_translation.cpp" line="287"/>
-        <source>Replaces Ocarina of Time&apos;s native upscaler using scene depth and camera motion. Works on any supported Vulkan GPU. NVIDIA DLSS takes precedence when enabled and available. RCAS Sharpness controls sharpening. Takes effect when a game starts.</source>
-        <translation>Remplace l&apos;upscaler natif d&apos;Ocarina of Time en utilisant la profondeur de la scène et le mouvement de la caméra. Fonctionne sur tout GPU Vulkan compatible. NVIDIA DLSS est prioritaire s&apos;il est activé et disponible. Netteté RCAS règle l&apos;accentuation. Prend effet au lancement d&apos;un jeu.</translation>
+        <source>Replaces Ocarina of Time&apos;s native upscaler using scene depth and camera motion. Works on any supported Vulkan GPU. NVIDIA DLSS takes precedence when enabled and available, unless the game starts in handheld with Max Resolution and without NVIDIA DLSS Frame Generation. RCAS Sharpness controls sharpening. Takes effect when a game starts.</source>
+        <translation>Remplace l&apos;upscaler natif d&apos;Ocarina of Time en utilisant la profondeur de la scène et le mouvement de la caméra. Fonctionne sur tout GPU Vulkan compatible. NVIDIA DLSS est prioritaire s&apos;il est activé et disponible, sauf si le jeu démarre en mode portable avec Max Resolution et sans NVIDIA DLSS Frame Generation. Netteté RCAS règle l&apos;accentuation. Prend effet au lancement d&apos;un jeu.</translation>
     </message>
     <message>
         <location filename="../../src/qt_common/config/shared_translation.cpp" line="291"/>

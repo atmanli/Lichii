@@ -28,7 +28,8 @@ constexpr u64 DuskbloodsPrepassProgramKey = 0xe5efe04581720f15ULL;
 constexpr u64 DuskbloodsOutputProgramKey = 0x50e47e31c31fc1f8ULL;
 // Fast Fusion's race network: two dispatches of one shader. The prepass's constants give the
 // colour at OutputColorInputOffset, with depth and motion vectors in the next two texture
-// handles, and the jitter at FastFusionJitterOffset (the previous frame's is 8 bytes before it).
+// handles, and the jitter at FastFusionJitterOffset as y, x (the previous frame's is 8 bytes
+// before it).
 constexpr u64 FastFusionProgramId = 0x040041E0212AE000ULL;
 constexpr u64 FastFusionPrepassProgramKey = 0x7a06618494a29bcdULL;
 constexpr u64 FastFusionOutputProgramKey = 0xd4ae33b8c2daa40dULL;
@@ -78,6 +79,17 @@ constexpr std::optional<Passes> CapturedPasses(u64 program_id) {
                       true};
     }
     return std::nullopt;
+}
+
+/// This frame's jitter as x, y, from the prepass's two words: Fast Fusion's are y, x.
+constexpr std::array<f32, 2> PrepassJitter(bool adjacent_handles, f32 first, f32 second) {
+    return adjacent_handles ? std::array{second, first} : std::array{first, second};
+}
+
+/// Turns the game's motion vectors into fractions of the picture: Fast Fusion's are in clip
+/// space, which is two units wide.
+constexpr std::array<f32, 2> MotionScale(bool adjacent_handles) {
+    return adjacent_handles ? std::array{0.5f, 0.5f} : std::array{1.0f, 1.0f};
 }
 
 struct JitterSample {

@@ -113,7 +113,11 @@ class MainActivity : AppCompatActivity(), ThemeProvider {
         binding = ActivityMainBinding.inflate(layoutInflater)
 
         display?.let {
-            val supportedModes = it.supportedModes
+            // Another resolution would restart the activities on every switch to and from it.
+            val supportedModes = it.supportedModes.filter { mode ->
+                mode.physicalWidth == it.mode.physicalWidth &&
+                    mode.physicalHeight == it.mode.physicalHeight
+            }
             val maxRefreshRate = supportedModes.maxByOrNull { mode -> mode.refreshRate }
 
             if (maxRefreshRate != null) {

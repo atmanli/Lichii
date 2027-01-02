@@ -6,6 +6,7 @@
 #include <array>
 #include <cstddef>
 #include <cstring>
+#include <filesystem>
 #include <limits>
 #include <optional>
 #include <string>
@@ -15,6 +16,8 @@
 #include "common/alignment.h"
 #include "common/common_funcs.h"
 #include "common/common_types.h"
+#include "common/fs/fs_util.h"
+#include "common/fs/path_util.h"
 #include "common/logging.h"
 #include "common/settings.h"
 #include "common/random.h"
@@ -253,8 +256,55 @@ std::optional<NroLayout> ValidateNroLayout(std::span<const u8> data, std::string
     return layout;
 }
 
+// The NRO's path relative to the emulated SD card's host folder, empty when it is outside.
+static std::filesystem::path PathOnSdCard(const std::filesystem::path& nro,
+                                          const std::filesystem::path& sdmc) {
+    const auto inside = [&nro](const std::filesystem::path& folder,
+                               const std::filesystem::path& root) {
+        auto relative = (folder / nro.filename()).lexically_relative(root);
+        return relative.empty() || *relative.begin() == ".." ? std::filesystem::path{} : relative;
+    };
+    // As written first, as the guest's file system does: a linked folder on the card is on it.
+    std::error_code ec;
+    const auto folder = std::filesystem::absolute(nro.parent_path(), ec);
+    const auto root = ec ? std::filesystem::path{} : std::filesystem::absolute(sdmc, ec);
+    if (ec) {
+        return {};
+    }
+    if (auto path = inside(folder.lexically_normal(), root.lexically_normal()); !path.empty()) {
+        return path;
+    }
+    // The card's folder may have another name. An NRO that is itself a link keeps its own.
+    const auto real_folder = std::filesystem::weakly_canonical(folder, ec);
+    const auto real_root =
+        ec ? std::filesystem::path{} : std::filesystem::weakly_canonical(root, ec);
+    return ec ? std::filesystem::path{} : inside(real_folder, real_root);
+}
+
+std::string MakeNroArgv(const std::filesystem::path& nro, const std::filesystem::path& sdmc,
+                        std::string_view program_args) {
+    std::string argv;
+    if (const auto path = PathOnSdCard(nro, sdmc); !path.empty()) {
+        argv = "sdmc:/" + Common::FS::ToUTF8String(path.generic_u8string());
+        // libnx splits the arguments at whitespace, except inside quotes, and has no escape for a
+        // quote: a path with both would arrive cut, so it is not given.
+        if (argv.find_first_of(" \t\n\v\f\r") != std::string::npos) {
+            argv = argv.find('"') == std::string::npos ? '"' + argv + '"' : std::string{};
+        }
+    }
+    if (argv.empty() && !program_args.empty()) {
+        // Not a file it can open, but still a path: some programs take their folder from it.
+        argv = "sdmc:/switch/homebrew.nro";
+    }
+    if (!program_args.empty()) {
+        argv += ' ';
+        argv += program_args;
+    }
+    return argv;
+}
+
 static bool LoadNroImpl(Core::System& system, Kernel::KProcess& process,
-                        const std::vector<u8>& data) {
+                        const std::vector<u8>& data, const std::filesystem::path& nro_path) {
     std::string_view reason;
     const auto layout = ValidateNroLayout(data, &reason);
     if (!layout) {
@@ -278,11 +328,11 @@ static bool LoadNroImpl(Core::System& system, Kernel::KProcess& process,
     constexpr size_t kConfigTableSize = kNumEntries * sizeof(ConfigEntry);
     // The arguments follow the image, sized to fit them: one copy of the setting, which the UI
     // thread can assign while this runs.
-    std::string argv_string;
     const std::string program_args = Settings::values.program_args.GetValue();
-    if (!program_args.empty()) {
-        argv_string = "homebrew ";
-        argv_string += program_args;
+    std::string argv_string =
+        MakeNroArgv(nro_path, Common::FS::GetEdenPath(Common::FS::EdenPath::SDMCDir), program_args);
+    if (!argv_string.empty()) {
+        LOG_INFO(Loader, "NRO arguments: {}", argv_string);
         argv_string.push_back('\0');
     }
     const u64 args_offset_in_image = layout->image_size;
@@ -422,7 +472,8 @@ static bool LoadNroImpl(Core::System& system, Kernel::KProcess& process,
 
 bool AppLoader_NRO::LoadNro(Core::System& system, Kernel::KProcess& process,
                             const FileSys::VfsFile& nro_file) {
-    return LoadNroImpl(system, process, nro_file.ReadAllBytes());
+    return LoadNroImpl(system, process, nro_file.ReadAllBytes(),
+                       Common::FS::ToU8String(nro_file.GetFullPath()));
 }
 
 AppLoader_NRO::LoadResult AppLoader_NRO::Load(Kernel::KProcess& process, Core::System& system) {

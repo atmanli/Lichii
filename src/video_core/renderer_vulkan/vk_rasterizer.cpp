@@ -1968,9 +1968,15 @@ void RasterizerVulkan::CollectQuerySync(QuerySyncPacket& packet) {
                 const auto [buffer, offset] = buffer_cache.ObtainCPUBuffer(
                     begin, static_cast<u32>(end - begin),
                     VideoCommon::ObtainBufferSynchronize::FullSynchronize,
-                    VideoCommon::ObtainBufferOperation::DoNothing);
+                    VideoCommon::ObtainBufferOperation::MarkQuery);
                 if (buffer != nullptr) {
                     packet.targets.push_back({begin, end - begin, buffer->Handle(), offset});
+                    // A later upload must not go ahead of the copies to the reports.
+                    for (const DAddr slot : samples_slots) {
+                        if (slot >= begin && slot < end) {
+                            buffer->MarkUsageExact(offset + (slot - begin), 16);
+                        }
+                    }
                 }
             }
         });
@@ -4445,24 +4451,26 @@ void RasterizerVulkan::ResetCounter(VideoCommon::QueryType type) {
 }
 
 void RasterizerVulkan::RecordPayloadSyncs(std::span<const PayloadSync> syncs) {
-    boost::container::small_vector<std::pair<Buffer*, u32>, 4> targets;
+    // Handles: obtaining the next buffer can move the ones before it.
+    boost::container::small_vector<std::pair<VkBuffer, u32>, 4> targets;
     std::scoped_lock lock{buffer_cache.mutex};
     buffer_cache.BufferOperations([&] {
         targets.clear();
         for (const PayloadSync& sync : syncs) {
             if (!buffer_cache.IsRegionRegistered(sync.address, sync.size)) {
-                targets.push_back({nullptr, 0});
+                targets.push_back({VK_NULL_HANDLE, 0});
                 continue;
             }
-            targets.push_back(
+            const auto [buffer, offset] =
                 buffer_cache.ObtainCPUBuffer(sync.address, static_cast<u32>(sync.size),
                                              VideoCommon::ObtainBufferSynchronize::FullSynchronize,
-                                             VideoCommon::ObtainBufferOperation::DoNothing));
+                                             VideoCommon::ObtainBufferOperation::DoNothing);
+            targets.push_back({buffer->Handle(), offset});
         }
     });
     bool any_target = false;
     for (const auto& [buffer, offset] : targets) {
-        if (buffer != nullptr) {
+        if (buffer != VK_NULL_HANDLE) {
             any_target = true;
             break;
         }
@@ -4482,15 +4490,15 @@ void RasterizerVulkan::RecordPayloadSyncs(std::span<const PayloadSync> syncs) {
         u64 offset_in_staging = 0;
         for (size_t i = 0; i < syncs.size(); ++i) {
             const auto [buffer, offset] = targets[i];
-            if (buffer == nullptr) {
+            if (buffer == VK_NULL_HANDLE) {
                 continue;
             }
             std::memcpy(staging.mapped_span.data() + offset_in_staging, &syncs[i].value,
                         syncs[i].size);
-            const VkBuffer handle = buffer->Handle();
-            auto it = std::ranges::find(by_buffer, handle, &std::pair<VkBuffer, BufferCopies>::first);
+            auto it =
+                std::ranges::find(by_buffer, buffer, &std::pair<VkBuffer, BufferCopies>::first);
             if (it == by_buffer.end()) {
-                by_buffer.emplace_back(handle, BufferCopies{});
+                by_buffer.emplace_back(buffer, BufferCopies{});
                 it = std::prev(by_buffer.end());
             }
             it->second.push_back({staging.offset + offset_in_staging, offset, syncs[i].size});
@@ -4510,7 +4518,7 @@ void RasterizerVulkan::RecordPayloadSyncs(std::span<const PayloadSync> syncs) {
     u64 staged = 0;
     for (size_t i = 0; i < syncs.size(); ++i) {
         const auto [buffer, offset] = targets[i];
-        if (buffer == nullptr) {
+        if (buffer == VK_NULL_HANDLE) {
             continue;
         }
         std::memcpy(staging.mapped_span.data() + staged, &syncs[i].value, syncs[i].size);
@@ -4519,7 +4527,7 @@ void RasterizerVulkan::RecordPayloadSyncs(std::span<const PayloadSync> syncs) {
             .dst_offset = offset,
             .size = syncs[i].size,
         }};
-        buffer_cache_runtime.CopyBuffer(buffer->Handle(), staging.buffer, copies, false, false);
+        buffer_cache_runtime.CopyBuffer(buffer, staging.buffer, copies, false, false);
         staged += syncs[i].size;
     }
     buffer_cache_runtime.PostCopyBarrier();
@@ -7422,6 +7430,8 @@ bool AccelerateDMA::DmaBufferImageCopy(const Tegra::DMA::ImageCopy& copy_info,
         texture_cache.PrepareImage(image_id, true, false);
         try {
             image->UploadMemory(buffer->Handle(), offset, copy_span);
+            // Again: preparing the image can submit the batch of the first mark.
+            buffer->MarkUsageExact(offset, buffer_size);
         } catch (const std::bad_alloc&) {
             const auto& info = image->info;
             if (info.num_samples > 1 &&

@@ -2008,13 +2008,22 @@ void QueryCacheRuntime::SyncValues(std::span<SyncValuesType> values, VkBuffer ba
         std::scoped_lock lk(impl->buffer_cache.mutex);
         impl->buffer_cache.BufferOperations([&] {
             impl->buffers_to_upload_to.clear();
-            for (auto& pair : impl->little_cache) {
+            for (size_t range = 0; range < impl->little_cache.size(); ++range) {
+                const auto [begin, end] = impl->little_cache[range];
                 static constexpr auto sync_info =
                     VideoCommon::ObtainBufferSynchronize::FullSynchronize;
-                const auto post_op = VideoCommon::ObtainBufferOperation::DoNothing;
+                const auto post_op = VideoCommon::ObtainBufferOperation::MarkQuery;
                 const auto [buffer, offset] = impl->buffer_cache.ObtainCPUBuffer(
-                    pair.first, static_cast<u32>(pair.second - pair.first), sync_info, post_op);
+                    begin, static_cast<u32>(end - begin), sync_info, post_op);
                 impl->buffers_to_upload_to.emplace_back(buffer->Handle(), offset);
+                // A later upload must not go ahead of the copies below. Marked before the next
+                // range is obtained, which can move the buffers.
+                for (size_t i = 0; i < values.size(); ++i) {
+                    if (impl->redirect_cache[i] == range) {
+                        buffer->MarkUsageExact(offset + (values[i].address - begin),
+                                               values[i].size);
+                    }
+                }
             }
         });
         // The copies below are GPU writes the buffer cache doesn't record: reads taken before

@@ -164,10 +164,10 @@ enum class ObtainBufferSynchronize : u32 {
 };
 
 enum class ObtainBufferOperation : u32 {
-    DoNothing = 0,
+    DoNothing = 0, ///< With FullSynchronize, marks the bytes as used: later uploads stay behind.
     MarkAsWritten = 1,
     DiscardWrite = 2,
-    MarkQuery = 3,
+    MarkQuery = 3, ///< The caller marks the values it writes, with MarkUsageExact.
 };
 
 static constexpr BufferId NULL_BUFFER_ID{0};

@@ -53,6 +53,9 @@ struct Buffer : VideoCommon::BufferBase {
     void MarkUsage(u64 offset, u64 size) {
         REQUIRE(offset + size <= bytes.size());
     }
+    void MarkUsageExact(u64 offset, u64 size) {
+        MarkUsage(offset, size);
+    }
     std::span<u8> Mapped() {
         return host_mapped ? std::span{bytes} : std::span<u8>{};
     }
@@ -455,6 +458,9 @@ struct UsageBuffer : Buffer {
     UsageBuffer(UsageRuntime& runtime_, VideoCommon::NullBufferParams params);
     UsageBuffer(UsageRuntime& runtime_, DAddr address, u32 size, bool mapped);
     void MarkUsage(u64 offset, u64 size);
+    void MarkUsageExact(u64 offset, u64 size) {
+        MarkUsage(offset, size);
+    }
 
     UsageRuntime* runtime;
     std::vector<std::array<u64, 3>> marks; ///< Stamp, offset and size

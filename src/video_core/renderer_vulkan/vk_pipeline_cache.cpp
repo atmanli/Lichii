@@ -396,6 +396,10 @@ Shader::RuntimeInfo MakeRuntimeInfo(std::span<const Shader::IR::Program> program
                     info.color_output_types[i] = Shader::AttributeType::Float;
                 }
             }
+            // Integer targets don't blend, so the shader has no second source to write.
+            if (info.color_output_types[0] != Shader::AttributeType::Float) {
+                info.dual_source_blend = false;
+            }
         }
         break;
     }

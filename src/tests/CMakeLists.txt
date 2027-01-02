@@ -631,6 +631,7 @@ add_executable(tests
     input_common/udp_release.cpp
     input_common/udp_rumble.cpp
     input_common/joycon2link_direct_senders.cpp
+    lichii/favorite_order.cpp
 )
 
 if (LICHII_ENABLE_VTX_HLE)

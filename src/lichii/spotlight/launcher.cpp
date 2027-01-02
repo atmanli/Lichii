@@ -365,7 +365,8 @@ public:
             const int sort_idx = current_sort == Lichii::LibrarySort::Recent     ? 0
                                  : current_sort == Lichii::LibrarySort::Name     ? 1
                                  : current_sort == Lichii::LibrarySort::PlayTime ? 2
-                                                                                 : 3;
+                                 : current_sort == Lichii::LibrarySort::Size     ? 3
+                                                                                 : -1;
             sort_control->SetCurrentIndex(sort_idx);
         }
         syncing = false;

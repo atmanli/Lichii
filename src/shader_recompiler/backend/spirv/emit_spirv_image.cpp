@@ -849,9 +849,14 @@ Id EmitImageFetch(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id c
     if (info.type == TextureType::Buffer) {
         lod = Id{};
     }
-    if (Sirit::ValidId(ms)) {
-        // This image is multisampled, lod must be implicit
+    if (IsTextureMsaa(ctx, info)) {
+        // A fetch from a multisampled image takes a sample and no level of detail. The image is
+        // multisampled when any fetch from its slot has a sample index: one without it reads
+        // sample 0.
         lod = Id{};
+        if (!Sirit::ValidId(ms)) {
+            ms = ctx.u32_zero_value;
+        }
     }
     const ImageOperands operands(lod, ms);
     const Id color{Emit(&EmitContext::OpImageSparseFetch, &EmitContext::OpImageFetch, ctx, inst,

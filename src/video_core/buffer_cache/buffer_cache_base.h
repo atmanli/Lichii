@@ -290,6 +290,7 @@ public:
 template <class P>
 class BufferCache : public VideoCommon::ChannelSetupCaches<BufferCacheChannelInfo> {
     friend struct BufferCacheTestAccess;
+    friend struct RasterizerTestAccess;
     // Page size for caching purposes.
     // This is unrelated to the CPU page size and it can be changed as it seems optimal.
 #ifdef LICHII_LEGACY

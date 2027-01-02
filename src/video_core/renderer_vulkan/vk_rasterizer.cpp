@@ -4034,8 +4034,16 @@ void RasterizerVulkan::PlayUnlentDispatch(UnlentDispatch& dispatch) {
                                                buffer_cache.DeviceMemory(),
                                                defer_bind ? &deferred_bind : nullptr);
     }
+    // Reads already wait for it: played without the dispatch too, or they'd find stale bytes. Only
+    // after the configure, which plays the uploads and buffer copies its bytes may come from.
+    const auto play_early_download = [&] {
+        if (dispatch.early_download) {
+            buffer_cache.PlayUnlentReadDownload(*dispatch.early_download);
+        }
+    };
     if (!configured) {
         split.NoteUnlentDispatchFailed();
+        play_early_download();
         return;
     }
     scheduler.RequestOutsideRenderPassOperationContext();
@@ -4049,6 +4057,7 @@ void RasterizerVulkan::PlayUnlentDispatch(UnlentDispatch& dispatch) {
                 Tegra::Nx2ListIndirect::Stats::Get().slot_dispatches);
         } else if (buffer == VK_NULL_HANDLE) [[unlikely]] {
             // An unmapped argument address on a nullDescriptor device (Fritchii 763871b779).
+            play_early_download();
             return;
         }
         const bool prepared_storage = PrepareComputeStorageWrites(dispatch.written_storage_buffers);
@@ -4072,9 +4081,7 @@ void RasterizerVulkan::PlayUnlentDispatch(UnlentDispatch& dispatch) {
         if (dispatch.publish_collision_index) {
             texture_cache.PublishComputeCollisionImage(*dispatch.publish_collision_index);
         }
-        if (dispatch.early_download) {
-            buffer_cache.PlayUnlentReadDownload(*dispatch.early_download);
-        }
+        play_early_download();
         if (!dispatch.list_copies.empty()) {
             if (buffer_cache.Nx2PlayUnlentListCopies<VkBuffer>(dispatch.list_copies,
                                                                scheduler.CurrentTick()) &&
@@ -4119,9 +4126,7 @@ void RasterizerVulkan::PlayUnlentDispatch(UnlentDispatch& dispatch) {
     if (dispatch.publish_collision_index) {
         texture_cache.PublishComputeCollisionImage(*dispatch.publish_collision_index);
     }
-    if (dispatch.early_download) {
-        buffer_cache.PlayUnlentReadDownload(*dispatch.early_download);
-    }
+    play_early_download();
     if (!dispatch.list_copies.empty()) {
         if (buffer_cache.Nx2PlayUnlentListCopies<VkBuffer>(dispatch.list_copies,
                                                            scheduler.CurrentTick()) &&

@@ -237,6 +237,11 @@ void DelayCommand::Dump([[maybe_unused]] const AudioRenderer::CommandListProcess
 }
 
 void DelayCommand::Process(const AudioRenderer::CommandListProcessor& processor) {
+    // Nothing else is set when the state could not be translated.
+    if (state == 0) {
+        return;
+    }
+
     std::array<std::span<const s32>, MaxChannels> input_buffers{};
     std::array<std::span<s32>, MaxChannels> output_buffers{};
 
@@ -248,11 +253,19 @@ void DelayCommand::Process(const AudioRenderer::CommandListProcessor& processor)
     auto state_{reinterpret_cast<DelayInfo::State*>(state)};
 
     if (effect_enabled) {
-        if (parameter.state == DelayInfo::ParameterState::Updating) {
-            SetDelayEffectParameter(parameter, *state_);
-        } else if (parameter.state == DelayInfo::ParameterState::Initialized) {
-            InitializeDelayEffect(parameter, *state_, workbuffer);
+        // The effect may have been new while it was disabled, or with fewer channels than now.
+        bool initialize{parameter.state == DelayInfo::ParameterState::Initialized};
+        for (u32 i = 0; i < parameter.channel_count; i++) {
+            initialize |= state_->delay_lines[i].buffer.empty();
         }
+        if (initialize) {
+            InitializeDelayEffect(parameter, *state_, workbuffer);
+        } else if (parameter.state == DelayInfo::ParameterState::Updating) {
+            SetDelayEffectParameter(parameter, *state_);
+        }
+    } else if (parameter.state == DelayInfo::ParameterState::Initialized) {
+        // A new effect starts without what the last one left here.
+        *state_ = {};
     }
     ApplyDelayEffect(parameter, *state_, effect_enabled, input_buffers, output_buffers,
                      processor.sample_count);

@@ -133,6 +133,7 @@ public:
         std::array<Common::FixedPoint<50, 14>, MaxDelayLines> hf_decay_gain;
         std::array<Common::FixedPoint<50, 14>, MaxDelayLines> hf_decay_prev_gain;
         std::array<Common::FixedPoint<50, 14>, MaxDelayLines> prev_feedback_output;
+        bool invalid_parameters_logged;
     };
     static_assert(sizeof(State) <= sizeof(EffectInfoBase::State),
                   "ReverbInfo::State is too large!");

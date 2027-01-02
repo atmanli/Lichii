@@ -77,6 +77,7 @@ public:
         std::array<Common::FixedPoint<49, 15>, MaxChannels> compression_gain;
         std::array<s32, MaxChannels> look_ahead_sample_offsets;
         std::array<std::vector<Common::FixedPoint<49, 15>>, MaxChannels> look_ahead_sample_buffers;
+        bool invalid_parameters_logged;
     };
     static_assert(sizeof(State) <= sizeof(EffectInfoBase::State),
                   "LightLimiterInfo::State has the wrong size!");

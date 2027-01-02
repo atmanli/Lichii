@@ -3,10 +3,15 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+
 #include "audio_core/adsp/apps/audio_renderer/command_list_processor.h"
 #include "audio_core/renderer/command/effect/light_limiter.h"
 
 namespace AudioCore::Renderer {
+/// One second, far more than a limiter looks ahead.
+constexpr s32 MaxLookAheadSamples{static_cast<s32>(TargetSampleRate)};
+
 /**
  * Initialize a new LightLimiterInfo state according to the given parameters.
  *
@@ -19,9 +24,54 @@ static void InitializeLightLimiterEffect(const LightLimiterInfo::ParameterVersio
     state.samples_average.fill(0.0f);
     state.compression_gain.fill(1.0f);
     state.look_ahead_sample_offsets.fill(0);
+    // The limiter uses the minimum, and an update can raise it.
+    const s32 look_ahead_samples{
+        (std::max)(params.look_ahead_samples_min,
+                   (std::min)(params.look_ahead_samples_max, MaxLookAheadSamples))};
     for (u32 i = 0; i < params.channel_count; i++) {
-        state.look_ahead_sample_buffers[i].resize(params.look_ahead_samples_max, 0.0f);
+        state.look_ahead_sample_buffers[i].resize(look_ahead_samples, 0.0f);
     }
+}
+
+/**
+ * Get the state ready for the given parameters.
+ *
+ * @param params  - Input parameters to use.
+ * @param state   - State to use. Initialized here if it is new or has no room for the parameters.
+ * @param enabled - Is the effect enabled?
+ * @return True if the limiter can be applied, false if the input has to be copied to the output.
+ */
+static bool PrepareLightLimiterEffect(const LightLimiterInfo::ParameterVersion2& params,
+                                      LightLimiterInfo::State* state, const bool enabled) {
+    const bool is_new{params.state == LightLimiterInfo::ParameterState::Initialized};
+    if (!enabled || params.look_ahead_samples_min <= 0 ||
+        params.look_ahead_samples_min > MaxLookAheadSamples) {
+        // A new effect starts without what the last one left here.
+        if (is_new) {
+            // Kept, or a game that sends a new effect every frame would log every frame.
+            const bool logged{state->invalid_parameters_logged};
+            *state = {};
+            state->invalid_parameters_logged = logged;
+        }
+        if (enabled && !state->invalid_parameters_logged) {
+            state->invalid_parameters_logged = true;
+            LOG_ERROR(Service_Audio, "Invalid light limiter look ahead, {} samples",
+                      params.look_ahead_samples_min);
+        }
+        return false;
+    }
+
+    // The effect may have been new while it was disabled or its parameters were not valid, and a
+    // later update can ask for more samples or channels.
+    bool initialize{is_new};
+    for (u32 i = 0; i < params.channel_count; i++) {
+        initialize |= state->look_ahead_sample_buffers[i].size() <
+                      static_cast<size_t>(params.look_ahead_samples_min);
+    }
+    if (initialize) {
+        InitializeLightLimiterEffect(params, *state);
+    }
+    return true;
 }
 
 /**
@@ -54,13 +104,6 @@ static void ApplyLightLimiterEffect(const LightLimiterInfo::ParameterVersion2& p
     };
 
     if (enabled) {
-        if (statistics && params.statistics_reset_required) {
-            for (u32 i = 0; i < params.channel_count; i++) {
-                statistics->channel_compression_gain_min[i] = 1.0f;
-                statistics->channel_max_sample[i] = 0;
-            }
-        }
-
         for (u32 sample_index = 0; sample_index < sample_count; sample_index++) {
             for (u32 channel = 0; channel < params.channel_count; channel++) {
                 auto sample{(Common::FixedPoint<49, 15>(inputs[channel][sample_index]) /
@@ -79,9 +122,11 @@ static void ApplyLightLimiterEffect(const LightLimiterInfo::ParameterVersion2& p
                 auto new_average_sample{Common::FixedPoint<49, 15>(
                     recip_estimate(state.samples_average[channel].to_double()))};
                 if (params.processing_mode != LightLimiterInfo::ProcessingMode::Mode1) {
-                    // Two Newton-Raphson steps
-                    auto temp{2.0 - (state.samples_average[channel] * new_average_sample)};
-                    new_average_sample = 2.0 - (state.samples_average[channel] * temp);
+                    // Two Newton-Raphson steps towards 1 / samples_average
+                    for (u32 step = 0; step < 2; step++) {
+                        new_average_sample *=
+                            2.0 - (state.samples_average[channel] * new_average_sample);
+                    }
                 }
 
                 auto above_threshold{state.samples_average[channel] > params.threshold};
@@ -138,6 +183,11 @@ void LightLimiterVersion1Command::Dump(
 }
 
 void LightLimiterVersion1Command::Process(const AudioRenderer::CommandListProcessor& processor) {
+    // Nothing else is set when the state could not be translated.
+    if (state == 0) {
+        return;
+    }
+
     std::array<std::span<const s32>, MaxChannels> input_buffers{};
     std::array<std::span<s32>, MaxChannels> output_buffers{};
 
@@ -148,12 +198,10 @@ void LightLimiterVersion1Command::Process(const AudioRenderer::CommandListProces
 
     auto state_{reinterpret_cast<LightLimiterInfo::State*>(state)};
 
-    if (effect_enabled && parameter.state == LightLimiterInfo::ParameterState::Initialized) {
-        InitializeLightLimiterEffect(parameter, *state_);
-    }
+    const bool apply{PrepareLightLimiterEffect(parameter, state_, effect_enabled)};
 
     LightLimiterInfo::StatisticsInternal* statistics{nullptr};
-    ApplyLightLimiterEffect(parameter, *state_, effect_enabled, input_buffers, output_buffers,
+    ApplyLightLimiterEffect(parameter, *state_, apply, input_buffers, output_buffers,
                             processor.sample_count, statistics);
 }
 
@@ -175,6 +223,11 @@ void LightLimiterVersion2Command::Dump(
 }
 
 void LightLimiterVersion2Command::Process(const AudioRenderer::CommandListProcessor& processor) {
+    // Nothing else is set when the state could not be translated.
+    if (state == 0) {
+        return;
+    }
+
     std::array<std::span<const s32>, MaxChannels> input_buffers{};
     std::array<std::span<s32>, MaxChannels> output_buffers{};
 
@@ -185,12 +238,17 @@ void LightLimiterVersion2Command::Process(const AudioRenderer::CommandListProces
 
     auto state_{reinterpret_cast<LightLimiterInfo::State*>(state)};
 
-    if (effect_enabled && parameter.state == LightLimiterInfo::ParameterState::Initialized) {
-        InitializeLightLimiterEffect(parameter, *state_);
-    }
+    const bool apply{PrepareLightLimiterEffect(parameter, state_, effect_enabled)};
 
     auto statistics{reinterpret_cast<LightLimiterInfo::StatisticsInternal*>(result_state)};
-    ApplyLightLimiterEffect(parameter, *state_, effect_enabled, input_buffers, output_buffers,
+    // The game asks for this only once, so it is also done when the limiter cannot be applied.
+    if (effect_enabled && statistics && parameter.statistics_reset_required) {
+        for (u32 i = 0; i < parameter.channel_count; i++) {
+            statistics->channel_compression_gain_min[i] = 1.0f;
+            statistics->channel_max_sample[i] = 0;
+        }
+    }
+    ApplyLightLimiterEffect(parameter, *state_, apply, input_buffers, output_buffers,
                             processor.sample_count, statistics);
 }
 

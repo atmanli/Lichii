@@ -144,6 +144,7 @@ public:
         std::array<std::array<f32, 3>, MaxDelayLines> lowpass_coeff;
         std::array<f32, MaxDelayLines> shelf_filter;
         f32 dry_gain;
+        bool invalid_parameters_logged;
     };
     static_assert(sizeof(State) <= sizeof(EffectInfoBase::State),
                   "I3dl2ReverbInfo::State is too large!");

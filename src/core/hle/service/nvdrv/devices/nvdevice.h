@@ -22,6 +22,10 @@ class KEvent;
 
 namespace Service::Nvidia::Devices {
 
+/// Its address tells a device's class. Not const: a linker may merge equal constants.
+template <typename Device>
+inline char device_tag{};
+
 /// Represents an abstract nvidia device node. It is to be subclassed by concrete device nodes to
 /// implement the ioctl interface.
 class nvdevice {
@@ -74,6 +78,11 @@ public:
     virtual void OnClose(DeviceFD fd) = 0;
 
     virtual Kernel::KEvent* QueryEvent(u32 event_id) {
+        return nullptr;
+    }
+
+    /// The device_tag of the device's class. Null for a class that Module::GetDevice can't give.
+    [[nodiscard]] virtual const void* GetTag() const noexcept {
         return nullptr;
     }
 

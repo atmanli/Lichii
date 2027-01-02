@@ -194,11 +194,10 @@ struct ScopedSkipInvalidation {
     const bool previous = Settings::values.skip_cpu_inner_invalidation.GetValue();
 };
 
-/// Has the pipeline caches made while it lives build at once: a draw is skipped until its pipeline
-/// is there.
+/// Sets whether the pipeline caches made while it lives build synchronously or asynchronously.
 struct ScopedSynchronousPipelines {
-    ScopedSynchronousPipelines() {
-        Settings::values.use_asynchronous_shaders.SetValue(false);
+    explicit ScopedSynchronousPipelines(bool synchronous = true) {
+        Settings::values.use_asynchronous_shaders.SetValue(!synchronous);
     }
     ~ScopedSynchronousPipelines() {
         Settings::values.use_asynchronous_shaders.SetValue(previous);
@@ -302,8 +301,9 @@ struct Fixture {
     Fermi2D::MemoryLayout layout = Fermi2D::MemoryLayout::Pitch; ///< Of the images blits make
     Tegra::RenderTargetFormat format = Tegra::RenderTargetFormat::A8B8G8R8_UNORM; ///< Of them too
 
-    explicit Fixture(Settings::ResolutionSetup setup = Settings::ResolutionSetup::Res1X)
-        : resolution{setup} {
+    explicit Fixture(Settings::ResolutionSetup setup = Settings::ResolutionSetup::Res1X,
+                     bool async_shaders = false)
+        : resolution{setup}, synchronous_pipelines{!async_shaders} {
         system.Initialize();
         process = std::make_unique<Kernel::KProcess>(system.Kernel());
         auto& table = process->GetPageTable().GetImpl();
@@ -331,6 +331,9 @@ struct Fixture {
 
         std::memcpy(Bytes(Program), AddOne.data(), sizeof(AddOne));
         std::memcpy(Bytes(VertexProgram), AddOnePerVertex.data(), sizeof(AddOnePerVertex));
+        auto& regs = channel.payload->maxwell_3d.regs;
+        regs.tex_header.address_low = GpuBase + 0x3f000;
+        regs.tex_header.limit = 0;
     }
 
     ~Fixture() {
@@ -1243,27 +1246,27 @@ u32 GuestRead(Fixture& f, GPUVAddr address) {
 
 } // Anonymous namespace
 
-TEST_CASE("A dispatch the render thread skips still brings the bytes a later read counts on",
+TEST_CASE("A dispatch brings the bytes a later read counts on, played or skipped",
           "[video_core][vulkan][compute_storage_images][gpu_split][render_follower]"
           "[skipped_dispatch]") {
     using Access = VideoCommon::RasterizerTestAccess;
-    enum class Skip {
+    enum class Kind {
         Nothing,          ///< The dispatch runs
         Unmapped,         ///< Its indirect arguments aren't mapped
-        SlotReleased,     ///< Its list slot is released before the render thread plays it
+        SlotReleased,     ///< It runs: its list slot is released first, but keeps its words
         SlotAndNewBuffer, ///< The same, with a copy to the buffer it made still to be recorded
         Configure,        ///< Its descriptors can't be set
     };
-    const Skip skip = GENERATE(Skip::Nothing, Skip::Unmapped, Skip::SlotReleased,
-                               Skip::SlotAndNewBuffer, Skip::Configure);
-    CAPTURE(static_cast<int>(skip));
+    const Kind kind = GENERATE(Kind::Nothing, Kind::Unmapped, Kind::SlotReleased,
+                               Kind::SlotAndNewBuffer, Kind::Configure);
+    CAPTURE(static_cast<int>(kind));
     const ScopedRenderThread render_thread;
     const auto fixture = std::make_unique<Fixture>();
     auto& f = *fixture;
     if (!f.scheduler.RenderRecordersEnabled()) {
         SKIP("The render thread is off in the environment or for this driver");
     }
-    if (skip == Skip::Unmapped && !f.vulkan.device->HasNullDescriptor()) {
+    if (kind == Kind::Unmapped && !f.vulkan.device->HasNullDescriptor()) {
         SKIP("The device has no null descriptors: the dispatch reads its arguments from a buffer");
     }
     // As in the cases above
@@ -1328,9 +1331,18 @@ TEST_CASE("A dispatch the render thread skips still brings the bytes a later rea
     };
     const auto hold = std::make_shared<Hold>();
     std::optional<u32> slot;
-    if (skip == Skip::SlotReleased || skip == Skip::SlotAndNewBuffer) {
+    const bool uses_slot = kind == Kind::SlotReleased || kind == Kind::SlotAndNewBuffer;
+    if (uses_slot) {
         slot = f.rasterizer->Nx2AcquireListSlot();
         REQUIRE(slot);
+        // The slot has the dispatch's grid
+        const std::array<u32, 3> grid{ImageWords, 1, 1};
+        f.memory->WriteBlock(Between, grid.data(), sizeof(grid));
+        split.Run([&] {
+            f.rasterizer->Nx2SnapshotListWords(DeviceBase + (Between - GpuBase),
+                                               static_cast<u32>(grid.size()), *slot);
+        });
+        drain();
     }
     size_t downloads = 0;
     size_t copies = 0;
@@ -1338,12 +1350,12 @@ TEST_CASE("A dispatch the render thread skips still brings the bytes a later rea
     decltype(read_downloads.front().pending) pending;
     split.Run([&] {
         // A larger binding than any before makes a buffer that takes the old one's bytes
-        f.SetStorage(Storage, skip == Skip::SlotAndNewBuffer ? 0x11000 / sizeof(u32) : ImageWords);
+        f.SetStorage(Storage, kind == Kind::SlotAndNewBuffer ? 0x11000 / sizeof(u32) : ImageWords);
         split.PostOp(VideoCommon::GpuSplit::PostedOp::IdleHook, [hold] {
             hold->timed_out = !hold->go.try_acquire_for(std::chrono::seconds{10});
             hold->done.release();
         });
-        if (skip == Skip::Unmapped) {
+        if (kind == Kind::Unmapped) {
             indirect_address = NotMapped;
         }
         list_slot = slot;
@@ -1358,7 +1370,7 @@ TEST_CASE("A dispatch the render thread skips still brings the bytes a later rea
         if (slot) {
             f.rasterizer->Nx2ReleaseListSlot(*slot);
         }
-        if (skip == Skip::Configure) {
+        if (kind == Kind::Configure) {
             u64 key{};
             pipeline = Access::Pipelines(*f.rasterizer).UnlentComputePipeline(key);
             if (pipeline) {
@@ -1377,12 +1389,12 @@ TEST_CASE("A dispatch the render thread skips still brings the bytes a later rea
     REQUIRE(downloads == 1);
     REQUIRE(copies != 0);
     REQUIRE(pending);
-    REQUIRE((pipeline != nullptr) == (skip == Skip::Configure));
+    REQUIRE((pipeline != nullptr) == (kind == Kind::Configure));
 
     const u64 tick = pending->tick.load();
     CHECK(tick != 0);
     CHECK(tick != ~u64{0});
-    const u32 expected = skip == Skip::Nothing ? 0x13 : 0x12;
+    const u32 expected = kind == Kind::Nothing || uses_slot ? 0x13 : 0x12;
     CHECK(GuestRead(f, Storage) == expected);
     bool modified = true;
     split.Run([&] {
@@ -1459,4 +1471,36 @@ TEST_CASE("A dispatch leaves a target it can't take scaled",
     CHECK(f.watch.pass_widths == cleared);
     CHECK(f.watch.dispatches != 0);
     CHECK(f.watch.dispatches_in_pass == 0);
+}
+
+TEST_CASE("A draw without a rasterizer waits for its pipeline so its storage writes happen",
+          "[video_core][vulkan][compute_storage_images][async_draw]") {
+    const auto fixture = std::make_unique<Fixture>(Settings::ResolutionSetup::Res1X, true);
+    auto& f = *fixture;
+    f.Write(Storage, 0);
+    f.Draw(Storage, ImageWords);
+    CHECK(Count(f.Read(Storage), 1) == ImageWords);
+}
+
+TEST_CASE("A transform feedback draw waits for its pipeline so its buffer is written",
+          "[video_core][vulkan][compute_storage_images][async_draw]") {
+    const auto fixture = std::make_unique<Fixture>(Settings::ResolutionSetup::Res1X, true);
+    auto& f = *fixture;
+    if (!f.vulkan.device->IsExtTransformFeedbackSupported()) {
+        SKIP("The device has no VK_EXT_transform_feedback");
+    }
+    f.Write(Other, 0);
+    auto& regs = f.channel.payload->maxwell_3d.regs;
+    regs.transform_feedback_enabled = 1;
+    auto& target = regs.transform_feedback.buffers[0];
+    target.enable = 1;
+    target.address_high = static_cast<u32>(Other >> 32);
+    target.address_low = static_cast<u32>(Other);
+    target.size = ImageBytes;
+    regs.transform_feedback.controls[0].varying_count.Assign(1);
+    regs.transform_feedback.controls[0].stride = sizeof(u32);
+    regs.stream_out_layout[0][0].attribute0.Assign(0x80 / sizeof(u32));
+    f.Draw(Storage, ImageWords);
+    regs.transform_feedback_enabled = 0;
+    CHECK(Count(f.Read(Other), std::bit_cast<u32>(9.0f)) == ImageWords);
 }

@@ -605,7 +605,8 @@ public:
     }
 
     /// Mark images in a range as modified from the CPU
-    void WriteMemory(DAddr cpu_addr, size_t size);
+    /// @param faulted The guest wrote, and gets its pages back: no image may go on watching them.
+    void WriteMemory(DAddr cpu_addr, size_t size, bool faulted = false);
 
     /// After a DMA copy of [src_addr, +size) to [dest_addr, +size) in guest memory: marks the
     /// images over the destination whose contents guest memory now holds. gpu_written_dest are
@@ -932,6 +933,23 @@ private:
 
     /// Stop tracking CPU reads and writes for image
     void UntrackImage(ImageBase& image, ImageId image_id);
+
+    /// Stops tracking only the pages of [cpu_addr, +size) of a tracked image, and the rest of its
+    /// layers there if it's uploaded by layer, until TrackFaultedPages. The other pages still have
+    /// to tell which parts are written.
+    void UntrackFaultedPages(ImageBase& image, ImageId image_id, DAddr cpu_addr, size_t size);
+
+    /// Tracks them again. Before the image's guest memory is read, as TrackImage.
+    void TrackFaultedPages(ImageBase& image, ImageId image_id);
+
+    /// Calls func(address, size) for each tracked range in these pages of an image, given in order
+    template <typename Func>
+    void ForEachFaultedRange(const ImageBase& image, ImageId image_id, std::span<const u64> pages,
+                             Func&& func);
+
+    /// Calls func(address, size) for each range of guest memory that TrackImage tracks
+    template <typename Func>
+    void ForEachTrackedRange(const ImageBase& image, ImageId image_id, Func&& func);
 
     /// Delete image from the cache
     void DeleteImage(ImageId image, bool immediate_delete = false);

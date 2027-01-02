@@ -155,6 +155,9 @@ struct ImageBase {
     /// memory without rewriting it; cleared on MarkModification or when gpu_written is cleared.
     std::vector<u64> cpu_replaced_layers;
     std::vector<std::pair<u64, u64>> cpu_replaced_ranges;
+    /// Pages of a tracked image that the guest got back when a write to them, or to their layer,
+    /// faulted, in order. They aren't watched until the next refresh.
+    std::vector<u64> faulted_pages;
     u64 scale_tick = 0;
     bool has_scaled = false;
     /// Its scaled copy got no memory, or the host can't scale it: the image stays at its own size

@@ -739,6 +739,12 @@ struct TextureCacheTestAccess {
         cache.join_bad_overlap_ids.clear();
     }
     template <class C>
+    static void Track(C& cache, ImageId id) {
+        if (False(cache.slot_images[id].flags & ImageFlagBits::Tracked)) {
+            cache.TrackImage(cache.slot_images[id], id);
+        }
+    }
+    template <class C>
     static size_t WaitingWritebacks(const C& cache) {
         return cache.async_overlap_downloads.size();
     }
@@ -1781,6 +1787,53 @@ struct SparseLayersFixture : Fixture {
     std::array<u8, 3> contents{};
 };
 } // Anonymous namespace
+
+TEST_CASE("A guest write that faults gives back its layer and no other",
+          "[video_core][texture_cache]") {
+    // The layers one after the other, or half of each in turn.
+    const bool pieces = GENERATE(false, true);
+    const u32 written = GENERATE(0U, 1U);
+    CAPTURE(pieces, written);
+    constexpr GPUVAddr gpu_addr = 0x200000;
+    constexpr DAddr cpu_addr = 0x20000;
+    constexpr u32 stride = 0x4000;
+    constexpr u32 half = stride / 2;
+    constexpr u32 num_layers = 2;
+    constexpr u64 page_size = Core::DEVICE_PAGESIZE;
+    const auto address = [&](u32 layer, u64 offset) {
+        return pieces ? cpu_addr + layer * half + offset / half * stride + offset % half
+                      : cpu_addr + layer * stride + offset;
+    };
+    Fixture f;
+    f.runtime.allow_cpu_uploads = true;
+    for (u32 layer = 0; layer < num_layers; ++layer) {
+        for (u32 offset = 0; offset < stride; offset += half) {
+            f.memory->Map(gpu_addr + layer * stride + offset, address(layer, offset), half,
+                          Tegra::PTEKind::PITCH, false);
+        }
+    }
+    auto info = MakeInfo();
+    info.resources.layers = static_cast<s32>(num_layers);
+    info.layer_stride = stride;
+    info.maybe_unaligned_layer_stride = stride;
+    info.is_sparse = pieces;
+    const auto id = Access::Join(*f.cache, info, gpu_addr, cpu_addr);
+    auto& image = Access::Image(*f.cache, id);
+    image.flags |= VideoCommon::ImageFlagBits::SparseLayers;
+    image.flags &= ~VideoCommon::ImageFlagBits::CpuModified;
+    REQUIRE(True(image.flags & VideoCommon::ImageFlagBits::Sparse) == pieces);
+    Access::Track(*f.cache, id);
+
+    f.cache->WriteMemory(address(written, page_size), page_size, true);
+    for (u32 layer = 0; layer < num_layers; ++layer) {
+        for (u64 offset = 0; offset < stride; offset += page_size) {
+            CAPTURE(layer, offset);
+            // In pieces, a layer isn't one device range: only the page that faulted goes.
+            const bool given_back = layer == written && (!pieces || offset == page_size);
+            CHECK(f.device.IsRangeCached(address(layer, offset), page_size) == !given_back);
+        }
+    }
+}
 
 TEST_CASE("Sparse layers the device had no memory for upload once it has some",
           "[video_core][texture_cache][sparse_layer_retry]") {

@@ -21,6 +21,7 @@ class KReadableEvent;
 namespace Service::AM {
 
 struct Applet;
+class IMovieWriter;
 class IStorage;
 
 class IApplicationFunctions final : public ServiceFramework<IApplicationFunctions> {
@@ -84,6 +85,7 @@ private:
     Result GetHealthWarningDisappearedSystemEvent(OutCopyHandle<Kernel::KReadableEvent> out_event);
     Result CreateApplicationAndRequestToStart(u64 application_id);
     Result GetOperationModeRefreshEvent(OutCopyHandle<Kernel::KReadableEvent> out_event);
+    Result CreateMovieWriter(Out<SharedPointer<IMovieWriter>> out_movie_writer);
     Result Unknown320(Out<u16> out);
     Result Unknown321(Out<u8> out);
     Result Unknown330(Out<u8> out);

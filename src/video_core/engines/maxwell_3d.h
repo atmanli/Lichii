@@ -2255,8 +2255,9 @@ public:
                 return (GPUVAddr{start_addr_high} << 32) | GPUVAddr{start_addr_low};
             }
 
+            /// One past the last byte: the limit registers hold the last byte's address.
             GPUVAddr EndAddress() const {
-                return (GPUVAddr{limit_addr_high} << 32) | GPUVAddr{limit_addr_low};
+                return ((GPUVAddr{limit_addr_high} << 32) | GPUVAddr{limit_addr_low}) + 1;
             }
 
             /// Adjust the index buffer offset so it points to the first desired index.
@@ -2646,6 +2647,10 @@ public:
             const std::size_t method = 0x600 / sizeof(u32) + index * 2;
             return (u64{reg_array[method] & 0xffU} << 32) | reg_array[method + 1];
         }
+
+        /// SET_INDEX_BUFFER_SIZE_A/B, where C597/C797 take the index buffer's byte count. They have
+        /// no limit address. Draws don't use the size: the host reads every index they ask for.
+        static constexpr u32 NativeIndexBufferSizeMethod = 0x238 / sizeof(u32);
 
         // clang-format off
         union {
@@ -3325,6 +3330,10 @@ public:
     }
 
     u32 GetMaxCurrentVertices();
+
+    /// Bytes from the start of `index_buffer` to its limit address, at most the largest u32. Native
+    /// channels have no limit address: there it is the largest u32, so the draw's own size decides.
+    u64 IndexBufferSize(const Regs::IndexBuffer& index_buffer);
 
     size_t EstimateIndexBufferSize();
 

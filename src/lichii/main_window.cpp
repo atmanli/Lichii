@@ -127,6 +127,9 @@
 #include "util/overlay_dialog.h"
 
 #include "multiplayer/state.h"
+#ifdef LICHII_FRIENDS
+#include "multiplayer/friend_link.h"
+#endif
 
 // Qt Stuff //
 #define QT_NO_OPENGL
@@ -1690,8 +1693,33 @@ void MainWindow::InitializeWidgets() {
     multiplayer_state = new MultiplayerState(this, game_list->GetModel(), ui->action_Leave_Room,
                                              ui->action_Show_Room, *QtCommon::system);
     multiplayer_state->setVisible(false);
+#ifdef LICHII_FRIENDS
+    friend_link = new FriendLink::Controller(
+        this, game_list,
+        [this] {
+            return emulation_running || shutdown_game_in_progress || close_pending ||
+                   boot_in_progress || game_list->IsVerifyingVisibleRows() ||
+                   multiplayer_state->IsJoiningRoom();
+        },
+        [this](const QString& path) {
+            BootGame(path, ApplicationAppletParameters(), StartGameType::Normal, BootScanWait::None,
+                     false);
+            return emulation_running;
+        });
+    multiplayer_state->SetFriendLink(friend_link);
+    ui->menu_Multiplayer->insertActions(ui->action_View_Lobby,
+                                        {ui->action_Friend_Lobbies, ui->action_Friend_Create});
+    ui->menu_Multiplayer->insertSeparator(ui->action_View_Lobby);
+    connect(ui->action_Friend_Lobbies, &QAction::triggered, this, [this] { friend_link->Open(); });
+    connect(ui->action_Friend_Create, &QAction::triggered, this,
+            [this] { friend_link->Open(true); });
+#endif
 
     ingame_bar = new Spotlight::InGameBar(this);
+#ifdef LICHII_FRIENDS
+    launcher->SetLobbyFooter(friend_link->CreatePresence(false));
+    ingame_bar->SetLobbyButton(friend_link->CreatePresence(true));
+#endif
     setStatusBar(ingame_bar);
     ingame_bar->hide();
     // Sizes the bars before the window's layout runs, so a resize moves them and the picture once.
@@ -3560,6 +3588,13 @@ u64 FirmwareAppletAt(const QString& filename) {
 
 void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletParameters params,
                           StartGameType type, BootScanWait scan_wait, bool offer_flyhigh) {
+#ifdef LICHII_FRIENDS
+    const bool friend_launch = friend_link && friend_link->Starting();
+    if (!friend_launch && friend_link && friend_link->OwnsRoom()) {
+        friend_link->Open();
+        return;
+    }
+#endif
     if (shutdown_game_in_progress) {
         return;
     }
@@ -3852,6 +3887,14 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
         bug_reporter->ClearGame();
         return;
     }
+#ifdef LICHII_FRIENDS
+    if ((friend_launch &&
+         (!loader || !friend_link->Matches(title_id, loader->ReadBootVersion(*QtCommon::system)))) ||
+        (!friend_launch && friend_link && friend_link->OwnsRoom())) {
+        bug_reporter->ClearGame();
+        return;
+    }
+#endif
     save_warning.clear();
     if (const auto reason = save_manager->BeginPlay(title_id); !reason.isEmpty()) {
         bug_reporter->ClearGame();
@@ -4336,6 +4379,11 @@ void MainWindow::OnEmulationStopped() {
     }
 
     emulation_running = false;
+#ifdef LICHII_FRIENDS
+    if (friend_link && !close_pending) {
+        friend_link->GameStopped();
+    }
+#endif
     if (next_start_fullscreen) {
         ui->action_Fullscreen->setChecked(*next_start_fullscreen);
         next_start_fullscreen.reset();
@@ -9665,6 +9713,9 @@ void MainWindow::closeEvent(QCloseEvent* event) {
 
     bug_reporter->Close();
     render_window->close();
+#ifdef LICHII_FRIENDS
+    friend_link->Close();
+#endif
     multiplayer_state->Close();
     QtCommon::system->HIDCore().UnloadInputDevices();
     Network::Shutdown();
@@ -9798,7 +9849,7 @@ static QPalette LichiiPalette() {
 }
 
 void MainWindow::UpdateMenuIcons() {
-    const std::array<std::pair<QAction*, const char*>, 59> icons{{
+    const std::array<std::pair<QAction*, const char*>, 61> icons{{
         {ui->action_Install_File_NAND, "download"},
         {ui->action_Load_File, "file"},
         {ui->action_Load_Folder, "folder"},
@@ -9821,6 +9872,8 @@ void MainWindow::UpdateMenuIcons() {
         {ui->menu_View_Debugging->menuAction(), "bug"},
         {ui->menu_Game_List_Mode->menuAction(), "grid"},
         {ui->menuGame_Icon_Size->menuAction(), "image"},
+        {ui->action_Friend_Lobbies, "users"},
+        {ui->action_Friend_Create, "plus"},
         {ui->action_View_Lobby, "search"},
         {ui->action_Start_Room, "plus"},
         {ui->action_Connect_To_Room, "link"},

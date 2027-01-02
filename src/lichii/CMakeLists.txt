@@ -20,6 +20,13 @@ if(LICHII_TESTS)
     # The bundled Qt has no Test module
     find_package(Qt6 QUIET OPTIONAL_COMPONENTS Test)
     if(TARGET Qt6::Test)
+        add_executable(qt_friend_preferences_tests
+            ../tests/qt_friend_preferences.cpp
+            ../friend_play/display_name.cpp
+        )
+        target_include_directories(qt_friend_preferences_tests PRIVATE ..)
+        target_link_libraries(qt_friend_preferences_tests PRIVATE Qt6::Core Qt6::Test common)
+        add_test(NAME qt_friend_preferences COMMAND qt_friend_preferences_tests)
         add_subdirectory(../tests/qt_big_picture_boot ${CMAKE_BINARY_DIR}/qt_big_picture_boot_tests)
         add_subdirectory(../tests/qt_big_picture_nav ${CMAKE_BINARY_DIR}/qt_big_picture_nav_tests)
         add_subdirectory(../tests/qt_close_confirmation ${CMAKE_BINARY_DIR}/qt_close_confirmation_tests)
@@ -608,6 +615,13 @@ if (ENABLE_RENHDRUM)
     target_compile_definitions(lichii PRIVATE HAVE_RENHDRUM)
 endif()
 target_link_libraries(lichii PRIVATE Boost::headers Qt6::Widgets Qt6::Concurrent Qt6::Network QuaZip::QuaZip LibArchive::LibArchive)
+if(UNIX AND NOT APPLE)
+    if(DEFINED Qt6Gui_PRIVATE_INCLUDE_DIRS)
+        set_property(SOURCE spotlight/dialog.cpp APPEND PROPERTY INCLUDE_DIRECTORIES ${Qt6Gui_PRIVATE_INCLUDE_DIRS})
+    else()
+        target_link_libraries(lichii PRIVATE Qt6::GuiPrivate)
+    endif()
+endif()
 # Unpacks NVIDIA's files from the Streamline release (nvidia_dlss_panel.cpp).
 target_link_libraries(lichii PRIVATE ZLIB::ZLIB)
 if (WIN32)
@@ -698,6 +712,22 @@ endif()
 
 if (LICHII_ROOM)
     target_link_libraries(lichii PRIVATE lichii-room)
+endif()
+
+if (TARGET friend_play)
+    target_link_libraries(lichii PRIVATE friend_play)
+    target_compile_definitions(lichii PRIVATE LICHII_FRIENDS)
+    target_sources(lichii PRIVATE
+        multiplayer/friend_game_picker.cpp
+        multiplayer/friend_game_picker.h
+        multiplayer/friend_games.h
+        multiplayer/friend_link.cpp
+        multiplayer/friend_link.h
+        multiplayer/friend_lobby.cpp
+        multiplayer/friend_lobby.h
+        multiplayer/friend_preferences.h
+        multiplayer/friend_presence.cpp
+    )
 endif()
 
 if (NOT MSVC AND (APPLE OR NOT LICHII_STATIC_BUILD))

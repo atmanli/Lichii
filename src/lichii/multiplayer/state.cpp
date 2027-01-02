@@ -3,6 +3,7 @@
 // SPDX-FileCopyrightText: Copyright 2018 Citra Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <initializer_list>
 #include <QAction>
 #include <QApplication>
 #include <QIcon>
@@ -15,6 +16,9 @@
 #include "lichii/game/game_list.h"
 #include "lichii/multiplayer/client_room.h"
 #include "lichii/multiplayer/direct_connect.h"
+#ifdef LICHII_FRIENDS
+#include "lichii/multiplayer/friend_link.h"
+#endif
 #include "lichii/multiplayer/host_room.h"
 #include "lichii/multiplayer/lobby.h"
 #include "lichii/multiplayer/message.h"
@@ -22,6 +26,31 @@
 #include "lichii/spotlight/dialog.h"
 #include "lichii/spotlight/theme.h"
 #include "lichii/util/clickable_label.h"
+
+#ifdef LICHII_FRIENDS
+void MultiplayerState::SetFriendLink(FriendLink::Controller* controller) {
+    friend_link = controller;
+    connect(controller, &FriendLink::Controller::ReservingRoom, this, [this] {
+        for (QWidget* dialog :
+             std::initializer_list<QWidget*>{lobby, host_room, client_room, direct_connect}) {
+            if (dialog) {
+                dialog->close();
+            }
+        }
+    });
+}
+#endif
+
+bool MultiplayerState::WarnFriendLink() {
+#ifdef LICHII_FRIENDS
+    if (friend_link && friend_link->OwnsRoom()) {
+        QMessageBox::information(QApplication::activeWindow(), tr("Fake Online P2P"),
+                                 tr("Leave the lobby before using other rooms."));
+        return true;
+    }
+#endif
+    return false;
+}
 
 MultiplayerState::MultiplayerState(QWidget* parent, QStandardItemModel* game_list_model_,
                                    QAction* leave_room_, QAction* show_room_, Core::System& system_)
@@ -158,7 +187,10 @@ void MultiplayerState::OnNetworkStateChanged(const Network::RoomMember::State& s
     if (state == Network::RoomMember::State::Joined ||
         state == Network::RoomMember::State::Moderator) {
 
-        OnOpenNetworkRoom();
+#ifdef LICHII_FRIENDS
+        if (!friend_link || !friend_link->OwnsRoom())
+#endif
+            OnOpenNetworkRoom();
         SetNotificationStatus(NotificationStatus::Connected);
     } else {
         SetNotificationStatus(NotificationStatus::Disconnected);
@@ -168,6 +200,12 @@ void MultiplayerState::OnNetworkStateChanged(const Network::RoomMember::State& s
 }
 
 void MultiplayerState::OnNetworkError(const Network::RoomMember::Error& error) {
+#ifdef LICHII_FRIENDS
+    if (friend_link && friend_link->OwnsRoom()) {
+        LOG_ERROR(Frontend, "Friend link: {}", Network::GetErrorStr(error));
+        return;
+    }
+#endif
     LOG_DEBUG(Frontend, "Network Error: {}", Network::GetErrorStr(error));
     switch (error) {
     case Network::RoomMember::Error::LostConnection:
@@ -247,6 +285,9 @@ static void BringWidgetToFront(Spotlight::Dialog* widget) {
 }
 
 void MultiplayerState::OnViewLobby() {
+    if (WarnFriendLink()) {
+        return;
+    }
     if (lobby == nullptr) {
         lobby = new Lobby(this, game_list_model, announce_multiplayer_session, system, room_join);
         connect(lobby, &Lobby::SaveConfig, this, &MultiplayerState::OnSaveConfig);
@@ -259,6 +300,9 @@ void MultiplayerState::OnViewLobby() {
 }
 
 void MultiplayerState::OnCreateRoom() {
+    if (WarnFriendLink()) {
+        return;
+    }
     if (host_room == nullptr) {
         host_room = new HostRoomWindow(this, game_list_model, announce_multiplayer_session, system,
                                        room_join);
@@ -273,6 +317,12 @@ void MultiplayerState::OnCreateRoom() {
 bool MultiplayerState::OnCloseRoom() {
     if (room_join.Busy() || !NetworkMessage::WarnCloseRoom())
         return false;
+#ifdef LICHII_FRIENDS
+    if (friend_link && friend_link->OwnsRoom()) {
+        friend_link->Leave();
+        return true;
+    }
+#endif
     if (auto room = Network::GetRoom().lock()) {
         // if you are in a room, leave it
         if (auto member = Network::GetRoomMember().lock()) {
@@ -309,6 +359,12 @@ void MultiplayerState::HideNotification() {
 }
 
 void MultiplayerState::OnOpenNetworkRoom() {
+#ifdef LICHII_FRIENDS
+    if (friend_link && friend_link->OwnsRoom()) {
+        friend_link->Open();
+        return;
+    }
+#endif
     if (auto member = Network::GetRoomMember().lock()) {
         if (room_join.Busy() && member->GetState() == Network::RoomMember::State::Joining) {
             return;
@@ -326,12 +382,17 @@ void MultiplayerState::OnOpenNetworkRoom() {
             return;
         }
     }
-    // If the user is not a member of a room, show the lobby instead.
-    // This is currently only used on the clickable label in the status bar
+#ifdef LICHII_FRIENDS
+    friend_link->Open();
+#else
     OnViewLobby();
+#endif
 }
 
 void MultiplayerState::OnDirectConnectToRoom() {
+    if (WarnFriendLink()) {
+        return;
+    }
     if (direct_connect == nullptr) {
         direct_connect = new DirectConnectWindow(system, room_join, this);
         connect(direct_connect, &DirectConnectWindow::SaveConfig, this,

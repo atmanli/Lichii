@@ -36,6 +36,7 @@ public:
     /// A Phosphor icon, such as "download-simple", in a tile before the title, drawn in `tint`.
     /// An empty name hides the tile.
     void SetIcon(QStringView name, const QColor& tint);
+    void SetArtwork(const QIcon& artwork);
 
     /// Fixes the width of the card, shadow excluded, to the width Paper draws it, such as 600.
     void SetCardWidth(int width);
@@ -92,6 +93,8 @@ inline constexpr char ScrollableBodyProperty[] = "spotlightScrollableBody";
 /// Windows 11 draws them on Windows 10, square there while snapped too. Calling it again does
 /// nothing.
 void RoundWindowCorners(QWidget* window);
+
+void RoundPopupCorners(QWidget* popup, int radius, QMargins shadow = {});
 
 /// Shows a message box with the success icon (a green check) instead of its information icon.
 void MarkSuccess(QMessageBox* box);

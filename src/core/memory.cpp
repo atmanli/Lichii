@@ -1070,8 +1070,9 @@ struct Memory::Impl {
             if (!sw_trap_any.load(std::memory_order_relaxed)) {
                 sw_trap_any.store(true, std::memory_order_release);
             }
-            read_trap_generation.fetch_add(1, std::memory_order_release);
         }
+        // Also for pages whose trap is still set: cores can hold areas on them (FindCleanReadArea).
+        read_trap_generation.fetch_add(1, std::memory_order_release);
     }
 
     [[nodiscard]] bool SoftwareReadTrapArmed(u64 vaddr, size_t size) const {
@@ -1841,17 +1842,45 @@ struct Memory::Impl {
         if (const u64 generation = read_trap_generation.load(std::memory_order_acquire);
             state.read_area_generation != generation) {
             current_area = {};
+            state.clean_read_area = {};
             state.read_area_generation = generation;
         }
+        const auto covers = [size](const VideoCore::RasterizerDownloadArea& area, DAddr address) {
+            return area.start_address <= address && address + size <= area.end_address;
+        };
+        // A page can have several device addresses. Its trap goes only for all of them.
+        bool clean = true;
         gpu_device_memory->ApplyOpOnPointer(p, state.scratch_buffer, [&](DAddr address) {
-            const DAddr end_address = address + size;
-            if (current_area.start_address <= address && end_address <= current_area.end_address)
-                [[likely]] {
+            clean =
+                clean && (covers(current_area, address) || covers(state.clean_read_area, address) ||
+                          FindCleanReadArea(state.clean_read_area, address, size));
+        });
+        if (clean) [[likely]] {
+            return;
+        }
+        gpu_device_memory->ApplyOpOnPointer(p, state.scratch_buffer, [&](DAddr address) {
+            if (covers(current_area, address)) {
                 return;
             }
             DisarmReadTraps(v_address, size);
             current_area = system.GPU().OnCPURead(address, size);
         });
+    }
+
+    /// Whether a read on pages the GPU wrote misses the GPU's bytes, so it goes on without waiting
+    /// for the GPU. `area` is then what the core can read like that until the next GPU write there.
+    /// The pages' traps stay armed for the reads that do need the GPU's bytes.
+    bool FindCleanReadArea(VideoCore::RasterizerDownloadArea& area, DAddr address, size_t size) {
+        // The other traps protect the page on the host and must go before the read.
+        if (!SoftwareReadTrapsEnabled()) {
+            return false;
+        }
+        const auto found = system.GPU().GetCleanReadArea(address, size);
+        if (found.start_address == found.end_address) {
+            return false;
+        }
+        area = found;
+        return true;
     }
 
     /// Callers store the bytes after this and call EndRasterizerWrite once they landed.
@@ -2223,6 +2252,7 @@ struct Memory::Impl {
     struct alignas(64) CoreMemoryState {
         VideoCore::RasterizerDownloadArea read_area{};
         u64 read_area_generation{};
+        VideoCore::RasterizerDownloadArea clean_read_area{};
         WritePageCache write_pages{};
         GPUDirtyState write_area{};
         u64 write_area_generation{};

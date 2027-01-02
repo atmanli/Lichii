@@ -5227,6 +5227,23 @@ VideoCore::RasterizerDownloadArea RasterizerVulkan::GetFlushArea(DAddr addr, u64
     return new_area;
 }
 
+VideoCore::RasterizerDownloadArea RasterizerVulkan::GetCleanReadArea(DAddr addr, u64 size) {
+    RENDER_LEND_RESULT(GetCleanReadArea(addr, size))
+    // Switch 1 titles mark the page for fence downloads on its first read (GetFlushArea).
+    if (!Tegra::g_nx2_ampere.load(std::memory_order_relaxed) || !buffer_cache.FlushesOnCpuRead()) {
+        return {};
+    }
+    const DAddr begin = Common::AlignDown(addr, Core::DEVICE_PAGESIZE);
+    const u64 page_size = Common::AlignUp(addr + size, Core::DEVICE_PAGESIZE) - begin;
+    // Images, owed list words and reports are not tracked by the byte.
+    if (buffer_cache_runtime.Nx2Slots().Owes(begin, page_size) ||
+        texture_cache.page_filter.Any(begin, page_size) || HasPendingQueries(begin, page_size)) {
+        return {};
+    }
+    std::scoped_lock lock{buffer_cache.mutex};
+    return buffer_cache.GetCleanReadArea(addr, size);
+}
+
 void RasterizerVulkan::PrepareRegionWrite(DAddr addr, u64 size, VideoCommon::CacheType which) {
     if (addr == 0 || size == 0 || False(which & VideoCommon::CacheType::BufferCache)) {
         return;

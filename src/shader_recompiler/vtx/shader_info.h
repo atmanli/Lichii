@@ -9,13 +9,15 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
+#include <bitset>
+#include <map>
 #include <optional>
 #include <span>
 #include <vector>
-#include <bitset>
-#include <map>
 
+#include "common/assert.h"
 #include "common/common_types.h"
 #include "shader_recompiler/vtx/frontend/ir/opcodes.h"
 #include "shader_recompiler/vtx/frontend/ir/type.h"
@@ -469,18 +471,79 @@ enum class HandleOp : u32 {
     Index,
 };
 
-template <typename ReadCbuf, typename ReadStorage>
-std::optional<u32> EvaluateHandleProgram(std::span<const u32> code, ReadCbuf&& read_cbuf,
-                                         ReadStorage&& read_storage, u32 element = 0) {
-    std::array<u32, 64> stack{};
-    std::array<u32, 256> slots{};
+/// How many values EvaluateHandleProgram keeps at once. The texture pass uses no program that needs
+/// more, and nests its build too little to make one (see MaxHandleDepth there).
+inline constexpr size_t MAX_HANDLE_PROGRAM_STACK = 1024;
+/// Programs of up to this many words are evaluated on a stack of as many entries, which they can't
+/// overflow: an operation takes a word at least and leaves one value more at most. Longer programs
+/// are rare, and a large stack costs each evaluation (a frame over a page is probed on Windows).
+inline constexpr size_t SHORT_HANDLE_PROGRAM_WORDS = 128;
+
+/// The most values evaluating a handle program keeps at once.
+[[nodiscard]] inline size_t HandleProgramStackNeed(std::span<const u32> code) {
+    size_t size{};
+    size_t need{};
+    // As in the evaluator, an operation short of operands still leaves its result.
+    const auto replace = [&size](size_t operands) { size = size - (std::min)(size, operands) + 1; };
+    for (size_t pc = 0; pc < code.size();) {
+        switch (static_cast<HandleOp>(code[pc++])) {
+        case HandleOp::Cbuf:
+            pc += 2;
+            replace(0);
+            break;
+        case HandleOp::Immediate:
+        case HandleOp::Load:
+            ++pc;
+            replace(0);
+            break;
+        case HandleOp::Index:
+            replace(0);
+            break;
+        case HandleOp::CbufDynamic:
+        case HandleOp::Storage:
+            ++pc;
+            replace(1);
+            break;
+        case HandleOp::Neg:
+        case HandleOp::Not:
+        case HandleOp::LNot:
+            replace(1);
+            break;
+        case HandleOp::Tee:
+            ++pc;
+            break;
+        case HandleOp::Select:
+            replace(3);
+            break;
+        default: // The operations on two values
+            replace(2);
+            break;
+        }
+        need = (std::max)(need, size);
+    }
+    return need;
+}
+
+/// EvaluateHandleProgram on a stack of StackSize entries, checked where the code can overflow it.
+template <size_t StackSize, typename ReadCbuf, typename ReadStorage>
+std::optional<u32> RunHandleProgram(std::span<const u32> code, ReadCbuf& read_cbuf,
+                                    ReadStorage& read_storage, u32 element) {
+    std::array<u32, StackSize> stack;
+    std::array<u32, 256> slots;
+    std::array<u64, 4> written_slots{};
     size_t size = 0;
     const auto pop = [&]() -> u32 { return size > 0 ? stack[--size] : 0; };
-    const auto push = [&](u32 value) {
-        if (size < stack.size()) stack[size++] = value;
-    };
+    const auto push = [&](u32 value) { stack[size++] = value; };
     for (size_t pc = 0; pc < code.size();) {
         const HandleOp op = static_cast<HandleOp>(code[pc++]);
+        if constexpr (StackSize > SHORT_HANDLE_PROGRAM_WORDS) {
+            // The operations that take no value off the stack for the one they put on it. Going on
+            // without a value would give another handle than the program's.
+            if (size == stack.size() && (op == HandleOp::Immediate || op == HandleOp::Cbuf ||
+                                         op == HandleOp::Load || op == HandleOp::Index)) {
+                return std::nullopt;
+            }
+        }
         const auto operand = [&]() -> u32 { return pc < code.size() ? code[pc++] : 0; };
         if (op == HandleOp::Immediate) {
             push(operand());
@@ -508,12 +571,17 @@ std::optional<u32> EvaluateHandleProgram(std::span<const u32> code, ReadCbuf&& r
         }
         if (op == HandleOp::Tee) {
             const u32 slot = operand();
-            if (slot < slots.size() && size > 0) slots[slot] = stack[size - 1];
+            if (slot < slots.size() && size > 0) {
+                slots[slot] = stack[size - 1];
+                written_slots[slot >> 6] |= u64{1} << (slot & 63U);
+            }
             continue;
         }
         if (op == HandleOp::Load) {
             const u32 slot = operand();
-            push(slot < slots.size() ? slots[slot] : 0U);
+            const bool has =
+                slot < slots.size() && (written_slots[slot >> 6] & (u64{1} << (slot & 63U))) != 0;
+            push(has ? slots[slot] : 0U);
             continue;
         }
         if (op == HandleOp::Index) {
@@ -561,4 +629,23 @@ std::optional<u32> EvaluateHandleProgram(std::span<const u32> code, ReadCbuf&& r
     return stack[0];
 }
 
+/// Not inlined, to keep its stack out of the callers' frames.
+template <typename ReadCbuf, typename ReadStorage>
+LICHII_NO_INLINE std::optional<u32> RunLongHandleProgram(std::span<const u32> code,
+                                                         ReadCbuf& read_cbuf,
+                                                         ReadStorage& read_storage, u32 element) {
+    return RunHandleProgram<MAX_HANDLE_PROGRAM_STACK>(code, read_cbuf, read_storage, element);
+}
+
+/// Runs a handle program; read_cbuf(index, offset) and read_storage(binding, offset) return the
+/// words it reads, and element is the descriptor array element computed (HandleOp::Index).
+/// Returns nothing for a malformed program or one needing more than MAX_HANDLE_PROGRAM_STACK.
+template <typename ReadCbuf, typename ReadStorage>
+std::optional<u32> EvaluateHandleProgram(std::span<const u32> code, ReadCbuf&& read_cbuf,
+                                         ReadStorage&& read_storage, u32 element = 0) {
+    if (code.size() > SHORT_HANDLE_PROGRAM_WORDS) {
+        return RunLongHandleProgram(code, read_cbuf, read_storage, element);
+    }
+    return RunHandleProgram<SHORT_HANDLE_PROGRAM_WORDS>(code, read_cbuf, read_storage, element);
+}
 }

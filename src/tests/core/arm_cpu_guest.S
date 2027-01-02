@@ -231,17 +231,19 @@ arm_cpu_guest_begin:
     str w1, [x19, #ARM_GUEST_FAULT_CONTINUED]
     b .Lpass
 
-// Writes a page that the GPU reads, once per round, and waits until each value was taken.
+// Writes two words that the GPU reads, once per round, and waits until each value was taken.
 .Ltracked:
     stage ARM_GUEST_CHECK_TRACKED
     mrs x5, cntfrq_el0
     str x5, [x19, #ARM_GUEST_FREQUENCY]
     ldr x0, [x19, #ARM_GUEST_TRACKED_ADDRESS]
+    ldr x6, [x19, #ARM_GUEST_TRACKED_SECOND]
     add x1, x19, #ARM_GUEST_TRACKED_WRITTEN
     add x3, x19, #ARM_GUEST_TRACKED_TAKEN
     mov w2, #1
 1:
     str w2, [x0]
+    str w2, [x6]
     stlr w2, [x1]
 2:
     ldar w4, [x3]

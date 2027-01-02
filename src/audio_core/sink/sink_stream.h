@@ -19,6 +19,7 @@
 #include "common/nx2_activity.h"
 #include "common/polyfill_thread.h"
 #include "common/ring_buffer.h"
+#include "common/scratch_buffer.h"
 #include "common/thread.h"
 
 namespace Core {
@@ -130,6 +131,15 @@ public:
     }
 
     /**
+     * Get the most frames that can wait to be played or read. Any more are lost.
+     *
+     * @return Number of frames.
+     */
+    u32 GetMaxWaitingFrames() const {
+        return static_cast<u32>(SampleRingCapacity / device_channels);
+    }
+
+    /**
      * Get the system volume.
      *
      * @return The current system volume.
@@ -193,9 +203,10 @@ public:
      * Append a new buffer and its samples to a waiting queue to play.
      *
      * @param buffer  - Audio buffer information to be queued.
-     * @param samples - The s16 samples to be queue for playback.
+     * @param samples - The s16 samples to be queue for playback. They can be the game's own
+     *                  memory, so they are never written to. A last incomplete frame is left out.
      */
-    virtual void AppendBuffer(SinkBuffer& buffer, std::span<s16> samples);
+    virtual void AppendBuffer(SinkBuffer& buffer, std::span<const s16> samples);
 
     /**
      * Release a buffer. Audio In only, will fill a buffer with recorded samples.
@@ -209,7 +220,9 @@ public:
     std::vector<s16> DrainInputSamples(u64 max_frames);
 
     /**
-     * Empty out the buffer queue.
+     * Empty out the buffer queue, also of the buffer that is playing. It waits for the device's
+     * callback if it is running, and the queue is empty when it returns. Must not be called from
+     * the callback, nor while another thread appends buffers.
      */
     void ClearQueue();
 
@@ -283,6 +296,24 @@ protected:
     std::string name{};
 
 private:
+    /**
+     * Queue samples to be played or read. When not all of them fit, only whole frames are queued:
+     * part of one would move every later sample to another channel.
+     *
+     * @param samples - Samples with the channels of the device.
+     * @return Number of samples queued.
+     */
+    std::size_t PushFrames(std::span<const s16> samples);
+
+    /**
+     * Fill the last frames of an output that there are no samples for: with silence in sysmix, and
+     * with the last frame that was played in the others.
+     *
+     * @param output      - Samples with the channels of the device.
+     * @param first_frame - First frame to fill. Those before it have been played.
+     */
+    void FillMissingFrames(std::span<s16> output, std::size_t first_frame);
+
     enum ActivityCounter : size_t { Callbacks, Frames, MissingFrames, Queued };
     /// What a bug report says about this stream
     Common::Nx2Activity::Meter activity{
@@ -302,6 +333,8 @@ private:
     bool input_preview{};
     std::atomic<float> input_preview_gain{1.0f};
     std::atomic<u32> input_peak{};
+    /// Samples with the volume and channels of the device, on their way to the ring
+    Common::ScratchBuffer<s16> converted_samples;
     /// Audio buffers queued and waiting to play
     Common::SPSCQueue<SinkBuffer, 0x10000> queue;
     /// The currently-playing audio buffer
@@ -341,6 +374,10 @@ private:
     /// Signalled when ring buffer entries are consumed
     std::condition_variable_any release_cv;
     std::mutex release_mutex;
+    /// Held by the device's callback while it plays or records, and to clear the queue: the playing
+    /// buffer belongs to who holds it. Locked before release_mutex. The callback only ever waits
+    /// for a queue to be cleared, when a session stops or a new one renders its first frame.
+    std::mutex callback_mutex;
 };
 
 using SinkStreamPtr = std::unique_ptr<SinkStream>;

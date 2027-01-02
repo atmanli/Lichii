@@ -6,7 +6,9 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdlib>
+#include <limits>
 #include <memory>
 #include <span>
 #include <vector>
@@ -24,58 +26,98 @@
 
 namespace AudioCore::Sink {
 
-void SinkStream::AppendBuffer(SinkBuffer& buffer, std::span<s16> samples) {
+namespace {
+
+/// The volumes come from the game: their product must be a number that samples can be scaled by.
+f32 FiniteVolume(f32 volume) {
+    // Silence times infinity.
+    if (std::isnan(volume)) {
+        return 0.0f;
+    }
+    return std::clamp(volume, std::numeric_limits<f32>::lowest(),
+                      (std::numeric_limits<f32>::max)());
+}
+
+s16 ScaleOutputSample(f32 sample, f32 volume) {
+    return static_cast<s16>(std::clamp(sample * volume, -32768.0f, 32767.0f));
+}
+
+} // Anonymous namespace
+
+std::size_t SinkStream::PushFrames(std::span<const s16> samples) {
+    // Only this side adds samples, so there can only be more room than this when they are pushed.
+    const std::size_t free_samples = SampleRingCapacity - samples_buffer.Size();
+    const std::size_t count = (std::min)(samples.size(), free_samples);
+    return samples_buffer.Push(samples.first(count - count % device_channels));
+}
+
+void SinkStream::FillMissingFrames(std::span<s16> output, std::size_t first_frame) {
+    const std::size_t frame_size = device_channels;
+    const auto missing = output.subspan(first_frame * frame_size);
+    if (type == StreamType::Sysmix) {
+        std::ranges::fill(missing, s16{0});
+        return;
+    }
+    if (first_frame > 0) {
+        std::ranges::copy(output.subspan((first_frame - 1) * frame_size, frame_size),
+                          last_frame.begin());
+    }
+    for (std::size_t i = 0; i < missing.size(); ++i) {
+        missing[i] = last_frame[i % frame_size];
+    }
+}
+
+void SinkStream::AppendBuffer(SinkBuffer& buffer, std::span<const s16> samples) {
     if (type == StreamType::In)
         return;
-
-    constexpr s32 min = (std::numeric_limits<s16>::min)();
-    constexpr s32 max = (std::numeric_limits<s16>::max)();
 
     auto lichii_volume = Settings::Volume();
     if (lichii_volume > 1.0f)
         lichii_volume = 0.6f + 20.0f * std::log10(lichii_volume);
-    auto const volume = system_volume * device_volume * lichii_volume;
+    auto const volume = FiniteVolume(system_volume * device_volume * lichii_volume);
+
+    const std::size_t frames = samples.size() / system_channels;
+    const std::size_t device_samples = frames * device_channels;
+    samples = samples.first(frames * system_channels);
     std::size_t pushed{};
-    const auto device_samples = samples.size() / system_channels * device_channels;
 
-    if (system_channels > device_channels) {
-        static constexpr std::array<f32, 4> tcoeff{1.0f, 0.596f, 0.354f, 0.707f};
-        for (u32 r_offs = 0, w_offs = 0; r_offs < samples.size(); r_offs += system_channels, w_offs += device_channels) {
-            std::array<f32, 6> ccoeff{0.f};
-            for (u32 i = 0; i < system_channels; ++i)
-                ccoeff[i] = f32(samples[r_offs + i]);
-
-            std::array<f32, 6> rcoeff{
-                ccoeff[u32(Channels::FrontLeft)],
-                ccoeff[u32(Channels::BackLeft)],
-                ccoeff[u32(Channels::Center)],
-                ccoeff[u32(Channels::LFE)],
-                ccoeff[u32(Channels::BackRight)],
-                ccoeff[u32(Channels::FrontRight)],
-            };
-
-            const f32 left  = rcoeff[0] * tcoeff[0] + rcoeff[2] * tcoeff[1] + rcoeff[3] * tcoeff[2] + rcoeff[1] * tcoeff[3];
-            const f32 right = rcoeff[5] * tcoeff[0] + rcoeff[2] * tcoeff[1] + rcoeff[3] * tcoeff[2] + rcoeff[4] * tcoeff[3];
-
-            samples[w_offs + 0] = s16(std::clamp(s32(left * volume),  min, max));
-            samples[w_offs + 1] = s16(std::clamp(s32(right * volume), min, max));
-        }
-
-        pushed = samples_buffer.Push(samples.subspan(0, device_samples));
-    } else if (system_channels < device_channels) {
-        std::vector<s16> new_samples(samples.size() / system_channels * device_channels);
-        for (u32 r_offs = 0, w_offs = 0; r_offs < samples.size(); r_offs += system_channels, w_offs += device_channels)
-            for (u32 channel = 0; channel < system_channels; ++channel)
-                new_samples[w_offs + channel] = s16(std::clamp(s32(f32(samples[r_offs + channel]) * volume), min, max));
-
-        pushed = samples_buffer.Push(new_samples);
+    if (system_channels == device_channels && volume == 1.0f) {
+        pushed = PushFrames(samples);
     } else {
-        if (volume != 1.0f) {
-            for (u32 i = 0; i < samples.size(); ++i)
-                samples[i] = s16(std::clamp(s32(f32(samples[i]) * volume), min, max));
+        converted_samples.resize_destructive(device_samples);
+        const std::span<s16> converted{converted_samples.data(), device_samples};
+
+        if (system_channels > device_channels) {
+            static constexpr std::array<f32, 4> tcoeff{1.0f, 0.596f, 0.354f, 0.707f};
+            for (std::size_t frame = 0; frame < frames; ++frame) {
+                std::array<f32, 6> ccoeff{0.f};
+                for (u32 i = 0; i < system_channels; ++i)
+                    ccoeff[i] = f32(samples[frame * system_channels + i]);
+
+                std::array<f32, 6> rcoeff{
+                    ccoeff[u32(Channels::FrontLeft)], ccoeff[u32(Channels::BackLeft)],
+                    ccoeff[u32(Channels::Center)],    ccoeff[u32(Channels::LFE)],
+                    ccoeff[u32(Channels::BackRight)], ccoeff[u32(Channels::FrontRight)],
+                };
+
+                const f32 left = rcoeff[0] * tcoeff[0] + rcoeff[2] * tcoeff[1] +
+                                 rcoeff[3] * tcoeff[2] + rcoeff[1] * tcoeff[3];
+                const f32 right = rcoeff[5] * tcoeff[0] + rcoeff[2] * tcoeff[1] +
+                                  rcoeff[3] * tcoeff[2] + rcoeff[4] * tcoeff[3];
+
+                converted[frame * device_channels + 0] = ScaleOutputSample(left, volume);
+                converted[frame * device_channels + 1] = ScaleOutputSample(right, volume);
+            }
+        } else {
+            // The channels that the game does not have stay silent.
+            std::ranges::fill(converted, s16{0});
+            for (std::size_t frame = 0; frame < frames; ++frame)
+                for (u32 channel = 0; channel < system_channels; ++channel)
+                    converted[frame * device_channels + channel] =
+                        ScaleOutputSample(f32(samples[frame * system_channels + channel]), volume);
         }
 
-        pushed = samples_buffer.Push(samples);
+        pushed = PushFrames(converted);
     }
 
     if (type == StreamType::Sysmix) {
@@ -122,7 +164,7 @@ bool SinkStream::TryAppendOutputBlock(SinkBuffer& buffer, std::span<s16> samples
 std::vector<s16> SinkStream::ReleaseBuffer(u64 num_samples) {
     const auto frames = num_samples / system_channels;
     const auto captured = samples_buffer.Pop(frames * device_channels);
-    const auto volume{system_volume * device_volume};
+    const auto volume{FiniteVolume(system_volume * device_volume)};
     return ConvertInputSamples(captured, num_samples, device_channels, system_channels, volume);
 }
 
@@ -130,12 +172,13 @@ std::vector<s16> SinkStream::ReleaseBuffer(u64 num_samples) {
 std::vector<s16> SinkStream::DrainInputSamples(u64 max_frames) {
     const auto captured = samples_buffer.Pop(max_frames * device_channels);
     const auto frames = captured.size() / device_channels;
-    const auto volume = system_volume * device_volume;
+    const auto volume = FiniteVolume(system_volume * device_volume);
     return ConvertInputSamples(captured, frames * system_channels, device_channels, system_channels,
                                volume);
 }
 
 void SinkStream::ClearQueue() {
+    std::scoped_lock callback_lock{callback_mutex};
     std::scoped_lock lk{release_mutex};
 
     samples_buffer.Pop();
@@ -156,6 +199,7 @@ void SinkStream::ProcessAudioIn(std::span<const s16> input_buffer, std::size_t n
         }
         return;
     }
+    std::scoped_lock callback_lock{callback_mutex};
     const std::size_t num_channels = GetDeviceChannels();
     const std::size_t frame_size = num_channels;
     const std::size_t frame_size_bytes = frame_size * sizeof(s16);
@@ -172,7 +216,8 @@ void SinkStream::ProcessAudioIn(std::span<const s16> input_buffer, std::size_t n
             if (!queue.TryPop(playing_buffer)) {
                 // If no buffer was available we've underrun, just push the samples and
                 // continue.
-                samples_buffer.Push(&input_buffer[frames_written * frame_size], (num_frames - frames_written) * frame_size);
+                PushFrames(input_buffer.subspan(frames_written * frame_size,
+                                                (num_frames - frames_written) * frame_size));
                 frames_written = num_frames;
                 continue;
             }
@@ -184,7 +229,8 @@ void SinkStream::ProcessAudioIn(std::span<const s16> input_buffer, std::size_t n
         // amount we have left to fill
         size_t frames_available{std::min<u64>(playing_buffer.frames - playing_buffer.frames_played, num_frames - frames_written)};
 
-        samples_buffer.Push(&input_buffer[frames_written * frame_size], frames_available * frame_size);
+        PushFrames(
+            input_buffer.subspan(frames_written * frame_size, frames_available * frame_size));
 
         frames_written += frames_available;
         playing_buffer.frames_played += frames_available;
@@ -213,11 +259,14 @@ void SinkStream::ProcessAudioOutAndRender(std::span<s16> output_buffer, std::siz
     if (num_frames == 0) {
         return;
     }
+    std::scoped_lock callback_lock{callback_mutex};
     const std::size_t num_channels = GetDeviceChannels();
     const std::size_t frame_size = num_channels;
     const std::size_t frame_size_bytes = frame_size * sizeof(s16);
     size_t frames_written{0};
+    // What the game's buffers count as played, and those of them that had samples.
     size_t actual_frames_written{0};
+    size_t rendered_frames{0};
 
     if (system.IsPaused() || system.IsShuttingDown() ||
         (type == StreamType::Sysmix && !IsReady())) {
@@ -256,13 +305,7 @@ void SinkStream::ProcessAudioOutAndRender(std::span<s16> output_buffer, std::siz
 
             if (!queue.TryPop(playing_buffer)) {
                 lk.unlock();
-                for (size_t i = frames_written; i < num_frames; i++) {
-                    if (type == StreamType::Sysmix) {
-                        std::memset(&output_buffer[i * frame_size], 0, frame_size_bytes);
-                    } else {
-                        std::memcpy(&output_buffer[i * frame_size], last_frame.data(), frame_size_bytes);
-                    }
-                }
+                FillMissingFrames(output_buffer.first(num_frames * frame_size), frames_written);
                 frames_written = num_frames;
                 continue;
             }
@@ -274,8 +317,17 @@ void SinkStream::ProcessAudioOutAndRender(std::span<s16> output_buffer, std::siz
 
         const size_t frames_available = std::min<u64>(playing_buffer.frames - playing_buffer.frames_played, num_frames - frames_written);
 
-        samples_buffer.Pop(&output_buffer[frames_written * frame_size], frames_available * frame_size);
+        const size_t frames_popped = samples_buffer.Pop(&output_buffer[frames_written * frame_size],
+                                                        frames_available * frame_size) /
+                                     frame_size;
+        if (frames_popped < frames_available) {
+            // Samples were lost when the ring was full. The buffer still counts whole, or the ones
+            // after it would never be released.
+            FillMissingFrames(output_buffer.first((frames_written + frames_available) * frame_size),
+                              frames_written + frames_popped);
+        }
 
+        rendered_frames += frames_popped;
         frames_written += frames_available;
         actual_frames_written += frames_available;
         playing_buffer.frames_played += frames_available;
@@ -287,7 +339,7 @@ void SinkStream::ProcessAudioOutAndRender(std::span<s16> output_buffer, std::siz
     std::memcpy(last_frame.data(), &output_buffer[(frames_written - 1) * frame_size], frame_size_bytes);
     activity.Add(Callbacks);
     activity.Add(Frames, num_frames);
-    activity.Add(MissingFrames, num_frames - actual_frames_written);
+    activity.Add(MissingFrames, num_frames - rendered_frames);
     activity.Set(Queued, queued_buffers.load(std::memory_order_relaxed));
     activity.Touch();
 
@@ -299,8 +351,8 @@ void SinkStream::ProcessAudioOutAndRender(std::span<s16> output_buffer, std::siz
         }
         level_frames += num_frames;
         if (meter) {
-            const u64 missing = num_frames - actual_frames_written;
-            level_rendered_frames += actual_frames_written;
+            const u64 missing = num_frames - rendered_frames;
+            level_rendered_frames += rendered_frames;
             ++level_callbacks;
             level_underrun_callbacks += missing != 0;
             level_max_missing_frames = std::max(level_max_missing_frames, missing);

@@ -13,6 +13,7 @@
 #include "common/logging.h"
 #include "common/settings.h"
 #include "input_common/drivers/tas_input.h"
+#include "input_common/drivers/tas_limits.h"
 
 namespace InputCommon::TasInput {
 
@@ -110,6 +111,11 @@ void Tas::LoadTasFile(size_t player_index, size_t file_index) {
 
         try {
             const auto num_frames = std::stoi(seg_list[0]);
+            if (!IsTasFrameJumpAllowed(frame_no, num_frames)) {
+                LOG_ERROR(Input, "Frame jump to {} from {} is too large, stopping the load",
+                          num_frames, frame_no);
+                break;
+            }
             while (frame_no < num_frames) {
                 commands[player_index].emplace_back();
                 frame_no++;

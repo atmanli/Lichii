@@ -1214,6 +1214,31 @@ TEST_CASE("A metadata write failure keeps the installed metadata and NCA intact"
     CheckNoTemporaryEntries(test.root);
 }
 
+TEST_CASE("The record of an installed NCA gets a name for any title type",
+          "[core][file_sys][nand_install]") {
+    constexpr u64 TitleId = 0x0100ABCD00010000ULL;
+    const auto nca = MakeSyntheticNca(TitleId, 0x11);
+    const std::vector<std::pair<TitleType, std::string>> types{
+        {TitleType::Application, "Application"},   {TitleType::Update, "Patch"},
+        {TitleType::AOC, "AddOnContent"},          {TitleType::DeltaTitle, ""},
+        {TitleType::DataPatch, "DataPatch"},       {static_cast<TitleType>(9), "Unknown"},
+        {static_cast<TitleType>(0x40), "Unknown"}, {static_cast<TitleType>(0xFF), "Unknown"},
+    };
+    for (const auto& [type, name] : types) {
+        DYNAMIC_SECTION("type " << static_cast<int>(type)) {
+            const Tests::TempDir temp{"lichii-registered-types"};
+            TestCache test{temp};
+            const NCA install{std::make_shared<VectorVfsFile>(nca.bytes, "loose.nca")};
+            CHECK(test.cache.InstallEntry(install, type, true, &VfsRawCopy) ==
+                  InstallResult::Success);
+            const auto meta_dir = test.root->GetDirectoryRelative("yuzu_meta");
+            REQUIRE(meta_dir != nullptr);
+            CHECK(meta_dir->GetFile(fmt::format("{}_{:016x}.cnmt", name, TitleId)) != nullptr);
+            CHECK(meta_dir->GetFiles().size() == 1);
+        }
+    }
+}
+
 TEST_CASE("Normal update, same-version reinstall and DLC keep the same installed files and records",
           "[core][file_sys][nand_install]") {
     constexpr u64 Base = 0x0100ABCD00010000ULL;

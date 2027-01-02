@@ -378,9 +378,7 @@ void FrameGen::Process(const Device& device, Frame* frame, VkFormat format, VkEx
     last_generations = available;
 #ifdef HAS_LSFG4
     if (lsfg4) {
-        const auto outputs = VideoCore::SelectLsfg4Outputs(built_multiplier, last_generations);
-        first_output = outputs.first;
-        last_generations = outputs.count;
+        last_generations = VideoCore::Lsfg4OutputCount(built_multiplier, available);
     }
 #endif
 
@@ -397,7 +395,7 @@ void FrameGen::Process(const Device& device, Frame* frame, VkFormat format, VkEx
         optical_flow_chain->Process(scheduler, *frame->image, count, generated);
 #ifdef HAS_LSFG4
     } else if (lsfg4) {
-        lsfg4->Process(scheduler, *frame->image, count, generated);
+        lsfg4->Process(scheduler, *frame->image, count, GeneratedFrameCount());
 #endif
 #ifdef HAS_FLYHIGH
     } else if (flyhigh) {
@@ -550,7 +548,7 @@ void FrameGen::GenerateInto(const Device& device, Frame* destination, size_t gen
 
 #ifdef HAS_LSFG4
     if (lsfg4) {
-        lsfg4->Generate(scheduler, *destination->image, first_output + generation);
+        lsfg4->Generate(scheduler, *destination->image, generation);
         return;
     }
 #endif

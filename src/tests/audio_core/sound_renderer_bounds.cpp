@@ -90,7 +90,7 @@ public:
     explicit RenderStream(Core::System& system_)
         : SinkStream{system_, AudioCore::Sink::StreamType::Render} {}
 
-    void AppendBuffer(AudioCore::Sink::SinkBuffer& buffer, std::span<s16> samples) override {
+    void AppendBuffer(AudioCore::Sink::SinkBuffer& buffer, std::span<const s16> samples) override {
         last_block.assign(samples.begin(), samples.end());
         SinkStream::AppendBuffer(buffer, samples);
     }

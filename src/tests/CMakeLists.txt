@@ -723,24 +723,28 @@ if (TARGET dynarmic::dynarmic)
     target_sources(tests PRIVATE core/jit_fp_branch.cpp)
 
     target_sources(tests PRIVATE core/jit_and_masks.cpp)
-    # The shared code cache is x64 only.
     if (ARCHITECTURE_x86_64)
         target_sources(tests PRIVATE common/x64_call_reach.cpp core/jit_vector_min_max.cpp)
-
-        set(a64_cache_tests
-            core/jit_shared_cache.cpp
-            core/static_bench.cpp
-            core/static_guest.cpp
-            core/static_invalidation.cpp
-            core/static_plan.cpp)
         target_sources(tests PRIVATE core/jit_quad_addresses.cpp)
-        target_sources(tests PRIVATE ${a64_cache_tests})
         target_sources(tests PRIVATE core/jit_vector_bench.cpp)
+        target_sources(tests PRIVATE core/jit_fdiv_2s.cpp)
+    endif()
+
+    # The shared code cache is in the x64 and arm64 backends, the static translator in x64.
+    if (ARCHITECTURE_x86_64 OR ARCHITECTURE_arm64)
+        set(a64_cache_tests core/jit_shared_cache.cpp)
+        if (ARCHITECTURE_x86_64)
+            list(APPEND a64_cache_tests
+                core/static_bench.cpp
+                core/static_guest.cpp
+                core/static_invalidation.cpp
+                core/static_plan.cpp)
+        endif()
+        target_sources(tests PRIVATE ${a64_cache_tests})
         if (DYNARMIC_ENABLE_NO_EXECUTE_SUPPORT)
             set_property(SOURCE core/jit_shared_cache.cpp APPEND PROPERTY
                 COMPILE_DEFINITIONS DYNARMIC_ENABLE_NO_EXECUTE_SUPPORT)
         endif()
-        target_sources(tests PRIVATE core/jit_fdiv_2s.cpp)
 
         # The shared code cache test on its own for ThreadSanitizer: configure a separate build with
         # -DCMAKE_C_FLAGS=-fsanitize=thread -DCMAKE_CXX_FLAGS=-fsanitize=thread (dynarmic must be

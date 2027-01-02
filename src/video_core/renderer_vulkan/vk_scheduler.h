@@ -194,6 +194,22 @@ public:
         fragment_barrier.Defer(state.renderpass != VK_NULL_HANDLE);
     }
 
+    /// The barrier of the game's wait for idle: later work waits for the earlier work and sees its
+    /// writes. Attachments aren't in it, the end of each render pass orders those.
+    void RecordWaitBarrier(vk::CommandBuffer cmdbuf, VkPipelineStageFlags dst_stage) const;
+
+    /// Puts off the game's wait in the active render pass, which goes on. The end of the pass only
+    /// orders its attachments, so buffers and images written before the pass get the wait's
+    /// barrier right before it. False when a draw of this pass wrote some, which a barrier there
+    /// can't order. The wait must be recorded then.
+    [[nodiscard]] bool PutOffWait();
+
+    /// The game's wait was recorded.
+    void NoteWaitRecorded() {
+        JoinRecorders();
+        writes_since_wait = false;
+    }
+
     bool HasFragmentBarrier() const {
         JoinRecorders();
         return fragment_barrier.Pending();
@@ -202,6 +218,7 @@ public:
     void NoteRenderPassStores() {
         JoinRecorders();
         render_pass_has_stores = true;
+        writes_since_wait = true;
         // A draw that writes buffers or images: a command hoisted over it could read them too
         // early.
         hoist_slot.reset();
@@ -257,6 +274,7 @@ public:
     void NoteComputeWrites() {
         JoinRecorders();
         compute_writes_pending = true;
+        writes_since_wait = true;
     }
 
     /// Returns true when a render pass is currently active in the scheduler state.
@@ -334,6 +352,7 @@ public:
     /// Marks that the active render pass has enabled transform feedback.
     void NoteTransformFeedback() noexcept {
         render_pass_used_xfb = true;
+        writes_since_wait = true;
     }
 
     /// Invalidates current command buffer state except for render passes
@@ -868,6 +887,12 @@ private:
     bool render_pass_has_stores{};
     bool render_pass_used_xfb{};
     bool compute_writes_pending{};
+    /// Draws or dispatches wrote buffers or images after the last barrier of a game's wait. Stays
+    /// set when a render pass ends or work is submitted.
+    bool writes_since_wait{};
+    /// Set to put the wait's barrier before the active render pass. Null when nothing needs one
+    /// or the worker thread has the start of the pass.
+    std::shared_ptr<bool> wait_before_pass;
     bool graphics_pipeline_missing{};
     u64 render_pass_serial{};
     std::unique_ptr<CommandPool> command_pool;

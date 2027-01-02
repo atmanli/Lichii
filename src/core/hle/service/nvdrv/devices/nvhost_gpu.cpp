@@ -9,6 +9,7 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <mutex>
+#include <utility>
 #include <cstring>
 #include <vector>
 #include "common/assert.h"
@@ -210,11 +211,18 @@ NvResult nvhost_gpu::SetChannelPriority(IoctlChannelSetPriority& params) {
     return NvResult::Success;
 }
 
+bool nvhost_gpu::BindAddressSpace(std::shared_ptr<Tegra::MemoryManager> memory) {
+    std::scoped_lock lock(channel_mutex);
+    return channel_state->BindAddressSpace(std::move(memory));
+}
+
 NvResult nvhost_gpu::AllocGPFIFOEx(IoctlAllocGpfifoEx& params, DeviceFD fd) {
     LOG_DEBUG(Service_NVDRV, "called, num_entries={:X}, flags={:X}, reserved1={:X}, "
               "reserved2={:X}, reserved3={:X}",
               params.num_entries, params.flags, params.reserved[0], params.reserved[1],
               params.reserved[2]);
+
+    std::scoped_lock lock(channel_mutex);
 
     if (channel_state->initialized) {
         LOG_DEBUG(Service_NVDRV, "Channel already initialized; AllocGPFIFOEx returning AlreadyAllocated");
@@ -249,6 +257,8 @@ NvResult nvhost_gpu::AllocGPFIFOEx2(IoctlAllocGpfifoEx& params, DeviceFD fd) {
               "reserved2={:X}, reserved3={:X}",
               params.num_entries, params.flags, params.reserved[0], params.reserved[1],
               params.reserved[2]);
+
+    std::scoped_lock lock(channel_mutex);
 
     if (channel_state->initialized) {
         LOG_DEBUG(Service_NVDRV, "Channel already initialized; AllocGPFIFOEx2 returning AlreadyAllocated");
@@ -458,9 +468,22 @@ NvResult nvhost_gpu::SubmitGPFIFOImpl(IoctlSubmitGpfifo& params, Tegra::CommandL
 
     std::unique_lock lock(channel_mutex);
 
+    // A console accepts it: there the channel's reference keeps all that is mapped
+    if (channel_state->memory_manager && channel_state->memory_manager->IsClosed()) {
+        if (!std::exchange(closed_submit_reported, true)) {
+            LOG_WARNING(Service_NVDRV, "Submit refused: address space {} of channel {} was closed",
+                        channel_state->memory_manager->GetID(), channel_state->bind_id);
+        }
+        return NvResult::BadValue;
+    }
+
     // Lazily initialize channel when address space is available
     if (!channel_state->initialized && channel_state->memory_manager) {
         system.GPU().InitChannel(*channel_state, channel_state->program_id);
+    }
+    if (!channel_state->initialized) {
+        LOG_ERROR(Service_NVDRV, "Submit on a channel without an address space");
+        return NvResult::BadValue;
     }
 
     const auto bind_id = channel_state->bind_id;

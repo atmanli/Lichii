@@ -33,6 +33,8 @@ namespace {
 
 constexpr u64 Sched = 0x001F8000FC0007E0ULL;
 constexpr u64 Exit = 0xE30000000007000FULL;
+// The predicate that is always true. With zeros there, an instruction runs only if P0 is set.
+constexpr u64 Always = u64{7} << 16;
 
 constexpr u64 Mov32i(u32 reg, u32 value) {
     return (0x010ULL << 52) | (u64{value} << 20) | (0xFULL << 12) | (0x7ULL << 16) | reg;
@@ -40,12 +42,12 @@ constexpr u64 Mov32i(u32 reg, u32 value) {
 
 // MOV Rd, c[0][offset]
 constexpr u64 MovCbuf(u32 reg, u32 offset) {
-    return 0x4C98000000000000ULL | (0xFULL << 39) | (u64{offset / 4} << 20) | reg;
+    return 0x4C98000000000000ULL | Always | (0xFULL << 39) | (u64{offset / 4} << 20) | reg;
 }
 
 // STS.B32 [RZ], R<data>
 constexpr u64 StsB32(u32 data) {
-    return 0xEF58000000000000ULL | (u64{4} << 48) | (u64{255} << 8) | data;
+    return 0xEF58000000000000ULL | Always | (u64{4} << 48) | (u64{255} << 8) | data;
 }
 
 // TXD R4, R0, R8, <type>, all components, from the texture at constant buffer offset 8, no
@@ -53,7 +55,7 @@ constexpr u64 StsB32(u32 data) {
 // derivatives at R8: x then y for each coordinate. With AOFFI the offsets are in the register
 // after the coordinates.
 constexpr u64 Txd(u64 type, bool aoffi) {
-    return 0xDE00000000000000ULL | (u64{7} << 51) | (u64{2} << 36) | (u64{aoffi} << 35) |
+    return 0xDE00000000000000ULL | Always | (u64{7} << 51) | (u64{2} << 36) | (u64{aoffi} << 35) |
            (0xFULL << 31) | (type << 28) | (u64{8} << 20) | (u64{0} << 8) | 4;
 }
 

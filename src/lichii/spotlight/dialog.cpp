@@ -7,6 +7,7 @@
 #include "lichii/spotlight/dialog.h"
 
 #include <QApplication>
+#include <QBitmap>
 #include <QCheckBox>
 #include <QDialogButtonBox>
 #include <QEvent>
@@ -30,6 +31,10 @@
 #include <QStyle>
 #include <QTimer>
 #include <QWindow>
+
+#if QT_CONFIG(xcb) && __has_include(<QtGui/private/qtx11extras_p.h>)
+#include <QtGui/private/qtx11extras_p.h>
+#endif
 
 #include "lichii/spotlight/big_picture.h"
 #include "lichii/spotlight/theme.h"
@@ -280,6 +285,9 @@ protected:
                 }
             }
             Center();
+            if (!Phone()) {
+                RoundPopupCorners(dialog, CardRadius(), Shadow());
+            }
             return false;
         case QEvent::Hide:
             delete scrim;
@@ -443,15 +451,19 @@ private:
         title->setHidden(title->text().isEmpty() || dialog->property(TitleHiddenProperty).toBool());
         subtitle->setText(dialog->property(SubtitleProperty).toString());
         subtitle->setHidden(subtitle->text().isEmpty());
-        const QString icon_name = dialog->property(IconProperty).toString();
-        icon->setHidden(icon_name.isEmpty());
+        const auto source = dialog->property(IconProperty);
+        const QString icon_name = source.toString();
+        const auto artwork = source.value<QIcon>();
+        icon->setHidden(icon_name.isEmpty() && artwork.isNull());
         if (close) {
             close->setHidden(!CloseShown() || back);
         }
         if (back) {
             back->setHidden(!CloseShown());
         }
-        if (!icon_name.isEmpty()) {
+        if (!artwork.isNull()) {
+            icon->setPixmap(artwork.pixmap(icon->size(), dialog->devicePixelRatioF()));
+        } else if (!icon_name.isEmpty()) {
             const auto tint = dialog->property(IconTintProperty).value<QColor>();
             const auto ratio = dialog->devicePixelRatioF();
             icon->setPixmap(picture ? PictureIcon(icon_name, tint, icon->width(), ratio, false)
@@ -519,11 +531,15 @@ private:
                            title->heightForWidth(text.width()));
     }
 
+    int CardRadius() const {
+        return picture ? picture->Px(33, 22, 24) : Radius::Dialog;
+    }
+
     void Paint() {
         QPainter painter(dialog);
         painter.setRenderHint(QPainter::Antialiasing);
         const QRectF card = QRectF(Card()).adjusted(0.5, 0.5, -0.5, -0.5);
-        const int radius = picture ? picture->Px(33, 22, 24) : Radius::Dialog;
+        const int radius = CardRadius();
         if (Phone()) {
             painter.setPen(Qt::NoPen);
             painter.setBrush(Color::DialogSolid());
@@ -537,12 +553,13 @@ private:
         painter.setPen(Qt::NoPen);
         QColor shadow = Color::Shadow();
         for (int step = ShadowBlur; step > 0; --step) {
-            const qreal t = 1.0 - qreal(step) / ShadowBlur;
+            const qreal spread = qreal(step) / ShadowBlur;
+            const qreal t = 1.0 - spread;
             shadow.setAlphaF(0.05f * float(t * t));
             painter.setBrush(shadow);
             const qreal grow = step;
             painter.drawRoundedRect(
-                card.translated(0, ShadowOffset * t).adjusted(-grow, -grow, grow, grow),
+                card.translated(0, ShadowOffset * spread).adjusted(-grow, -grow, grow, grow),
                 radius + grow, radius + grow);
         }
         painter.setPen(QPen(picture ? Color::WindowOutline() : Color::StrokeSubtle(), 1));
@@ -1566,6 +1583,49 @@ bool SystemRoundsWindows() {
 #endif
 }
 
+void RoundPopupCorners(QWidget* popup, int radius, QMargins shadow) {
+#if QT_CONFIG(xcb) && __has_include(<QtGui/private/qtx11extras_p.h>)
+    auto* window = popup->windowHandle();
+    if (!window || !QX11Info::isPlatformX11()) {
+        return;
+    }
+    auto* timer = new QTimer(popup);
+    const auto update = [popup, radius, shadow] {
+        const QRect card = popup->rect().marginsRemoved(shadow).adjusted(1, 1, -1, -1);
+        if (QX11Info::isCompositingManagerRunning()) {
+            if (!popup->mask().isEmpty()) {
+                popup->clearMask();
+            }
+        } else if (popup->mask().boundingRect() != card) {
+            QBitmap mask(popup->size());
+            mask.clear();
+            QPainter painter(&mask);
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(Qt::color1);
+            painter.drawRoundedRect(card, radius, radius);
+            painter.end();
+            popup->setMask(mask);
+        }
+    };
+    QObject::connect(window, &QWindow::widthChanged, timer, update);
+    QObject::connect(window, &QWindow::heightChanged, timer, update);
+    QObject::connect(window, &QWindow::visibleChanged, timer, [popup, timer](bool visible) {
+        if (!visible) {
+            timer->stop();
+            popup->clearMask();
+            timer->deleteLater();
+        }
+    });
+    QObject::connect(timer, &QTimer::timeout, timer, update);
+    timer->start(250);
+    update();
+#else
+    Q_UNUSED(popup)
+    Q_UNUSED(radius)
+    Q_UNUSED(shadow)
+#endif
+}
+
 void RoundWindowCorners(QWidget* window) {
     if (window->findChild<QObject*>(QStringLiteral("windowCorners"), Qt::FindDirectChildrenOnly)) {
         return;
@@ -1609,6 +1669,10 @@ void Dialog::SetSubtitle(const QString& subtitle) {
 void Dialog::SetIcon(QStringView name, const QColor& tint) {
     setProperty(IconTintProperty, tint);
     setProperty(IconProperty, name.toString());
+}
+
+void Dialog::SetArtwork(const QIcon& artwork) {
+    setProperty(IconProperty, artwork);
 }
 
 void Dialog::SetCardWidth(int width) {

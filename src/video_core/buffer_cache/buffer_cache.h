@@ -2249,6 +2249,12 @@ std::pair<typename P::Buffer*, u32> BufferCache<P>::ObtainCPUBuffer(
         gpu_modified_ranges.Subtract(device_addr, size);
         break;
     }
+    case ObtainBufferOperation::DoNothing:
+        // For a command that reads or writes the bytes: a later upload must not go ahead of it.
+        if (sync_info == ObtainBufferSynchronize::FullSynchronize) {
+            buffer.MarkUsageExact(buffer.Offset(device_addr), size);
+        }
+        break;
     default:
         break;
     }
@@ -3620,6 +3626,8 @@ void BufferCache<P>::BindHostDrawIndirectBuffers() {
         Buffer& buffer = slot_buffers[binding.buffer_id];
         TouchBuffer(buffer, binding.buffer_id);
         SynchronizeBuffer(buffer, binding.device_addr, binding.size);
+        // The draw reads them: a later upload must not go ahead of it.
+        buffer.MarkUsageExact(buffer.Offset(binding.device_addr), binding.size);
     };
     if (current_draw_indirect->include_count) {
         bind_buffer(channel_state->count_buffer_binding);

@@ -147,6 +147,7 @@ inline constexpr std::array<u64, NumRegs / 64> KeyMask = [] {
     unset(MAXWELL3D_REG_INDEX(draw), sizeof(Maxwell3D::Regs::Draw) / sizeof(u32));
     unset(MAXWELL3D_REG_INDEX(vertex_buffer), sizeof(Maxwell3D::Regs::VertexBuffer) / sizeof(u32));
     unset(MAXWELL3D_REG_INDEX(index_buffer), sizeof(Maxwell3D::Regs::IndexBuffer) / sizeof(u32));
+    unset(Maxwell3D::Regs::NativeIndexBufferSizeMethod, 2);
     unset(MAXWELL3D_REG_INDEX(vertex_id_base), 1);
     unset(MAXWELL3D_REG_INDEX(global_base_vertex_index), 1);
     unset(MAXWELL3D_REG_INDEX(global_base_instance_index), 1);

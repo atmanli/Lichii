@@ -3746,17 +3746,34 @@ void TextureCache<P>::WriteDmaCopy(GPUVAddr src_addr, GPUVAddr dest_addr, size_t
     if (!async_overlap_downloads.empty()) {
         KeepGuestWrite(*dest, size);
     }
+    // An image can be in several pieces of device memory. Returns whether func did for any.
+    const auto any_piece = [this](ImageId image_id, const Image& image, const auto& func) {
+        if (False(image.flags & ImageFlagBits::Sparse)) {
+            return func(image.cpu_addr, image.cpu_addr_end);
+        }
+        const auto it = sparse_views.find(image_id);
+        ASSERT(it != sparse_views.end());
+        return std::ranges::any_of(it->second, [&](ImageMapId map_id) {
+            const ImageMapView& map = slot_map_views[map_id];
+            return func(map.cpu_addr, map.cpu_addr + map.size);
+        });
+    };
     // Destination bytes guest memory doesn't hold yet: the buffer cache's GPU writes and the
     // bytes of images the GPU wrote over the source.
     boost::container::small_vector<std::pair<DAddr, size_t>, 8> unheld(gpu_written_dest.begin(),
                                                                        gpu_written_dest.end());
-    ForEachImageInRegion(*src, size, [&](ImageId, Image& image) {
+    ForEachImageInRegion(*src, size, [&](ImageId image_id, Image& image) {
         if (False(image.flags & ImageFlagBits::GpuModified)) {
             return;
         }
-        const DAddr begin = (std::max)(static_cast<DAddr>(image.cpu_addr), *src);
-        const DAddr end = (std::min)(static_cast<DAddr>(image.cpu_addr_end), *src + size);
-        unheld.emplace_back(*dest + (begin - *src), end - begin);
+        any_piece(image_id, image, [&](DAddr piece_begin, DAddr piece_end) {
+            const DAddr begin = (std::max)(piece_begin, *src);
+            const DAddr end = (std::min)(piece_end, *src + size);
+            if (begin < end) {
+                unheld.emplace_back(*dest + (begin - *src), end - begin);
+            }
+            return false;
+        });
     });
     std::ranges::sort(unheld);
     DAddr held = *dest;
@@ -3776,12 +3793,16 @@ void TextureCache<P>::WriteDmaCopy(GPUVAddr src_addr, GPUVAddr dest_addr, size_t
                           gpu_memory->IsContinuousRange(dest_addr, size);
     ForEachImageInRegion(*dest, size, [&](ImageId image_id, Image& image) {
         // An upload would take bytes guest memory doesn't hold.
-        const bool takes_unheld = std::ranges::any_of(unheld, [&image](const auto& range) {
-            return range.first < image.cpu_addr_end && image.cpu_addr < range.first + range.second;
+        const bool takes_unheld = any_piece(image_id, image, [&](DAddr begin, DAddr end) {
+            return std::ranges::any_of(unheld, [&](const auto& range) {
+                return range.first < end && begin < range.first + range.second;
+            });
         });
         // GPU-written contents outside the copy are only in the image.
         const bool keeps_gpu_contents = True(image.flags & ImageFlagBits::GpuModified) &&
-                                        (image.cpu_addr < *dest || image.cpu_addr_end > dest_end);
+                                        any_piece(image_id, image, [&](DAddr begin, DAddr end) {
+                                            return begin < *dest || end > dest_end;
+                                        });
         if (!takes_unheld && !keeps_gpu_contents) {
             MarkImageWritten(image_id, image, *dest, size);
         } else if (!one_span) {

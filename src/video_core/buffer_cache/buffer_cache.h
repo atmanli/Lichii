@@ -488,6 +488,39 @@ bool BufferCache<P>::OnCPUWrite(DAddr device_addr, u64 size) {
 }
 
 template <class P>
+VideoCore::RasterizerDownloadArea BufferCache<P>::GetCleanReadArea(DAddr device_addr, u64 size) {
+    // EDEN_NX2_READ_CHECK compares what the reads' flushes bring.
+    if (ReadChecks()) {
+        return {};
+    }
+    const DAddr read_end = device_addr + size;
+    const DAddr page_begin = Common::AlignDown(device_addr, Core::DEVICE_PAGESIZE);
+    const DAddr page_end = Common::AlignUp(read_end, Core::DEVICE_PAGESIZE);
+    DAddr begin = page_begin;
+    DAddr end = page_end;
+    bool clean = true;
+    const auto exclude = [&](DAddr lower, DAddr upper) {
+        if (upper <= device_addr) {
+            begin = (std::max)(begin, upper);
+        } else if (lower >= read_end) {
+            end = (std::min)(end, lower);
+        } else {
+            clean = false;
+        }
+    };
+    gpu_modified_ranges.ForEachInRange(page_begin, page_end - page_begin, exclude);
+    for (const ReadDownload& download : read_downloads) {
+        download.write_ranges.ForEachInRange(page_begin, page_end - page_begin, exclude);
+    }
+    // Pages with nothing to wait for lose their traps instead (GetFlushArea).
+    if (!clean || (begin == page_begin && end == page_end)) {
+        return {};
+    }
+    read_trapped_ranges.Subtract(page_begin, page_end - page_begin);
+    return {.start_address = begin, .end_address = end, .preemtive = true};
+}
+
+template <class P>
 std::optional<VideoCore::RasterizerDownloadArea> BufferCache<P>::GetFlushArea(DAddr device_addr,
                                                                               u64 size) {
     std::optional<VideoCore::RasterizerDownloadArea> area{};

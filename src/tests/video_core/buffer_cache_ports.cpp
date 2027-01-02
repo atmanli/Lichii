@@ -586,6 +586,10 @@ struct BufferCacheTestAccess {
         }
         return false;
     }
+    /// Whether the next GPU write to this page tells the core to trap reads of it.
+    static bool ArmsReadTraps(Cache& cache, DAddr page) {
+        return cache.read_trapped_ranges.Arm(page, Core::DEVICE_PAGESIZE);
+    }
     static void DrawWrite(Cache& cache, DAddr page) {
         std::scoped_lock lock{cache.nx2_list_mutex};
         auto& entry = cache.nx2_list_pages[page];
@@ -2342,6 +2346,43 @@ TEST_CASE("Read downloads land oldest first and leave newer GPU writes to downlo
     REQUIRE(f.bytes[0x10800] == 0x56);
     REQUIRE(f.bytes[0x10900] == 0x12);
     REQUIRE_FALSE(Access::Pending(*f.cache, 0x20000, 0x1000));
+}
+
+TEST_CASE("Reads beside GPU writes get the bytes up to the next write without a download",
+          "[buffer_ports]") {
+    Fixture f;
+    const auto id = Access::Add(*f.cache, 0x20000, 0x10000);
+    std::ranges::fill(Access::Get(*f.cache, id).bytes, 0x12);
+    const auto clean = [&f](DAddr address, u64 size) {
+        const auto area = f.cache->GetCleanReadArea(address, size);
+        return std::pair{area.start_address, area.end_address};
+    };
+    const std::pair<DAddr, DAddr> none{};
+    Access::MarkWritten(*f.cache, id, 0x20100, 0x40);
+    Access::MarkWritten(*f.cache, id, 0x20800, 0x10);
+    REQUIRE(clean(0x200f8, 8) == std::pair<DAddr, DAddr>{0x20000, 0x20100});
+    REQUIRE(clean(0x20200, 4) == std::pair<DAddr, DAddr>{0x20140, 0x20800});
+    REQUIRE(clean(0x20ffc, 4) == std::pair<DAddr, DAddr>{0x20810, 0x21000});
+    REQUIRE(clean(0x200fc, 8) == none);
+    REQUIRE(clean(0x20100, 4) == none);
+    REQUIRE(clean(0x2013c, 8) == none);
+    // Pages without GPU writes lose their traps instead.
+    REQUIRE(clean(0x21000, 8) == none);
+    REQUIRE(clean(0x20ff8, 0x10) == std::pair<DAddr, DAddr>{0x20810, 0x22000});
+    REQUIRE(f.runtime.downloads == 0);
+    // The next GPU write to the page tells the core, which drops the area.
+    REQUIRE(Access::ArmsReadTraps(*f.cache, 0x20000));
+    REQUIRE_FALSE(Access::ArmsReadTraps(*f.cache, 0x20000));
+    REQUIRE(clean(0x20100, 4) == none);
+    REQUIRE_FALSE(Access::ArmsReadTraps(*f.cache, 0x20000));
+    // Written bytes on their way are not there yet.
+    f.cache->DownloadMemoryForRead(0x20000, 0x1000);
+    REQUIRE(Access::ReadDownloads(*f.cache) == 1);
+    REQUIRE(clean(0x20100, 4) == none);
+    REQUIRE(clean(0x20140, 8) == std::pair<DAddr, DAddr>{0x20140, 0x20800});
+    f.cache->FinishReadDownloads(0x20000, 0x1000);
+    REQUIRE(f.bytes[0x10100] == 0x12);
+    REQUIRE(clean(0x20140, 8) == none);
 }
 
 TEST_CASE("Read downloads land before a later fence's downloads", "[buffer_ports]") {

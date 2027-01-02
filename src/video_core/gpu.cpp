@@ -971,6 +971,10 @@ VideoCore::RasterizerDownloadArea GPU::OnCPURead(PAddr addr, u64 size) {
     return impl->OnCPURead(addr, size);
 }
 
+VideoCore::RasterizerDownloadArea GPU::GetCleanReadArea(DAddr addr, u64 size) {
+    return impl->renderer->ReadRasterizer()->GetCleanReadArea(addr, size);
+}
+
 void GPU::FlushRegion(DAddr addr, u64 size) {
     impl->FlushRegion(addr, size);
 }

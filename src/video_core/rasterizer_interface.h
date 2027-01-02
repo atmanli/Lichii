@@ -214,6 +214,14 @@ public:
 
     virtual RasterizerDownloadArea GetFlushArea(DAddr addr, u64 size) = 0;
 
+    /// The bytes around this read that guest memory already holds on pages with other bytes the GPU
+    /// wrote, until the next GPU write there arms their read traps: a guest CPU read inside has
+    /// nothing to wait for. Empty when the read must flush (GetFlushArea). Any thread.
+    [[nodiscard]] virtual RasterizerDownloadArea GetCleanReadArea([[maybe_unused]] DAddr addr,
+                                                                  [[maybe_unused]] u64 size) {
+        return {};
+    }
+
     /// Whether reports in the range wait for host query results not yet in guest memory.
     [[nodiscard]] virtual bool HasPendingQueries([[maybe_unused]] DAddr addr,
                                                  [[maybe_unused]] u64 size) {

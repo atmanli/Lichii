@@ -273,6 +273,10 @@ public:
     /// Notify rasterizer that any caches of the specified region should be flushed to Switch memory
     [[nodiscard]] VideoCore::RasterizerDownloadArea OnCPURead(DAddr addr, u64 size);
 
+    /// The area around a guest CPU read that needs no OnCPURead, though the GPU wrote other bytes
+    /// on its pages (RasterizerInterface::GetCleanReadArea). Empty when the read needs it.
+    [[nodiscard]] VideoCore::RasterizerDownloadArea GetCleanReadArea(DAddr addr, u64 size);
+
     /// Notify rasterizer that any caches of the specified region should be flushed to Switch memory
     void FlushRegion(DAddr addr, u64 size);
 

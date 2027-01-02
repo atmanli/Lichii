@@ -491,6 +491,11 @@ public:
 
     std::optional<VideoCore::RasterizerDownloadArea> GetFlushArea(DAddr device_addr, u64 size);
 
+    /// The bytes around this read, up to its pages' ends, that the GPU wrote nothing to that guest
+    /// memory lacks (`mutex` held). Empty if it did to the read itself. The core keeps the area and
+    /// the pages' traps: the next GPU write there arms them again, which ends the area.
+    [[nodiscard]] VideoCore::RasterizerDownloadArea GetCleanReadArea(DAddr device_addr, u64 size);
+
     /// The core consumed the read traps of these pages for a read the texture cache answered:
     /// the next GPU write here must arm them again (GetFlushArea forgets them otherwise).
     void ForgetReadTraps(DAddr device_addr, u64 size) {

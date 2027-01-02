@@ -41,7 +41,7 @@ class BlockStream final : public Sink::SinkStream {
 public:
     explicit BlockStream(Core::System& system_) : SinkStream{system_, Sink::StreamType::Render} {}
 
-    void AppendBuffer(Sink::SinkBuffer&, std::span<s16> samples) override {
+    void AppendBuffer(Sink::SinkBuffer&, std::span<const s16> samples) override {
         block.assign(samples.begin(), samples.end());
     }
 

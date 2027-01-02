@@ -1,7 +1,7 @@
 # Game-DLSS replacement
 
 The Vulkan renderer can replace a recognized game-DLSS evaluation with NVIDIA DLSS on
-Windows, then AMD FSR 3.1.6 if NVIDIA DLSS is disabled or unavailable. FSR uses AMD's
+Windows and Linux, then AMD FSR 3.1.6 if NVIDIA DLSS is disabled or unavailable. FSR uses AMD's
 eight temporal-upscaling passes, including depth, motion, history and optional RCAS.
 This is separate from the presentation filters that scale the finished window image.
 
@@ -38,13 +38,19 @@ and should remain private. No shaders are skipped or game files changed by this 
 ## Ocarina of Time
 
 The Legend of Zelda: Ocarina of Time (`0400486024DEC000`) has no DLSS of its own. Its
-end-of-frame upscale pass can be replaced with FSR 3.1 on Linux or Windows, on any supported
-Vulkan GPU, or NVIDIA DLSS on Windows. The **Use AMD FSR 3.1 upscaling in Ocarina of Time**
+end-of-frame upscale pass can be replaced on Linux or Windows with FSR 3.1, on any supported
+Vulkan GPU, or NVIDIA DLSS. The **Use AMD FSR 3.1 upscaling in Ocarina of Time**
 setting (`ocarina_fsr`) is off by default. NVIDIA DLSS takes precedence when its setting is
-enabled and the runtime is available; FSR runs only when its own setting is on, so without it
-the game keeps its own pass whenever DLSS is off, unavailable or fails to start.
+enabled and the runtime is available, unless the game starts handheld with Max Resolution and
+FSR's setting is on too: DLSS doesn't replace that full-size pass, so the session uses FSR
+(`Settings::OcarinaFullSizeHandheld`), except with DLSS Frame Generation, which needs DLSS for its
+inputs. FSR otherwise runs only when its own setting is on, so without it the game keeps its own
+pass whenever DLSS is off, unavailable or fails to start. The exception is a docked start with the
+Performance or Ultra Performance render scale patched in: if DLSS is unavailable then, FSR
+reconstructs the smaller scene even with its setting off. At Balanced, whose padded scene only DLSS
+takes, the game's own pass runs.
 `EDEN_NX2_DLSS_REPLACEMENT=fsr` explicitly enables FSR; `native` disables both replacements;
-`dlss` asks for DLSS as its setting does.
+with DLSS's setting on, `dlss` keeps DLSS also for a game started handheld.
 
 The passes are recognised by native program key (`FindOcarinaUpscalePass` in
 `src/video_core/ocarina_upscale.h`), which lowering changes leave alone. Passes no capture has
@@ -179,16 +185,29 @@ and callbacks from FidelityFX SDK v1.1.4, commit `c6efa6bf7f2027b3ec94f28578bb59
 
 For the optional Windows NVIDIA path, obtain only the MIT Streamline headers and license
 from NVIDIA-RTX/Streamline tag `v2.14.16`, commit
-`625db07d4bca5abc67d781c42af7e7fb0761f1b6`. The SDK directory must contain `include/sl.h`,
+`625db07d4bca5abc67d781c42af7e7fb0761f1b6`. The SDK directory must contain `license.txt`, `include/sl.h`,
 `include/sl_dlss.h`, `include/sl_helpers_vk.h`, `include/sl_security.h` and their companion
 headers. MSVC x86_64 builds enable `ENABLE_NVIDIA_DLSS` by default and fetch the headers;
 `-DEGLANTINE_STREAMLINE_SDK=<header-root>` selects a local copy. This adds Windows
-`version`, `wintrust` and `crypt32` libraries, not NVIDIA import libraries. Retain Streamline's
-MIT `license.txt` in the packaged notices.
+`version`, `wintrust` and `crypt32` libraries, not NVIDIA import libraries. Builds
+for Windows and Linux put Streamline's MIT `license.txt` in `licenses/streamline` next to the
+programs. The Linux packages carry it in `usr/share/licenses/streamline`, and the release job
+checks each package for it.
 
-Do not bundle NVIDIA's proprietary DLLs. The Graphics panel obtains missing files from
-NVIDIA's Streamline release only after the user reviews and accepts the license texts.
-The runtime searches `EDEN_STREAMLINE_DIR`, the user `streamline` directory, then the
+The Linux NVIDIA path has no Streamline to load. `vulkan_common/streamline_ngx.cpp` takes its place
+under the same upscaler: it answers the upscaler's Streamline calls with the NGX library of NVIDIA's
+driver, `libnvidia-ngx.so.1`, and gives NGX what Streamline's DLSS plugin gives it on Windows. Linux
+x86_64 builds enable `ENABLE_NVIDIA_DLSS` by default as well and use the same Streamline headers.
+`vulkan_common/ngx.h` declares the part of NGX that is used, so NVIDIA's NGX headers aren't needed.
+DLSS itself is `libnvidia-ngx-dlss.so.<version>` in `EDEN_STREAMLINE_DIR` or the user `streamline`
+directory, under NVIDIA's name, by which NGX finds it. The folder's path must be ASCII. The Graphics panel downloads the file from a
+pinned commit of NVIDIA/DLSS after showing its license, and checks its size and SHA-256.
+`EDEN_NX2_DLSS_LOG=1` puts NGX's own messages in the log. DLSS Frame Generation (`HAS_DLSSG`) is
+Windows only.
+
+Do not bundle NVIDIA's proprietary libraries. On Windows, the Graphics panel obtains missing files
+from NVIDIA's Streamline release only after the user reviews and accepts the license texts.
+There the runtime searches `EDEN_STREAMLINE_DIR`, the user `streamline` directory, then the
 executable's `streamline` directory. It verifies the interposer signature and supports the
 NVIDIA app's signed DLSS model. The UI and Windows loading path require Windows validation.
 

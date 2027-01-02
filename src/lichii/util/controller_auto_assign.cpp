@@ -44,6 +44,22 @@ bool MatchesDevice(const std::string& input, const Common::ParamPackage& device)
     return MatchesDevice(Common::ParamPackage{input}, device);
 }
 
+std::string DeviceIdentity(const Common::ParamPackage& device) {
+    return device.Get("engine", "") + "|" + device.Get("guid", "") + "|" +
+           std::to_string(device.Get("port", -1));
+}
+
+bool MatchesAnyConnected(const Common::ParamPackage& param,
+                         const std::vector<Common::ParamPackage>& controllers) {
+    return std::ranges::any_of(
+        controllers, [&](const auto& device) { return MatchesDevice(param, device); });
+}
+
+bool MatchesAnyConnected(const std::string& input,
+                         const std::vector<Common::ParamPackage>& controllers) {
+    return MatchesAnyConnected(Common::ParamPackage{input}, controllers);
+}
+
 bool PlayerUsesDevice(const Settings::PlayerInput& player, const Common::ParamPackage& device) {
     return std::ranges::any_of(
                player.buttons, [&](const auto& param) { return MatchesDevice(param, device); }) ||
@@ -71,7 +87,7 @@ bool ControllerUsesDevice(const EmulatedController& controller,
 } // namespace
 
 void AutoAssignController(Core::HID::HIDCore& hid_core,
-                          InputCommon::InputSubsystem& input_subsystem) {
+                          InputCommon::InputSubsystem& input_subsystem, AutoAssignState& state) {
     auto& players = Settings::values.players.GetValue();
     if (players.empty()) {
         return;
@@ -117,6 +133,14 @@ void AutoAssignController(Core::HID::HIDCore& hid_core,
             controllers.push_back(device);
         }
     }
+    if (!state.motion_reconciled_device.empty()) {
+        const bool still_connected = std::ranges::any_of(controllers, [&](const auto& device) {
+            return DeviceIdentity(device) == state.motion_reconciled_device;
+        });
+        if (!still_connected) {
+            state.motion_reconciled_device.clear();
+        }
+    }
 
     const auto is_used_by_other = [&](const Common::ParamPackage& device) {
         for (std::size_t index = 0; index < players.size(); ++index) {
@@ -153,15 +177,97 @@ void AutoAssignController(Core::HID::HIDCore& hid_core,
             LOG_INFO(Frontend, "Restored saved assignment for {}", player_name);
         }
         if (buttons_name_one) {
+            const auto motions = input_subsystem.GetMotionMappingForDevice(*saved);
+            if (!motions.empty() && !controller->HasTemporaryInputParams()) {
+                const std::string saved_id = DeviceIdentity(*saved);
+                const bool already_reconciled = state.motion_reconciled_device == saved_id;
+                const auto display = saved->Get("display", "controller");
+                bool updated = false;
+                for (const auto& [index, mapping] : motions) {
+                    const auto slot = static_cast<std::size_t>(index);
+                    if (slot >= player.motions.size() ||
+                        MatchesDevice(player.motions[slot], *saved)) {
+                        continue;
+                    }
+                    const std::string slot_engine =
+                        Common::ParamPackage{player.motions[slot]}.Get("engine", "");
+                    if (!IsControllerEngine(slot_engine)) {
+                        continue;
+                    }
+                    if (already_reconciled && (slot_engine.empty() || slot_engine == "any")) {
+                        continue;
+                    }
+                    if (!slot_engine.empty() && slot_engine != "any" &&
+                        MatchesAnyConnected(player.motions[slot], controllers)) {
+                        continue;
+                    }
+                    auto param = mapping;
+                    param.Set("display", display);
+                    player.motions[slot] = param.Serialize();
+                    controller->SetMotionParam(slot, param);
+                    updated = true;
+                }
+                state.motion_reconciled_device = saved_id;
+                if (updated) {
+                    LOG_INFO(Frontend,
+                             "Auto-assigned motion for {} to {} (engine={} guid={} port={})",
+                             player_name, display, saved->Get("engine", ""),
+                             saved->Get("guid", ""), saved->Get("port", -1));
+                }
+            }
             return;
         }
     }
 
     if (controller->HasTemporaryInputParams()) {
-        const bool replacement_available = std::ranges::any_of(controllers, [&](const auto& device) {
+        const auto replacement = std::ranges::find_if(controllers, [&](const auto& device) {
             return ControllerUsesDevice(*controller, device) && !is_used_by_other(device);
         });
-        if (replacement_available) {
+        if (replacement != controllers.end()) {
+            const auto motions = input_subsystem.GetMotionMappingForDevice(*replacement);
+            if (!motions.empty()) {
+                const auto display = replacement->Get("display", "controller");
+                Core::HID::ControllerMotionParams new_motions{};
+                for (std::size_t index = 0; index < new_motions.size(); ++index) {
+                    new_motions[index] = controller->GetMotionParam(index);
+                }
+                bool updated = false;
+                for (const auto& [index, mapping] : motions) {
+                    const auto slot = static_cast<std::size_t>(index);
+                    if (slot >= new_motions.size() ||
+                        MatchesDevice(new_motions[slot], *replacement)) {
+                        continue;
+                    }
+                    const std::string slot_engine = new_motions[slot].Get("engine", "");
+                    if (!IsControllerEngine(slot_engine)) {
+                        continue;
+                    }
+                    if (!slot_engine.empty() && slot_engine != "any" &&
+                        MatchesAnyConnected(new_motions[slot], controllers)) {
+                        continue;
+                    }
+                    auto param = mapping;
+                    param.Set("display", display);
+                    new_motions[slot] = std::move(param);
+                    updated = true;
+                }
+                if (updated) {
+                    Core::HID::ButtonParams live_buttons{};
+                    Core::HID::StickParams live_sticks{};
+                    for (std::size_t index = 0; index < live_buttons.size(); ++index) {
+                        live_buttons[index] = controller->GetButtonParam(index);
+                    }
+                    for (std::size_t index = 0; index < live_sticks.size(); ++index) {
+                        live_sticks[index] = controller->GetStickParam(index);
+                    }
+                    controller->SetTemporaryInputParams(live_buttons, live_sticks, new_motions);
+                    LOG_INFO(Frontend,
+                             "Auto-assigned motion for {} to {} temporarily (engine={} guid={} "
+                             "port={}); saved mapping kept",
+                             player_name, display, replacement->Get("engine", ""),
+                             replacement->Get("guid", ""), replacement->Get("port", -1));
+                }
+            }
             return;
         }
         controller->RestoreSavedInputParams();
@@ -183,6 +289,7 @@ void AutoAssignController(Core::HID::HIDCore& hid_core,
     if (buttons.empty()) {
         return;
     }
+    const auto motions = input_subsystem.GetMotionMappingForDevice(device);
 
     // A source that isn't a controller, or a binding the user set up for this controller, stays.
     const auto keeps = [&device](const Common::ParamPackage& param) {
@@ -219,7 +326,7 @@ void AutoAssignController(Core::HID::HIDCore& hid_core,
         param.Set("display", display);
         new_sticks[slot] = std::move(param);
     }
-    for (const auto& [index, mapping] : input_subsystem.GetMotionMappingForDevice(device)) {
+    for (const auto& [index, mapping] : motions) {
         const auto slot = static_cast<std::size_t>(index);
         if (slot >= new_motions.size() || keeps(Common::ParamPackage{player.motions[slot]})) {
             continue;
@@ -239,6 +346,8 @@ void AutoAssignController(Core::HID::HIDCore& hid_core,
         std::ranges::transform(new_sticks, player.analogs.begin(), serialize);
         std::ranges::transform(new_motions, player.motions.begin(), serialize);
         controller->RestoreSavedInputParams();
+        state.motion_reconciled_device =
+            !motions.empty() ? DeviceIdentity(device) : std::string{};
         LOG_INFO(Frontend, "Auto-assigned {} to {} (engine={} guid={} port={})", player_name,
                  display, device.Get("engine", ""), device.Get("guid", ""), device.Get("port", -1));
         return;

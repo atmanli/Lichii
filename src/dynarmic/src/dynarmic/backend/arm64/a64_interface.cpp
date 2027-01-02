@@ -536,6 +536,7 @@ private:
         }
 
         const auto begin = std::chrono::steady_clock::now();
+        bool full = false;
         while (true) {
             // Translated without the lock; an invalidation meanwhile may have changed the code.
             const u64 invalidations = cache->invalidations.load();
@@ -554,7 +555,7 @@ private:
                 continue;
             }
 
-            if (cache->pending_clear.load() || !cache->address_space->PrepareSpace()) {
+            if (cache->pending_clear.load() || full || !cache->address_space->PrepareSpace()) {
                 cache->clear_is_full |= !cache->pending_clear.load();
                 if (cache->members.size() > 1) {
                     // Other Jits may run the code: halt all, and clear once none runs.
@@ -566,9 +567,20 @@ private:
                 cache->ClearLocked(conf.counters, cache->clear_is_full);
                 ForgetLookedUpBlocks();
                 ASSERT(cache->address_space->PrepareSpace());
+                full = false;
             }
 
-            const CodePtr entry_point = cache->address_space->EmitBlock(std::move(ir_block));
+            CodePtr entry_point;
+            try {
+                entry_point = cache->address_space->EmitBlock(std::move(ir_block));
+            } catch (const CodeBufferExhausted&) {
+                // A long block: translate it again for the next region, or for an empty cache.
+                if (cache->address_space->IsRegionEmpty()) {
+                    throw;
+                }
+                full = !cache->address_space->NextRegion();
+                continue;
+            }
             ++cache->emitted_blocks;
             cache->used_code_bytes.store(cache->address_space->GetUsedCodeBytes(), std::memory_order_relaxed);
             if (conf.counters) {

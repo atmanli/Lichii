@@ -336,6 +336,9 @@ constexpr u64 Loop32Base = 0x1100;     // The same in steps of 32
 constexpr u64 CommonBase = 0x4000;     // common j at CommonBase + 8 * j: add x0, x0, #inc; ret
 constexpr u64 Commons = 8;
 constexpr u64 CallerFuncBase = 0x100'0000; // func i at + 16 * i: mov x9, x30; bl common i % 8; mov x30, x9; ret
+constexpr u64 LongBlockBase = 0x80'0000'0000; // block i at + LongBlockStride * i: LongBlockRounds of add x0, x0, #1; add x1, x1, x0; then svc #0
+constexpr u64 LongBlockStride = 0x100'0000;
+constexpr u64 LongBlockRounds = 100'000;
 constexpr u64 LoaderFuncBase = 0x4000'0000; // func i at + 32 * i: ldr x2, [x7]; ldr x4, [x8]; x0 += x2 + x4; ret
 
 constexpr std::array<u32, 5> Loop{
@@ -364,6 +367,10 @@ public:
         }
         if (vaddr - CommonBase < Commons * 8) {
             return (vaddr & 4) ? Ret : AddImm(0, 0, common_increment->load());
+        }
+        if (vaddr >= LongBlockBase) {
+            const u64 i = (vaddr - LongBlockBase) % LongBlockStride / 4;
+            return i >= 2 * LongBlockRounds ? Svc(0) : i % 2 == 0 ? AddImm(0, 0, 1) : AddReg(1, 1, 0);
         }
         if (vaddr >= LoaderFuncBase) {
             const std::array<u32, 8> func{LdrX(2, 7), LdrX(4, 8), AddReg(0, 0, 2), AddReg(0, 0, 4), Ret, Nop, Nop, Nop};
@@ -520,6 +527,46 @@ TEST_CASE("Blocks out of a branch's reach link through veneers that follow their
     CHECK(env.counters.cache_clears > 0);
     CHECK(env.counters.full_clears > 0);
     CHECK(CallFunctions(jit, env, CallerFuncBase, Functions, 16) == 2 * Functions);
+}
+
+TEST_CASE("Blocks too long for the rest of a region go to the next one", "[jit_shared_cache]") {
+    constexpr u64 Blocks = 20;
+    const auto cache = A64::MakeSharedCodeCache();
+    if (!cache) {
+        SKIP("This build does not share executable memory");
+    }
+    std::array<CodeEnv, 2> envs;
+    std::array<std::unique_ptr<A64::Jit>, 2> jits;
+    for (size_t i = 0; i < jits.size(); ++i) {
+        A64::UserConfig config{};
+        config.callbacks = &envs[i];
+        config.counters = &envs[i].counters;
+        config.processor_id = u8(i);
+        config.shared_code_cache = cache;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.code_cache_region_size = SmallRegionSize;
+        config.enable_cycle_counting = false;
+        jits[i] = std::make_unique<A64::Jit>(config);
+        envs[i].jit = jits[i].get();
+    }
+    // Each takes about 800 KiB of a 2 MiB region and must leave 512 KiB of it: one fits, and the
+    // next starts in the region and runs out. There are more than the eight regions hold.
+    for (u64 block = 0; block < Blocks; ++block) {
+        CodeEnv& env = envs[block % envs.size()];
+        env.jit->SetRegister(0, 0);
+        env.jit->SetRegister(1, 0);
+        env.jit->SetPC(LongBlockBase + LongBlockStride * block);
+        env.svc.reset();
+        while (!env.svc) {
+            env.jit->Run();
+        }
+        CHECK(*env.svc == 0U);
+        CHECK(env.jit->GetRegister(0) == LongBlockRounds);
+        CHECK(env.jit->GetRegister(1) == LongBlockRounds * (LongBlockRounds + 1) / 2);
+    }
+    INFO("code bytes " << envs[0].counters.code_bytes << ", clears " << envs[0].counters.cache_clears + envs[1].counters.cache_clears);
+    CHECK(envs[0].counters.blocks_compiled + envs[1].counters.blocks_compiled == Blocks);
+    CHECK(envs[0].counters.full_clears + envs[1].counters.full_clears > 0);
 }
 
 constexpr const char* FastmemFaultTestName = "Jits on one code cache take fastmem faults in each other's blocks";

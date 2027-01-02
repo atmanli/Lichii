@@ -102,6 +102,13 @@ protected:
     /// Makes room for a block, moving to the next region when this one is full. False when the
     /// whole cache is full: the caller clears it.
     bool PrepareSpace();
+    /// Moves to the next region, for a block that does not fit in the rest of this one
+    /// (CodeBufferExhausted). False when this is the last.
+    bool NextRegion();
+    /// Whether this region holds no blocks: one that does not fit in it fits nowhere.
+    bool IsRegionEmpty() const;
+    /// What is left of this region for a block.
+    std::size_t GetRemainingSize() const;
     /// Emits the prelude of a region after the first at the code pointer.
     virtual void EmitRegionPrelude(PreludeInfo&) {
         UNREACHABLE();

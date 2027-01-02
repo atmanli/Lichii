@@ -33,6 +33,8 @@ public:
 
     void ClearCache() override;
 
+    using AddressSpace::IsRegionEmpty;
+    using AddressSpace::NextRegion;
     using AddressSpace::PrepareSpace;
     CodePtr EmitBlock(IR::Block block) {
         return Emit(std::move(block));

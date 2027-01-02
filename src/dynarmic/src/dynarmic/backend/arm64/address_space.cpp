@@ -171,20 +171,36 @@ void AddressSpace::ClearCache() {
 bool AddressSpace::PrepareSpace() {
     constexpr std::ptrdiff_t minimum_remaining = 1024 * 1024;
     while (regions[current_region].veneer_begin - static_cast<std::ptrdiff_t>(code.offset()) < minimum_remaining) {
-        if (current_region + 1 == regions.size()) {
+        if (!NextRegion()) {
             return false;
         }
-        regions[current_region].code_end = static_cast<std::ptrdiff_t>(code.offset());
-        Region& region = regions[++current_region];
-        if (region.has_prelude) {
-            code.set_offset(region.prelude.end_of_prelude);
-            continue;
-        }
-        code.set_offset(region.begin);
-        EmitRegionPrelude(region.prelude);
-        region.has_prelude = true;
     }
     return true;
+}
+
+bool AddressSpace::NextRegion() {
+    if (current_region + 1 == regions.size()) {
+        return false;
+    }
+    regions[current_region].code_end = static_cast<std::ptrdiff_t>(code.offset());
+    Region& region = regions[++current_region];
+    if (region.has_prelude) {
+        code.set_offset(region.prelude.end_of_prelude);
+        return true;
+    }
+    code.set_offset(region.begin);
+    EmitRegionPrelude(region.prelude);
+    region.has_prelude = true;
+    return true;
+}
+
+bool AddressSpace::IsRegionEmpty() const {
+    const PreludeInfo& prelude = current_region == 0 ? prelude_info : regions[current_region].prelude;
+    return static_cast<std::ptrdiff_t>(code.offset()) == prelude.end_of_prelude;
+}
+
+std::size_t AddressSpace::GetRemainingSize() const {
+    return static_cast<std::size_t>(regions[current_region].veneer_begin - static_cast<std::ptrdiff_t>(code.offset()));
 }
 
 std::size_t AddressSpace::RegionOf(CodePtr ptr) const {

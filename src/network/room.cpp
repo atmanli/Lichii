@@ -5,7 +5,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cstring>
 #include <iomanip>
+#include <map>
 #include <mutex>
 #include <random>
 #include <regex>
@@ -20,6 +23,13 @@
 #include "network/verify_user.h"
 
 namespace Network {
+
+/// How long a client has to ask to join
+constexpr std::chrono::seconds JoinTimeout{10};
+/// How long a client who was told that it is out has to leave
+constexpr std::chrono::seconds LeaveTimeout{2};
+/// The connections for clients who are not members
+constexpr std::size_t GuestConnections = 64;
 
 class Room::RoomImpl {
 public:
@@ -44,6 +54,13 @@ public:
     using MemberList = std::vector<Member>;
     MemberList members;                     ///< Information about the members of this room
     mutable std::shared_mutex member_mutex; ///< Mutex for locking the members list
+
+    /// A connected client who is not a member
+    struct Guest {
+        std::chrono::steady_clock::time_point deadline; ///< When the room disconnects it
+        bool rejected;                                  ///< Whether it was told that it is out
+    };
+    std::map<ENetPeer*, Guest> guests; ///< Only room_thread uses it
 
     UsernameBanList username_ban_list; ///< List of banned usernames
     IPBanList ip_ban_list;             ///< List of banned IP addresses
@@ -102,9 +119,41 @@ public:
     bool IsValidFakeIPAddress(const IPv4Address& address) const;
 
     /**
+     * Finds the member who uses a connection. Needs member_mutex.
+     */
+    MemberList::iterator FindMember(const ENetPeer* client);
+
+    /**
+     * Returns whether the room takes a message from a client.
+     */
+    bool MaySend(ENetPeer* client, u8 message) const;
+
+    /**
+     * Puts the address the room gave to the sender in a proxy or LDN packet.
+     * @return Whether the packet has an address.
+     */
+    bool SetSourceAddress(const ENetEvent* event);
+
+    /**
      * Returns whether a user has mod permissions.
      */
-    bool HasModPermission(const ENetPeer* client) const;
+    bool HasModPermission(const ENetPeer* client);
+
+    /**
+     * Ignores a client from now on, and disconnects it if it does not leave by itself. That gives
+     * the message that says why the time to arrive, even when it has to be sent again.
+     */
+    void DisconnectSoon(ENetPeer* client);
+
+    /**
+     * Disconnects the guests who had time to join or to leave and did not.
+     */
+    void DisconnectGuests();
+
+    /**
+     * Sends a packet to the members, or to all but one of them. Needs member_mutex.
+     */
+    void SendToMembers(const Packet& packet, const ENetPeer* except = nullptr);
 
     /**
      * Sends a ID_ROOM_IS_FULL message telling the client that the room is full.
@@ -175,14 +224,14 @@ public:
     void SendCloseMessage();
 
     /**
-     * Sends a system message to all the connected clients.
+     * Sends a system message to all the members.
      */
     void SendStatusMessage(StatusMessageTypes type, const std::string& nickname,
                            const std::string& username, const std::string& ip);
 
     /**
      * Sends the information about the room, along with the list of members
-     * to every connected client in the room.
+     * to every member of the room.
      * The packet has the structure:
      * <MessageID>ID_ROOM_INFORMATION
      * <String> room_name
@@ -238,13 +287,20 @@ public:
 // RoomImpl
 void Room::RoomImpl::StartLoop() {
     room_thread.emplace([&] {
+        guests.clear();
         while (state != State::Closed) {
+            DisconnectGuests();
             ENetEvent event;
             if (enet_host_service(server, &event, 5) > 0) {
                 switch (event.type) {
                 case ENET_EVENT_TYPE_RECEIVE:
                     // ENet delivers packets without data, which have no message id
                     if (event.packet->dataLength == 0) {
+                        enet_packet_destroy(event.packet);
+                        break;
+                    }
+                    // A guest can only ask to join, and a member can do the rest
+                    if (!MaySend(event.peer, event.packet->data[0])) {
                         enet_packet_destroy(event.packet);
                         break;
                     }
@@ -285,6 +341,7 @@ void Room::RoomImpl::StartLoop() {
                     break;
                 case ENET_EVENT_TYPE_CONNECT:
                     LOG_INFO(Network, "Room server negotiated ENet MTU: {} bytes", event.peer->mtu);
+                    guests[event.peer] = {std::chrono::steady_clock::now() + JoinTimeout, false};
                     break;
                 case ENET_EVENT_TYPE_NONE:
                     break;
@@ -399,6 +456,7 @@ void Room::RoomImpl::HandleJoinRequest(const ENetEvent* event) {
         std::lock_guard lock(member_mutex);
         members.push_back(std::move(member));
     }
+    guests.erase(event->peer);
 
     // Notify everyone that the room information has changed.
     BroadcastRoomInformation();
@@ -442,7 +500,6 @@ void Room::RoomImpl::HandleModKickPacket(const ENetEvent* event) {
         enet_address_get_host_ip(&target_member->peer->address, ip_raw.data(), sizeof(ip_raw) - 1);
         ip = ip_raw.data();
 
-        enet_peer_disconnect(target_member->peer, 0);
         members.erase(target_member);
     }
 
@@ -485,7 +542,6 @@ void Room::RoomImpl::HandleModBanPacket(const ENetEvent* event) {
         enet_address_get_host_ip(&target_member->peer->address, ip_raw.data(), sizeof(ip_raw) - 1);
         ip = ip_raw.data();
 
-        enet_peer_disconnect(target_member->peer, 0);
         members.erase(target_member);
     }
 
@@ -577,11 +633,34 @@ bool Room::RoomImpl::IsValidFakeIPAddress(const IPv4Address& address) const {
                        [&address](const auto& member) { return member.fake_ip != address; });
 }
 
-bool Room::RoomImpl::HasModPermission(const ENetPeer* client) const {
+Room::RoomImpl::MemberList::iterator Room::RoomImpl::FindMember(const ENetPeer* client) {
+    return std::find_if(members.begin(), members.end(),
+                        [client](const Member& member) { return member.peer == client; });
+}
+
+bool Room::RoomImpl::MaySend(ENetPeer* client, u8 message) const {
+    const auto guest = guests.find(client);
+    if (guest == guests.end()) {
+        return message != IdJoinRequest;
+    }
+    return message == IdJoinRequest && !guest->second.rejected;
+}
+
+bool Room::RoomImpl::SetSourceAddress(const ENetEvent* event) {
+    // Both start with the message id, a byte that depends on the message and the address
+    constexpr std::size_t offset = 2 * sizeof(u8);
     std::lock_guard lock(member_mutex);
-    const auto sending_member =
-        std::find_if(members.begin(), members.end(),
-                     [client](const auto& member) { return member.peer == client; });
+    const auto sender = FindMember(event->peer);
+    if (sender == members.end() || event->packet->dataLength < offset + sender->fake_ip.size()) {
+        return false;
+    }
+    std::memcpy(event->packet->data + offset, sender->fake_ip.data(), sender->fake_ip.size());
+    return true;
+}
+
+bool Room::RoomImpl::HasModPermission(const ENetPeer* client) {
+    std::lock_guard lock(member_mutex);
+    const auto sending_member = FindMember(client);
     if (sending_member == members.end()) {
         return false;
     }
@@ -597,6 +676,37 @@ bool Room::RoomImpl::HasModPermission(const ENetPeer* client) const {
     return false;
 }
 
+void Room::RoomImpl::DisconnectSoon(ENetPeer* client) {
+    guests[client] = {std::chrono::steady_clock::now() + LeaveTimeout, true};
+}
+
+void Room::RoomImpl::DisconnectGuests() {
+    const auto now = std::chrono::steady_clock::now();
+    std::erase_if(guests, [now](const auto& guest) {
+        if (now < guest.second.deadline) {
+            return false;
+        }
+        // Another client can use the connection right away
+        enet_peer_disconnect_now(guest.first, 0);
+        return true;
+    });
+}
+
+void Room::RoomImpl::SendToMembers(const Packet& packet, const ENetPeer* except) {
+    ENetPacket* enet_packet =
+        enet_packet_create(packet.GetData(), packet.GetDataSize(), ENET_PACKET_FLAG_RELIABLE);
+    for (const auto& member : members) {
+        if (member.peer != except) {
+            enet_peer_send(member.peer, 0, enet_packet);
+        }
+    }
+    // ENet frees a packet when the last peer is done with it. Nobody has this one.
+    if (enet_packet->referenceCount == 0) {
+        enet_packet_destroy(enet_packet);
+    }
+    enet_host_flush(server);
+}
+
 void Room::RoomImpl::SendNameCollision(ENetPeer* client) {
     Packet packet;
     packet.Write(static_cast<u8>(IdNameCollision));
@@ -604,6 +714,7 @@ void Room::RoomImpl::SendNameCollision(ENetPeer* client) {
     ENetPacket* enet_packet =
         enet_packet_create(packet.GetData(), packet.GetDataSize(), ENET_PACKET_FLAG_RELIABLE);
     enet_peer_send(client, 0, enet_packet);
+    DisconnectSoon(client);
     enet_host_flush(server);
 }
 
@@ -614,6 +725,7 @@ void Room::RoomImpl::SendIPCollision(ENetPeer* client) {
     ENetPacket* enet_packet =
         enet_packet_create(packet.GetData(), packet.GetDataSize(), ENET_PACKET_FLAG_RELIABLE);
     enet_peer_send(client, 0, enet_packet);
+    DisconnectSoon(client);
     enet_host_flush(server);
 }
 
@@ -624,6 +736,7 @@ void Room::RoomImpl::SendWrongPassword(ENetPeer* client) {
     ENetPacket* enet_packet =
         enet_packet_create(packet.GetData(), packet.GetDataSize(), ENET_PACKET_FLAG_RELIABLE);
     enet_peer_send(client, 0, enet_packet);
+    DisconnectSoon(client);
     enet_host_flush(server);
 }
 
@@ -634,6 +747,7 @@ void Room::RoomImpl::SendRoomIsFull(ENetPeer* client) {
     ENetPacket* enet_packet =
         enet_packet_create(packet.GetData(), packet.GetDataSize(), ENET_PACKET_FLAG_RELIABLE);
     enet_peer_send(client, 0, enet_packet);
+    DisconnectSoon(client);
     enet_host_flush(server);
 }
 
@@ -645,6 +759,7 @@ void Room::RoomImpl::SendVersionMismatch(ENetPeer* client) {
     ENetPacket* enet_packet =
         enet_packet_create(packet.GetData(), packet.GetDataSize(), ENET_PACKET_FLAG_RELIABLE);
     enet_peer_send(client, 0, enet_packet);
+    DisconnectSoon(client);
     enet_host_flush(server);
 }
 
@@ -675,6 +790,7 @@ void Room::RoomImpl::SendUserKicked(ENetPeer* client) {
     ENetPacket* enet_packet =
         enet_packet_create(packet.GetData(), packet.GetDataSize(), ENET_PACKET_FLAG_RELIABLE);
     enet_peer_send(client, 0, enet_packet);
+    DisconnectSoon(client);
     enet_host_flush(server);
 }
 
@@ -685,6 +801,7 @@ void Room::RoomImpl::SendUserBanned(ENetPeer* client) {
     ENetPacket* enet_packet =
         enet_packet_create(packet.GetData(), packet.GetDataSize(), ENET_PACKET_FLAG_RELIABLE);
     enet_peer_send(client, 0, enet_packet);
+    DisconnectSoon(client);
     enet_host_flush(server);
 }
 
@@ -727,14 +844,7 @@ void Room::RoomImpl::SendCloseMessage() {
     Packet packet;
     packet.Write(static_cast<u8>(IdCloseRoom));
     std::lock_guard lock(member_mutex);
-    if (!members.empty()) {
-        ENetPacket* enet_packet =
-            enet_packet_create(packet.GetData(), packet.GetDataSize(), ENET_PACKET_FLAG_RELIABLE);
-        for (auto& member : members) {
-            enet_peer_send(member.peer, 0, enet_packet);
-        }
-    }
-    enet_host_flush(server);
+    SendToMembers(packet);
     for (auto& member : members) {
         enet_peer_disconnect(member.peer, 0);
     }
@@ -748,14 +858,7 @@ void Room::RoomImpl::SendStatusMessage(StatusMessageTypes type, const std::strin
     packet.Write(nickname);
     packet.Write(username);
     std::lock_guard lock(member_mutex);
-    if (!members.empty()) {
-        ENetPacket* enet_packet =
-            enet_packet_create(packet.GetData(), packet.GetDataSize(), ENET_PACKET_FLAG_RELIABLE);
-        for (auto& member : members) {
-            enet_peer_send(member.peer, 0, enet_packet);
-        }
-    }
-    enet_host_flush(server);
+    SendToMembers(packet);
 
     const std::string display_name =
         username.empty() ? nickname : fmt::format("{} ({})", nickname, username);
@@ -780,6 +883,10 @@ void Room::RoomImpl::SendStatusMessage(StatusMessageTypes type, const std::strin
 }
 
 void Room::RoomImpl::BroadcastRoomInformation() {
+    std::lock_guard lock(member_mutex);
+    if (members.empty()) {
+        return;
+    }
     Packet packet;
     packet.Write(static_cast<u8>(IdRoomInformation));
     packet.Write(room_information.name);
@@ -790,24 +897,18 @@ void Room::RoomImpl::BroadcastRoomInformation() {
     packet.Write(room_information.host_username);
 
     packet.Write(static_cast<u32>(members.size()));
-    {
-        std::lock_guard lock(member_mutex);
-        for (const auto& member : members) {
-            packet.Write(member.nickname);
-            packet.Write(member.fake_ip);
-            packet.Write(member.game_info.name);
-            packet.Write(member.game_info.id);
-            packet.Write(member.game_info.version);
-            packet.Write(member.user_data.username);
-            packet.Write(member.user_data.display_name);
-            packet.Write(member.user_data.avatar_url);
-        }
+    for (const auto& member : members) {
+        packet.Write(member.nickname);
+        packet.Write(member.fake_ip);
+        packet.Write(member.game_info.name);
+        packet.Write(member.game_info.id);
+        packet.Write(member.game_info.version);
+        packet.Write(member.user_data.username);
+        packet.Write(member.user_data.display_name);
+        packet.Write(member.user_data.avatar_url);
     }
 
-    ENetPacket* enet_packet =
-        enet_packet_create(packet.GetData(), packet.GetDataSize(), ENET_PACKET_FLAG_RELIABLE);
-    enet_host_broadcast(server, 0, enet_packet);
-    enet_host_flush(server);
+    SendToMembers(packet);
 }
 
 IPv4Address Room::RoomImpl::GenerateFakeIPAddress() {
@@ -824,6 +925,9 @@ IPv4Address Room::RoomImpl::GenerateFakeIPAddress() {
 }
 
 void Room::RoomImpl::HandleProxyPacket(const ENetEvent* event) {
+    if (!SetSourceAddress(event)) {
+        return;
+    }
     Packet in_packet;
     in_packet.Append(event->packet->data, event->packet->dataLength);
     in_packet.IgnoreBytes(sizeof(u8)); // Message type
@@ -833,55 +937,51 @@ void Room::RoomImpl::HandleProxyPacket(const ENetEvent* event) {
     in_packet.IgnoreBytes(sizeof(u16));         // Port
 
     in_packet.IgnoreBytes(sizeof(u8)); // Domain
-    IPv4Address remote_ip;
+    IPv4Address remote_ip{};
     in_packet.Read(remote_ip);          // IP
     in_packet.IgnoreBytes(sizeof(u16)); // Port
 
     in_packet.IgnoreBytes(sizeof(u8)); // Protocol
 
-    bool broadcast;
+    bool broadcast{};
     in_packet.Read(broadcast); // Broadcast
+    if (!in_packet) {
+        return;
+    }
 
     Packet out_packet;
     out_packet.Append(event->packet->data, event->packet->dataLength);
-    ENetPacket* enet_packet = enet_packet_create(out_packet.GetData(), out_packet.GetDataSize(),
-                                                 ENET_PACKET_FLAG_RELIABLE);
 
     const auto& destination_address = remote_ip;
     if (broadcast) { // Send the data to everyone except the sender
         std::lock_guard lock(member_mutex);
-        bool sent_packet = false;
-        for (const auto& member : members) {
-            if (member.peer != event->peer) {
-                sent_packet = true;
-                enet_peer_send(member.peer, 0, enet_packet);
-            }
-        }
-
-        if (!sent_packet) {
-            enet_packet_destroy(enet_packet);
-        }
-    } else { // Send the data only to the destination client
-        std::lock_guard lock(member_mutex);
-        auto member = std::find_if(members.begin(), members.end(),
-                                   [destination_address](const Member& member_entry) -> bool {
-                                       return member_entry.fake_ip == destination_address;
-                                   });
-        if (member != members.end()) {
-            enet_peer_send(member->peer, 0, enet_packet);
-        } else {
-            LOG_ERROR(Network,
-                      "Attempting to send to unknown IP address: "
-                      "{}.{}.{}.{}",
-                      destination_address[0], destination_address[1], destination_address[2],
-                      destination_address[3]);
-            enet_packet_destroy(enet_packet);
-        }
+        SendToMembers(out_packet, event->peer);
+        return;
+    }
+    // Send the data only to the destination client
+    std::lock_guard lock(member_mutex);
+    auto member = std::find_if(members.begin(), members.end(),
+                               [destination_address](const Member& member_entry) -> bool {
+                                   return member_entry.fake_ip == destination_address;
+                               });
+    if (member != members.end()) {
+        ENetPacket* enet_packet = enet_packet_create(out_packet.GetData(), out_packet.GetDataSize(),
+                                                     ENET_PACKET_FLAG_RELIABLE);
+        enet_peer_send(member->peer, 0, enet_packet);
+    } else {
+        LOG_ERROR(Network,
+                  "Attempting to send to unknown IP address: "
+                  "{}.{}.{}.{}",
+                  destination_address[0], destination_address[1], destination_address[2],
+                  destination_address[3]);
     }
     enet_host_flush(server);
 }
 
 void Room::RoomImpl::HandleLdnPacket(const ENetEvent* event) {
+    if (!SetSourceAddress(event)) {
+        return;
+    }
     Packet in_packet;
     in_packet.Append(event->packet->data, event->packet->dataLength);
 
@@ -890,47 +990,39 @@ void Room::RoomImpl::HandleLdnPacket(const ENetEvent* event) {
     in_packet.IgnoreBytes(sizeof(u8));          // LAN packet type
     in_packet.IgnoreBytes(sizeof(IPv4Address)); // Local IP
 
-    IPv4Address remote_ip;
+    IPv4Address remote_ip{};
     in_packet.Read(remote_ip); // Remote IP
 
-    bool broadcast;
+    bool broadcast{};
     in_packet.Read(broadcast); // Broadcast
+    if (!in_packet) {
+        return;
+    }
 
     Packet out_packet;
     out_packet.Append(event->packet->data, event->packet->dataLength);
-    ENetPacket* enet_packet = enet_packet_create(out_packet.GetData(), out_packet.GetDataSize(),
-                                                 ENET_PACKET_FLAG_RELIABLE);
 
     const auto& destination_address = remote_ip;
     if (broadcast) { // Send the data to everyone except the sender
         std::lock_guard lock(member_mutex);
-        bool sent_packet = false;
-        for (const auto& member : members) {
-            if (member.peer != event->peer) {
-                sent_packet = true;
-                enet_peer_send(member.peer, 0, enet_packet);
-            }
-        }
-
-        if (!sent_packet) {
-            enet_packet_destroy(enet_packet);
-        }
+        SendToMembers(out_packet, event->peer);
+        return;
+    }
+    std::lock_guard lock(member_mutex);
+    auto member = std::find_if(members.begin(), members.end(),
+                               [destination_address](const Member& member_entry) -> bool {
+                                   return member_entry.fake_ip == destination_address;
+                               });
+    if (member != members.end()) {
+        ENetPacket* enet_packet = enet_packet_create(out_packet.GetData(), out_packet.GetDataSize(),
+                                                     ENET_PACKET_FLAG_RELIABLE);
+        enet_peer_send(member->peer, 0, enet_packet);
     } else {
-        std::lock_guard lock(member_mutex);
-        auto member = std::find_if(members.begin(), members.end(),
-                                   [destination_address](const Member& member_entry) -> bool {
-                                       return member_entry.fake_ip == destination_address;
-                                   });
-        if (member != members.end()) {
-            enet_peer_send(member->peer, 0, enet_packet);
-        } else {
-            LOG_ERROR(Network,
-                      "Attempting to send to unknown IP address: "
-                      "{}.{}.{}.{}",
-                      destination_address[0], destination_address[1], destination_address[2],
-                      destination_address[3]);
-            enet_packet_destroy(enet_packet);
-        }
+        LOG_ERROR(Network,
+                  "Attempting to send to unknown IP address: "
+                  "{}.{}.{}.{}",
+                  destination_address[0], destination_address[1], destination_address[2],
+                  destination_address[3]);
     }
     enet_host_flush(server);
 }
@@ -942,12 +1034,9 @@ void Room::RoomImpl::HandleChatPacket(const ENetEvent* event) {
     in_packet.IgnoreBytes(sizeof(u8)); // Ignore the message type
     std::string message;
     in_packet.Read(message);
-    auto CompareNetworkAddress = [event](const Member member) -> bool {
-        return member.peer == event->peer;
-    };
 
     std::lock_guard lock(member_mutex);
-    const auto sending_member = std::find_if(members.begin(), members.end(), CompareNetworkAddress);
+    const auto sending_member = FindMember(event->peer);
     if (sending_member == members.end()) {
         return; // Received a chat message from a unknown sender
     }
@@ -961,21 +1050,7 @@ void Room::RoomImpl::HandleChatPacket(const ENetEvent* event) {
     out_packet.Write(sending_member->user_data.username);
     out_packet.Write(message);
 
-    ENetPacket* enet_packet = enet_packet_create(out_packet.GetData(), out_packet.GetDataSize(),
-                                                 ENET_PACKET_FLAG_RELIABLE);
-    bool sent_packet = false;
-    for (const auto& member : members) {
-        if (member.peer != event->peer) {
-            sent_packet = true;
-            enet_peer_send(member.peer, 0, enet_packet);
-        }
-    }
-
-    if (!sent_packet) {
-        enet_packet_destroy(enet_packet);
-    }
-
-    enet_host_flush(server);
+    SendToMembers(out_packet, event->peer);
 
     if (sending_member->user_data.username.empty()) {
         LOG_INFO(Network, "{}: {}", sending_member->nickname, message);
@@ -997,10 +1072,7 @@ void Room::RoomImpl::HandleGameInfoPacket(const ENetEvent* event) {
 
     {
         std::lock_guard lock(member_mutex);
-        auto member = std::find_if(members.begin(), members.end(),
-                                   [event](const Member& member_entry) -> bool {
-                                       return member_entry.peer == event->peer;
-                                   });
+        const auto member = FindMember(event->peer);
         if (member != members.end()) {
             member->game_info = game_info;
 
@@ -1021,14 +1093,13 @@ void Room::RoomImpl::HandleGameInfoPacket(const ENetEvent* event) {
 }
 
 void Room::RoomImpl::HandleClientDisconnection(ENetPeer* client) {
+    guests.erase(client);
+
     // Remove the client from the members list.
     std::string nickname, username, ip;
     {
         std::lock_guard lock(member_mutex);
-        auto member =
-            std::find_if(members.begin(), members.end(), [client](const Member& member_entry) {
-                return member_entry.peer == client;
-            });
+        const auto member = FindMember(client);
         if (member != members.end()) {
             nickname = member->nickname;
             username = member->user_data.username;
@@ -1043,9 +1114,10 @@ void Room::RoomImpl::HandleClientDisconnection(ENetPeer* client) {
 
     // Announce the change to all clients.
     enet_peer_disconnect(client, 0);
-    if (!nickname.empty())
+    if (!nickname.empty()) {
         SendStatusMessage(IdMemberLeave, nickname, username, ip);
-    BroadcastRoomInformation();
+        BroadcastRoomInformation();
+    }
 }
 
 // Room
@@ -1071,9 +1143,9 @@ bool Room::Create(const std::string& name, const std::string& description,
         Destroy();
     }
 
-    // In order to send the room is full message to the connecting client, we need to leave one
-    // slot open so enet won't reject the incoming connection without telling us
-    room_impl->server = CreateRoomHost(&address, max_connections + 1);
+    // In order to send the room is full message to the connecting client, we need to leave some
+    // slots open so enet won't reject the incoming connection without telling us
+    room_impl->server = CreateRoomHost(&address, max_connections + GuestConnections);
     if (!room_impl->server) {
         return false;
     }

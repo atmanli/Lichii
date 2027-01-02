@@ -204,7 +204,9 @@ void StagingBufferPool::TickFrame() {
     const auto lock = LockSharedPool();
     current_delete_level = (current_delete_level + 1) % NUM_LEVELS;
 
-    ReleaseCache(MemoryUsage::DeviceLocal);
+    for (size_t level = 0; level < NUM_LEVELS; ++level) {
+        ReleaseLevel(device_local_cache, level);
+    }
     ReleaseCache(MemoryUsage::Upload);
     ReleaseCache(MemoryUsage::Download);
 }

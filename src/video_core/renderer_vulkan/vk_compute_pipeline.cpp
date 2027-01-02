@@ -357,7 +357,7 @@ ComputePipeline::ComputePipeline(const Device& device_, Scheduler& scheduler, vk
                 PipelineBuildQueue{.jobs = &update.updates->Jobs(),
                                    .driver_bytes = DriverCompileBytes,
                                    .update = {},
-                                   .priority = VideoCommon::ShaderJobPriority::Background},
+                                   .priority = VideoCommon::ShaderJobPriority::Update},
                 [this] { UpdateShader(); });
         } else if (update.updates && match == CacheV2::FinishedShaders::Match::None) {
             update.updates->Shaders().Store(update.key, FinishedStages(code));

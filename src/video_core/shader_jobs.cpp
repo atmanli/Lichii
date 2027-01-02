@@ -461,6 +461,10 @@ ShaderJobScheduler::JobPtr ShaderJobScheduler::Pick(bool driver, Clock::time_poi
                background->front()->submitted < soon->front()->submitted;
         entries = aged ? background : (soon ? soon : background);
     }
+    if (!entries && stats.priorities[Index(ShaderJobPriority::Update)].running == 0) {
+        // Needs no wake-up when one ends: its worker picks again.
+        entries = front(ShaderJobPriority::Update);
+    }
     if (!entries) {
         return nullptr;
     }

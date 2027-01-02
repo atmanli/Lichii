@@ -22,13 +22,16 @@
 namespace VideoCommon {
 
 /// NeedNow: a draw or dispatch waits for it. Soon: bound but not drawn yet, or a boot build of a
-/// used pipeline. Background: prebuild, precache, relowering, migration.
+/// used pipeline. Background: prebuild, precache, relowering, migration. Update: what the game
+/// already runs without, one at a time. With five, the first minute of Ocarina of Time on an L4
+/// had 500 frames over 20 ms instead of 25; with one, as many as without.
 enum class ShaderJobPriority : u8 {
     NeedNow,
     Soon,
     Background,
+    Update,
 };
-inline constexpr size_t NumShaderJobPriorities = 3;
+inline constexpr size_t NumShaderJobPriorities = 4;
 
 enum class ShaderJobStatus : u8 {
     Queued,       ///< Waiting for a CPU worker, or for the memory budget

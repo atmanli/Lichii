@@ -1215,7 +1215,7 @@ GraphicsPipeline::GraphicsPipeline(
                     PipelineBuildQueue{.jobs = &update.updates->Jobs(),
                                        .driver_bytes = DriverCompileBytes,
                                        .update = {},
-                                       .priority = VideoCommon::ShaderJobPriority::Background},
+                                       .priority = VideoCommon::ShaderJobPriority::Update},
                     [this, render_pass] { UpdateShaders(render_pass); });
             } else if (match == CacheV2::FinishedShaders::Match::None) {
                 update.updates->Shaders().Store(update.key, FinishedStages(spirv));

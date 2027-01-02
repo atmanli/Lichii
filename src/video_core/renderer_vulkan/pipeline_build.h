@@ -13,9 +13,12 @@
 #include <utility>
 
 #include "common/logging.h"
+#include "video_core/shader_cache_v2/finished_shaders.h"
 #include "video_core/shader_jobs.h"
 
 namespace Vulkan {
+
+class PipelineUpdates;
 
 /// Bytes of translated IR that pipelines hold until their job emits the SPIR-V. The scheduler
 /// counts a job's bytes only while one of its stages runs, so a pipeline whose IR doesn't fit
@@ -66,6 +69,16 @@ private:
     std::atomic_bool logged{};
 };
 
+/// Shader cache v2: bytes a driver compile is taken to hold for the scheduler's budget. EGLA-80
+/// measured ~100 MiB of commit per compile in flight (24 at once held ~2.5 GB more than idle).
+inline constexpr u64 DriverCompileBytes = u64{96} << 20;
+
+/// How a pipeline takes part in starting with an earlier build's shaders (PipelineUpdates)
+struct PipelineUpdate {
+    std::shared_ptr<PipelineUpdates> updates; ///< Null where it doesn't
+    VideoCommon::ShaderCacheV2::FinishedKey key;
+};
+
 /// Where a pipeline is built. Without jobs it is built in its constructor.
 struct PipelineBuildQueue {
     /// A Soon job of this scheduler, whose CPU stage is the pipeline's deferred SPIR-V emission if
@@ -75,6 +88,8 @@ struct PipelineBuildQueue {
     u64 driver_bytes{};
     /// Left for Build(), the driver stage of the job that translated it
     bool owner_builds{};
+    PipelineUpdate update;
+    VideoCommon::ShaderJobPriority priority{VideoCommon::ShaderJobPriority::Soon};
 };
 
 class PipelineBuild {
@@ -131,7 +146,7 @@ public:
           owner_builds{queue.owner_builds} {
         if (jobs) {
             VideoCommon::ShaderJob job{
-                .priority = VideoCommon::ShaderJobPriority::Soon,
+                .priority = queue.priority,
                 .cpu_bytes = queue.cpu_bytes,
                 .driver_bytes = queue.driver_bytes,
             };

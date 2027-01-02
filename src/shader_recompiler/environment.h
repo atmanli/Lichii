@@ -127,6 +127,13 @@ public:
         return {};
     }
 
+    /// A hash of what the translation read from the game besides the program: constant buffer
+    /// words, texture types and formats, pointers, and the local memory layout. An environment
+    /// read back from its cache record gives the same one.
+    [[nodiscard]] virtual u64 RecordedReads() const {
+        return 0;
+    }
+
     /// Compute: whether the texture that handle program `program` of `info` names is a linear
     /// buffer. Only the texture's header tells: the shader fetches it as it does a 1D texture.
     [[nodiscard]] virtual bool IsLinearBufferHandle(const Info&, u32 /*program*/,

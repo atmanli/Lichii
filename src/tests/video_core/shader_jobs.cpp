@@ -258,6 +258,46 @@ TEST_CASE("Shader jobs age Background jobs into Soon order", "[video_core][shade
     }
 }
 
+TEST_CASE("Shader jobs run one update at a time, after everything else",
+          "[video_core][shader_jobs]") {
+    ShaderJobScheduler scheduler{Config(1, 4)};
+    Gate gate;
+    std::atomic<int> running{};
+    std::atomic<int> most{};
+    std::vector<ShaderJobHandle> updates;
+    for (int i = 0; i < 8; ++i) {
+        ShaderJob job;
+        job.priority = Update;
+        job.driver = [&] {
+            const int now = ++running;
+            int seen = most.load();
+            while (seen < now && !most.compare_exchange_weak(seen, now)) {
+            }
+            gate.Wait();
+            std::this_thread::sleep_for(1ms);
+            --running;
+        };
+        updates.push_back(scheduler.Submit(std::move(job)));
+    }
+    while (running.load() != 1) {
+        std::this_thread::sleep_for(1ms);
+    }
+    // The other workers stay free for the game's own builds
+    for (const auto priority : {NeedNow, Soon, Background}) {
+        ShaderJob job;
+        job.priority = priority;
+        job.driver = [] {};
+        scheduler.Submit(std::move(job)).Wait();
+    }
+    REQUIRE(running.load() == 1);
+    gate.Open();
+    for (const auto& update : updates) {
+        update.Wait();
+        REQUIRE(update.Status() == ShaderJobStatus::Done);
+    }
+    REQUIRE(most.load() == 1);
+}
+
 TEST_CASE("Shader jobs alternate an aged Background backlog with Soon jobs",
           "[video_core][shader_jobs]") {
     auto config = Config(1, 1);

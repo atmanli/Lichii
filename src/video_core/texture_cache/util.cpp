@@ -2160,12 +2160,16 @@ void MarkSubresourcesWrittenWhole(const ImageBase& dst, const ImageBase& src,
         return;
     }
     const s32 layers = dst.info.resources.layers;
+    // A copy's extent counts pixels. Between different numbers of samples, it is still compared
+    // with the size in samples: a multisampled image then never counts as written whole and keeps
+    // its upload, which is safe but may not be needed.
+    const s32 samples = src.info.num_samples == dst.info.num_samples ? dst.info.num_samples : 1;
     for (const ImageCopy& copy : copies) {
         const s32 level = copy.dst_subresource.base_level;
         if (level < 0 || level >= dst.info.resources.levels) {
             continue;
         }
-        const Extent3D size = MipSize(dst.info.size, level);
+        const Extent3D size = AdjustSamplesSize(MipSize(dst.info.size, level), samples);
         if (copy.dst_offset != Offset3D{} || copy.extent.width < size.width ||
             copy.extent.height < size.height) {
             continue;

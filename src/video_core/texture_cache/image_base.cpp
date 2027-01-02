@@ -38,8 +38,16 @@ namespace {
 }
 
 [[nodiscard]] bool ValidateCopy(const ImageCopy& copy, const ImageInfo& dst, const ImageInfo& src) {
-    const Extent3D src_size = MipSize(src.size, copy.src_subresource.base_level);
-    const Extent3D dst_size = MipSize(dst.size, copy.dst_subresource.base_level);
+    // The extent counts pixels. Between different numbers of samples it counts the destination's,
+    // which cover another part of the source: compare those with the sizes in samples.
+    const auto pixels = [converts = src.num_samples != dst.num_samples](const ImageInfo& info,
+                                                                        s32 level) {
+        const Extent3D size = MipSize(info.size, level);
+        const auto [samples_x, samples_y] = SamplesLog2(converts ? 1 : info.num_samples);
+        return Extent3D{size.width >> samples_x, size.height >> samples_y, size.depth};
+    };
+    const Extent3D src_size = pixels(src, copy.src_subresource.base_level);
+    const Extent3D dst_size = pixels(dst, copy.dst_subresource.base_level);
     if (!ValidateLayers(copy.src_subresource, src)) {
         return false;
     }
@@ -230,10 +238,9 @@ bool AddImageAlias(ImageBase& lhs, ImageBase& rhs, ImageId lhs_id, ImageId rhs_i
             .height = (std::min)(lhs_size.height, rhs_size.height),
             .depth = (std::min)(lhs_size.depth, rhs_size.depth),
         };
-        // Copies between sample counts are draws: their extent counts the destination's pixels.
+        // An image's size counts samples, and the extent of a copy the destination's pixels.
         const auto pixels = [&](const ImageInfo& dst) {
-            const bool converts = lhs.info.num_samples != rhs.info.num_samples;
-            const auto [samples_x, samples_y] = SamplesLog2(converts ? dst.num_samples : 1);
+            const auto [samples_x, samples_y] = SamplesLog2(dst.num_samples);
             return Extent3D{
                 .width = copy_size.width >> samples_x,
                 .height = copy_size.height >> samples_y,

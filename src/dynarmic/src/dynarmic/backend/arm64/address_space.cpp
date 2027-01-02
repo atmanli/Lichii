@@ -565,8 +565,9 @@ FakeCall AddressSpace::FastmemCallback(u64 host_pc) {
             const bool is_current = current == entry_point;
             const bool was_marked = !fastmem_manager.ShouldFastmem(marker);
             fastmem_manager.MarkDoNotFastmem(marker);
+            // Each access is counted once, also when an earlier fault of this pass dropped the block.
+            compile_stats.fastmem_recompiles += is_current || !was_marked;
             if (is_current || (!was_marked && current != nullptr)) {
-                ++compile_stats.fastmem_recompiles;
                 InvalidateBasicBlocks({descriptor});
             }
         }

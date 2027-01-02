@@ -973,6 +973,16 @@ void FoldSMax32(IR::Block& block, IR::Inst& inst) {
     }
 }
 
+// A bank computed from a register (LDC's segmented mode adds the register's high half to the
+// encoded bank) becomes an immediate here or in value numbering, which folds more operations. A
+// bank past the last is refused as soon as it is known.
+void CheckConstBufferBinding(const IR::Inst& inst) {
+    const IR::Value binding{inst.Arg(0)};
+    if (binding.IsImmediate() && binding.U32() >= Info::MAX_CBUFS) {
+        throw NotImplementedException("Out of bounds constant buffer binding {}", binding.U32());
+    }
+}
+
 void ConstantPropagation(Environment& env, IR::Block& block, IR::Inst& inst) {
     switch (inst.GetOpcode()) {
     case IR::Opcode::GetRegister:
@@ -1127,8 +1137,15 @@ void ConstantPropagation(Environment& env, IR::Block& block, IR::Inst& inst) {
                                     IR::Opcode::CompositeInsertF16x4);
     case IR::Opcode::FSwizzleAdd:
         return FoldFSwizzleAdd(block, inst);
+    case IR::Opcode::GetCbufU8:
+    case IR::Opcode::GetCbufS8:
+    case IR::Opcode::GetCbufU16:
+    case IR::Opcode::GetCbufS16:
+    case IR::Opcode::GetCbufU32x2:
+        return CheckConstBufferBinding(inst);
     case IR::Opcode::GetCbufF32:
     case IR::Opcode::GetCbufU32:
+        CheckConstBufferBinding(inst);
         if (env.HasHLEMacroState()) {
             FoldConstBuffer(env, block, inst);
         }
@@ -1158,4 +1175,23 @@ void ConstantPropagationPass(Environment& env, IR::Program& program) {
     }
 }
 
+void CheckConstantBufferBindings(const IR::Program& program) {
+    for (const IR::Block* const block : program.post_order_blocks) {
+        for (const IR::Inst& inst : block->Instructions()) {
+            switch (inst.GetOpcode()) {
+            case IR::Opcode::GetCbufU8:
+            case IR::Opcode::GetCbufS8:
+            case IR::Opcode::GetCbufU16:
+            case IR::Opcode::GetCbufS16:
+            case IR::Opcode::GetCbufU32:
+            case IR::Opcode::GetCbufF32:
+            case IR::Opcode::GetCbufU32x2:
+                CheckConstBufferBinding(inst);
+                break;
+            default:
+                break;
+            }
+        }
+    }
+}
 }

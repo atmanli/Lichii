@@ -3,6 +3,11 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+// Adapted from ScarletNX src/nx/hle/services/network/ssl.c at e1ceb819bd2b48d11322bafc7852584c6c0a5c84
+// Adapted from ScarletNX src/nx/hle/services/network/ssl.swipc at e1ceb819bd2b48d11322bafc7852584c6c0a5c84
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright 2026 the ScarletNX contributors
+
 #include "common/string_util.h"
 
 #include "core/core.h"
@@ -20,6 +25,9 @@
 #include "core/internal_network/sockets.h"
 
 namespace Service::SSL {
+
+constexpr Result ResultInvalidOption{ErrorModule::SSLSrv, 126};
+constexpr Result ResultAlreadyInUse{ErrorModule::SSLSrv, 203};
 
 // This is nn::ssl::sf::CertificateFormat
 enum class CertificateFormat : u32 {
@@ -130,21 +138,6 @@ public:
 
     ~ISslConnection() {
         shared_data->connection_count--;
-        if (fd_to_close.has_value()) {
-            const s32 fd = *fd_to_close;
-            if (!do_not_close_socket) {
-                LOG_ERROR(Service_SSL,
-                          "do_not_close_socket was changed after setting socket; is this right?");
-            } else {
-                auto bsd = system.ServiceManager().GetService<Service::Sockets::BSD_USA>("bsd:u");
-                if (bsd) {
-                    auto err = bsd->CloseImpl(fd);
-                    if (err != Service::Sockets::Errno::SUCCESS) {
-                        LOG_ERROR(Service_SSL, "Failed to close duplicated socket: {}", err);
-                    }
-                }
-            }
-        }
     }
 
 private:
@@ -187,27 +180,17 @@ private:
 
     Result SetSocketDescriptor(s32 in_fd, Out<s32> out_fd) {
         LOG_DEBUG(Service_SSL, "called, fd={}", in_fd);
-        ASSERT(!did_handshake);
+        R_UNLESS(!socket, ResultAlreadyInUse);
         auto bsd = system.ServiceManager().GetService<Service::Sockets::BSD_USA>("bsd:u");
         ASSERT_OR_EXECUTE(bsd, { return ResultInternalError; });
 
-        auto const res_v = bsd->DuplicateSocketImpl(in_fd);
-        if (auto *res = std::get_if<s32>(&res_v)) {
-            const s32 dup_fd = *res;
-            *out_fd = do_not_close_socket ? dup_fd : -1;
-            if (!do_not_close_socket)
-                fd_to_close = dup_fd;
-            auto const sock = bsd->GetSocket(dup_fd);
-            if (!sock.has_value()) {
-                LOG_ERROR(Service_SSL, "invalid socket fd {} after duplication", dup_fd);
-                return ResultInvalidSocket;
-            }
-            socket = std::move(*sock);
-            backend->SetSocket(socket);
-            return ResultSuccess;
-        }
-        LOG_ERROR(Service_SSL, "Failed to duplicate socket with fd {}", in_fd);
-        return ResultInvalidSocket;
+        auto retained = bsd->GetSocket(in_fd);
+        R_UNLESS(retained, ResultInvalidSocket);
+        socket = std::move(*retained);
+        backend->SetSocket(socket);
+        guest_fd = in_fd;
+        *out_fd = do_not_close_socket ? -1 : guest_fd;
+        R_SUCCEED();
     }
 
     Result SetHostName(InBuffer<BufferAttr_HipcMapAlias> buf) {
@@ -225,33 +208,31 @@ private:
         R_SUCCEED();
     }
 
-    Result SetIoMode(u32 input_mode) {
-        auto mode = IoMode(input_mode);
-        ASSERT(mode == IoMode::Blocking || mode == IoMode::NonBlocking);
+    Result SetIoMode(IoMode mode) {
         R_UNLESS(socket, ResultNoSocket);
+        R_UNLESS(mode == IoMode::Blocking || mode == IoMode::NonBlocking, ResultInvalidOption);
         const bool non_block = mode == IoMode::NonBlocking;
         const Network::Errno error = socket->SetNonBlock(non_block);
         if (error != Network::Errno::SUCCESS) {
             LOG_ERROR(Service_SSL, "Failed to set native socket non-block flag to {}", non_block);
+            R_THROW(ResultInternalError);
         }
+        io_mode = mode;
         R_SUCCEED();
     }
 
-    Result GetSocketDescriptor(Out<u32> out_fd) {
-        LOG_WARNING(Service_SSL, "(STUBBED)");
+    Result GetSocketDescriptor(Out<s32> out_fd) {
         R_UNLESS(socket, ResultNoSocket);
-        *out_fd = uint32_t(socket->GetFD());
+        *out_fd = guest_fd;
         R_SUCCEED();
     }
 
     Result GetHostName(OutBuffer<BufferAttr_HipcMapAlias> data, Out<u32> out_size) {
-        LOG_WARNING(Service_SSL, "(STUBBED)");
-        ASSERT(!did_handshake);
-        return backend->GetHostName(std::span<u8>{data.begin(), data.end()}, out_size);
+        return backend->GetHostName(data, out_size);
     }
 
-    Result GetIoMode(Out<u32> out_mode) {
-        LOG_WARNING(Service_SSL, "(STUBBED)");
+    Result GetIoMode(Out<IoMode> out_mode) {
+        *out_mode = io_mode;
         R_SUCCEED();
     }
 
@@ -372,9 +353,10 @@ private:
         return res;
     }
 
-    Result SetOption(OptionType option, s32 value) {
+    Result SetOption(u8 value, OptionType option) {
         switch (option) {
         case OptionType::DoNotCloseSocket:
+            R_UNLESS(!socket, ResultInvalidOption);
             do_not_close_socket = bool(value);
             break;
         case OptionType::GetServerCertChain:
@@ -387,7 +369,7 @@ private:
             enable_alpn = bool(value);
             break;
         default:
-            LOG_WARNING(Service_SSL, "Unknown option={}, value={}", option, value);
+            R_THROW(ResultInvalidOption);
         }
         R_SUCCEED();
     }
@@ -407,9 +389,7 @@ private:
             *value = u8(enable_alpn);
             break;
         default:
-            LOG_WARNING(Service_SSL, "Unknown option={}", u32(option));
-            *value = 0;
-            break;
+            R_THROW(ResultInvalidOption);
         }
         LOG_DEBUG(Service_SSL, "GetOption called, option={}, ret value={}", u32(option), *value);
         R_SUCCEED();
@@ -440,7 +420,8 @@ private:
     SslVersion ssl_version;
     std::shared_ptr<SslContextSharedData> shared_data;
     std::unique_ptr<SSLConnectionBackend> backend;
-    std::optional<int> fd_to_close;
+    s32 guest_fd = -1;
+    IoMode io_mode = IoMode::Blocking;
     std::shared_ptr<Network::SocketBase> socket;
     std::vector<u8> next_alpn_proto;
     u32 verify_option = 0;

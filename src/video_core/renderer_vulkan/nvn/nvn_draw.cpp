@@ -1251,6 +1251,7 @@ bool DrawContext::BeginPass(bool read_only_depth) {
         Storage* storage;
         AttachmentShape shape;
         VkImageView view;
+        u64 game_serial;
     };
     std::array<Attachment, MAX_COLOR_TARGETS + 1> attachments{};
     u32 attachment_count = 0;
@@ -1296,7 +1297,8 @@ bool DrawContext::BeginPass(bool read_only_depth) {
             clear_mask |= static_cast<u16>(1u << slot);
             clear_values[attachment_count].color = clears.color[slot];
         }
-        attachments[attachment_count++] = {&texture, &storage, shape, VK_NULL_HANDLE};
+        attachments[attachment_count++] = {&texture, &storage, shape, VK_NULL_HANDLE,
+                                           target.game_ref.texture.serial};
         return true;
     };
     for (u32 slot = 0; slot < color_target_count; ++slot) {
@@ -1400,6 +1402,14 @@ bool DrawContext::BeginPass(bool read_only_depth) {
         if (attachment.storage->scale_owner == nullptr) {
             impl.NoteUse(*attachment.texture, host->HostFlight().seq);
         }
+        if (attachment.texture->views_taken) {
+            // Nothing else waits for the GPU before these are destroyed.
+            host->HostFlight().keepalive.push_back(attachment.texture->views);
+        } else if (attachment.texture->serial != attachment.game_serial ||
+                   attachment.storage->scale_owner != nullptr) {
+            // The views of a scaled image or a block view go with the game's texture.
+            impl.NoteUse(attachment.game_serial, host->HostFlight().seq);
+        }
     }
 
     const VkRenderPass base_render_pass = resources.Cache().GetRenderPass(key, read_only_depth, 0);
@@ -1419,8 +1429,10 @@ bool DrawContext::BeginPass(bool read_only_depth) {
         views[i] = attachments[i].view;
     }
     try {
-        const u64 fb_epoch = resources.framebuffer_views_epoch;
+        const u64 fb_epoch = resources.FramebufferViewsEpoch();
         if (framebuffer_cache_epoch != fb_epoch) {
+            impl.stats.framebuffers_forgotten.fetch_add(framebuffer_cache.size(),
+                                                        std::memory_order_relaxed);
             framebuffer_cache.clear();
             framebuffer_cache_epoch = fb_epoch;
             last_framebuffer.handle = VK_NULL_HANDLE;

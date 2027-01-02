@@ -131,6 +131,14 @@ add_executable(qt_big_picture_nav_tests
     ../../lichii/spotlight/big_picture_boot.h
     ../../lichii/spotlight/big_picture_nav.cpp
     ../../lichii/spotlight/big_picture_nav.h
+    ../../lichii/spotlight/build_background.cpp
+    ../../lichii/spotlight/build_background.h
+    ../../lichii/spotlight/build_line.cpp
+    ../../lichii/spotlight/build_line.h
+    ../../lichii/spotlight/build_mark.cpp
+    ../../lichii/spotlight/build_mark.h
+    ../../lichii/spotlight/build_parts.cpp
+    ../../lichii/spotlight/build_parts.h
     ../../lichii/spotlight/controller_keyboard.cpp
     ../../lichii/spotlight/controller_keyboard.h
     ../../lichii/spotlight/confirm.cpp
@@ -147,6 +155,8 @@ add_executable(qt_big_picture_nav_tests
     ../../lichii/spotlight/menu.cpp
     ../../lichii/spotlight/menu.h
     ../../lichii/spotlight/nextendo_live.h
+    ../../lichii/spotlight/play_ways.cpp
+    ../../lichii/spotlight/play_ways.h
     ../../lichii/spotlight/settings_page.cpp
     ../../lichii/spotlight/settings_page.h
     ../../lichii/spotlight/style.cpp

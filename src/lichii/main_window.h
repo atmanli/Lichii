@@ -26,6 +26,7 @@
 #include <qaction.h>
 
 #include "common/common_types.h"
+#include "common/dkb_cpu_trace.h"
 #include "common/nextendo.h"
 #include "common/nextendo_game_catalog.h"
 #include "common/settings_enums.h"
@@ -40,6 +41,7 @@
 #include "lichii/compatibility_report.h"
 #include "lichii/game/common.h"
 #include "lichii/hotkeys.h"
+#include "lichii/slow_session.h"
 #include "lichii/user_data_migration.h"
 
 #ifdef Q_OS_WIN
@@ -81,6 +83,7 @@ class QMenu;
 class QHBoxLayout;
 class WaitTreeWidget;
 class PerformanceOverlay;
+class GameBuilds;
 class SaveManager;
 class SaveSyncManager;
 namespace Spotlight {
@@ -608,6 +611,12 @@ private:
     bool CheckSaveFolder();
     /// Reads the save of the selected game again, once nothing changes for a moment.
     void RefreshSaveLine();
+    void ConnectGameBuilds();
+    void UpdateGameBuild();
+    QModelIndex FindGame(u64 program_id) const;
+    void SampleSession(const Core::PerfStatsResults& results, bool preparing_shaders);
+    /// Suggests building the game that ended when its own code was what made it slow.
+    void SuggestBuild(u64 program_id);
     /// Says next to Play when the selected game's save was last backed up.
     void UpdateSaveLine();
     bool OpenModStore(QWidget* parent, u64 initial_title_id, const std::string& file_name,
@@ -716,6 +725,9 @@ private:
     bool save_sync_given_up = false;
     /// Shown when the loading screen is gone.
     QString save_warning;
+    GameBuilds* game_builds = nullptr;
+    std::optional<SlowSession> slow_session;
+    std::optional<Common::DkbCpuTrace::Snapshot> session_cpu;
     QTimer save_line_timer;
     /// The game and the profile that the line is about.
     std::pair<u64, std::string> save_line_shows;

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 
+#include <QAction>
 #include <QApplication>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -10,8 +11,11 @@
 #include <QPainter>
 #include <QVBoxLayout>
 
+#include "lichii/spotlight/build_line.h"
+#include "lichii/spotlight/build_parts.h"
 #include "lichii/spotlight/hero.h"
 #include "lichii/spotlight/nextendo_live.h"
+#include "lichii/spotlight/play_ways.h"
 #include "lichii/spotlight/theme.h"
 #include "lichii/spotlight/widgets.h"
 
@@ -140,10 +144,11 @@ Hero::Hero(QWidget* parent)
       title(new QLabel(this)),
       play(new PillButton(tr("Play"), QStringLiteral("play-fill"), PillButton::Kind::Accent, 44,
                           this)),
+      ways(new PlayWays(this)), ways_action(new QAction(tr("How to play"), this)),
       menu(new CircleButton(QStringLiteral("dots-three"), 44, this)),
       add(new PillButton(tr("Add game folder"), QStringLiteral("folder-open"),
                          PillButton::Kind::Accent, 44, this)),
-      save(new SaveLine(this)), grip(new BannerGrip(this)) {
+      built(new BuildLine(this)), save(new SaveLine(this)), grip(new BannerGrip(this)) {
     setObjectName(QStringLiteral("spotlightHero"));
     setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Ignored);
     setMaximumHeight(MaximumHeight);
@@ -179,9 +184,13 @@ Hero::Hero(QWidget* parent)
     buttons_row = new QHBoxLayout;
     buttons_row->setSpacing(10);
     play->setFixedWidth(play->fontMetrics().horizontalAdvance(play->text()) + 67);
-    buttons_row->addWidget(play);
+    play_row = new QHBoxLayout;
+    play_row->setSpacing(0);
+    play_row->addWidget(play);
+    play_row->addWidget(ways);
+    buttons_row->addLayout(play_row);
     connect(qApp, &QApplication::focusChanged, this, [this](QWidget* from, QWidget* to) {
-        if (from == play || to == play) {
+        if (from == play || to == play || from == ways || to == ways) {
             update();
         }
     });
@@ -191,7 +200,10 @@ Hero::Hero(QWidget* parent)
     version->setTextFormat(Qt::PlainText);
     version->setProperty("spotlightInk", QStringLiteral("soft"));
     buttons_row->addWidget(version);
+    buttons_row->addWidget(built);
     buttons_row->addWidget(save);
+    connect(built, &BuildLine::PauseRequested, this, &Hero::BuildPauseRequested);
+    connect(built, &BuildLine::ContinueRequested, this, &Hero::BuildContinueRequested);
     connect(save, &QAbstractButton::clicked, this, &Hero::SavesRequested);
     buttons_row->addStretch();
     column->addLayout(buttons_row);
@@ -200,6 +212,14 @@ Hero::Hero(QWidget* parent)
     menu->setAccessibleName(tr("Selected game actions"));
     menu->setToolTip(tr("Selected game actions"));
     connect(play, &QAbstractButton::clicked, this, &Hero::PlayRequested);
+    connect(ways, &QAbstractButton::clicked, this, [this] { ways->Open(play); });
+    connect(ways, &PlayWays::PlayOnceRequested, this, &Hero::PlayOnceRequested);
+    connect(ways, &PlayWays::WayChosen, this, &Hero::PlayWayChosen);
+    connect(ways, &PlayWays::BuildRequested, this, &Hero::BuildRequested);
+    connect(ways, &PlayWays::StorageRequested, this, &Hero::BuildStorageRequested);
+    // The menu this action sits in has to close first.
+    connect(ways_action, &QAction::triggered, this, [this] { ways->Open(play); },
+            Qt::QueuedConnection);
     connect(menu, &QAbstractButton::clicked, this,
             [this] { emit MenuRequested(menu->mapToGlobal(QPoint(0, menu->height() + 5))); });
     connect(add, &QAbstractButton::clicked, this, &Hero::AddDirectoryRequested);
@@ -249,6 +269,13 @@ void Hero::SetEmpty(bool has_library, bool filtered) {
 
 void Hero::SetSave(const QString& text, const QString& icon, const QColor& tint) {
     save->Set(text, icon, tint);
+    UpdateDetails();
+}
+
+void Hero::SetBuild(const GameBuildView& view) {
+    build = view;
+    ways->SetView(view);
+    built->SetView(view);
     UpdateDetails();
 }
 
@@ -311,6 +338,8 @@ void Hero::SetFormFactor(BigPictureFormFactor factor, qreal next_scale) {
     play->SetButtonHeight(button_h, action_px);
     play->SetExternalFocusRing(bp);
     play->SetTrailingGlyph(tv ? std::optional<ControllerGlyph>{ControllerGlyph::A} : std::nullopt);
+    ways->SetButtonHeight(button_h);
+    built->SetScale(BuildParts::TextScale(factor, tv_scale));
     menu->SetDiameter(button_h);
     add->SetButtonHeight(button_h, action_px);
     buttons_row->setSpacing(tv ? qRound(15.0 * tv_scale) : 10);
@@ -319,10 +348,10 @@ void Hero::SetFormFactor(BigPictureFormFactor factor, qreal next_scale) {
         play->setMinimumWidth(0);
         play->setMaximumWidth(QWIDGETSIZE_MAX);
         play->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-        buttons_row->setStretchFactor(play, 1);
+        buttons_row->setStretchFactor(play_row, 1);
     } else {
         play->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
-        buttons_row->setStretchFactor(play, 0);
+        buttons_row->setStretchFactor(play_row, 0);
         play->setFixedWidth(bp ? std::max(play->sizeHint().width(),
                                           tv ? qRound(181.0 * tv_scale) : 96)
                                : play->fontMetrics().horizontalAdvance(play->text()) + 67);
@@ -380,16 +409,27 @@ void Hero::UpdateDetails() {
     details->setVisible(has_game && (!compact || form_factor != BigPictureFormFactor::Desktop));
     save->setVisible(has_game && !save->text().isEmpty() &&
                      form_factor == BigPictureFormFactor::Desktop && width() >= 620);
+    const bool choose = has_game && build.state != GameBuildView::State::Hidden;
+    built->setVisible(choose && build.state == GameBuildView::State::Ready &&
+                      !built->text().isEmpty() && width() >= 620);
+    ways->setVisible(choose);
+    ways_action->setVisible(choose);
+    play->SetJoined(choose);
 }
 
 void Hero::paintEvent(QPaintEvent*) {
-    if (form_factor == BigPictureFormFactor::Desktop || !HasKeyboardFocus(play)) {
+    if (form_factor == BigPictureFormFactor::Desktop ||
+        !(HasKeyboardFocus(play) || HasKeyboardFocus(ways))) {
         return;
     }
     QPainter painter(this);
+    if (HasKeyboardFocus(ways)) {
+        painter.setClipRect(QRect(QPoint(ways->x(), 0), rect().bottomRight()));
+    }
     painter.setRenderHint(QPainter::Antialiasing);
     painter.setPen(Qt::NoPen);
-    const QRectF pill = play->geometry();
+    const QRectF pill =
+        ways->isHidden() ? play->geometry() : play->geometry().united(ways->geometry());
     const qreal scale = pill.height() / 66.0;
     const auto surround = [&](qreal spread, QColor color) {
         const qreal radius = pill.height() / 2 + spread;

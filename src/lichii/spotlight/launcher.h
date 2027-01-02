@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <functional>
 #include <vector>
 
 #include <QImage>
@@ -16,6 +17,7 @@
 #include "lichii/spotlight/banner_switch.h"
 #include "lichii/spotlight/big_picture.h"
 #include "lichii/spotlight/big_picture_boot.h"
+#include "lichii/spotlight/game_build_view.h"
 
 class QAction;
 class GameList;
@@ -36,6 +38,9 @@ namespace Spotlight {
 
 class BigPictureCueBar;
 class BigPictureMenuOverlay;
+class BuildNotice;
+class BuildReady;
+class BuildStrip;
 class CircleButton;
 class FrameEdges;
 class Hero;
@@ -70,6 +75,13 @@ public:
 
     void SetLibraryAvailable(bool available);
     void SetSaveLine(const QString& text, const QString& icon, const QColor& color);
+    void SetBuildIcons(std::function<QPixmap(u64 id)> icon_of);
+    /// What is built in the background. An empty list shows nothing.
+    void SetBuildWork(const BuildWorkList& work);
+    void ShowBuildReady(const QString& game, double built);
+    /// What the selected game's page shows about its build. Progress takes the message's place.
+    void SetBuild(const GameBuildView& view, const std::optional<BuildProgress>& progress,
+                  const std::optional<BuildMessage>& message);
     void SetGameWindow(QWidget* game);
     void SetInlineEmulation(bool running);
     void SetInlineFullscreen(bool fullscreen);
@@ -102,6 +114,17 @@ public:
 signals:
     void RescanRequested();
     void SavesRequested();
+    void PlayOnceRequested(Spotlight::PlayWay way);
+    void PlayWayChosen(Spotlight::PlayWay way);
+    void BuildRequested();
+    void BuildStorageRequested();
+    void BuildPauseRequested();
+    void BuildContinueRequested();
+    void BuildCancelRequested();
+    void BuildMessageAccepted();
+    void BuildMessageDismissed();
+    void BuildWorkPauseRequested();
+    void BuildWorkContinueRequested();
     void BigPictureBootFinished();
     void BigPictureMenuDismissed();
     void ExitBigPictureRequested();
@@ -125,6 +148,8 @@ private:
     void SetBannerHeight(int height);
     void UpdateSelection(const QModelIndex& game, int count);
     void UpdateNoGames();
+    void UpdateBuild();
+    void PlaceBuild();
     void RefreshArt();
     void ShowArt(const QImage& image, const QColor& color, const QPixmap& icon);
     struct BackdropScene;
@@ -140,6 +165,12 @@ private:
     TopBar* top = nullptr;
     Hero* hero;
     QVBoxLayout* root_column = nullptr;
+    QWidget* build_area = nullptr;
+    BuildStrip* build_strip = nullptr;
+    BuildNotice* build_notice = nullptr;
+    BuildReady* build_ready = nullptr;
+    bool build_working = false;
+    bool build_message = false;
     LibraryHeader* library;
     QWidget* library_container = nullptr;
     QStackedLayout* library_stack;

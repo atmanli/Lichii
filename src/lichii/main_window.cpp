@@ -60,15 +60,20 @@
 #include "lichii/pc_trial.h"
 #include "lichii/recommended_settings_dialog.h"
 #include "lichii/game/console_badge.h"
+#include "lichii/game_builds.h"
 #include "lichii/save_manager.h"
 #include "lichii/save_sync_manager.h"
 #include "lichii/saves_page.h"
+#include "lichii/saves_widgets.h"
 #include "lichii/save_recovery_dialog.h"
 #include "lichii/settings_transfer_dialog.h"
 #include "lichii/util/settings_archive.h"
 #include "lichii/shader_warm_dialog.h"
 #include <QAbstractItemView>
 #include "lichii/spotlight/big_picture_nav.h"
+#include "lichii/spotlight/build_choice.h"
+#include "lichii/spotlight/build_mark.h"
+#include "lichii/spotlight/build_storage.h"
 #include "lichii/spotlight/confirm.h"
 #include "lichii/spotlight/controller_keyboard.h"
 #include "lichii/spotlight/dialog.h"
@@ -1559,6 +1564,7 @@ void MainWindow::InitializeWidgets() {
         OpenGameSaves(game.data(GameListItemPath::ProgramIdRole).toULongLong(),
                       game.data(GameListItemPath::FullPathRole).toString().toStdString());
     });
+    ConnectGameBuilds();
     connect(launcher, &Spotlight::Launcher::BigPictureBootFinished, this, [this] {
         if (big_picture_active && !emulation_running && big_picture_nav != nullptr) {
             big_picture_nav->FocusInitial();
@@ -4044,6 +4050,9 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
         launcher->SetInlineEmulation(true);
     }
     status_bar_update_timer.start(500);
+    if (game_builds->Supported()) {
+        slow_session.emplace();
+    }
     renderer_status_action->setDisabled(true);
     frame_gen_status_action->setDisabled(true);
     frame_gen_state = VideoCore::FrameGenState::Pending;
@@ -4344,6 +4353,7 @@ void MainWindow::OnEmulationStopped() {
     }
     bug_reporter->ClearGame();
     current_game_version.clear();
+    SuggestBuild(booted_program_id);
     booted_program_id = 0;
     update_input_timer.setInterval(idle_input_update_timeout);
     nextendo_version_check.reset();
@@ -5200,6 +5210,208 @@ bool MainWindow::CheckSaveFolder() {
         }
     }
     return true;
+}
+
+void MainWindow::ConnectGameBuilds() {
+    // For looking at the screens without an engine: a whole build takes this many seconds.
+    bool stand_in = false;
+    const double seconds =
+        qEnvironmentVariable("EDEN_NX2_GAME_BUILD_STAND_IN").toDouble(&stand_in);
+    game_builds = new GameBuilds(
+        stand_in ? Core::GameBuild::MakeStandIn(seconds)
+                 : Core::GameBuild::MakeManager(*QtCommon::system),
+        [](const QString& path) {
+            return Core::GetGameFileFromPath(QtCommon::vfs, path.toStdString());
+        },
+        this);
+    if (!game_builds->Supported()) {
+        return;
+    }
+    const auto game_of = [](const QModelIndex& index) {
+        return GameBuilds::Game{
+            .id = index.data(GameListItemPath::ProgramIdRole).toULongLong(),
+            .title = index.data(GameListItemPath::TitleRole).toString(),
+            .path = index.data(GameListItemPath::FullPathRole).toString(),
+        };
+    };
+    const auto selected = [this, game_of] { return game_of(game_list->SelectedGame()); };
+    using Spotlight::Launcher;
+
+    connect(game_list, &GameList::LibraryChanged, this, [this, selected] {
+        UpdateGameBuild();
+        if (!emulation_running) {
+            game_builds->Look(selected());
+        }
+    });
+    connect(game_list, &GameList::PopulatingCompleted, this, [this, game_of] {
+        std::vector<GameBuilds::Game> library;
+        const auto* const model = game_list->GetModel();
+        for (const auto& index :
+             model->match(model->index(0, 0), GameListItem::TypeRole,
+                          QVariant::fromValue(GameListItemType::Game), -1,
+                          Qt::MatchExactly | Qt::MatchRecursive)) {
+            library.push_back(game_of(index));
+        }
+        // What was played last is ready first.
+        const auto& recent = UISettings::values.recent_files;
+        std::ranges::stable_sort(library, {}, [&](const GameBuilds::Game& game) {
+            const auto row = recent.indexOf(game.path);
+            return row < 0 ? recent.size() : row;
+        });
+        game_builds->CatchUp(library);
+    });
+    const auto icon_of = [this](u64 id) {
+        const auto index = FindGame(id);
+        return index.data(GameListItemPath::HasIconRole).toBool()
+                   ? index.data(Qt::DecorationRole).value<QPixmap>()
+                   : QPixmap{};
+    };
+    launcher->SetBuildIcons(icon_of);
+    connect(game_builds, &GameBuilds::Changed, this, [this, selected](quint64 id) {
+        Spotlight::BuildMarks::Instance().Set(id, game_builds->MarkOf(id));
+        const auto open = selected().id;
+        if (id == open) {
+            UpdateGameBuild();
+        }
+        launcher->SetBuildWork(game_builds->Work(open));
+    });
+    connect(game_builds, &GameBuilds::Finished, this,
+            [this](quint64, const QString& title, double built) {
+                launcher->ShowBuildReady(title, built);
+            });
+    connect(launcher, &Launcher::BuildWorkPauseRequested, game_builds, &GameBuilds::PauseAll);
+    connect(launcher, &Launcher::BuildWorkContinueRequested, game_builds, &GameBuilds::ContinueAll);
+    connect(game_builds, &GameBuilds::ChoiceReady, this,
+            [this](const GameBuilds::Game& game, const Spotlight::BuildPlan& plan) {
+                const auto index = game_list->SelectedGame();
+                // The player moved on while the game was read.
+                if (emulation_running ||
+                    index.data(GameListItemPath::ProgramIdRole).toULongLong() != game.id) {
+                    return;
+                }
+                const QPixmap icon = index.data(GameListItemPath::HasIconRole).toBool()
+                                         ? index.data(Qt::DecorationRole).value<QPixmap>()
+                                         : QPixmap{};
+                Spotlight::BuildChoiceDialog dialog(plan, icon, this);
+                if (dialog.exec() == QDialog::Accepted) {
+                    game_builds->Start(game);
+                }
+            });
+    connect(game_builds, &GameBuilds::PlayRequested, game_list, &GameList::PlaySelected);
+
+    connect(launcher, &Launcher::BuildRequested, this,
+            [this, selected] { game_builds->Ask(selected()); });
+    connect(launcher, &Launcher::PlayWayChosen, this, [this, selected](Spotlight::PlayWay way) {
+        game_builds->Choose(selected(), way);
+    });
+    connect(launcher, &Launcher::PlayOnceRequested, this,
+            [this, selected](Spotlight::PlayWay way) {
+                game_builds->ChooseOnce(selected(), way);
+                game_list->PlaySelected();
+            });
+    connect(launcher, &Launcher::BuildPauseRequested, this,
+            [this, selected] { game_builds->Pause(selected()); });
+    connect(launcher, &Launcher::BuildContinueRequested, this,
+            [this, selected] { game_builds->Start(selected()); });
+    connect(launcher, &Launcher::BuildCancelRequested, this, [this, selected] {
+        const auto game = selected();
+        const int answer = SaveWidgets::Ask(
+            this, {.icon = QStringLiteral("trash"),
+                   .tint = Spotlight::Color::Destructive(),
+                   .title = tr("Stop building %1?").arg(game.title),
+                   .text = tr("This deletes the finished parts. To keep them for later, pause it "
+                              "instead."),
+                   .safe = tr("Your saves aren’t touched."),
+                   .choices = {tr("Stop and delete"), tr("Keep building")},
+                   .destructive = true});
+        if (answer == 0) {
+            game_builds->Cancel(game);
+        }
+    });
+    connect(launcher, &Launcher::BuildStorageRequested, this, [this, icon_of] {
+        game_builds->List([this, icon_of](const std::vector<Core::GameBuild::Stored>& stored) {
+            if (emulation_running) {
+                return;
+            }
+            std::vector<Spotlight::StoredBuild> builds;
+            for (const auto& build : stored) {
+                const QString title =
+                    FindGame(build.title_id).data(GameListItemPath::TitleRole).toString();
+                builds.push_back(
+                    {.id = build.title_id,
+                     .game = title.isEmpty() ? tr("A game that isn’t in the library") : title,
+                     .size = build.size_on_disk,
+                     .complete = build.complete});
+            }
+            Spotlight::BuildStorageDialog dialog(std::move(builds), icon_of, this);
+            connect(&dialog, &Spotlight::BuildStorageDialog::RemoveRequested, game_builds,
+                    &GameBuilds::Remove);
+            dialog.exec();
+        });
+    });
+    connect(launcher, &Launcher::BuildMessageAccepted, this,
+            [this, selected] { game_builds->AcceptMessage(selected()); });
+    connect(launcher, &Launcher::BuildMessageDismissed, this,
+            [this, selected] { game_builds->DismissMessage(selected()); });
+}
+
+QModelIndex MainWindow::FindGame(u64 program_id) const {
+    const auto* const model = game_list->GetModel();
+    const auto found = model->match(model->index(0, 0), GameListItemPath::ProgramIdRole,
+                                    QVariant::fromValue(qulonglong{program_id}), 1,
+                                    Qt::MatchExactly | Qt::MatchRecursive);
+    return found.isEmpty() ? QModelIndex{} : found.first();
+}
+
+void MainWindow::SampleSession(const Core::PerfStatsResults& results, bool preparing_shaders) {
+    using Common::DkbCpuTrace::Role;
+    auto& renderer = QtCommon::system->GPU().Renderer();
+    renderer.RequestGpuBusySample();
+    const auto before = std::exchange(session_cpu, Common::DkbCpuTrace::ReadSnapshot());
+    if (!before || QtCommon::system->IsPaused()) {
+        return;
+    }
+    const SlowSession::Seconds length = session_cpu->wall_time - before->wall_time;
+    const auto busy = [&](Role role) -> std::optional<double> {
+        const auto index = static_cast<std::size_t>(role);
+        const auto ns = Common::DkbCpuTrace::CpuTimeDelta(before->threads[index],
+                                                          session_cpu->threads[index]);
+        return ns ? std::optional{static_cast<double>(*ns) / 1e9 / length.count()} : std::nullopt;
+    };
+    SlowSession::Sample sample{.length = length,
+                               .fps = results.average_game_fps,
+                               .drawing = busy(Role::GpuCommand),
+                               .preparing_shaders = preparing_shaders};
+    for (std::size_t core = 0; core <= Common::DkbCpuTrace::GuestCoreCount; ++core) {
+        sample.game_code = std::max(sample.game_code, busy(static_cast<Role>(core)));
+    }
+    if (const auto ms = renderer.GetGpuBusyMs()) {
+        sample.graphics = *ms * results.average_game_fps / 1000.0;
+    }
+    slow_session->Add(sample);
+}
+
+void MainWindow::SuggestBuild(u64 program_id) {
+    const auto session = slow_session ? slow_session->Finish() : std::nullopt;
+    slow_session.reset();
+    session_cpu.reset();
+    auto& suggested = UISettings::values.build_suggested_ids;
+    if (session && !suggested.contains(program_id) &&
+        game_builds->Suggest({.id = program_id}, *session)) {
+        suggested.append(program_id);
+    }
+}
+
+void MainWindow::UpdateGameBuild() {
+    const auto index = game_list->SelectedGame();
+    const auto page = game_builds->PageOf({
+        .id = index.data(GameListItemPath::ProgramIdRole).toULongLong(),
+        .title = index.data(GameListItemPath::TitleRole).toString(),
+        .path = index.data(GameListItemPath::FullPathRole).toString(),
+    });
+    launcher->SetBuild(page.view, page.progress, page.message);
+    launcher->SetBuildWork(
+        game_builds->Work(index.data(GameListItemPath::ProgramIdRole).toULongLong()));
 }
 
 void MainWindow::RefreshSaveLine() {
@@ -7106,6 +7318,7 @@ void MainWindow::OpenPerGameConfiguration(u64 title_id, const std::string& file_
             return;
         }
     }
+    dialog.SetBuilt(game_builds->MarkOf(title_id).kind == Spotlight::BuildMark::Kind::Built);
     connect(&dialog, &ConfigurePerGame::GlobalSettingsRequested, this, [this](bool profiles) {
         QTimer::singleShot(0, this, [this, profiles] { OpenGlobalConfiguration(profiles); });
     });
@@ -7165,6 +7378,12 @@ void MainWindow::OpenPerGameConfiguration(u64 title_id, const std::string& file_
     speed_limit_before_hotkeys.reset();
     if (result == QDialog::Accepted) {
         dialog.ApplyConfiguration();
+        if (!emulation_running) {
+            game_builds->Recheck(
+                {.id = title_id,
+                 .title = FindGame(title_id).data(GameListItemPath::TitleRole).toString(),
+                 .path = QString::fromStdString(file_name)});
+        }
         if (emulation_running && title_id == QtCommon::system->GetApplicationProcessProgramID()) {
             per_game_auto_preset = dialog.IsAutoGraphicsPreset();
         }
@@ -9022,6 +9241,9 @@ void MainWindow::UpdateStatusBar() {
     // The performance overlay reads both status strings from this sample.
     UpdateFrameGenButton();
     emit statsUpdated(results, shader_notify);
+    if (slow_session) {
+        SampleSession(results, left > 0 || shaders_building > 0);
+    }
 
     QString fpsText = tr("Game: %1 FPS").arg(std::round(results.average_game_fps), 0, 'f', 0);
     QString fpsSuffix = m_fpsSuffix;

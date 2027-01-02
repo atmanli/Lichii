@@ -33,6 +33,10 @@
 #include "lichii/game/game_grid.h"
 #include "lichii/game/game_list.h"
 #include "lichii/game/search_field.h"
+#include "lichii/spotlight/build_background.h"
+#include "lichii/spotlight/build_parts.h"
+#include "lichii/spotlight/build_ready.h"
+#include "lichii/spotlight/build_strip.h"
 #include "lichii/spotlight/dither.h"
 #include "lichii/spotlight/game_overlay_scale.h"
 #include "lichii/spotlight/hero.h"
@@ -600,6 +604,17 @@ Launcher::Launcher(QMainWindow* window, GameList* games_, GameListPlaceholder* p
     root_column->addWidget(top);
     root_column->addWidget(hero, 1);
     root_column->addStretch(0);
+    build_area = new QWidget(this);
+    build_area->setStyleSheet(QStringLiteral("background: transparent;"));
+    auto* build_column = new QVBoxLayout(build_area);
+    build_column->setContentsMargins(40, 0, 40, 12);
+    build_strip = new BuildStrip;
+    build_notice = new BuildNotice;
+    build_column->addWidget(build_strip);
+    build_column->addWidget(build_notice);
+    build_area->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+    build_area->hide();
+    root_column->addWidget(build_area);
     library_container = new QWidget(this);
     library_container->setStyleSheet(QStringLiteral("background: transparent;"));
     library_stack->addWidget(placeholder);
@@ -692,7 +707,24 @@ Launcher::Launcher(QMainWindow* window, GameList* games_, GameListPlaceholder* p
     connect(top, &TopBar::PlatformChanged, games, &GameList::SetPlatform);
     connect(hero, &Hero::PlayRequested, games, &GameList::PlaySelected);
     connect(hero, &Hero::SavesRequested, this, &Launcher::SavesRequested);
+    connect(hero, &Hero::PlayOnceRequested, this, &Launcher::PlayOnceRequested);
+    connect(hero, &Hero::PlayWayChosen, this, &Launcher::PlayWayChosen);
+    connect(hero, &Hero::BuildRequested, this, &Launcher::BuildRequested);
+    connect(hero, &Hero::BuildStorageRequested, this, &Launcher::BuildStorageRequested);
+    connect(hero, &Hero::BuildPauseRequested, this, &Launcher::BuildPauseRequested);
+    connect(hero, &Hero::BuildContinueRequested, this, &Launcher::BuildContinueRequested);
+    connect(build_strip, &BuildStrip::PauseRequested, this, &Launcher::BuildPauseRequested);
+    connect(build_strip, &BuildStrip::ContinueRequested, this, &Launcher::BuildContinueRequested);
+    connect(build_strip, &BuildStrip::CancelRequested, this, &Launcher::BuildCancelRequested);
+    connect(build_notice, &BuildNotice::ActionRequested, this, &Launcher::BuildMessageAccepted);
+    connect(build_notice, &BuildNotice::Dismissed, this, &Launcher::BuildMessageDismissed);
+    hero->installEventFilter(this);
+    connect(top->Builds(), &BuildBackground::PauseRequested, this,
+            &Launcher::BuildWorkPauseRequested);
+    connect(top->Builds(), &BuildBackground::ContinueRequested, this,
+            &Launcher::BuildWorkContinueRequested);
     connect(hero, &Hero::MenuRequested, games, &GameList::ShowSelectedGameMenu);
+    games->SetPlayWaysAction(hero->PlayWaysAction());
     connect(hero, &Hero::AddDirectoryRequested, games, &GameList::AddDirectory);
     connect(hero, &Hero::HeightDragged, this, &Launcher::SetBannerHeight);
     connect(hero, &Hero::HeightReset, this, [this] { SetBannerHeight(0); });
@@ -949,6 +981,7 @@ void Launcher::UpdateFormFactor() {
         }
     }
     LayoutHero();
+    UpdateBuild();
     LayoutBigPictureOverlays();
     if (changed) {
         emit FormFactorChanged(next_factor);
@@ -1146,6 +1179,9 @@ bool Launcher::eventFilter(QObject* watched, QEvent* event) {
             return true;
         }
     }
+    if (watched == hero && event->type() == QEvent::Resize && big_picture) {
+        PlaceBuild();
+    }
     if (watched == owner) {
         switch (event->type()) {
         case QEvent::Resize:
@@ -1220,11 +1256,79 @@ void Launcher::SetSaveLine(const QString& text, const QString& icon, const QColo
     hero->SetSave(text, icon, color);
 }
 
+void Launcher::SetBuild(const GameBuildView& view, const std::optional<BuildProgress>& progress,
+                        const std::optional<BuildMessage>& message) {
+    hero->SetBuild(view);
+    build_working = progress.has_value();
+    build_message = message.has_value();
+    if (progress) {
+        build_strip->SetProgress(*progress);
+    }
+    if (message) {
+        build_notice->SetMessage(*message);
+    }
+    UpdateBuild();
+}
+
+void Launcher::UpdateBuild() {
+    build_strip->setVisible(build_working);
+    build_notice->setVisible(build_message && !build_working);
+    build_area->setVisible((build_working || build_message) && showing_game);
+    PlaceBuild();
+}
+
+void Launcher::PlaceBuild() {
+    // Beside the game's name where there is room, as on a handheld, and below it otherwise.
+    const bool beside = big_picture && form_factor != BigPictureFormFactor::Phone && width() >= 900;
+    const bool inside = root_column->indexOf(build_area) >= 0;
+    const qreal scale = big_picture ? BuildParts::TextScale(form_factor, tv_scale) : 1.0;
+    build_strip->SetHandheld(big_picture, scale);
+    build_notice->SetHandheld(big_picture, scale);
+    if (beside == inside) {
+        if (beside) {
+            root_column->removeWidget(build_area);
+        } else {
+            root_column->insertWidget(root_column->indexOf(library_container), build_area);
+        }
+    }
+    const int side = form_factor == BigPictureFormFactor::TV ? qRound(96.0 * tv_scale)
+                     : big_picture ? (form_factor == BigPictureFormFactor::Phone ? 20 : 48)
+                                   : 40;
+    auto* const column = build_area->layout();
+    column->setContentsMargins(beside ? 0 : side, 0, beside ? 0 : side, beside ? 0 : 12);
+    if (beside) {
+        const int card = std::min(qRound(500 * scale), width() * 2 / 5);
+        column->invalidate();
+        const int tall = column->totalHeightForWidth(card);
+        const int bottom = form_factor == BigPictureFormFactor::TV ? qRound(30.0 * tv_scale) : 20;
+        build_area->setGeometry(width() - side - card, hero->geometry().bottom() + 1 - bottom - tall,
+                                card, tall);
+        build_area->raise();
+    }
+}
+
+void Launcher::SetBuildIcons(std::function<QPixmap(u64 id)> icon_of) {
+    top->Builds()->SetIcons(std::move(icon_of));
+}
+
+void Launcher::SetBuildWork(const BuildWorkList& work) {
+    top->Builds()->SetWork(work);
+}
+
+void Launcher::ShowBuildReady(const QString& game, double built) {
+    if (!build_ready) {
+        build_ready = new BuildReady(this);
+    }
+    build_ready->SetBottomMargin(bp_footer->isVisible() ? bp_footer->height() : 0);
+    build_ready->Show(game, built);
+}
+
 void Launcher::UpdateSelection(const QModelIndex& game, int count) {
     if (!game.isValid() && showing_game && games->IsPopulating()) {
         return;
     }
     showing_game = game.isValid();
+    UpdateBuild();
     library_count = count;
     library->SetCount(count);
     UpdateNoGames();

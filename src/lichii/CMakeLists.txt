@@ -25,6 +25,7 @@ if(LICHII_TESTS)
         add_subdirectory(../tests/qt_close_confirmation ${CMAKE_BINARY_DIR}/qt_close_confirmation_tests)
         add_subdirectory(../tests/qt_compatibility ${CMAKE_BINARY_DIR}/qt_compatibility_tests)
         add_subdirectory(../tests/qt_file_open ${CMAKE_BINARY_DIR}/qt_file_open_tests)
+        add_subdirectory(../tests/qt_game_build ${CMAKE_BINARY_DIR}/qt_game_build_tests)
         add_subdirectory(../tests/qt_game_list ${CMAKE_BINARY_DIR}/qt_game_list_tests)
         add_subdirectory(../tests/qt_iidb ${CMAKE_BINARY_DIR}/qt_iidb_tests)
         add_subdirectory(../tests/qt_mod ${CMAKE_BINARY_DIR}/qt_mod_tests)
@@ -301,6 +302,8 @@ add_executable(lichii
     nup_dialogs.h nup_dialogs.cpp
     shader_warm_dialog.h shader_warm_dialog.cpp
     recommended_settings_dialog.h recommended_settings_dialog.cpp
+    game_builds.h game_builds.cpp
+    slow_session.h slow_session.cpp
     save_manager.h save_manager.cpp
     save_sync_manager.h save_sync_manager.cpp
     save_sync_page.h save_sync_page.cpp
@@ -326,7 +329,16 @@ add_executable(lichii
     spotlight/big_picture_nav.cpp spotlight/big_picture_nav.h
     spotlight/controller_keyboard.cpp spotlight/controller_keyboard.h
     spotlight/reduced_motion.cpp spotlight/reduced_motion.h
+    spotlight/build_background.cpp spotlight/build_background.h
+    spotlight/build_choice.cpp spotlight/build_choice.h
+    spotlight/build_line.cpp spotlight/build_line.h
+    spotlight/build_mark.cpp spotlight/build_mark.h
+    spotlight/build_parts.cpp spotlight/build_parts.h
+    spotlight/build_ready.cpp spotlight/build_ready.h
+    spotlight/build_storage.cpp spotlight/build_storage.h
+    spotlight/build_strip.cpp spotlight/build_strip.h
     spotlight/file_picker.cpp
+    spotlight/game_build_view.h
     spotlight/hero.cpp spotlight/hero.h
     spotlight/dither.cpp spotlight/dither.h
     spotlight/hero_art.cpp spotlight/hero_art.h
@@ -334,6 +346,7 @@ add_executable(lichii
     spotlight/library_header.cpp spotlight/library_header.h
     spotlight/menu.cpp spotlight/menu.h
     spotlight/notice.cpp spotlight/notice.h
+    spotlight/play_ways.cpp spotlight/play_ways.h
     spotlight/nextendo_live.cpp spotlight/nextendo_live.h
     spotlight/quick_settings.cpp spotlight/quick_settings.h
     spotlight/settings_page.cpp spotlight/settings_page.h

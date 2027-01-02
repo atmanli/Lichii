@@ -256,7 +256,7 @@ TEST_CASE("An I3DL2 reverb copies its input while its parameters are not valid",
         invalid.late_reverb_HF_decay_ratio = NaN;
         break;
     case 7:
-        invalid.reference_HF = GENERATE(0.0f, -1.0f, Infinity, NaN);
+        invalid.reference_HF = GENERATE(0.0f, -1.0f, 1e37f, Infinity, NaN);
         break;
     case 8:
         invalid.room_HF_gain = NaN;

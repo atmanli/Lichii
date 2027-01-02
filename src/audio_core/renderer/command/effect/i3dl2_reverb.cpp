@@ -73,7 +73,8 @@ static bool AreI3dl2ReverbParametersValid(const I3dl2ReverbInfo::ParameterVersio
            !std::isnan(params.room_HF_gain) && !std::isnan(params.reflection_delay) &&
            !std::isnan(params.late_reverb_delay_time) && !std::isnan(params.late_reverb_density) &&
            params.late_reverb_decay_time > 0.0f && !std::isnan(params.late_reverb_HF_decay_ratio) &&
-           params.reference_HF > 0.0f && std::isfinite(params.reference_HF);
+           // It's multiplied by this below.
+           params.reference_HF > 0.0f && std::isfinite(params.reference_HF * 256.0f);
 }
 
 /**

@@ -27,20 +27,20 @@ Only published builds report (`BugReports::CanReportAutomatically`): the address
 
 A report has these when they are known (`Common::MemoryNumbers`):
 
-- **PC memory, RAM and page file together:** the limit, what is left, and what Lichii uses, with the game's memory. On macOS it is only RAM, because macOS makes swap as it needs it.
-- **Guest memory committed:** the part of what Lichii uses that is the game's memory, committed in its shared section on Windows and its blocks in use on Linux. Not known on macOS, where guest memory has no shared section.
+- **PC memory, RAM and page file together:** the limit, what is left, and what Lichii uses, with the game's memory. On macOS it is only RAM, because macOS makes swap as it needs it. There the process's footprint has the game's memory once for each mapping it was used through, so what was counted twice is taken off (`HostMemory::ReadFootprint`). When that isn't known, as with the Hypervisor CPU backend, the report has no number for Lichii. The record then has the footprint as `pc_lichii_most`, for who opens the file.
+- **Guest memory committed:** the part of what Lichii uses that is the game's memory, committed in its shared section on Windows and its blocks in use on Linux. Not known on macOS: Lichii doesn't count there how much of the shared memory is in use.
 - **Graphics memory:** what is used and what Lichii may use, as the renderer last read them from the driver. Not known without `VK_EXT_memory_budget`.
 - **The refused request:** its size, and whether it was PC or graphics memory. On an integrated graphics chip it counts as PC memory. The size of an ordinary `new` or `malloc` that failed isn't known. The report viewer and sent list name the type of memory only when exactly one type of refusal was recorded.
 - **Graphics that don't start:** the name of the `VkResult` and the number of graphics cards.
 
-A crash reads them while it writes its record. A failed start gives its memory back before it is reported, so `NoteRefused` keeps the numbers of the moment of the refusal. When Windows refuses the game's own memory, the size stays for a later crash in the same game.
+A crash reads them while it writes its record. A failed start gives its memory back before it is reported, so `NoteRefused` keeps the numbers of the moment of the refusal. On macOS it can take a count of the last second for what was counted twice, since a request can be refused again and again. When Windows refuses the game's own memory, the size stays for a later crash in the same game.
 
 Windows commits a game's large allocations as they are used, so it can refuse memory that is already in use. Lichii then writes the record at once (code `guest_memory`), lets the game go on with a small reserve for up to 10 seconds to finish a save, and ends it.
 
 ## How it goes
 
 1. `Common::CrashRecord` keeps one line about the session in memory: the report without its failure.
-2. A failing process writes that line and the failure to `bug-reports/crashes/crash-<process>.txt`. It allocates nothing and takes no lock of Lichii's. On Linux it is written from a signal handler, which is installed at every start and before the CPU backends install theirs, on Windows by `Common::Windows::InstallCrashHandler`.
+2. A failing process writes that line and the failure to `bug-reports/crashes/crash-<process>.txt`. It allocates nothing and takes no lock of Lichii's, except on macOS, where no signal handler writes it. On Linux it is written from a signal handler, which is installed at every start and before the CPU backends install theirs, on Windows by `Common::Windows::InstallCrashHandler`.
 3. The next start turns each record into a report (`BugReports::ReadCrashRecord`) and shows a card, one at a time, that gives the player 8 seconds to stop it. If Lichii closes before that, the record stays for the next start.
 4. The record is deleted, and the report goes through the queue that also sends Ctrl+F12 reports to `POST /v1/auto-reports` ([UPLOAD-API.md](../../tools/bug-reports-server/UPLOAD-API.md)). When the first try fails, the card says that the report is saved for later. The queue goes on trying, also at the next start.
 

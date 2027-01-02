@@ -1017,7 +1017,7 @@ This software should not be used to play games you have not legally obtained.</s
     <message>
         <location filename="F:/Project/Lichii/src/lichii/bug_report_privacy_dialog.cpp" line="109"/>
         <source>What a report holds, who sees it and how to delete it</source>
-        <translation>报告保留了什么,谁能看到它以及如果删除它</translation>
+        <translation>报告保留了什么,谁能看到它以及如何删除它</translation>
     </message>
 </context>
 <context>
@@ -4414,7 +4414,7 @@ Enabling it bypasses such prompts and directly exits the emulation.</source>
         <location filename="F:/Project/Lichii/src/lichii/configuration/configure_audio.ui" line="14"/>
         <location filename="F:/Project/Lichii/src/lichii/configuration/configure_audio.ui" line="20"/>
         <source>Audio</source>
-        <translation>声音</translation>
+        <translation>音频</translation>
     </message>
 </context>
 <context>
@@ -5170,7 +5170,7 @@ Enabling it bypasses such prompts and directly exits the emulation.</source>
         <location filename="F:/Project/Lichii/src/lichii/configuration/configure_dialog.cpp" line="760"/>
         <location filename="F:/Project/Lichii/src/lichii/configuration/configure_dialog.cpp" line="835"/>
         <source>Audio</source>
-        <translation>声音</translation>
+        <translation>音频</translation>
     </message>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/configuration/configure_dialog.cpp" line="688"/>
@@ -10007,7 +10007,7 @@ Current values are %1% and %2% respectively.</source>
         <location filename="F:/Project/Lichii/src/lichii/configuration/configure_per_game.cpp" line="894"/>
         <location filename="F:/Project/Lichii/src/lichii/configuration/configure_per_game.cpp" line="1153"/>
         <source>Audio</source>
-        <translation>声音</translation>
+        <translation>音频</translation>
     </message>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/configuration/configure_per_game.cpp" line="700"/>
@@ -23005,7 +23005,7 @@ Please try again or contact the developer of the software.</source>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/save_manager.cpp" line="173"/>
         <source>%1 can&apos;t be found. Is a drive unplugged?</source>
-        <translation>找不到 %1。驱动器是否已拔出?</translation>
+        <translation>找不到 %1。驱动器是否已弹出?</translation>
     </message>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/save_manager.cpp" line="175"/>
@@ -23412,7 +23412,7 @@ No space for another user. You can still merge or back up these saves.</source>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/save_sync_manager.cpp" line="201"/>
         <source>%1 can&apos;t be found. Is a drive unplugged, or is there no connection?</source>
-        <translation>找不到 %1。驱动器是否已拔出，或者没有连接?</translation>
+        <translation>找不到 %1。驱动器是否已弹出，或者没有连接?</translation>
     </message>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/save_sync_manager.cpp" line="204"/>
@@ -24561,7 +24561,7 @@ No space for another user. You can still merge or back up these saves.</source>
         <location filename="F:/Project/Lichii/src/lichii/saves_page.cpp" line="664"/>
         <location filename="F:/Project/Lichii/src/lichii/saves_page.cpp" line="981"/>
         <source>Back up all</source>
-        <translation>Back up all</translation>
+        <translation>全部备份</translation>
     </message>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/saves_page.cpp" line="651"/>
@@ -24569,7 +24569,7 @@ No space for another user. You can still merge or back up these saves.</source>
         <location filename="F:/Project/Lichii/src/lichii/saves_page.cpp" line="1002"/>
         <location filename="F:/Project/Lichii/src/lichii/saves_page.cpp" line="1022"/>
         <source>Bring a save in</source>
-        <translation>Bring a save in</translation>
+        <translation>导入存档</translation>
     </message>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/saves_page.cpp" line="663"/>
@@ -24602,7 +24602,7 @@ No space for another user. You can still merge or back up these saves.</source>
         <location filename="F:/Project/Lichii/src/lichii/saves_page.cpp" line="776"/>
         <location filename="F:/Project/Lichii/src/lichii/saves_page.cpp" line="2654"/>
         <source>%1 can&apos;t be found. Is a drive unplugged?</source>
-        <translation>找不到 %1。驱动器是否已拔出?</translation>
+        <translation>找不到 %1。驱动器是否已弹出?</translation>
     </message>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/saves_page.cpp" line="782"/>
@@ -24618,7 +24618,7 @@ No space for another user. You can still merge or back up these saves.</source>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/saves_page.cpp" line="786"/>
         <source>%1 can&apos;t be found. Is a drive unplugged? Until it is back, Lichii makes no backups.</source>
-        <translation>找不到 %1。驱动器是否已拔出?在它恢复之前，Lichii 不会进行备份。</translation>
+        <translation>找不到 %1。驱动器是否已弹出?在它恢复之前，Lichii 不会进行备份。</translation>
     </message>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/saves_page.cpp" line="848"/>
@@ -24646,7 +24646,7 @@ No space for another user. You can still merge or back up these saves.</source>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/saves_page.cpp" line="899"/>
         <source>Play a game and save in it. Its save shows up here, and Lichii keeps earlier versions for you.</source>
-        <translation>玩一个游戏并在其中存档。在这里会显示它的存档，而 Lichii 会为您保留早期版本。</translation>
+        <translation>游玩游戏并在游戏内存档。存档会显示在这里,然后 Lichii 会为你保留早期的版本。</translation>
     </message>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/saves_page.cpp" line="904"/>
@@ -24697,12 +24697,12 @@ No space for another user. You can still merge or back up these saves.</source>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/saves_page.cpp" line="1023"/>
         <source>From a modified Switch, as a backup that JKSV or Checkpoint made. Choose the SD card to see all of them, or one backup. If JKSV uploads to your own server, Lichii can get them there.</source>
-        <translation>来自改装过的 Switch 上，由 JKSV 或 Checkpoint 制作的备份。选择 SD 卡查看所有备份，或选择单个备份。如果 JKSV 上传到您自己的服务器，Lichii 可以从那里获取。</translation>
+        <translation>来自已破解 (改装) 的 Switch,即由 JKSV 或 Checkpoint 生成的备份。选择 SD 卡可查看全部备份或只选择单个备份。如果 JKSV 将备份上传到了您自己的服务器,Lichii 也可以直接从那里获取。</translation>
     </message>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/saves_page.cpp" line="1026"/>
         <source>Nothing changes until you have seen what gets replaced.</source>
-        <translation>在您看到被替换的内容之前，什么都不会改变。</translation>
+        <translation>在您看到内容被替换之前，什么都不会改变。</translation>
     </message>
     <message>
         <location filename="F:/Project/Lichii/src/lichii/saves_page.cpp" line="1027"/>
